@@ -109,8 +109,31 @@ function createDetector(deps) {
     '"confidence":"high|medium|low","title":"...","description":"...","suggestion":"..."}]}，' +
     '没有问题就 {"findings":[]}。不要输出任何其他文字。';
 
+  // v2.6.1：大文件单次调用会被输出预算截断（实测 14 处改动的文件必截），后段改动完全没被评审到。
+  // 按 ≤2 处一批分别评审再合并；单批失败不阻断其它批。
+  const FINDINGS_MAX_HUNKS_PER_CALL = 2;
+  function splitFileHunks(f, maxHunks) {
+    const n = Math.max(1, maxHunks || FINDINGS_MAX_HUNKS_PER_CALL);
+    if (f.hunks.length <= n) return [f];
+    const out = [];
+    for (let i = 0; i < f.hunks.length; i += n) out.push(Object.assign({}, f, { hunks: f.hunks.slice(i, i + n) }));
+    return out;
+  }
+  async function detectBatched(f, runOnce) {
+    const parts = splitFileHunks(f);
+    if (parts.length === 1) return runOnce(parts[0]);
+    const findings = []; let dropped = 0, ok = false;
+    for (const p of parts) {
+      try {
+        const r = await runOnce(p);
+        findings.push(...r.findings); dropped += r.dropped; ok = ok || r.ok;
+      } catch (e) { /* 单批失败不阻断 */ }
+    }
+    return { ok, findings, dropped };
+  }
+
   // 评审器①：模型直连
-  async function detectWithModel(f, repo, useKb, modelCfg) {
+  async function detectModelOnce(f, repo, useKb, modelCfg) {
     const validIds = new Set(f.hunks.map(h => h.id));
     const ask = async (extra) => {
       const { text } = await buildPrompt(f, useKb, repo, extra);
@@ -134,7 +157,7 @@ function createDetector(deps) {
   }
 
   // 评审器②：本地 code agent（深读仓库后输出同一 JSON 契约）
-  async function detectWithAgent(f, repo, useKb, runner) {
+  async function detectAgentOnce(f, repo, useKb, runner) {
     const validIds = new Set(f.hunks.map(h => h.id));
     const header = f.hunks.map(h => h.header).join(' / ').slice(0, 200);
     const diffAll = f.hunks.map(h => h.diffText).join('\n').slice(0, 24000);
@@ -160,6 +183,9 @@ function createDetector(deps) {
     for (const x of result.findings) x.detectedBy = runner.label;
     return { ok: result.ok, findings: result.findings, dropped: result.dropped.length };
   }
+
+  const detectWithModel = (f, repo, useKb, cfg) => detectBatched(f, p => detectModelOnce(p, repo, useKb, cfg));
+  const detectWithAgent = (f, repo, useKb, runner) => detectBatched(f, p => detectAgentOnce(p, repo, useKb, runner));
 
   // 统一入口：单文件 × N 个评审器并行（模型 + 本地 agent），合并去重；单评审器失败不阻断
   async function detectFile(f, repo, useKb, runners) {

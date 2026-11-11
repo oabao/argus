@@ -21,18 +21,41 @@ const SYSTEM_PROMPT =
   '**为什么这样改**：推断改动动机，不确定就写无法确定\n' +
   '**影响面**：可能影响的调用方/模块\n' +
   '**风险点**：潜在 bug、边界、并发、安全等\n' +
-  '用中文，客观、克制，不要编造 diff 中不存在的逻辑。';
+  '用中文，客观、克制，不要编造 diff 中不存在的逻辑。\n' +
+  '输出约定（必须遵守）：第一个字符起就是 `### [HUNK_ID] …` 章节；不要输出任何思考过程、工具调用说明、前言或总结；' +
+  '我给了几个 HUNK_ID 就必须输出几节，一节都不能少；每节四段各一行，不要写大段散文。';
 
-// 把模型/agent 输出里的 `### [HUNK_ID] …` 段落拆成 {id: body}
+// v2.6.1：解析器兼容 agent 实际输出的多种写法（严格按「### [id]」解析会大量漏检）：
+//   ### [5360409d] path @@ …   /  ### 5360409d path @@ …（无方括号，claude 常见）
+//   ## `5360409d`  /  ### **[5360409d]**  /  HUNK_ID: 5360409d
 function parseHunkSections(content) {
+  const s = String(content || '');
+  const pats = [
+    /^[ \t]*#{1,6}[ \t]*(?:[*`]{1,2})?[ \t]*(?:\[\s*)?([0-9a-f]{8})(?:\s*\])?(?:[*`]{1,2})?/gm,
+    /^[ \t]*(?:\[HUNK_ID\]|HUNK_ID|锚点(?:ID)?)[ \t]*[:：]?[ \t]*\[?([0-9a-f]{8})\]?/gmi
+  ];
+  const marks = [];
+  for (const re of pats) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const nl = s.indexOf('\n', m.index);
+      marks.push({ id: m[1].toLowerCase(), start: m.index, bodyStart: nl === -1 ? s.length : nl + 1 });
+    }
+  }
+  marks.sort((a, b) => a.start - b.start);
+  const seen = new Set();
+  const uniq = [];
+  for (const mk of marks) {
+    if (seen.has(mk.id)) continue;
+    seen.add(mk.id);
+    uniq.push(mk);
+  }
   const out = {};
-  const re = /^###\s*\[([0-9a-f]{8})\][^\n]*$/gm;
-  const marks = []; let m;
-  while ((m = re.exec(content)) !== null) marks.push({ id: m[1], start: re.lastIndex });
-  for (let j = 0; j < marks.length; j++) {
-    const end = j + 1 < marks.length ? content.lastIndexOf('###', marks[j + 1].start) : content.length;
-    const body = content.slice(marks[j].start, end > marks[j].start ? end : undefined).trim();
-    if (body) out[marks[j].id] = body;
+  for (let i = 0; i < uniq.length; i++) {
+    const end = i + 1 < uniq.length ? uniq[i + 1].start : s.length;
+    const body = s.slice(uniq[i].bodyStart, end).trim();
+    if (body) out[uniq[i].id] = body;
   }
   return out;
 }
@@ -40,6 +63,36 @@ function parseHunkSections(content) {
 const hunkBlock = (hs) => hs.map(h =>
   `\n[HUNK_ID] ${h.id}\n[HUNK_HEADER] ${normalizeHeader(h.header)}\n\`\`\`diff\n${h.diffText}\n\`\`\``
 ).join('\n');
+
+// v2.6.1：本地 agent 单次调用塞太多 hunk 会导致 CLI 输出被截断（实测 1 处改动就输出 2.8KB，
+// 多 hunk 必然后段丢失）。按「≤3 处 且 ≤6000 字符」切批，让每批输出都能完整返回。
+const AGENT_MAX_HUNKS_PER_CALL = 3;
+const AGENT_MAX_CHARS_PER_CALL = 6000;
+// 单 hunk 调用时 agent 可能只回四段正文、不写 HUNK_ID 标题（桥接单 hunk 提示词导致）：
+// 这种输出本身是合格的说明，直接整段采纳，并从「**改动逻辑**」起截掉前面的过程叙述。
+function fallbackBody(answer) {
+  const s = String(answer || '').trim();
+  if (!s) return '';
+  const i = s.indexOf('**改动逻辑**');
+  return i >= 0 ? s.slice(i) : s;
+}
+
+// maxHunks 可按场景收紧：说明生成实测「3 处一批 = 稳定 0 解析（模型输出没写完就结束）」，
+// 逐处调用反而更快（批量那次 60s 完全白费）；流程图是 JSON、单条更短，可 2 处一批。
+function splitHunkBatches(hunks, maxHunks) {
+  const limit = Math.max(1, Math.min(maxHunks || AGENT_MAX_HUNKS_PER_CALL, AGENT_MAX_HUNKS_PER_CALL));
+  const out = [];
+  let cur = [], size = 0;
+  for (const h of hunks) {
+    const len = (h.diffText || '').length + 260;
+    if (cur.length && (cur.length >= limit || size + len > AGENT_MAX_CHARS_PER_CALL)) {
+      out.push(cur); cur = []; size = 0;
+    }
+    cur.push(h); size += len;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
 
 function createExplainer(deps) {
   const { artifacts, llm, kb, agent, queue } = deps;
@@ -64,33 +117,45 @@ function createExplainer(deps) {
   async function genFlowchartsForFile(f, repo, ctx) {
     if (isTestPath(f.path)) { ctx.report(`  ↷ ${f.path} 是测试/规格文件，跳过流程图`); return {}; }
     const { extractJson } = require('./detector'); // 惰性：规避与 detector 的循环依赖
-    const validIds = new Set(f.hunks.map(h => h.id));
-    const header = f.hunks.map(h => h.header).join(' / ').slice(0, 200);
-    const diffAll = hunkBlock(f.hunks).slice(0, 24000);
-    const ask = (extra) => agent.agentExplain({
-      kind: 'flowchart', repoPath: repo, filePath: f.path, header, diffText: diffAll,
-      question: FLOWCHART_PROMPT + (extra || '')
-    });
-    let r = null, parsed = null;
-    try {
-      r = await ask();
-      parsed = extractJson(r.answer);
-    } catch (e) {
-      ctx.report(`  ⚠ 流程图生成失败（${String(e.message).slice(0, 120)}），不影响说明`);
-      return {};
-    }
-    let v = parsed ? validateFlowcharts(parsed.flowcharts, validIds) : { items: [], dropped: [] };
-    if (!parsed || !v.items.length) {
+    // v2.6.1：JSON 输出更长，单批最多 2 处，避免后段被截断
+    const batches = splitHunkBatches(f.hunks, 2);
+    const collected = [];
+    let droppedTotal = 0;
+    let agentName = '';
+    for (let bi = 0; bi < batches.length; bi++) {
+      const batch = batches[bi];
+      const validIds = new Set(batch.map(h => h.id));
+      const header = batch.map(h => h.header).join(' / ').slice(0, 200);
+      const diffAll = hunkBlock(batch).slice(0, 24000);
+      const ask = (extra) => agent.agentExplain({
+        kind: 'flowchart', repoPath: repo, filePath: f.path, header, diffText: diffAll,
+        question: FLOWCHART_PROMPT + (extra || '')
+      });
+      let r = null, parsed = null;
       try {
-        const r2 = await ask('\n注意：上一次输出不是合法 JSON 或缺少 flowcharts 数组。请只输出一个 JSON 对象，我给的每个 [HUNK_ID] 都必须有一条。');
-        const p2 = extractJson(r2.answer);
-        const v2 = p2 ? validateFlowcharts(p2.flowcharts, validIds) : { items: [], dropped: [] };
-        if (v2.items.length >= v.items.length) { v = v2; r = r2; }
-      } catch (e) { /* 重试失败保留首轮结果 */ }
+        r = await ask();
+        parsed = extractJson(r.answer);
+      } catch (e) {
+        ctx.report(`  ⚠ 流程图生成失败（${String(e.message).slice(0, 120)}），不影响说明`);
+        continue;
+      }
+      let v = parsed ? validateFlowcharts(parsed.flowcharts, validIds) : { items: [], dropped: [] };
+      if (!parsed || v.items.length < batch.length) {
+        try {
+          const r2 = await ask('\n注意：上一次输出不是合法 JSON、缺少 flowcharts 数组或漏了部分 ID。请只输出一个 JSON 对象，我给的每个 [HUNK_ID] 都必须有一条，不要输出其他文字。');
+          const p2 = extractJson(r2.answer);
+          const v2 = p2 ? validateFlowcharts(p2.flowcharts, validIds) : { items: [], dropped: [] };
+          if (v2.items.length >= v.items.length) { v = v2; r = r2; }
+        } catch (e) { /* 重试失败保留首轮结果 */ }
+      }
+      agentName = agentName || (r && r.agent) || '';
+      collected.push(...v.items);
+      droppedTotal += v.dropped.length;
+      if (batches.length > 1) ctx.report(`    · 流程图第 ${bi + 1}/${batches.length} 批：${v.items.length}/${batch.length} 处`);
     }
     const out = {};
     const at = new Date().toISOString();
-    const agentName = (r && r.agent) || '';
+    const v = { items: collected, dropped: Array(droppedTotal) };
     for (const it of v.items) {
       const h = f.hunks.find(x => x.id === it.hunkId);
       out[it.hunkId] = {
@@ -142,38 +207,67 @@ function createExplainer(deps) {
       let done = false;
       if (viaAgent) {
         try {
-          const r = await agent.agentExplain({
-            kind: 'hunk', repoPath: repo, filePath: f.path, header: '',
-            diffText: hunkBlock(f.hunks), multi: true,
-            mrTitle: [base, target].filter(Boolean).join(' → ')
-          });
-          agentNameUsed = r.agent || agentNameUsed;
-          const got = parseHunkSections(r.answer);
           const gotIds = new Set();
-          let n = 0;
-          for (const [id, body] of Object.entries(got)) {
-            if (f.hunks.some(h => h.id === id)) { hunks[id] = { file: f.path, body, via: 'agent' }; gotIds.add(id); n++; }
-          }
-          ctx.report(`  ✓ 本地 agent（${r.agent || 'agent'}，${(r.ms / 1000).toFixed(0)}s）返回 ${n} 处说明`);
-          const missing = f.hunks.filter(h => !gotIds.has(h.id));
-          if (missing.length) {
-            ctx.report(`  ↻ agent 漏了 ${missing.length} 处，重试一次…`);
-            try {
-              const r2 = await agent.agentExplain({
-                kind: 'hunk', repoPath: repo, filePath: f.path, header: '',
-                diffText: hunkBlock(missing), multi: true,
-                mrTitle: [base, target].filter(Boolean).join(' → ')
-              });
-              agentNameUsed = r2.agent || agentNameUsed;
-              const got2 = parseHunkSections(r2.answer);
-              for (const [id, body] of Object.entries(got2)) {
-                if (missing.some(h => h.id === id)) { hunks[id] = { file: f.path, body, via: 'agent' }; gotIds.add(id); }
-              }
-            } catch (e) { /* 重试失败不阻塞整体 */ }
+          const batches = splitHunkBatches(f.hunks, 1); // v2.6.1：逐处调用最稳（多 hunk 批量会被输出预算截断）
+          for (let bi = 0; bi < batches.length; bi++) {
+            if (ctx.isCanceled()) { ctx.report(`已取消：剩余 ${files.length - i} 个文件未处理，可重新发起续跑`); return; }
+            const batch = batches[bi];
+            const r = await agent.agentExplain({
+              kind: 'hunk', repoPath: repo, filePath: f.path, header: '',
+              diffText: hunkBlock(batch), multi: true, // 始终 multi：单 hunk 模式桥接会换提示词、不返回 HUNK_ID 标题
+              mrTitle: [base, target].filter(Boolean).join(' → ')
+            });
+            agentNameUsed = r.agent || agentNameUsed;
+            const got = parseHunkSections(r.answer);
+            let n = 0;
+            for (const [id, body] of Object.entries(got)) {
+              if (batch.some(h => h.id === id)) { hunks[id] = { file: f.path, body, via: 'agent' }; gotIds.add(id); n++; }
+            }
+            // 兜底：单 hunk 且没有任何标题 → 整段正文视为该处说明
+            if (!n && batch.length === 1) {
+              const body = fallbackBody(r.answer);
+              if (body) { hunks[batch[0].id] = { file: f.path, body, via: 'agent' }; gotIds.add(batch[0].id); n = 1; }
+            }
+            const batchTag = batches.length > 1 ? ` · 第 ${bi + 1}/${batches.length} 批` : '';
+            ctx.report(`  ✓ 本地 agent（${r.agent || 'agent'}，${(r.ms / 1000).toFixed(0)}s）返回 ${n}/${batch.length} 处${batchTag}`);
+            // 批内遗漏 → 逐处单点补（单 hunk 调用最可靠：输出短、不会被截断）
+            for (const h of batch) {
+              if (gotIds.has(h.id)) continue;
+              try {
+                const r1 = await agent.agentExplain({
+                  kind: 'hunk', repoPath: repo, filePath: f.path, header: normalizeHeader(h.header),
+                  diffText: hunkBlock([h]), multi: true,
+                  mrTitle: [base, target].filter(Boolean).join(' → ')
+                });
+                agentNameUsed = r1.agent || agentNameUsed;
+                const g1 = parseHunkSections(r1.answer);
+                const body1 = g1[h.id] || fallbackBody(r1.answer);
+                if (body1) {
+                  hunks[h.id] = { file: f.path, body: body1, via: 'agent' };
+                  gotIds.add(h.id);
+                  ctx.report(`    ↻ 单点补回 ${h.id}`);
+                }
+              } catch (e) { ctx.report(`    ⚠ 单点补失败 ${h.id}：${String(e.message).slice(0, 80)}`); }
+            }
           }
           const still = f.hunks.filter(h => !gotIds.has(h.id));
-          if (still.length) ctx.report(`  ⚠ ${f.path} 仍有 ${still.length} 个 hunk 未返回说明（可重试该文件）`);
+          if (still.length) ctx.report(`  ⚠ ${f.path} 仍有 ${still.length} 处未返回：${still.map(h => h.id).join('、')}`);
           if (!gotIds.size) throw new Error('agent 没有返回可解析的说明');
+          // 仍缺的少数几处用模型直连补齐（宁可用模型，也不要留空说明）
+          if (still.length) {
+            try {
+              const content = await llm.llmChat([
+                { role: 'system', content: SYSTEM_PROMPT },
+                { role: 'user', content: [`文件路径：${f.path}`, hunkBlock(still)].join('\n') }
+              ]);
+              const gm = parseHunkSections(content);
+              let fixed = 0;
+              for (const [id, body] of Object.entries(gm)) {
+                if (still.some(h => h.id === id)) { hunks[id] = { file: f.path, body }; fixed++; }
+              }
+              if (fixed) ctx.report(`  • 剩余 ${fixed} 处由模型直连补齐（来源如实标注为模型）`);
+            } catch (e) { /* 补齐失败只影响这几处 */ }
+          }
           agentFiles++;
           done = true;
         } catch (e) {
@@ -288,7 +382,7 @@ function createExplainer(deps) {
   }
 
   queue.on('generate', handler);
-  return { handler, SYSTEM_PROMPT, parseHunkSections, hunkBlock, deriveFiles };
+  return { handler, SYSTEM_PROMPT, parseHunkSections, hunkBlock, deriveFiles, splitHunkBatches };
 }
 
-module.exports = { createExplainer, parseHunkSections, hunkBlock, SYSTEM_PROMPT };
+module.exports = { createExplainer, parseHunkSections, hunkBlock, SYSTEM_PROMPT, splitHunkBatches };
