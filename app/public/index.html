@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智鉴 Argus · AI 代码评审平台</title>
+<link rel="stylesheet" href="/styles.css?v=2.3.9">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo">智鉴</span><span class="ver">Argus</span>
+    <span class="sub">AI 代码评审平台</span>
+  </div>
+  <span class="spacer"></span>
+  <nav class="hdr-nav">
+    <button id="btnFindingsPanel" class="nav-btn nav-accent" title="查看 AI 评审发现（Findings）：按严重度排序，可采纳/驳回（人守门）">评审发现</button>
+    <button id="btnComments" class="nav-btn" title="在线评审评论：行级线程、回复、解决（resolve）；采纳的 AI 发现也会落在这里">评论<span id="commentCount" class="cnt-chip"></span></button>
+    <button id="btnReports" class="nav-btn" title="报告中心：已归档的评审报告（查看/删除）">报告中心</button>
+    <button id="btnHistory" class="nav-btn" title="最近打开过的走读，点一条即可恢复当时的仓库、分支与说明">历史记录</button>
+  </nav>
+  <span class="hdr-divider"></span>
+  <div class="hdr-tools">
+    <button id="btnKb" class="tool-btn" title="为本仓库导入设计文档，帮助 AI 结合上下文解读，避免瞎猜">知识库</button>
+    <button id="btnRules" class="tool-btn" title="评审规则库：启用/停用检查维度，添加团队自定义规则（会注入 AI 评审提示词）">评审规则</button>
+    <button id="btnGitlab" class="tool-btn hidden" title="从 GitLab 导入 Merge Request 并评审（需在 config.yaml 配置 gitlab）">GitLab MR</button>
+    <button id="btnReport" class="tool-btn" title="一键导出评审报告（自包含 HTML，浏览器打开后可打印成 PDF；含执行摘要/风险清单/讨论纪要/模型透明度）">导出报告</button>
+    <button id="btnExport" class="tool-btn" title="导出 AI_REVIEW.md（v1 兼容格式，可配合 GitLab Diff Explainer 浏览器扩展）">导出说明</button>
+  </div>
+  <span class="hdr-divider"></span>
+  <div class="hdr-account">
+    <button id="btnTheme" class="tool-btn" title="明暗主题切换">深色</button>
+    <button id="btnUsers" class="tool-btn hidden" title="用户与权限管理（管理员/所有者）">用户管理</button>
+    <span id="userChip" class="user-chip hidden"></span>
+    <button id="btnLogout" class="tool-btn hidden">退出</button>
+    <button id="btnSettings" class="primary">设置</button>
+  </div>
+</header>
+
+<section class="config" id="cfgSection">
+  <div class="cfg-head">
+    <span id="cfgSummary" class="cfg-summary hidden"></span>
+    <span class="spacer"></span>
+    <button id="btnCfgFold" class="mini" title="收起/展开配置区（选择会被记住）">收起</button>
+  </div>
+  <div id="cfgBody">
+    <!-- v2.5：站点工作目录在首次启动时选一次；这一行只是「Git 来源」可选的代码存放目录，本地来源整行隐藏 -->
+    <div class="row" id="wsRow">
+      <label>代码存放目录 <span class="opt-tag">可选</span></label>
+      <input id="workspacePath" type="text" placeholder="可选，留空则用站点目录">
+      <button id="btnPickWorkspace" class="mini" title="从本机目录里选一个文件夹">浏览…</button>
+      <span id="workspaceState" class="path-state"></span>
+      <span id="wsDefaultHint" class="ws-default hint"></span>
+    </div>
+    <div class="row">
+      <label>仓库来源</label>
+      <span class="seg" id="srcSeg" title="本地已有仓库直接打开；或填 git 地址拉到工作目录里">
+        <button id="srcLocal" class="seg-btn active">本地目录</button>
+        <button id="srcGit" class="seg-btn">Git 地址</button>
+      </span>
+      <span id="srcLocalWrap">
+        <input id="repoPath" type="text" placeholder="本地仓库路径（含 .git 的那一层）">
+        <button id="btnPickRepo" class="mini" title="从本机目录里选一个已有仓库">浏览…</button>
+      </span>
+      <span id="srcGitWrap" class="hidden">
+        <input id="gitUrl" type="text" placeholder="https://github.com/group/repo.git 或 git@host:group/repo.git">
+        <input id="gitBranch" class="branch-input" type="text" placeholder="分支（可选）">
+      </span>
+      <button id="btnLoadRepo">加载仓库</button>
+      <button id="btnFetch" class="mini hidden" title="拉取远端最新并刷新分支列表（只更新 git 元数据，不改动你的工作区文件）">拉取更新</button>
+    </div>
+    <div class="row">
+      <label>基准分支（base）</label>
+      <select id="baseBranch" disabled></select>
+      <label>目标分支（target）</label>
+      <select id="targetBranch" disabled></select>
+      <button id="btnDiff" disabled>查看差异</button>
+    </div>
+    <div id="cfgMsg" class="msg"></div>
+  </div>
+</section>
+
+<section id="reviewBar" class="review-bar hidden">
+  <span id="reviewMeta"></span>
+  <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request"></span>
+  <span id="riskBadges" class="risk-badges keep-on-fold" title="AI 评审发现按严重度统计（点击「评审发现」查看明细并处置）"></span>
+  <span id="agentBadge" class="agent-badge hidden keep-on-fold" title="解读由本地 code agent 完成（能读整个仓库）">本地 Agent</span>
+  <span id="barSummary" class="bar-summary keep-on-fold hidden" title="当前评审策略要点"></span>
+  <span class="spacer keep-on-fold"></span>
+  <span class="seg" id="findingsModeSeg" title="AI 评审发现的模型策略：单模型（主模型）或多模型并行（相同问题跨模型合并，标注共识来源）">
+    <button id="fmSingle" class="seg-btn active">单模型</button>
+    <button id="fmParallel" class="seg-btn">并行评审</button>
+  </span>
+  <label class="kb-toggle" id="kbToggleWrap" title="生成说明与提问时自动检索知识库相关片段注入模型上下文">
+    <input type="checkbox" id="kbToggle"> 结合知识库<span id="kbCount"></span>
+  </label>
+  <span class="seg" id="viewSeg" title="差异展示方式">
+    <button id="vmUnified" class="seg-btn active">行内</button>
+    <button id="vmSplit" class="seg-btn">左右对比</button>
+  </span>
+  <button id="btnGenerate" class="primary" title="为差异生成 AI 改动说明（可先查看成本评估）">生成 AI 说明</button>
+  <span id="genEstimate" class="estimate"></span>
+  <button id="btnFindings" class="primary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是草稿（人守门）">AI 评审发现</button>
+  <button id="btnGitlabPush" class="ghost hidden" title="把评审结论回写为 MR 评论（采纳的发现/待处理发现），不触碰合并状态">回写 MR 评论</button>
+  <button id="btnArchive" class="ghost" title="把当前评审结论归档到报告中心（快照，不随后续变化而变）">归档报告</button>
+  <button id="btnRegen" class="ghost" title="忽略已有产物，全部重新生成">全部重算</button>
+  <button id="btnClear" class="ghost danger" title="删除已保存的说明与问答记录">清除记录</button>
+  <button id="btnBarFold" class="mini keep-on-fold" title="收起/展开评审工具条（选择会被记住）">收起</button>
+</section>
+
+<main>
+  <aside id="sidebar">
+    <div class="side-head">
+      <span class="side-title">文件</span>
+      <button id="btnSideFold" class="mini" title="收起/展开文件树（选择会被记住）">收起</button>
+    </div>
+    <div id="sideBody">
+      <input id="fileFilter" type="text" placeholder="筛选文件…">
+      <div id="fileTips" class="file-tips">
+        <span id="loadStat">按需加载</span>
+        <button id="btnLoadAll" class="mini" title="一次加载全部文件的差异（大 diff 会卡，谨慎点）">全部加载</button>
+      </div>
+      <div id="fileTree"></div>
+    </div>
+  </aside>
+  <section id="diffView"></section>
+</main>
+
+<!-- v2.5：首次启动引导 —— 站点工作目录只选一次，之后不再询问 -->
+<!-- 放在 #fsMask 之前：从引导里点「浏览…」时，目录选择弹窗要浮在引导之上（同 z-index 时按 DOM 顺序叠放） -->
+<div id="siteMask" class="mask hidden">
+  <div class="modal site-modal">
+    <div class="modal-head">
+      <h3>选择站点工作目录</h3>
+    </div>
+    <p class="hint">产物 / 知识库 / 账号 / 报告都会保存在这里。选好后不再询问，之后可在「设置」里查看。</p>
+    <label>站点工作目录</label>
+    <div class="site-dir-row">
+      <input id="siteDir" type="text" placeholder="站点工作目录（产物 / 知识库 / 账号 / 报告）">
+      <button id="sitePickDir" class="mini" title="从本机目录里选一个文件夹">浏览…</button>
+    </div>
+    <label>代码仓库默认存放目录 <span class="opt-tag">可选</span></label>
+    <input id="siteCodeDir" type="text" placeholder="留空则用默认目录">
+    <p class="hint">Git 来源不填「代码存放目录」时，代码会克隆到这里；本地目录来源不需要它。</p>
+    <div id="siteHint" class="msg"></div>
+    <div class="modal-actions">
+      <button id="siteUseDefault" class="ghost">用默认目录</button>
+      <span class="spacer"></span>
+      <button id="siteOk" class="primary">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.4：本机目录选择（浏览器拿不到绝对路径，由服务端浏览磁盘代劳） -->
+<div id="fsMask" class="mask hidden">
+  <div class="modal fs-modal">
+    <div class="modal-head">
+      <h3 id="fsTitle">选择目录</h3>
+      <button id="fsClose" class="mask-x" title="关闭">✕</button>
+    </div>
+    <div class="fs-path">
+      <button id="fsUp" class="mini" title="返回上级">↑ 上级</button>
+      <span id="fsCur" class="fs-cur"></span>
+    </div>
+    <div id="fsList" class="fs-list"></div>
+    <div class="fs-new">
+      <input id="fsNewName" type="text" placeholder="新建文件夹名称">
+      <button id="fsMkdir" class="mini">新建文件夹</button>
+    </div>
+    <div class="modal-actions">
+      <span id="fsHint" class="hint"></span>
+      <span class="spacer"></span>
+      <button id="fsCancel" class="ghost">取消</button>
+      <button id="fsOk" class="primary">选此目录</button>
+    </div>
+  </div>
+</div>
+
+<!-- 悬浮说明卡片 -->
+<div id="card" class="card hidden">
+  <div class="card-head" title="按住可拖动">
+    <span class="tag">AI</span>
+    <span id="cardFile" class="card-file"></span>
+    <span id="cardPos" class="card-pos"></span>
+    <button id="cardClose" class="card-close">✕</button>
+  </div>
+  <!-- v2.3：从「评审发现」跳到代码时显示，避免跳过去就不知道是哪条 -->
+  <div id="cardFindNav" class="card-findnav hidden">
+    <button id="btnFindPrev" class="mini">← 上一条</button>
+    <span id="findNavPos" class="hint"></span>
+    <button id="btnFindNext" class="mini">下一条 →</button>
+    <button id="btnFindBackList" class="mini" title="回到评审发现列表（保留当前筛选）">回到列表</button>
+  </div>
+  <div id="cardBody" class="card-body"></div>
+  <div id="cardThread" class="card-thread"></div>
+  <div class="card-actions">
+    <button id="btnExplain" class="primary">AI 实时解读</button>
+    <button id="btnCardComment" class="ghost" title="对当前查看的这处改动发表评审评论（自动锚定）">💬 评论此改动</button>
+    <button id="btnKeepHunk" class="ghost hidden">保存为该处说明</button>
+    <button id="btnGenFile" class="ghost" title="只给这个文件生成说明（成本最小）">仅生成此文件</button>
+  </div>
+  <div class="ask">
+    <input id="askInput" type="text" placeholder="对这处改动提问，回车发送…">
+    <button id="btnAsk">提问</button>
+  </div>
+  <div id="cardErr" class="card-err"></div>
+</div>
+
+<!-- 划词：选中代码后浮出的小按钮 + 对话卡 -->
+<button id="selHint" type="button" class="sel-hint hidden"><span class="sel-hint-logo">AI</span>分析选中代码</button>
+
+<div id="selCard" class="card card-sel hidden">
+  <div class="card-head" title="按住可拖动">
+    <span class="tag">AI</span>
+    <span id="selFile" class="card-file"></span>
+    <span id="selPos" class="card-pos"></span>
+    <button id="selClose" class="card-close">✕</button>
+  </div>
+  <div id="selPreview" class="card-preview"></div>
+  <div id="selThread" class="card-thread"></div>
+  <div class="ask">
+    <input id="selAskInput" type="text" placeholder="就这几行追问，回车发送…">
+    <button id="selAskBtn">提问</button>
+  </div>
+  <div id="selErr" class="card-err"></div>
+</div>
+
+<!-- 历史记录弹窗 -->
+<div id="histMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>历史记录</h3>
+    <p class="hint">同一个仓库 + 同一对分支算一条，按最近打开时间排序。点一条即可恢复当时的仓库、分支与说明；如果代码在那之后有更新，会提示你只重建有差异的部分。</p>
+    <div id="histList" class="hist-list"></div>
+    <div class="modal-actions">
+      <button id="btnHistClose" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 代码有更新：确认重建差异部分 -->
+<div id="staleMask" class="mask hidden">
+  <div class="modal">
+    <h3>代码有更新</h3>
+    <div id="staleBody" class="cost-body"></div>
+    <p class="hint">只会重建有差异的改动，没变的说明原样复用（省时省钱）。</p>
+    <div class="modal-actions">
+      <button id="btnStaleRebuild" class="primary">重建有差异的部分</button>
+      <button id="btnStaleSkip" class="ghost">稍后再说</button>
+    </div>
+  </div>
+</div>
+
+<!-- 设置弹窗 -->
+<div id="settingsMask" class="mask hidden">
+  <div class="modal">
+    <h3>模型设置</h3>
+    <div id="siteInfo" class="site-info hidden"></div>
+    <label>服务商</label>
+    <select id="setProvider">
+      <option value="glm">GLM（智谱开放平台）</option>
+      <option value="deepseek">DeepSeek</option>
+      <option value="custom">自定义 OpenAI 兼容端点</option>
+    </select>
+    <label>API Key</label>
+    <input id="setApiKey" type="password" placeholder="sk-...">
+    <label>模型名（留空用默认）</label>
+    <input id="setModel" type="text" placeholder="glm-4.6 / deepseek-chat">
+    <label>Base URL 覆盖（自定义 / 内网网关）</label>
+    <input id="setBaseUrl" type="text" placeholder="https://llm-gateway.internal/v1">
+
+    <div class="agent-sec">
+      <label class="agent-switch">
+        <input type="checkbox" id="setAgentOn">
+        <span><b>用本地 code agent 解读</b>（能读你本机的整个仓库，而不是只看 diff）</span>
+      </label>
+      <p class="hint">开启后，「实时解读 / 追问 / 划词分析」交给本地 agent（claude / costrict / opencode / codex）跑：它会自己 Read / Grep / git log，能指到 文件:行。<b>桥接服务会自动启动</b>（本机 127.0.0.1，日志在 data/bridge.log），无需手动执行；agent 请求失败会自动退回上面的模型直连。</p>
+      <div id="agentBox" class="agent-box hidden">
+        <label>桥接地址</label>
+        <input id="setAgentUrl" type="text" placeholder="http://127.0.0.1:8790">
+        <label>使用哪个 agent</label>
+        <select id="setAgentName">
+          <option value="auto">auto（自动挑一个已安装的）</option>
+          <option value="claude">claude（Claude Code）</option>
+          <option value="costrict">costrict（CoStrict）</option>
+          <option value="opencode">opencode</option>
+          <option value="codex">codex</option>
+          <option value="custom">custom（桥接里配置的自定义命令）</option>
+        </select>
+        <label>模型端点预设</label>
+        <select id="setAgentPreset">
+          <option value="">跟随桥接配置文件（~/.gde-agent/config.json）</option>
+        </select>
+        <label>模型名（可选，留空用预设默认值）</label>
+        <input id="setAgentModel" type="text" placeholder="deepseek-flash / glm-4.6">
+        <label>环境变量（每行 KEY=VALUE，直接传给 agent 进程）</label>
+        <textarea id="setAgentEnv" rows="5" placeholder="ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic&#10;ANTHROPIC_AUTH_TOKEN=sk-...&#10;ANTHROPIC_MODEL=deepseek-flash[1m]&#10;CLAUDE_CODE_EFFORT_LEVEL=max"></textarea>
+        <div class="agent-row">
+          <button id="btnAgentTest" type="button" class="ghost">测试连接</button>
+          <span id="agentMsg" class="hint"></span>
+        </div>
+        <div id="agentStatus" class="agent-status"></div>
+      </div>
+    </div>
+
+    <div class="agent-sec">
+      <label class="agent-switch">
+        <input type="checkbox" id="setMultiModelOn" checked>
+        <span><b>多模型并行评审</b>（评审发现时多个模型同时跑，相同问题合并并标注共识来源）</span>
+      </label>
+      <p class="hint">在下方添加参与并行评审的副模型（主模型始终参与）。评审栏「AI 评审发现」旁可选择单模型/并行模式。</p>
+      <div id="modelsBox">
+        <div id="reviewModelsList"></div>
+        <div class="rule-add">
+          <div class="row">
+            <input id="rmName" type="text" placeholder="模型标签（如 deepseek-v3）">
+            <select id="rmProvider">
+              <option value="glm">GLM</option>
+              <option value="deepseek">DeepSeek</option>
+              <option value="custom">自定义</option>
+            </select>
+            <input id="rmModel" type="text" placeholder="模型名（deepseek-chat）">
+          </div>
+          <div class="row">
+            <input id="rmBaseUrl" type="text" placeholder="Base URL（留空用服务商默认）">
+            <input id="rmApiKey" type="password" placeholder="API Key（sk-...）">
+            <button id="btnRmAdd" type="button" class="ghost">添加副模型</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="agent-sec">
+      <label class="agent-switch">
+        <input type="checkbox" id="setAgentsReviewOn" checked>
+        <span><b>多本地 Agent 并行评审</b>（claude / codex / opencode…各自深读仓库找问题，与模型一起并行）</span>
+      </label>
+      <p class="hint">每个 agent 可用不同的 CLI、模型与环境变量；并行评审时它们的发现与模型发现合并去重，<span style="color:var(--ai)">detectedBy 标注 agent 名</span>。agent 失败不影响其他评审器。需先开启上方「用本地 code agent 解读」的桥接服务（同一桥接，多 agent 共用）。</p>
+      <div id="agentsBox">
+        <div id="reviewAgentsList"></div>
+        <div class="rule-add">
+          <div class="row">
+            <input id="raName" type="text" placeholder="Agent 标签（如 claude-深读）">
+            <select id="raAgent">
+              <option value="auto">auto（自动挑选）</option>
+              <option value="claude">claude</option>
+              <option value="costrict">costrict</option>
+              <option value="opencode">opencode</option>
+              <option value="codex">codex</option>
+              <option value="custom">custom</option>
+            </select>
+            <input id="raModel" type="text" placeholder="模型名（可选）">
+          </div>
+          <textarea id="raEnv" rows="3" placeholder="环境变量（每行 KEY=VALUE，可选，如 ANTHROPIC_BASE_URL=...）"></textarea>
+          <div class="modal-actions">
+            <button id="btnRaAdd" type="button" class="ghost">添加本地 Agent</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="agent-sec">
+      <label class="agent-switch">
+        <input type="checkbox" id="setArbitrator">
+        <span><b>LLM 仲裁去重</b>（并行评审后，由主模型终审合并近似重复、校准严重度）</span>
+      </label>
+      <p class="hint">仅并行模式生效：确定性合并后，若同一文件存在多条来自不同评审器的发现，交主模型仲裁一次。仲裁失败自动回退确定性结果，不会丢发现。</p>
+    </div>
+
+    <div class="modal-actions">
+      <button id="btnSettingsSave" class="primary">保存</button>
+      <button id="btnSettingsCancel" class="ghost">取消</button>
+    </div>
+    <div id="setMsg" class="msg"></div>
+  </div>
+</div>
+
+<!-- 知识库弹窗 -->
+<div id="kbMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>知识库（当前仓库）</h3>
+    <p class="hint">导入设计文档、架构说明、领域术语表等。生成说明与提问时，系统会自动检索与该处改动最相关的片段注入模型上下文，让 AI「有据可依」，显著降低胡编的概率。文档只保存在本机。</p>
+    <div id="kbList" class="kb-list"></div>
+    <div class="kb-add">
+      <div class="row">
+        <input type="file" id="kbFile" accept=".md,.txt,.markdown,text/plain">
+        <span class="hint">选择本地文档（.md / .txt），或直接在下方粘贴文本</span>
+      </div>
+      <input id="kbName" type="text" placeholder="文档名称（如：存储引擎设计 v2）">
+      <textarea id="kbText" rows="6" placeholder="粘贴文档内容…"></textarea>
+      <div class="modal-actions">
+        <button id="btnKbAdd" class="primary">添加到知识库</button>
+        <button id="btnKbClose" class="ghost">关闭</button>
+      </div>
+    </div>
+    <div id="kbMsg" class="msg"></div>
+  </div>
+</div>
+
+<!-- 成本确认弹窗 -->
+<div id="costMask" class="mask hidden">
+  <div class="modal">
+    <h3>生成成本确认</h3>
+    <p class="hint">本次生成会调用大模型，预估如下（量级参考）：</p>
+    <div id="costBody" class="cost-body"></div>
+    <div class="scope-row" id="scopeGroup">
+      <label class="hint">生成范围</label>
+      <label><input type="radio" name="genScope" value="missing" checked> 仅生成暂无说明的部分（省钱）</label>
+      <label><input type="radio" name="genScope" value="all"> 全部重新生成（现有说明也会被覆盖）</label>
+    </div>
+    <div class="scope-row" id="modeGroup">
+      <label class="hint">生成方式</label>
+      <label><input type="radio" name="genMode" value="model" checked> 模型直连（快）</label>
+      <label id="lblGenAgent"><input type="radio" name="genMode" value="agent"> 本地 agent（逐文件深读仓库，慢但更能落到业务）</label>
+    </div>
+    <div id="scopeNote" class="hint"></div>
+    <div id="costNote" class="hint"></div>
+    <div class="modal-actions">
+      <button id="btnCostGo" class="primary">确认生成</button>
+      <button id="btnCostCancel" class="ghost">取消</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<!-- v2：AI 评审发现（Findings）面板 -->
+<div id="findingsMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>AI 评审发现</h3>
+    <p class="hint">AI 按评审规则找出的结构化问题（严重度 / 类别 / 置信度 / 依据 / 建议）。<b>这些只是草稿</b>：采纳后才会落为评审评论（在「评论」面板可见），驳回用于标记误报——你的处置会被记录，用于后续改进。点击条目可跳到对应代码位置。</p>
+    <div id="findingsHead" class="findings-head"></div>
+    <div id="findingsList" class="findings-list"></div>
+    <div class="modal-actions">
+      <button id="btnFindingsClose" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.3：登录 / 注册弹窗（本地与团队模式通用：评论要署名、要能 @ 到成员） -->
+<div id="loginMask" class="mask hidden">
+  <div class="modal modal-narrow">
+    <h3 id="loginTitle">登录 · 智鉴 Argus</h3>
+    <p id="loginHint" class="hint">登录后评论才会署名，也才能 @ 到具体成员。</p>
+    <div id="loginSetupTip" class="setup-tip hidden">还没有任何账号：创建的第一个账号将成为<b>所有者</b>（可管理成员与权限）。</div>
+    <label>用户名</label>
+    <input id="loginUser" type="text" placeholder="用户名（2~32 位字母/数字/下划线/中文）" autocomplete="username">
+    <div id="loginRegFields" class="hidden">
+      <label>显示名（选填）</label>
+      <input id="loginDisplayName" type="text" placeholder="用于评论署名与 @ 提示，如：张三">
+    </div>
+    <label>密码</label>
+    <input id="loginPass" type="password" placeholder="密码（至少 6 位）" autocomplete="current-password">
+    <div class="modal-actions">
+      <button id="btnLoginGo" class="primary">登录</button>
+      <button id="btnRegGo" class="primary hidden">创建账号</button>
+      <button id="btnLoginSwitch" class="ghost">注册新账号</button>
+    </div>
+    <div id="loginMsg" class="msg"></div>
+  </div>
+</div>
+
+<!-- v2.1：用户管理（管理员/所有者） -->
+<div id="usersMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>用户与权限</h3>
+    <p class="hint">五级角色：只读访客（看）&lt; 开发者（可提问/生成说明）&lt; 评审员（可评审发现/评论处置/归档报告）&lt; 管理员（可配置/管理用户）&lt; 所有者（全权）。管理员只能授予评审员及以下角色。</p>
+    <div id="usersList" class="users-list"></div>
+    <div class="user-add">
+      <div class="row">
+        <input id="newUserName" type="text" placeholder="用户名">
+        <input id="newUserPass" type="password" placeholder="初始密码（≥6 位）">
+        <select id="newUserRole">
+          <option value="viewer">只读访客</option>
+          <option value="developer">开发者</option>
+          <option value="reviewer">评审员</option>
+          <option value="admin">管理员</option>
+        </select>
+        <button id="btnUserCreate" class="primary">创建用户</button>
+      </div>
+    </div>
+    <div id="usersMsg" class="msg"></div>
+    <div class="modal-actions">
+      <button id="btnUsersClose" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.2：行内评论浮层（在 diff 改动行上直接评论，免到评论面板找改动处） -->
+<div id="icBox" class="card ic-box hidden">
+  <div class="card-head" title="按住可拖动">
+    <span class="tag" style="background:var(--primary)">评</span>
+    <span id="icFile" class="card-file"></span>
+    <span id="icPos" class="card-pos"></span>
+    <button id="icClose" class="card-close">✕</button>
+  </div>
+  <div class="ic-body">
+    <select id="icType">
+      <option value="note">笔记</option>
+      <option value="question">提问</option>
+      <option value="suggestion">建议</option>
+      <option value="blocking">阻塞意见</option>
+    </select>
+    <textarea id="icBody" rows="3" placeholder="对这处改动的评审意见…支持 @用户名 提及"></textarea>
+    <div class="mention-bar" id="icMentionBar" title="点击成员即可在光标处插入 @用户名"></div>
+    <div class="ic-thread" id="icThread"></div>
+    <div class="ic-acts">
+      <button id="icSend" class="primary">发布评论</button>
+      <button id="icCancel" class="ghost">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.1：在线评论面板 -->
+<div id="commentsMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>评审评论<span id="commentsStat"></span></h3>
+    <p class="hint">行级评论线程：锚定在具体改动处（hunk 锚点），支持回复、@提及与「解决」（resolve）。<b>推荐直接在 diff 里点改动行右侧的「💬 评论」按钮</b>——自动锚定当前改动，无需在此手动查找；下方的选择器仅作兜底。采纳的 AI 发现会自动落为带 <span class="ai-tag">AI 草稿</span> 标记的评论。点击话题跳到对应代码。</p>
+    <div class="comment-add">
+      <div class="row">
+        <select id="cmHunk"><option value="">选择要评论的改动处…</option></select>
+        <select id="cmType">
+          <option value="note">笔记</option>
+          <option value="question">提问</option>
+          <option value="suggestion">建议</option>
+          <option value="blocking">阻塞意见</option>
+        </select>
+      </div>
+      <textarea id="cmBody" rows="3" placeholder="写下你的评审意见…支持 @用户名 提及"></textarea>
+      <div class="mention-bar" id="cmMentionBar" title="点击成员即可在光标处插入 @用户名"></div>
+      <div class="modal-actions">
+        <button id="btnCommentAdd" class="primary">发布评论</button>
+      </div>
+    </div>
+    <div id="commentsList" class="comments-list"></div>
+    <div class="modal-actions">
+      <button id="btnCommentsClose" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.1：评审规则库 -->
+<div id="rulesMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>评审规则库</h3>
+    <p class="hint">启用的检查维度会注入 AI 评审（Detector）的提示词；停用的维度不会再报。自定义规则适合沉淀团队约定（如「所有外部输入必须走 xxx 校验」）。</p>
+    <div id="rulesCats" class="rules-cats"></div>
+    <h4>自定义规则</h4>
+    <div id="rulesCustom" class="rules-custom"></div>
+    <div class="rule-add">
+      <input id="ruleName" type="text" placeholder="规则名称（如：禁止直接使用 Date.now）">
+      <textarea id="ruleContent" rows="2" placeholder="规则内容（会原文注入 AI 评审提示词）"></textarea>
+      <div class="modal-actions">
+        <button id="btnRuleAdd" class="primary">添加规则</button>
+      </div>
+    </div>
+    <div id="rulesMsg" class="msg"></div>
+    <div class="modal-actions">
+      <button id="btnRulesSave" class="primary">保存规则库</button>
+      <button id="btnRulesClose" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.1：报告中心 -->
+<div id="reportsMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>报告中心</h3>
+    <p class="hint">已归档的评审报告快照（归档时刻的结论，不随后续产物变化而变）。点「查看」在新标签页打开，可打印成 PDF。</p>
+    <div id="reportsList" class="reports-list"></div>
+    <div class="modal-actions">
+      <button id="btnReportsClose" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.1：GitLab MR 导入 -->
+<div id="gitlabMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>GitLab Merge Request</h3>
+    <div id="gitlabStatus" class="hint"></div>
+    <div id="gitlabSearchRow" class="row">
+      <input id="glSearch" type="text" placeholder="搜索项目名…">
+      <button id="btnGlSearch" class="ghost">搜项目</button>
+    </div>
+    <div id="glProjects" class="gl-list"></div>
+    <div id="glMrsWrap" class="hidden">
+      <h4 id="glMrsTitle"></h4>
+      <div id="glMrs" class="gl-list"></div>
+    </div>
+    <div id="gitlabMsg" class="msg"></div>
+    <div class="modal-actions">
+      <button id="btnGitlabClose" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js?v=2.3.9"></script>
+</body>
+</html>

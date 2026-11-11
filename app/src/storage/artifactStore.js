@@ -1,0 +1,74 @@
+// storage/artifactStore.js —— ArtifactStore 适配器（6.3 契约）
+// v2.0-M0：零依赖本地实现（与 v1 data/ 目录格式完全兼容，v1 产物直接可读）。
+// v2.2-M6：S3/MinIO 实现（src/storage/s3store.js，零 npm 依赖 SigV4）——企业模式共享产物存储。
+// 契约：本地实现同步返回值，S3 实现返回 Promise；调用方统一 await（对同步值同样成立）。
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+class LocalFsArtifactStore {
+  constructor(dataDir) { this.setRoot(dataDir); }
+
+  // v2.5：站点工作目录热切换 —— 重算内部路径并确保目录存在（server.js 的 site.switchTo 调用）
+  setRoot(dataDir) {
+    this.dataDir = dataDir;
+    this.reviewsDir = path.join(dataDir, 'reviews');
+    this.kbDir = path.join(dataDir, 'kb');
+    for (const d of [this.dataDir, this.reviewsDir, this.kbDir]) fs.mkdirSync(d, { recursive: true });
+  }
+
+  // ---- 评审产物（store JSON，格式 = v1 + findings/comments 扩展字段） ----
+  storeKey(repo, base, target) {
+    return crypto.createHash('sha256').update(`${path.resolve(repo)}|${base}|${target}`, 'utf8').digest('hex').slice(0, 16);
+  }
+  loadReview(key) {
+    try { return JSON.parse(fs.readFileSync(path.join(this.reviewsDir, key + '.json'), 'utf8')); }
+    catch (e) { return null; }
+  }
+  saveReview(key, store) {
+    store.updatedAt = new Date().toISOString();
+    const tmp = path.join(this.reviewsDir, key + '.json.tmp');
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+    fs.renameSync(tmp, path.join(this.reviewsDir, key + '.json')); // 原子写：tmp + rename
+  }
+  deleteReview(key) {
+    const p = path.join(this.reviewsDir, key + '.json');
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  }
+  listReviews() {
+    const out = [];
+    for (const f of fs.readdirSync(this.reviewsDir)) {
+      if (!f.endsWith('.json')) continue;
+      const key = f.slice(0, -5);
+      let s = null;
+      try { s = JSON.parse(fs.readFileSync(path.join(this.reviewsDir, f), 'utf8')); } catch (e) { continue; }
+      if (s && s.base && s.target) out.push({ key, store: s });
+    }
+    return out;
+  }
+
+  // ---- 知识库（按仓库隔离，格式同 v1） ----
+  repoHash(repo) { return crypto.createHash('sha1').update(path.resolve(repo)).digest('hex').slice(0, 12); }
+  loadKb(repo) {
+    try { return JSON.parse(fs.readFileSync(path.join(this.kbDir, this.repoHash(repo) + '.json'), 'utf8')); }
+    catch (e) { return { docs: [] }; }
+  }
+  saveKb(repo, kb) {
+    const p = path.join(this.kbDir, this.repoHash(repo) + '.json');
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(kb, null, 2), 'utf8');
+  }
+}
+
+function createArtifactStore(cfg, dataDir) {
+  const kind = (cfg && cfg.artifacts) || 'local';
+  if (kind === 'local') return new LocalFsArtifactStore(dataDir);
+  if (kind === 's3' || kind === 'minio') {
+    const { S3ArtifactStore } = require('./s3store');
+    return new S3ArtifactStore(Object.assign({}, (cfg && cfg.minio) || {}, (cfg && cfg.s3) || {}), dataDir);
+  }
+  throw new Error('未知的产物存储类型：' + kind);
+}
+
+module.exports = { LocalFsArtifactStore, createArtifactStore };

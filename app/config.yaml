@@ -1,0 +1,59 @@
+# config.yaml —— 智鉴 Argus v2.2（渐进式部署）
+# 只写需要改的项，其余全部走零依赖默认值。不配任何东西 = 个人模式（node server.js 即可评审）。
+# 形态说明见 ../产品设计方案-v2.md 第 6.0 节。
+
+title: 智鉴 Argus
+
+storage:
+  # 产物存储：local（默认：本地 JSON，格式兼容 v1）| s3 / minio（M6：S3 兼容对象存储，零 npm 依赖 SigV4）
+  artifacts: local
+  # 元数据（任务/会话/报告索引/webhook 幂等）：json（默认）| sqlite（node:sqlite，零依赖）| postgres（需 npm install pg）
+  metadata: json
+  # ---- S3/MinIO（仅 artifacts: s3 时需要；缺配置会明确报错，不会静默降级） ----
+  # s3:
+  #   endpoint: http://127.0.0.1:9000     # MinIO 或任意 S3 兼容端点（path-style）
+  #   region: us-east-1
+  #   bucket: argus
+  #   accessKey: minioadmin
+  #   secretKey: minioadmin
+  #   prefix: ""                           # 可选：多实例共用 bucket 时的对象前缀
+  # ---- PostgreSQL（仅 metadata: postgres 时需要；需先 npm install pg） ----
+  # postgres:
+  #   host: 127.0.0.1
+  #   port: 5432
+  #   database: argus
+  #   user: argus
+  #   password: secret
+
+queue:
+  # inprocess（默认：任务落盘、重启续跑）| redis（M6：任务状态持久化到 Redis，多实例共享；零 npm 依赖 RESP 实现）
+  driver: inprocess
+  # ---- Redis（仅 driver: redis 时需要；连不上会明确报错退出，不会静默降级） ----
+  # redis:
+  #   url: redis://127.0.0.1:6379          # 带密码：redis://:password@127.0.0.1:6379
+  #   prefix: crv                          # 键前缀（多实例共用 Redis 时隔离）
+
+# 登录与权限（M1）：v2.3 起「默认开启」——本地/个人模式也要登录，这样评论才有作者、才能 @ 到具体成员。
+# 首次打开页面时会引导「创建所有者账号」：第一个注册的账号即为 owner（可管理成员与权限）。
+# auth:
+#   enabled: true          # 默认 true；显式写 false 才回到免登录旧个人模式（评论作者记为 local）
+#   allowSignup: true      # 默认 true（自助注册）；写 false = 邀请制，新账号只能由管理员在「用户管理」里创建
+#   owner:                 # 可选：脚本化预置所有者（配了它就跳过「创建所有者账号」引导）
+#     username: admin
+#     password: change-me-now
+
+# GitLab 集成（M2b，可选）：配置后顶栏出现「GitLab MR」入口，可导入 MR 评审并回写评论。
+# webhook：把 http://<host>:<port>/api/webhook/gitlab 配到 GitLab 项目的 Webhook（Merge request events），
+# 同一 MR 的同一头提交只自动评审一次（幂等）；MR merge 事件会自动把评审结论归档进报告中心（M6）。
+# gitlab:
+#   baseUrl: https://gitlab.example.com
+#   token: glpat-xxxxxxxxxxxx
+#   webhookSecret: a-random-secret
+#   autoReview:
+#     mode: single        # single | parallel（多模型/多 agent 并行自动评审）
+
+agent:
+  # 本地 code agent 桥接脚本绝对路径（gitlab-diff-explainer/local-agent/server.js）
+  # 不配置时按常见相对位置探测；开启 agent 又找不到时会给出明确指引。
+  # 多本地 Agent 并行评审（v2.2）在页面「设置 → 多本地 Agent 并行评审」里添加（存 settings.json），无需在此配置。
+  bridgeScript: ""

@@ -1,0 +1,152 @@
+// core/contract.js —— v2 数据契约：Finding / Comment 的 schema 与校验
+// 原则（M0 契约先行）：模型/引擎产出的结构化数据必须过这里的校验，校验失败一律拒收重试，
+// 绝不把垃圾结构写进产物。产物 JSON 向后兼容 v1（只增字段，不改不删）。
+'use strict';
+const crypto = require('crypto');
+
+const SEVERITIES = ['blocker', 'major', 'minor', 'info'];
+const CATEGORIES = ['bug', 'security', 'performance', 'concurrency', 'style', 'design', 'test-missing'];
+const CONFIDENCES = ['high', 'medium', 'low'];
+const FINDING_STATUS = ['draft', 'adopted', 'dismissed'];
+const COMMENT_TYPES = ['blocking', 'suggestion', 'question', 'note'];
+const COMMENT_STATUS = ['published', 'resolved', 'dismissed'];
+
+function cleanStr(v, maxLen) {
+  const s = String(v == null ? '' : v).trim();
+  return s.slice(0, maxLen || 4000);
+}
+
+// 校验并规范化单条 Finding；返回 null 表示不可救药（拒收）
+function validateFinding(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const hunkId = String(raw.hunkId || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{8}$/.test(hunkId)) return null;
+  const severity = String(raw.severity || '').toLowerCase();
+  const category = String(raw.category || '').toLowerCase();
+  const confidence = String(raw.confidence || 'medium').toLowerCase();
+  const title = cleanStr(raw.title, 120);
+  if (!SEVERITIES.includes(severity) || !CATEGORIES.includes(category) || !CONFIDENCES.includes(confidence)) return null;
+  if (!title) return null;
+  return {
+    hunkId,
+    severity, category, confidence,
+    title,
+    description: cleanStr(raw.description, 3000),
+    suggestion: cleanStr(raw.suggestion, 3000),
+    detectedBy: String(raw.detectedBy || 'model'),
+    status: FINDING_STATUS.includes(raw.status) ? raw.status : 'draft',
+    foundAt: raw.foundAt || new Date().toISOString()
+  };
+}
+
+// 批量校验：抽掉非法项，返回 {ok, findings, dropped}
+function validateFindings(list, validHunkIds) {
+  const okIds = validHunkIds instanceof Set ? validHunkIds : null;
+  const findings = [], dropped = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const f = validateFinding(raw);
+    if (!f || (okIds && !okIds.has(f.hunkId))) { dropped.push(raw && raw.hunkId); continue; }
+    findings.push(f);
+  }
+  return { ok: findings.length > 0, findings, dropped };
+}
+
+function severityRank(s) { return SEVERITIES.indexOf(s); }
+
+// 评论（v2 在线评论内核；个人模式=本地评审笔记，团队模式=多用户评论）
+// v2.1 扩展：parentId（回复线程）、mentions（@提及）、resolvedBy/resolvedAt（resolve 留痕）
+function validateComment(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const hunkId = String(raw.hunkId || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{8}$/.test(hunkId)) return null;
+  const type = String(raw.type || 'note').toLowerCase();
+  if (!COMMENT_TYPES.includes(type)) return null;
+  const body = cleanStr(raw.body, 8000);
+  if (!body) return null;
+  const id = String(raw.id || '').trim() || crypto.randomBytes(5).toString('hex');
+  const parentId = raw.parentId ? String(raw.parentId).slice(0, 40) : null;
+  const mentions = Array.isArray(raw.mentions)
+    ? raw.mentions.map(m => String(m).slice(0, 32)).filter(Boolean).slice(0, 10)
+    : [...new Set((body.match(/@[a-zA-Z0-9_\-\u4e00-\u9fa5]{2,32}/g) || []).map(m => m.slice(1)))];
+  return {
+    id: id.slice(0, 40),
+    hunkId,
+    file: cleanStr(raw.file, 500),
+    type,
+    author: String(raw.author || 'local').slice(0, 64),
+    status: COMMENT_STATUS.includes(raw.status) ? raw.status : 'published',
+    body,
+    parentId,
+    mentions,
+    resolvedBy: raw.resolvedBy ? String(raw.resolvedBy).slice(0, 64) : null,
+    resolvedAt: raw.resolvedAt || null,
+    via: raw.via === 'ai' ? 'ai' : 'human',   // ai = AI 草稿采纳落库
+    createdAt: raw.createdAt || new Date().toISOString()
+  };
+}
+
+// 评论线程化：把拍平的 Comment[] 组织成 [{root, replies[], resolved}]；父评论不存在时按根评论兜底
+function threadComments(list) {
+  const roots = [];
+  const byId = new Map();
+  for (const c of Array.isArray(list) ? list : []) {
+    if (!c || !c.id) continue;
+    byId.set(c.id, c);
+    if (!c.parentId || !byId.has(c.parentId)) roots.push({ root: c, replies: [] });
+    else {
+      const parent = byId.get(c.parentId);
+      const thread = roots.find(r => r.root === parent || (parent.parentId && r.root.id === parent.parentId));
+      if (thread) thread.replies.push(c);
+      else roots.push({ root: c, replies: [] });
+    }
+  }
+  for (const t of roots) t.resolved = t.root.status === 'resolved' || t.replies.some(r => r.status === 'resolved');
+  return roots;
+}
+
+function commentsSummary(store) {
+  const all = [];
+  for (const list of Object.values((store && store.comments) || {})) {
+    for (const c of list || []) all.push(c);
+  }
+  const threads = [];
+  for (const list of Object.values((store && store.comments) || {})) threads.push(...threadComments(list));
+  return {
+    total: all.length,
+    threads: threads.length,
+    resolved: threads.filter(t => t.resolved).length,
+    open: threads.length - threads.filter(t => t.resolved).length,
+    mentions: all.flatMap(c => (c.mentions || []).map(m => ({ from: c.author, to: m, at: c.createdAt, body: c.body.slice(0, 80) })))
+  };
+}
+
+// 产物结构 v2：在 v1 store 上仅追加 findings / comments 两个集合（向后兼容）
+function ensureStoreShape(store) {
+  if (!store.hunks) store.hunks = {};
+  if (!store.contexts) store.contexts = {};
+  if (!store.threads) store.threads = {};
+  if (!store.sels) store.sels = {};
+  if (!store.findings) store.findings = {};   // { [hunkId]: Finding[] }
+  if (!store.comments) store.comments = {};   // { [hunkId]: Comment[] }
+  return store;
+}
+
+function findingsSummary(store) {
+  const all = [];
+  for (const list of Object.values((store && store.findings) || {})) {
+    for (const f of list || []) all.push(f);
+  }
+  const bySeverity = { blocker: 0, major: 0, minor: 0, info: 0 };
+  for (const f of all) if (bySeverity[f.severity] !== undefined) bySeverity[f.severity]++;
+  const open = all.filter(f => f.status === 'draft');
+  const adopted = all.filter(f => f.status === 'adopted');
+  const dismissed = all.filter(f => f.status === 'dismissed');
+  all.sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+  return { total: all.length, bySeverity, open: open.length, adopted: adopted.length, dismissed: dismissed.length, all };
+}
+
+module.exports = {
+  SEVERITIES, CATEGORIES, CONFIDENCES, FINDING_STATUS, COMMENT_TYPES, COMMENT_STATUS,
+  validateFinding, validateFindings, validateComment, severityRank,
+  ensureStoreShape, findingsSummary, threadComments, commentsSummary
+};

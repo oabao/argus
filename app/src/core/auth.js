@@ -1,0 +1,326 @@
+// core/auth.js —— M1 用户与权限（RBAC + 会话）
+// 设计原则（6.0 渐进式部署）：零依赖不变（本地 JSON 用户表 data/users.json + scrypt + 会话落盘）。
+// v2.3：本地/个人模式也默认开启登录（评论要有真实作者、能 @ 到具体成员）：
+//   - auth.enabled 默认为 true；显式写 auth.enabled: false 才回到免登录的旧个人模式（作者 = local）。
+//   - 用户表为空 = 尚未初始化：第一个注册的账号成为 owner（前端引导「创建所有者账号」）。
+//   - auth.allowSignup: false → 关闭自助注册（邀请制），但首个所有者注册仍然放行，否则系统不可用。
+// 角色：viewer < developer < reviewer < admin < owner（只提级不降级判断，权限用「最低角色」表达）。
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const ROLES = ['viewer', 'developer', 'reviewer', 'admin', 'owner'];
+const ROLE_LABEL = { viewer: '只读访客', developer: '开发者', reviewer: '评审员', admin: '管理员', owner: '所有者' };
+
+function rank(role) { const i = ROLES.indexOf(String(role || '').toLowerCase()); return i < 0 ? -1 : i; }
+function atLeast(userRole, minRole) { return rank(userRole) >= rank(minRole); }
+
+// 各 API 的最低角色（权限矩阵，M1 验收口径）
+// 缺省 = viewer（登录即可读）。个人模式（auth 关闭）时调用方直接放行。
+const ROUTE_PERMS = {
+  // 读：全部 viewer
+  // 提问/解读/划词：developer
+  // v2.4：工作目录（浏览只读；建目录/拉仓库属于写操作 → developer）
+  // v2.5：站点工作目录初始化（引导发生在登录之前，路由在 PUBLIC_APIS 放行；这里仍登记以保持矩阵完整）
+  'POST /api/site/init': 'developer',
+  'POST /api/fs/mkdir': 'developer', 'POST /api/repo/prepare': 'developer', 'POST /api/repo/fetch': 'developer',
+  'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
+  'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
+  'POST /api/generate': 'developer', 'POST /api/estimate': 'developer',
+  'POST /api/findings/generate': 'reviewer',
+  // 评论：developer 可发（只读访客不能发，符合「Viewer = 只读」）；resolve 处置需要 reviewer
+  'POST /api/comments/add': 'developer',
+  'POST /api/comments/act': 'reviewer',
+  // 发现处置（人守门）：reviewer
+  'POST /api/findings/act': 'reviewer',
+  'POST /api/hunk/keep': 'reviewer',
+  'POST /api/store/clear': 'reviewer',
+  // 报告归档 / 删除归档
+  'POST /api/report/archive': 'reviewer', 'POST /api/reports/delete': 'admin',
+  // 知识库维护 / 规则库 / 设置 / GitLab 配置
+  'POST /api/kb/add': 'reviewer', 'POST /api/kb/delete': 'reviewer',
+  // GitLab 写操作：导入 MR 会触发 AI 评审（消耗配额）/ 打开 MR 需 developer；回写评论对外可见 → reviewer
+  'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'developer',
+  'POST /api/gitlab/push': 'reviewer',
+  // 取消任务：有副作用（会中断正在跑的生成/评审）→ developer
+  'POST /api/job/cancel': 'developer',
+  // 注：/api/repo（加载仓库分支）、/api/files（取文件内容）、/api/agent/status（探测 agent）
+  //     都是读操作，按设计留在 viewer；/api/gitlab/status|projects|mrs 同理。
+  // 规则库：保存与删除都归 admin（与 save 对齐，避免「要 admin 才能存、谁都能删」）
+  'POST /api/rules/save': 'admin', 'POST /api/rules/delete': 'admin',
+  'POST /api/settings': 'admin',
+  // 用户管理：admin（admin 只能管到 reviewer；owner 全权）
+  'POST /api/users/create': 'admin', 'POST /api/users/update': 'admin', 'POST /api/users/delete': 'owner'
+};
+function routePerm(method, pathname) {
+  const k = method + ' ' + pathname;
+  return ROUTE_PERMS[k] || 'viewer';
+}
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(String(password), salt, 32).toString('hex');
+}
+
+// 配置布尔值：config.yaml 走极简解析器，标量都是字符串（'false' / 'true'）；未写 = def
+function asBool(v, def) {
+  if (v === undefined || v === null) return def;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (!s) return def;
+    return !['false', '0', 'no', 'off'].includes(s);
+  }
+  return !!v;
+}
+
+// 用户名规则（register 与 createUser 共用）：2~32 位字母/数字/下划线/短横线/中文
+// 正则与提示文案必须同源，避免「实际允许短横线但文案没说」这类不一致
+const USERNAME_RE = /^[a-zA-Z0-9_\-\u4e00-\u9fa5]{2,32}$/;
+const USERNAME_RULE_MSG = '用户名需 2~32 位字母/数字/下划线/短横线/中文';
+
+class Auth {
+  constructor(dataDir, cfg, metaRepo) {
+    this.dataDir = dataDir;
+    this.usersFile = path.join(dataDir, 'users.json');
+    this.meta = metaRepo;
+    const authCfg = (cfg && cfg.auth) || {};
+    // 默认开启登录（v2.3）；只有显式 auth.enabled: false 才回到免登录个人模式
+    this.enabled = asBool(authCfg.enabled, true);
+    // 自助注册默认开启；false = 邀请制（新账号只能由管理员创建）
+    this.allowSignup = asBool(authCfg.allowSignup, true);
+    this.ownerCfg = authCfg.owner || null; // {username, password}（可选：脚本化预置所有者）
+    this.sessions = new Map(); // token -> {userId, createdAt, expiresAt}
+    this._ensureUsers();
+    this._loadSessions();
+  }
+
+  // v2.5：站点工作目录热切换 —— 用户表/目录重算；会话从新 meta 目录合并装载（不清内存态）
+  setRoot(dataDir) {
+    this.dataDir = dataDir;
+    this.usersFile = path.join(dataDir, 'users.json');
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this._ensureUsers();   // 迁移没带 users.json 且 config 预置了 owner 时保持原语义
+    this._loadSessions();  // 合并式装载：切目录前签发的会话仍然有效
+  }
+
+  // 用户表已有账号？
+  hasUsers() {
+    return this._readUsers().length > 0;
+  }
+  // 尚未初始化（用户表为空）：前端据此引导「创建所有者账号」而不是「登录」
+  needsSetup() {
+    return !this.hasUsers();
+  }
+
+  // 仅当 config 显式给了 auth.owner 时预置所有者（脚本化部署）；
+  // 否则保持空表 —— 首个注册者即 owner，不再自动预置 admin/argus-admin。
+  _ensureUsers() {
+    if (fs.existsSync(this.usersFile)) return;
+    const username = this.ownerCfg ? String(this.ownerCfg.username || '').trim() : '';
+    const password = this.ownerCfg ? String(this.ownerCfg.password || '') : '';
+    if (!username || !password) return; // 空表：等第一个人注册
+    const salt = crypto.randomBytes(12).toString('hex');
+    const users = [{
+      id: crypto.randomBytes(6).toString('hex'),
+      username, displayName: '所有者',
+      role: 'owner',
+      salt, passHash: hashPassword(password, salt),
+      createdAt: new Date().toISOString(), disabled: false
+    }];
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.writeFileSync(this.usersFile, JSON.stringify({ users }, null, 2), 'utf8');
+    if (this.enabled) {
+      console.log(`[auth] 已按 config 预置所有者账号：${username}（请登录后立即修改密码）`);
+    }
+  }
+
+  _readUsers() {
+    try { return JSON.parse(fs.readFileSync(this.usersFile, 'utf8')).users || []; }
+    catch (e) { return []; }
+  }
+  _writeUsers(users) {
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    const tmp = this.usersFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ users }, null, 2), 'utf8');
+    fs.renameSync(tmp, this.usersFile);
+  }
+
+  // ---- 会话 ----
+  // v2.2-M6：MetadataRepo 可能是异步实现（Postgres）。同步实现（json/sqlite）立即装载；
+  // 异步实现后台预热（极短窗口内旧会话可能要求重新登录，属可接受降级）。
+  _loadSessions() {
+    if (!this.meta) return;
+    let list;
+    try { list = this.meta.list('sessions'); }
+    catch (e) { return; }
+    if (list && typeof list.then === 'function') {
+      list.then(l => this._ingestSessions(l)).catch(() => { /* 元数据存储异常：会话退化为内存态 */ });
+    } else {
+      this._ingestSessions(list);
+    }
+  }
+  _ingestSessions(list) {
+    for (const s of list || []) {
+      if (new Date(s.expiresAt) > new Date()) this.sessions.set(s.token, s);
+      else this._deleteMeta('sessions', s.token);
+    }
+  }
+  _deleteMeta(collection, id) {
+    try {
+      const r = this.meta && this.meta.delete(collection, id);
+      if (r && typeof r.then === 'function') r.catch(() => {});
+    } catch (e) { /* 忽略 */ }
+  }
+  _persistSession(s) {
+    try {
+      const r = this.meta && this.meta.put('sessions', s);
+      if (r && typeof r.then === 'function') r.catch(() => { /* 不阻断 */ });
+    } catch (e) { /* 不阻断 */ }
+  }
+  _dropSession(token) {
+    this.sessions.delete(token);
+    this._deleteMeta('sessions', token);
+  }
+
+  // 签发会话令牌（登录与注册共用：注册后自动登录）
+  _issueSession(u) {
+    const token = crypto.randomBytes(24).toString('hex');
+    const s = { id: token, token, userId: u.id, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 7 * 864e5).toISOString() };
+    this.sessions.set(token, s);
+    this._persistSession(s);
+    return { ok: true, token, user: this.sanitize(u) };
+  }
+
+  login(username, password) {
+    const u = this._readUsers().find(x => x.username === String(username || '').trim());
+    if (!u || u.disabled) return { ok: false, error: '用户名或密码错误' };
+    const hash = hashPassword(String(password || ''), u.salt);
+    if (hash !== u.passHash) return { ok: false, error: '用户名或密码错误' };
+    return this._issueSession(u);
+  }
+
+  // 自助注册：用户表为空 → 首个注册者成为 owner；之后 → developer（受 allowSignup 约束）
+  register({ username, password, displayName } = {}) {
+    if (!this.enabled) return { ok: false, error: '当前为免登录模式，无需注册' };
+    username = String(username || '').trim();
+    password = String(password || '');
+    if (!USERNAME_RE.test(username)) return { ok: false, error: USERNAME_RULE_MSG };
+    if (password.length < 6) return { ok: false, error: '密码至少 6 位' };
+    const users = this._readUsers();
+    if (users.some(u => u.username === username)) return { ok: false, error: '用户名已存在' };
+    const bootstrapping = users.length === 0;           // 首个账号 = 所有者（不受邀请制限制）
+    if (!bootstrapping && !this.allowSignup) {
+      return { ok: false, error: '注册已关闭，请联系管理员创建账号' };
+    }
+    const role = bootstrapping ? 'owner' : 'developer';
+    const salt = crypto.randomBytes(12).toString('hex');
+    const u = {
+      id: crypto.randomBytes(6).toString('hex'), username,
+      displayName: String(displayName || '').slice(0, 40) || username, role,
+      salt, passHash: hashPassword(password, salt),
+      createdAt: new Date().toISOString(), disabled: false
+    };
+    this._writeUsers([...users, u]);
+    return this._issueSession(u); // 注册成功即自动登录
+  }
+
+  logout(token) { if (token) this._dropSession(token); }
+
+  // 从请求头解析令牌（Cookie: crv_token=...，或 Authorization: Bearer ...）
+  tokenOf(req) {
+    const auth = req.headers && req.headers.authorization;
+    if (auth && /^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
+    const cookie = (req.headers && req.headers.cookie) || '';
+    const m = /(?:^|;\s*)crv_token=([a-f0-9]+)/.exec(cookie);
+    return m ? m[1] : null;
+  }
+
+  userOf(req) {
+    if (!this.enabled) return { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' };
+    const token = this.tokenOf(req);
+    if (!token) return null;
+    const s = this.sessions.get(token);
+    if (!s || new Date(s.expiresAt) <= new Date()) { if (s) this._dropSession(token); return null; }
+    const u = this._readUsers().find(x => x.id === s.userId);
+    if (!u || u.disabled) return null;
+    return this.sanitize(u);
+  }
+
+  sanitize(u) {
+    return { id: u.id, username: u.username, displayName: u.displayName || u.username, role: u.role, createdAt: u.createdAt };
+  }
+
+  // ---- 用户管理（admin/owner） ----
+  listUsers() { return this._readUsers().map(u => this.sanitize(u)); }
+
+  _assertManager(actor, targetRole) {
+    // admin 只能创建/修改 reviewer 及以下；owner 全权
+    if (rank(actor.role) >= rank('owner')) return null;
+    if (rank(actor.role) >= rank('admin')) {
+      if (rank(targetRole) >= rank('admin')) return '管理员不能指定 admin/owner 角色（需要所有者操作）';
+      return null;
+    }
+    return '需要管理员或所有者权限';
+  }
+
+  createUser(actor, { username, password, role, displayName }) {
+    username = String(username || '').trim();
+    password = String(password || '');
+    role = String(role || 'developer').toLowerCase();
+    if (!USERNAME_RE.test(username)) return { ok: false, error: USERNAME_RULE_MSG };
+    if (password.length < 6) return { ok: false, error: '密码至少 6 位' };
+    if (!ROLES.includes(role)) return { ok: false, error: '未知角色：' + role };
+    const err = this._assertManager(actor, role);
+    if (err) return { ok: false, error: err };
+    if (this._readUsers().some(u => u.username === username)) return { ok: false, error: '用户名已存在' };
+    const salt = crypto.randomBytes(12).toString('hex');
+    const u = {
+      id: crypto.randomBytes(6).toString('hex'), username,
+      displayName: String(displayName || '').slice(0, 40) || username, role,
+      salt, passHash: hashPassword(password, salt),
+      createdAt: new Date().toISOString(), disabled: false
+    };
+    this._writeUsers([...this._readUsers(), u]);
+    return { ok: true, user: this.sanitize(u) };
+  }
+
+  updateUser(actor, userId, patch) {
+    const users = this._readUsers();
+    const u = users.find(x => x.id === userId);
+    if (!u) return { ok: false, error: '用户不存在' };
+    const targetRole = patch.role !== undefined ? String(patch.role).toLowerCase() : u.role;
+    if (!ROLES.includes(targetRole)) return { ok: false, error: '未知角色：' + targetRole };
+    const err = this._assertManager(actor, targetRole);
+    if (err && rank(targetRole) !== rank(u.role)) return { ok: false, error: err };
+    if (u.id === actor.id && patch.role !== undefined && rank(patch.role) < rank('owner') && rank(u.role) >= rank('owner')) {
+      return { ok: false, error: '所有者不能降级自己（先用另一个所有者操作）' };
+    }
+    if (patch.password !== undefined) {
+      if (String(patch.password).length < 6) return { ok: false, error: '密码至少 6 位' };
+      u.salt = crypto.randomBytes(12).toString('hex');
+      u.passHash = hashPassword(String(patch.password), u.salt);
+    }
+    if (patch.role !== undefined) u.role = targetRole;
+    if (patch.displayName !== undefined) u.displayName = String(patch.displayName).slice(0, 40) || u.username;
+    if (patch.disabled !== undefined && u.id !== actor.id) u.disabled = !!patch.disabled;
+    this._writeUsers(users);
+    return { ok: true, user: this.sanitize(u) };
+  }
+
+  deleteUser(actor, userId) {
+    const users = this._readUsers();
+    const u = users.find(x => x.id === userId);
+    if (!u) return { ok: false, error: '用户不存在' };
+    if (u.id === actor.id) return { ok: false, error: '不能删除自己' };
+    if (rank(u.role) >= rank('owner')) return { ok: false, error: '不能删除所有者' };
+    if (rank(actor.role) < rank('admin')) return { ok: false, error: '需要管理员或所有者权限' };
+    if (rank(actor.role) < rank('owner') && rank(u.role) >= rank('admin')) return { ok: false, error: '删除管理员需要所有者权限' };
+    this._writeUsers(users.filter(x => x.id !== userId));
+    return { ok: true };
+  }
+}
+
+module.exports = {
+  Auth, ROLES, ROLE_LABEL, rank, atLeast, routePerm, ROUTE_PERMS,
+  hashPassword, asBool, USERNAME_RE, USERNAME_RULE_MSG
+};

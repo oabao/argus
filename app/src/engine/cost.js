@@ -1,0 +1,71 @@
+// engine/cost.js —— 成本评估（自 v1 平移并扩展 findings 口径）：token 与费用粗估 + 高成本阈值
+'use strict';
+const { runGit } = require('../core/git');
+const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
+
+// 粗略单价（人民币 / 每百万 token）：输入 2、输出 8，仅用于量级判断
+const PRICE = { inPerM: 2, outPerM: 8 };
+// 输出 token 粗估：说明 450/hunk（v1 口径），发现 300/hunk
+const OUT_PER_HUNK = { explain: 450, findings: 300 };
+
+async function estimateGeneration(repo, base, target, opts) {
+  const { paths, hunkIds, useKb, kind } = opts;
+  const kb = opts.kb; // createKb 实例（检索需要；v2.2 起为 async）
+  const diffText = runGit(repo, ['diff', `${base}...${target}`]);
+  let files = decorateHunks(parseUnifiedDiff(diffText));
+  if (paths && paths.length) files = files.filter(f => paths.includes(f.path));
+  if (hunkIds && hunkIds.length) {
+    const want = new Set(hunkIds);
+    files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
+      .filter(f => f.hunks.length);
+  }
+  const outPerHunk = OUT_PER_HUNK[kind || 'explain'];
+  let inChars = 1200; // 系统提示词量级
+  const perFile = [];
+  for (const f of files) {
+    let c = f.path.length + 30;
+    for (const h of f.hunks) c += h.diffText.length + 40;
+    let kbChars = 0;
+    if (useKb && kb) {
+      const refs = await kb.retrieve(repo, f.path + '\n' + f.hunks.map(h => h.diffText).join('\n'), 3);
+      kbChars = refs.reduce((s, r) => s + r.chunk.length, 0) + 200;
+    }
+    inChars += c + kbChars;
+    perFile.push({ path: f.path, hunks: f.hunks.length, inputTokens: Math.ceil((c + kbChars) / 3) });
+  }
+  const totalIn = perFile.reduce((s, f) => s + f.inputTokens, 0);
+  const totalHunks = perFile.reduce((s, f) => s + f.hunks, 0);
+  const totalOut = totalHunks * outPerHunk;
+  const estCost = +(totalIn / 1e6 * PRICE.inPerM + totalOut / 1e6 * PRICE.outPerM).toFixed(2);
+  return {
+    files: perFile, fileCount: perFile.length, totalHunks,
+    totalIn, totalOut, estCost,
+    confirmNeeded: estCost > 2 || totalIn > 120000,
+    priceNote: `按约 ¥${PRICE.inPerM}/百万输入、¥${PRICE.outPerM}/百万输出 token 粗估（量级参考，实际以服务商账单为准）`
+  };
+}
+
+// 不依赖本地 git 的估算（GitLab MR 模式 / 已解析文件列表直接估算）
+function estimateFromFiles(files, kind) {
+  const outPerHunk = OUT_PER_HUNK[kind || 'explain'];
+  let inChars = 1200;
+  const perFile = [];
+  for (const f of files) {
+    let c = f.path.length + 30;
+    for (const h of f.hunks) c += h.diffText.length + 40;
+    inChars += c;
+    perFile.push({ path: f.path, hunks: f.hunks.length, inputTokens: Math.ceil(c / 3) });
+  }
+  const totalIn = perFile.reduce((s, f) => s + f.inputTokens, 0);
+  const totalHunks = perFile.reduce((s, f) => s + f.hunks, 0);
+  const totalOut = totalHunks * outPerHunk;
+  const estCost = +(totalIn / 1e6 * PRICE.inPerM + totalOut / 1e6 * PRICE.outPerM).toFixed(2);
+  return {
+    files: perFile, fileCount: perFile.length, totalHunks,
+    totalIn, totalOut, estCost,
+    confirmNeeded: estCost > 2 || totalIn > 120000,
+    priceNote: `按约 ¥${PRICE.inPerM}/百万输入、¥${PRICE.outPerM}/百万输出 token 粗估（量级参考，实际以服务商账单为准）`
+  };
+}
+
+module.exports = { estimateGeneration, estimateFromFiles, PRICE };

@@ -1,0 +1,209 @@
+// server.js —— 智鉴 Argus v2 入口（零依赖，Node >= 18）
+// 渐进式部署（6.0）：不装任何外部组件即可运行（个人模式默认值）；
+// config.yaml 只写需要改的项（storage / queue / auth / gitlab / agent / title）。
+// 启动：node server.js [端口]   默认 8788
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+const PORT = Number(process.argv[2]) || Number(process.env.CRV_PORT) || 8788;
+const ROOT = __dirname;
+const PUBLIC_DIR = path.join(ROOT, 'public');
+
+// ---------- 站点工作目录（v2.5）：首次启动选一次，之后持久化、不再问 ----------
+// 引导指针固定写在默认 data 目录（ROOT/data/site.json）；代码仓库路径独立配置（缺省 <dataDir>/repos）。
+const { readSite, writeSite, defaultDataDir } = require('./src/core/site');
+const siteInfo = readSite();
+let currentDataDir = (siteInfo && siteInfo.dataDir) || defaultDataDir();
+const DATA_DIR = currentDataDir;
+
+// ---------- 极简 YAML 子集解析（缩进栈驱动，支持任意层级嵌套映射 + 标量，零依赖） ----------
+function parseTinyYaml(text) {
+  const root = {};
+  const stack = [{ indent: -1, obj: root }];
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.replace(/#.*$/, '').replace(/\s+$/, '');
+    if (!line.trim()) continue;
+    const indent = line.length - line.replace(/^ */, '').length;
+    const m = /^([\w.-]+):\s*(.*)$/.exec(line.trim());
+    if (!m) continue;
+    const key = m[1], val = m[2].replace(/^["']|["']$/g, '');
+    while (stack.length > 1 && indent <= stack[stack.length - 1].indent) stack.pop();
+    const cur = stack[stack.length - 1].obj;
+    if (val === '') {
+      cur[key] = {};
+      stack.push({ indent, obj: cur[key] });
+    } else {
+      cur[key] = val;
+    }
+  }
+  return root;
+}
+
+function loadConfig() {
+  const file = process.env.CRV_CONFIG || path.join(ROOT, 'config.yaml');
+  try { return parseTinyYaml(fs.readFileSync(file, 'utf8')); } catch (e) { return {}; }
+}
+
+// ---------- 装配适配器（全部有零依赖默认实现） ----------
+const config = loadConfig();
+const { createArtifactStore } = require('./src/storage/artifactStore');
+const { createMetadataRepo } = require('./src/storage/metadata');
+const { createQueue } = require('./src/queue/inqueue');
+const { createLlm } = require('./src/engine/llm');
+const { createKb } = require('./src/engine/kb');
+const { createAgent } = require('./src/engine/agent');
+const { createExplainer } = require('./src/engine/explainer');
+const { createDetector } = require('./src/engine/detector');
+const { createRules } = require('./src/engine/rules');
+const { createGitlab } = require('./src/gitlab/client');
+const { createArchive } = require('./src/report/archive');
+const { buildReportHtml } = require('./src/report/report');
+const { createApi } = require('./src/http/api');
+const { Auth, routePerm, atLeast, ROLE_LABEL } = require('./src/core/auth');
+
+const artifacts = createArtifactStore(config.storage, DATA_DIR);
+const meta = createMetadataRepo(config.storage, DATA_DIR);
+const queue = createQueue(config.queue, meta);
+const llm = createLlm(DATA_DIR);
+const kb = createKb(artifacts);
+const agent = createAgent({ llm, dataDir: DATA_DIR, config });
+const rules = createRules(DATA_DIR);
+const gitlab = createGitlab(config);
+const archive = createArchive(DATA_DIR, meta, buildReportHtml);
+const auth = new Auth(DATA_DIR, config, meta);
+const appTitle = config.title || '智鉴 Argus';
+// v2.4：把 git 地址拉到用户指定的工作目录（只写空目录，已存在由 api 层提前 409 拦住）
+const { cloneRepo, fetchRepo, listBranches } = require('./src/core/git');
+const { dirState } = require('./src/core/fs');
+queue.on('clone', async (job, ctx) => {
+  const { gitUrl, target, branch } = job.payload;
+  if (dirState(target) === 'repo' || dirState(target) === 'nonempty') {
+    throw new Error('目标目录已有内容，已中止（不覆盖本地已有目录）：' + target);
+  }
+  ctx.report(`开始克隆 ${gitUrl} → ${target}`);
+  // 不浅克隆：评审要看 base/target 两个分支，浅克隆会丢分支导致选不出来
+  await cloneRepo(gitUrl, target, { branch, onLog: line => ctx.report(line.trim().slice(0, 160)) });
+  ctx.report('克隆完成');
+  job.result = { path: target };
+});
+queue.on('fetch', async (job, ctx) => {
+  const { repo } = job.payload;
+  ctx.report('拉取远端最新（不改变你的本地工作区）…');
+  await fetchRepo(repo, line => ctx.report(line.trim().slice(0, 160)));
+  const { branches, current } = listBranches(repo);
+  job.result = { branches, current };
+  ctx.report('已完成');
+});
+
+createExplainer({ artifacts, llm, kb, agent, queue });
+createDetector({ artifacts, llm, kb, queue, rules, agent });
+
+// ---------- 站点热切换（v2.5）：改完目录不用重启 ----------
+// 依次通知所有持有目录的对象重算内部路径；最后写 site.json（指针 + 新目录自标识两处）。
+const site = {
+  get: readSite,
+  set: writeSite,
+  configured: !!(siteInfo && siteInfo.dataDir),
+  getDataDir: () => currentDataDir,
+  switchTo(newDataDir, codeDir) {
+    currentDataDir = newDataDir;
+    // 各适配器带 setRoot 才切（如 S3/Sqlite/Postgres 等外部存储不适用本地目录切换）
+    for (const m of [artifacts, meta, llm, rules, archive, auth, agent]) {
+      if (m && typeof m.setRoot === 'function') m.setRoot(newDataDir);
+    }
+    writeSite({
+      dataDir: newDataDir,
+      codeDir: codeDir || (siteInfo && siteInfo.codeDir) || null,
+      createdAt: (siteInfo && siteInfo.createdAt) || new Date().toISOString()
+    });
+    site.configured = true;
+    console.log(`[site] 站点工作目录已切换：${newDataDir}（代码目录：${codeDir || path.join(newDataDir, 'repos')}）`);
+  }
+};
+
+const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site });
+
+// ---------- 静态资源 ----------
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8', '.svg': 'image/svg+xml'
+};
+function serveStatic(res, urlPath) {
+  let p = urlPath === '/' ? '/index.html' : urlPath;
+  const file = path.join(PUBLIC_DIR, path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
+  if (!file.startsWith(PUBLIC_DIR) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    res.writeHead(404); res.end('Not Found'); return;
+  }
+  // 静态资源不缓存：前端迭代后用户刷新即生效，不必手动清缓存（改过 app.js/styles.css 时尤其关键）
+  res.writeHead(200, {
+    'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+    'Cache-Control': 'no-cache, must-revalidate'
+  });
+  res.end(fs.readFileSync(file));
+}
+
+// ---------- 鉴权（M1 / v2.3）：无需登录的 API 白名单 ----------
+// 登录默认开启，因此「引导所需」的接口必须放行：config（是否要登录/是否要初始化）、
+// register（首个所有者靠它创建）、login、me（前端判断当前是否已登录）、webhook（GitLab 回调带签名）、
+// site/config + site/init（v2.5：站点引导发生在创建账号之前 —— 账号表就在 dataDir 里，必须先定 dataDir）
+const PUBLIC_APIS = new Set([
+  '/api/auth/login', '/api/auth/register', '/api/auth/config', '/api/auth/me', '/api/webhook/gitlab',
+  '/api/site/config', '/api/site/init'
+]);
+
+function authGate(req, pathname) {
+  if (!auth.enabled) return { ok: true, user: { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' } };
+  if (PUBLIC_APIS.has(pathname) || !pathname.startsWith('/api/')) return { ok: true, user: null };
+  const user = auth.userOf(req);
+  if (!user) return { ok: false, code: 401, error: '未登录', needLogin: true };
+  const perm = routePerm(req.method, pathname);
+  if (!atLeast(user.role, perm)) {
+    return { ok: false, code: 403, error: `权限不足：该操作至少需要「${ROLE_LABEL[perm] || perm}」角色（当前：${ROLE_LABEL[user.role] || user.role}）` };
+  }
+  return { ok: true, user };
+}
+
+// ---------- HTTP 服务 ----------
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://localhost');
+  try {
+    if (u.pathname.startsWith('/api/')) {
+      const gate = authGate(req, u.pathname);
+      if (!gate.ok) return api.json(res, gate.code, { error: gate.error, needLogin: !!gate.needLogin });
+      const body = req.method === 'POST' ? await api.readBody(req) : {};
+      return await api.handleApi(req, res, u.pathname, body, gate.user);
+    }
+    return serveStatic(res, u.pathname);
+  } catch (e) {
+    return api.json(res, 500, { error: e.message || String(e) });
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  // 断点续跑：重启时未完成任务重新入队（异步实现（Redis）同样适用）
+  Promise.resolve(queue.resume()).then(resumed => {
+    console.log(`${appTitle} v2 已启动：http://127.0.0.1:${PORT}`);
+    console.log('零依赖个人模式 · 产物存储：' + ((config.storage && config.storage.artifacts) || 'local') +
+      '（' + path.join(DATA_DIR, 'reviews') + '，格式兼容 v1）');
+    if (resumed) console.log(`已恢复 ${resumed} 个未完成任务（断点续跑）`);
+    if (auth.enabled) {
+      if (auth.needsSetup()) console.log('登录已开启（默认）：首次打开页面请「创建所有者账号」，第一个注册的账号即为所有者');
+      else console.log(`登录已开启：共 ${auth.listUsers().length} 个账号，打开页面登录（评论会署名，可 @ 成员）`);
+      if (!auth.allowSignup) console.log('自助注册已关闭（auth.allowSignup: false）：新账号需管理员在「用户管理」里创建');
+    } else {
+      console.log('免登录个人模式（auth.enabled: false）：评论作者记为 local；需要署名与 @成员请开启登录');
+    }
+    console.log('先在页面右上角「设置」里配置 GLM / DeepSeek 的 API Key。');
+    if (gitlab.configured()) console.log('GitLab 集成已开启：' + gitlab.baseUrl);
+  }).catch(e => {
+    console.error('启动失败：' + e.message);
+    process.exit(1);
+  });
+});
+
+process.on('exit', () => agent.stopBridgeChild());
+process.on('SIGINT', () => { agent.stopBridgeChild(); process.exit(0); });
+process.on('SIGTERM', () => { agent.stopBridgeChild(); process.exit(0); });

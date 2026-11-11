@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>评审报告 · demo-repo · main → feature</title>
+<style>
+:root{--primary:#3B5BDB;--primary-dark:#364FC7;--ai:#7048E8;--blocker:#C92A2A;--major:#D9480F;--minor:#B08900;--info:#1971C2;
+--ok:#2F9E44;--text:#212529;--muted:#5F5E5A;--bg:#F8F9FA;--panel:#FFFFFF;--border:#E5E3DC}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:32px 20px}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:28px 0 12px;border-bottom:1px solid var(--border);padding-bottom:6px}
+.meta{color:var(--muted);font-size:12px;margin-bottom:20px}
+.verdict{background:#EDF2FF;border:1px solid #BAC8FF;border-radius:10px;padding:14px 18px;display:flex;gap:16px;align-items:baseline;margin:16px 0}
+.verdict b{color:var(--primary-dark);font-size:15px}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:16px 0}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px;text-align:center}
+.card .num{font-size:24px;font-weight:600}
+.card .lbl{font-size:12px;color:var(--muted)}
+.sev-blocker .num{color:var(--blocker)}.sev-major .num{color:var(--major)}.sev-minor .num{color:var(--minor)}.sev-info .num{color:var(--info)}
+.finding{background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--muted);border-radius:8px;padding:12px 14px;margin:10px 0}
+.sev-blocker{border-left-color:var(--blocker)}.sev-major{border-left-color:var(--major)}.sev-minor{border-left-color:var(--minor)}.sev-info{border-left-color:var(--info)}
+.finding.st-dismissed{opacity:.55}
+.f-head{display:flex;gap:8px;font-size:11px;margin-bottom:6px;flex-wrap:wrap}
+.sev{font-weight:600;border-radius:4px;padding:1px 6px;color:#fff}
+.sev-blocker .sev{background:var(--blocker)}.sev-major .sev{background:var(--major)}.sev-minor .sev{background:var(--minor)}.sev-info .sev{background:var(--info)}
+.cat,.conf,.st{background:var(--bg);border-radius:4px;padding:1px 6px;color:var(--muted)}
+.st-adopted{background:#E6FCF5;color:#08744D}.st-dismissed{background:#FFF5F5;color:var(--blocker)}
+.f-title{font-weight:600;margin-bottom:2px}
+.f-file{font-family:Menlo,Consolas,monospace;font-size:11px;color:var(--muted)}
+.f-desc,.f-sug{margin-top:8px;font-size:12.5px;color:#343A40}
+.f-sug span{display:inline-block;background:#EDF2FF;color:var(--primary-dark);border-radius:4px;padding:0 6px;margin-right:6px;font-size:11px}
+code{background:var(--bg);border-radius:3px;padding:0 4px;font-family:Menlo,Consolas,monospace;font-size:12px}
+.ai{color:var(--ai);font-size:11px}
+details.hunk{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 14px;margin:8px 0}
+details.hunk summary{cursor:pointer;font-weight:500}
+.mono{font-family:Menlo,Consolas,monospace;font-size:11px;color:var(--muted)}
+.hunk-body{margin-top:8px;border-top:1px dashed var(--border);padding-top:8px}
+.hunk-findings{margin-top:8px}
+.comment{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 14px;margin:8px 0}
+.comment.resolved{opacity:.75}
+.cm-file{font-family:Menlo,Consolas,monospace;font-size:11px;color:var(--muted);margin-bottom:4px}
+.cm-head{display:flex;gap:8px;font-size:11px;margin-bottom:6px;flex-wrap:wrap}
+.cm-author{font-weight:600}
+.cm-type,.cm-time{background:var(--bg);border-radius:4px;padding:1px 6px;color:var(--muted)}
+.cm-resolved{background:#E6FCF5;color:#08744D;border-radius:4px;padding:1px 6px}
+.cm-open{background:#FFF9DB;color:#B08900;border-radius:4px;padding:1px 6px}
+.cm-msg{font-size:12.5px;margin-top:6px;border-left:2px solid var(--border);padding-left:8px}
+.cm-ai{border-left-color:var(--ai)}
+footer{margin-top:32px;color:var(--muted);font-size:11px;border-top:1px solid var(--border);padding-top:12px}
+@media print{body{background:#fff}.wrap{padding:0}.noprint{display:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>评审报告 · demo-repo</h1>
+<div class="meta">
+  main → feature ·
+  说明 3/3 处（100%） ·
+  说明生成于 2026-11-02 06:41:32 · 
+  发现生成于 2026-11-02 07:09:20
+</div>
+
+<h2>执行摘要</h2>
+<div class="verdict"><b>可视情况合并</b><span>无未处理的阻塞/严重问题</span></div>
+<div class="cards"><div class="card sev-blocker"><div class="num">0</div><div class="lbl">阻塞</div></div><div class="card sev-major"><div class="num">0</div><div class="lbl">严重</div></div><div class="card sev-minor"><div class="num">1</div><div class="lbl">一般</div></div><div class="card sev-info"><div class="num">0</div><div class="lbl">提示</div></div></div>
+<div class="meta">AI 发现共 1 条：待处理 1 · 已采纳 0 · 已驳回 0 · 发现模型：deepseek-flash + deepseek-chat-b</div>
+
+<h2>风险清单（按严重度排序）</h2>
+<div class="finding sev-minor ">
+  <div class="f-head">
+    <span class="sev">一般</span><span class="cat">设计</span>
+    <span class="conf">置信度 medium</span><span class="st">待处理</span>
+  </div>
+  <div class="f-title">新文件仅含调试输出，疑似遗留调试代码</div>
+  <div class="f-file">c.js · c600860a · deepseek-flash</div>
+  <div class="f-desc">c.js 为新文件，唯一内容为 <code>console.log(&quot;new file&quot;);</code>，没有任何导出、函数或模块逻辑；这类无实际功能的调试打印若合入主干，会在运行时产生无意义的标准输出，且无法被调用方使用，属于遗留调试代码而非有效实现。</div>
+  <div class="f-sug"><span>建议</span>若该文件只是本地验证用，请勿提交（加入 .gitignore 或删除）；若确需保留入口，请改为有意义的模块逻辑并移除裸 console.log，或使用统一的日志工具（如 logger.debug）并受日志级别控制。</div>
+</div>
+
+<h2>讨论纪要（5 个话题）</h2>
+<div class="comment "><div class="cm-file">a.js</div><div class="cm-head"><span class="cm-author">local</span><span class="cm-type">建议</span><span class="cm-time">2026-11-02 07:04:29</span><span class="cm-open">讨论中</span></div><div class="cm-msg"><b>local</b>：这里建议 @zhang 再看一眼支付路径</div></div>
+<div class="comment "><div class="cm-file">a.js</div><div class="cm-head"><span class="cm-author">local</span><span class="cm-type">建议</span><span class="cm-time">2026-11-02 07:05:13</span><span class="cm-open">讨论中</span></div><div class="cm-msg"><b>local</b>：建议 @zhang 复核支付路径</div><div class="cm-msg"><b>local</b>：已修复，请复审</div></div>
+<div class="comment "><div class="cm-file">a.js</div><div class="cm-head"><span class="cm-author">local</span><span class="cm-type">建议</span><span class="cm-time">2026-11-02 07:05:32</span><span class="cm-open">讨论中</span></div><div class="cm-msg"><b>local</b>：建议 @zhang 复核支付路径</div><div class="cm-msg"><b>local</b>：已修复，请复审</div></div>
+<div class="comment "><div class="cm-file">a.js</div><div class="cm-head"><span class="cm-author">local</span><span class="cm-type">建议</span><span class="cm-time">2026-11-02 07:10:32</span><span class="cm-open">讨论中</span></div><div class="cm-msg"><b>local</b>：建议 @zhang 复核支付路径</div><div class="cm-msg"><b>local</b>：已修复，请复审</div></div>
+<div class="comment "><div class="cm-file">a.js</div><div class="cm-head"><span class="cm-author">local</span><span class="cm-type">建议</span><span class="cm-time">2026-11-02 07:10:35</span><span class="cm-open">讨论中</span></div><div class="cm-msg"><b>local</b>：建议 @zhang 复核支付路径</div><div class="cm-msg"><b>local</b>：已修复，请复审</div></div>
+
+<h2>逐文件说明（3 处）</h2>
+<details class="hunk" open>
+  <summary><span class="mono">3b5d80cb</span> a.js</summary>
+  <div class="hunk-body"><strong>改动逻辑</strong>：新增类型校验<br><strong>风险点</strong>：无</div>
+  
+</details>
+<details class="hunk" open>
+  <summary><span class="mono">08e5ef4a</span> b.txt</summary>
+  <div class="hunk-body"><strong>改动逻辑</strong>：删除了 b.txt 中原有的唯一一行内容 <code>hello</code>，使该文件从 1 行变为 0 行（空文件）。<br><strong>为什么这样改</strong>：无法确定。diff 中只有这一处内容删除，没有提交信息、上下文或配套改动可供推断动机；可能是清理占位/示例文本，也可能是误删。<br><strong>影响面</strong>：diff 中无任何引用方信息，无法判定。潜在受影响的是任何读取 b.txt 并按行/按内容解析的代码或脚本（例如逐行读取、断言首行内容、按非空文件校验的逻辑），但这些均属推测，diff 未提供证据。<br><strong>风险点</strong>：① 若下游逻辑假定该文件至少有一行内容（如读取第一行、按行数校验、按非空判断），清空后可能触发空指针/越界或校验失败；② diff 未带 <code>deleted file mode</code> 标记，说明文件本身仍存在而仅内容被清空，若预期是删除文件则行为不一致；③ 纯文本内容删除不涉及并发或安全问题，但若该行原本承担标记/哨兵作用，删除后语义会静默改变。</div>
+  
+</details>
+<details class="hunk" open>
+  <summary><span class="mono">c600860a</span> c.js</summary>
+  <div class="hunk-body"><strong>改动逻辑</strong>：新增文件 <code>c.js</code>，内容仅一行 <code>console.log(&quot;new file&quot;);</code>，即文件加载/执行时向标准输出打印一段固定字符串。<br><strong>为什么这样改</strong>：无法确定。从形式看更像新建文件的占位/验证性提交，或调试用的探针（确认模块被加载、构建产物是否生效），diff 中没有任何业务逻辑可佐证真实意图。<br><strong>影响面</strong>：取决于该文件是否被其他模块 import/require 或被构建入口纳入打包。若无引用，则仅影响直接执行该文件时的 stdout；若被引用，任何加载该模块的调用方都会在加载期产生一次控制台输出，并可能出现在服务端日志、CI 输出或前端浏览器控制台中。<br><strong>风险点</strong>：1) 属典型的调试残留，若合入主干并在生产环境加载，会污染日志、增加噪声输出；2) 若未来有代码 <code>import './c.js'</code>，该输出会作为副作用在模块求值阶段执行，不利于 tree-shaking 与副作用分析（sideEffects 判定）；3) 文件无导出、无实质逻辑，可能被误认为废弃文件，后续清理时难以判断是否可删；4) 未见异常处理或条件开关，无法通过配置关闭输出。建议确认是否为临时文件，如是调试用途请在合并前移除或加环境判断。</div>
+  <div class="hunk-findings"><div class="finding sev-minor ">
+  <div class="f-head">
+    <span class="sev">一般</span><span class="cat">设计</span>
+    <span class="conf">置信度 medium</span><span class="st">待处理</span>
+  </div>
+  <div class="f-title">新文件仅含调试输出，疑似遗留调试代码</div>
+  <div class="f-file">c.js · c600860a · deepseek-flash</div>
+  <div class="f-desc">c.js 为新文件，唯一内容为 <code>console.log(&quot;new file&quot;);</code>，没有任何导出、函数或模块逻辑；这类无实际功能的调试打印若合入主干，会在运行时产生无意义的标准输出，且无法被调用方使用，属于遗留调试代码而非有效实现。</div>
+  <div class="f-sug"><span>建议</span>若该文件只是本地验证用，请勿提交（加入 .gitignore 或删除）；若确需保留入口，请改为有意义的模块逻辑并移除裸 console.log，或使用统一的日志工具（如 logger.debug）并受日志级别控制。</div>
+</div></div>
+</details>
+
+<h2>附录：模型透明度</h2>
+<div class="meta">评审模式：多模型并行（相同问题跨模型合并，标注共识来源） · 参与模型：deepseek-flash、deepseek-chat-b</div>
+<div class="meta">· deepseek-flash：报告 1 条（被人工驳回 0 条）</div><div class="meta">· deepseek-chat-b：报告 0 条（被人工驳回 0 条）</div>
+
+<footer>由 智鉴 Argus v2 生成 · AI 发现仅辅助判断，采纳/驳回由评审人决定 · 可用浏览器「打印 → 另存为 PDF」归档</footer>
+</div>
+</body>
+</html>

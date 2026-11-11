@@ -1,0 +1,3583 @@
+// app.js —— AI 代码评审平台 v2 前端逻辑（自 v1 代码走读站演进而来）
+// v2 新增：AI 评审发现（Findings）面板与处置、一键评审报告、明暗双主题、风险徽章
+// v2.5 新增：站点工作目录首次启动引导、来源互斥显隐、历史来源记录与 git 恢复先更新代码
+(() => {
+  'use strict';
+
+  const $ = id => document.getElementById(id);
+  const EXPAND_N = 20; // 每次展开的上下文行数
+
+  const state = {
+    repo: null, branches: [], base: null, target: null,
+    key: null, files: [], store: null,
+    mr: null,                    // 当前评审对象是 GitLab MR 时保存 {projectId, iid, title, webUrl…}
+    authEnabled: false, user: null,
+    needSetup: false,          // 用户表为空 → 引导「创建所有者账号」
+    allowSignup: true,         // 是否开放自助注册（邀请制时为 false）
+    members: [],               // 成员列表（评论 @ 提示用）：{id, username, displayName, role}
+    findingsMode: localStorage.getItem('crv_fmode') || 'single',
+    sevFilter: null,           // 严重度筛选（null = 全部）：点风险徽章/面板徽章切换
+    findNav: null,             // 从评审发现跳转后的导航上下文 {ids:[hunkId], i}
+    src: 'local',              // v2.4：仓库来源 local（本地目录）/ git（git 地址拉到工作目录）
+    wsState: null,             // v2.4：工作目录探针结果 missing/file/empty/nonempty/repo
+    reviewModelCount: 1,         // 参与并行评审的模型数（含主模型）
+    reviewAgentCount: 0,         // v2.2：参与并行评审的本地 agent 数
+    threads: {}, pinned: false, currentHunkId: null, currentFile: null,
+    viewMode: localStorage.getItem('dw_view') || 'unified',
+    src: localStorage.getItem('dw_src') || 'local',  // v2.4：仓库来源 'local' | 'git'（记住上次选择）
+    wsState: null,          // v2.4：工作目录探针结果 missing|file|empty|nonempty|repo（null = 未探测）
+    useKb: localStorage.getItem('dw_usekb') === '1',
+    kbDocs: 0,
+    blobs: {},                 // path -> {baseLines, targetLines}
+    blobLoading: new Set(),
+    fileCache: new Map(),      // path -> 已加载的完整 hunks（懒加载）
+    fileLoading: new Set(),    // 正在加载的文件 path
+    gapCount: new Map(),       // `${fi}:${gi}` -> 已展开行数
+    openFolders: new Set(),
+    filter: '',
+    estimate: null,
+    stale: null,           // 当前 diff 与已生成说明的差异（变更提示 + 增量重建）
+    switching: false,      // 重渲染中（抑制卡片自动隐藏）
+    selecting: false,      // 正在拖选代码：期间不弹说明卡片
+    activePath: null,      // 当前选中的文件，重渲染后恢复高亮
+    pendingScroll: null,   // 从文件树点进来、等待加载完成后对齐的文件
+    site: null             // v2.5：/api/site/config 的快照（dataDir / defaultCodeDir 等）
+  };
+
+  const SEV_ORDER = ['blocker', 'major', 'minor', 'info'];
+  const SEV_LABEL = { blocker: '阻塞', major: '严重', minor: '一般', info: '提示' };
+  const CAT_LABEL = { bug: '缺陷', security: '安全', performance: '性能', concurrency: '并发', style: '风格', design: '设计', 'test-missing': '缺测试' };
+  const ST_LABEL = { draft: '待处理', adopted: '已采纳', dismissed: '已驳回' };
+
+  // 全部发现（拍平），按严重度排序；附带 _hid/_li 便于处置时定位原条目
+  function allFindings() {
+    const out = [];
+    for (const [hid, list] of Object.entries((state.store && state.store.findings) || {})) {
+      (list || []).forEach((f, li) => { f._hid = hid; f._li = li; out.push(f); });
+    }
+    const rank = { blocker: 0, major: 1, minor: 2, info: 3 };
+    out.sort((a, b) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9));
+    return out;
+  }
+  function findingsOf(hunkId) {
+    return ((state.store && state.store.findings) || {})[hunkId] || [];
+  }
+
+  // ---------- 基础 ----------
+  async function api(pathname, opts) {
+    const res = await fetch(pathname, opts ? {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(opts)
+    } : undefined);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 401 && data.needLogin) showLogin(); // 团队模式未登录 → 登录弹窗
+      // v2.4：保留服务端错误码与原始载荷（如 409 EXISTS / 400 NO_WORKSPACE），调用方据此分支处理
+      const err = new Error(data.error || ('HTTP ' + res.status));
+      err.status = res.status; err.code = data.code || null; err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function toast(msg) {
+    const t = $('toast');
+    t.textContent = msg; t.classList.remove('hidden');
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.add('hidden'), 3000);
+  }
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const fmtTok = n => n >= 10000 ? (n / 10000).toFixed(1) + ' 万' : String(n);
+  const fmtTime = iso => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d)) return String(iso);
+    const p = n => String(n).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+
+  // ---------- 区域折叠（配置区 / 评审工具条 / 文件树） ----------
+  // 状态存 localStorage：dw_cfg_fold / dw_bar_fold / dw_side_fold（1 = 收起）
+  // dw_cfg_fold_manual / dw_bar_fold_manual：用户手动操作过后不再自动收起（用户选择优先）
+  const FOLD_KEYS = { cfg: 'dw_cfg_fold', bar: 'dw_bar_fold', side: 'dw_side_fold', cfgManual: 'dw_cfg_fold_manual', barManual: 'dw_bar_fold_manual' };
+  const fold = { cfg: false, bar: false, side: false, cfgManual: false, barManual: false };
+  const lsGet = (k) => { try { return localStorage.getItem(k) === '1'; } catch (e) { return false; } };
+  const lsSet = (k, on) => { try { localStorage.setItem(k, on ? '1' : '0'); } catch (e) { /* 隐私模式忽略 */ } };
+
+  // 收起态的一行摘要：仓库名 + base → target
+  function cfgSummaryText() {
+    const p = state.repo || $('repoPath').value.trim() || '';
+    const repo = p.split(/[/\\]/).filter(Boolean).pop() || '未选择仓库';
+    const base = state.base || $('baseBranch').value || '?';
+    const target = state.target || $('targetBranch').value || '?';
+    return `${repo} · ${base} → ${target}`;
+  }
+  // 收起态的评审策略要点：单模型/并行评审 ×N · 行内/左右对比
+  function barSummaryText() {
+    const mode = state.findingsMode === 'parallel'
+      ? `并行评审 ×${Math.max(1, (state.reviewModelCount || 1) + (state.reviewAgentCount || 0))}`
+      : '单模型评审';
+    return `${mode} · ${state.viewMode === 'split' ? '左右对比' : '行内'}`;
+  }
+  function refreshFoldLabels() {
+    $('cfgSummary').textContent = cfgSummaryText();
+    $('barSummary').textContent = barSummaryText();
+    $('btnCfgFold').textContent = fold.cfg ? '展开' : '收起';
+    $('btnBarFold').textContent = fold.bar ? '展开' : '收起';
+    $('btnSideFold').textContent = fold.side ? '展开' : '收起';
+    $('btnCfgFold').title = (fold.cfg ? '展开' : '收起') + '配置区（选择会被记住）';
+    $('btnBarFold').title = (fold.bar ? '展开' : '收起') + '评审工具条（选择会被记住）';
+    $('btnSideFold').title = (fold.side ? '展开' : '收起') + '文件树（选择会被记住）';
+  }
+  function applyFold() {
+    $('cfgSection').classList.toggle('folded', fold.cfg);
+    $('cfgSummary').classList.toggle('hidden', !fold.cfg);
+    $('reviewBar').classList.toggle('folded', fold.bar);
+    $('barSummary').classList.toggle('hidden', !fold.bar);
+    $('sidebar').classList.toggle('folded', fold.side);
+    refreshFoldLabels();
+  }
+  function setFold(area, on, opts) {
+    const o = opts || {};
+    fold[area] = !!on;
+    if (o.persist !== false) lsSet(FOLD_KEYS[area], fold[area]);
+    if (o.manual && (area === 'cfg' || area === 'bar')) {
+      const mk = area + 'Manual';
+      if (!fold[mk]) { fold[mk] = true; lsSet(FOLD_KEYS[mk], true); }
+    }
+    applyFold();
+  }
+  // 差异加载成功后自动收起：
+  // - 配置区总是收（选完仓库分支就没用了）
+  // - 工具条只在「已有 AI 产物」时收（还没生成时保留「生成 AI 说明 / AI 评审发现」主按钮可见）
+  // 用户手动展开/收起过一次就不再自动干预（用户选择优先）
+  function autoFoldConfig() {
+    if (!fold.cfgManual && !fold.cfg) setFold('cfg', true);
+    if (!fold.barManual && !fold.bar && state.store && state.store.meta) setFold('bar', true);
+  }
+  // 配置区收起时报错也要看得见：写提示并展开
+  function cfgError(msg) {
+    $('cfgMsg').textContent = msg;
+    if (fold.cfg) setFold('cfg', false);
+  }
+  // v2.4：需要放按钮的提示（如「本地已有该仓库」）走 HTML 渲染；cfgError 继续用 textContent，互不干扰
+  function cfgMsgHtml(html) {
+    $('cfgMsg').innerHTML = html;
+    if (fold.cfg) setFold('cfg', false);
+  }
+  function initFolds() {
+    fold.cfg = lsGet(FOLD_KEYS.cfg);
+    fold.bar = lsGet(FOLD_KEYS.bar);
+    fold.side = lsGet(FOLD_KEYS.side);
+    fold.cfgManual = lsGet(FOLD_KEYS.cfgManual);
+    fold.barManual = lsGet(FOLD_KEYS.barManual);
+    applyFold();
+    $('btnCfgFold').addEventListener('click', () => setFold('cfg', !fold.cfg, { manual: true }));
+    $('btnBarFold').addEventListener('click', () => setFold('bar', !fold.bar, { manual: true }));
+    $('btnSideFold').addEventListener('click', () => setFold('side', !fold.side));
+  }
+
+  // ---------- v2.5：站点工作目录（首次启动选一次，之后不再问） ----------
+  // 站点目录存产物 / 知识库 / 账号 / 报告；代码仓库路径是另一回事，二者互不干扰。
+  // 引导发生在创建账号之前：账号表就在 dataDir 里，必须先确定 dataDir。
+  function applySiteConfig() {
+    const cfg = state.site || {};
+    const defaultCodeDir = cfg.defaultCodeDir || '';
+    $('workspacePath').placeholder = defaultCodeDir
+      ? `可选，留空则用 ${defaultCodeDir}`
+      : '可选，留空则用站点默认目录';
+    $('wsDefaultHint').textContent = defaultCodeDir ? `留空则用站点目录：${defaultCodeDir}` : '';
+    $('siteCodeDir').placeholder = defaultCodeDir || '留空则用默认目录';
+    const info = $('siteInfo');
+    if (info) {
+      const showInfo = !!cfg.configured && !cfg.degraded;
+      info.classList.toggle('hidden', !showInfo);
+      info.textContent = showInfo
+        ? `站点工作目录：${cfg.dataDir || cfg.defaultDataDir || ''} · 代码目录：${defaultCodeDir}`
+        : '';
+    }
+  }
+
+  // 返回 true = 站点已配置（可以继续登录 / 恢复状态）；false = 强制引导中
+  async function initSite() {
+    let cfg = null;
+    try { cfg = await api('/api/site/config'); }
+    catch (e) { cfg = null; }   // 接口不存在 / 报错（旧后端）→ 降级认为已配置，绝不能卡死页面
+    state.site = cfg || {
+      configured: true, degraded: true,
+      dataDir: '', defaultDataDir: '', codeDir: '', defaultCodeDir: ''
+    };
+    applySiteConfig();
+    if (cfg && cfg.configured === false) { openSiteMask(); return false; }
+    return true;
+  }
+
+  function openSiteMask() {
+    $('siteDir').value = (state.site && state.site.defaultDataDir) || '';
+    $('siteCodeDir').value = '';
+    $('siteHint').textContent = '';
+    $('siteMask').classList.remove('hidden');
+  }
+
+  function triggerSiteReload() {
+    // 刷新后服务端按新 dataDir 重新装配；jsdom / 嵌入壳可能不支持导航，先派发事件便于感知
+    try { window.dispatchEvent(new CustomEvent('argus:reload')); } catch (e) { /* 忽略 */ }
+    try { window.location.reload(); } catch (e) { /* 忽略：嵌入环境不支持导航 */ }
+  }
+
+  async function submitSiteInit() {
+    const dataDir = $('siteDir').value.trim() || ((state.site && state.site.defaultDataDir) || '');
+    const codeDir = $('siteCodeDir').value.trim();
+    $('siteHint').textContent = '正在保存…';
+    $('siteOk').disabled = true;
+    try {
+      await api('/api/site/init', { dataDir, codeDir });
+      $('siteHint').textContent = '已保存，正在刷新…';
+      triggerSiteReload();
+    } catch (e) {
+      $('siteOk').disabled = false;
+      // 409 ALREADY：另一个标签页已经初始化过了，直接刷新即可
+      if (e.code === 'ALREADY') {
+        $('siteHint').textContent = '站点已初始化，正在刷新…';
+        triggerSiteReload();
+        return;
+      }
+      $('siteHint').textContent = e.message || String(e);
+    }
+  }
+
+  $('sitePickDir').addEventListener('click', () => openFsPicker('site'));
+  $('siteOk').addEventListener('click', submitSiteInit);
+  $('siteUseDefault').addEventListener('click', () => {
+    $('siteDir').value = (state.site && state.site.defaultDataDir) || '';
+    $('siteCodeDir').value = (state.site && state.site.defaultCodeDir) || '';
+    submitSiteInit();
+  });
+
+  // ---------- 仓库与分支 ----------
+  // v2.4：统一打开仓库的入口（加载按钮 / 刷新恢复 / 历史恢复 / 「本地已有」分支都复用它）
+  async function openRepoAt(p) {
+    const r = await api('/api/repo', { repo: p });
+    applyRepo(r);
+    $('repoPath').value = r.repo;
+    saveState();
+    toast(`仓库已加载：${r.branches.length} 个分支，当前在 ${r.current}`);
+    return r;
+  }
+
+  // ---------- v2.4 / v2.5：仓库来源切换（本地目录 / Git 地址），互斥显隐统一收在这里 ----------
+  // 本地目录 → 只要本地仓库路径；代码存放目录（产物目录）与 git 地址整行/整块隐藏。
+  // Git 地址 → 只要 git 地址 + 可选代码存放目录；本地仓库路径隐藏。
+  function setSrc(mode, opts) {
+    const o = opts || {};
+    state.src = mode === 'git' ? 'git' : 'local';
+    const isGit = state.src === 'git';
+    $('srcLocal').classList.toggle('active', !isGit);
+    $('srcGit').classList.toggle('active', isGit);
+    $('srcLocalWrap').classList.toggle('hidden', isGit);
+    $('srcGitWrap').classList.toggle('hidden', !isGit);
+    const wsRow = $('wsRow');
+    if (wsRow) wsRow.classList.toggle('hidden', !isGit);
+    if (o.persist !== false) { try { localStorage.setItem('dw_src', state.src); } catch (e) { /* 隐私模式忽略 */ } }
+  }
+
+  // v2.5：/api/diff 持久化来源信息，历史列表据此展示徽章并决定恢复方式
+  function currentSource() {
+    return {
+      src: state.src === 'git' ? 'git' : 'local',
+      gitUrl: $('gitUrl').value.trim(),
+      codeDir: $('workspacePath').value.trim(),
+      repoPath: $('repoPath').value.trim()
+    };
+  }
+
+  // git 地址太长时取仓库名做徽章兜底
+  function gitUrlShort(u) {
+    const s = String(u || '').trim().replace(/\.git$/, '');
+    if (!s) return '';
+    const parts = s.split(/[/:]/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : s;
+  }
+  $('srcLocal').addEventListener('click', () => setSrc('local'));
+  $('srcGit').addEventListener('click', () => setSrc('git'));
+  $('gitUrl').addEventListener('input', () => $('gitUrl').classList.remove('req-miss'));
+
+  // ---------- v2.4：工作目录状态探针 ----------
+  // 告诉用户这个目录现在是什么状态，以及「不会覆盖已有内容」——加载前就能看见，避免误操作
+  const WS_TEXT = {
+    repo: '<span class="ok">已是 git 仓库</span>',
+    empty: '<span class="ok">空目录，可拉取</span>',
+    nonempty: '<span class="warn">非空目录（不会覆盖已有内容）</span>',
+    missing: '<span>目录不存在，加载时会自动创建</span>',
+    file: '<span class="err">这是文件不是目录</span>'
+  };
+  let wsTimer = null;
+  async function probeWorkspace() {
+    const box = $('workspaceState');
+    const p = $('workspacePath').value.trim();
+    if (!p) { box.innerHTML = ''; state.wsState = null; return; }
+    try {
+      const r = await api('/api/fs/browse?path=' + encodeURIComponent(p) + '&probe=1');
+      const st = r.current || r.state || null;
+      state.wsState = st;
+      box.innerHTML = WS_TEXT[st] || '';
+    } catch (e) {
+      state.wsState = null;
+      box.innerHTML = '';        // 探针只是提示，失败就清空，不打扰用户
+    }
+  }
+  function scheduleProbe() { clearTimeout(wsTimer); wsTimer = setTimeout(probeWorkspace, 400); }
+  $('workspacePath').addEventListener('input', () => {
+    $('workspacePath').classList.remove('req-miss');   // 用户开始改就撤掉「必填」红框
+    scheduleProbe();
+  });
+  $('workspacePath').addEventListener('blur', probeWorkspace);
+
+  // ---------- v2.4：本机目录选择弹窗 ----------
+  // 浏览器出于安全拿不到本地目录的绝对路径（file input 只给文件名），所以由本机服务端浏览磁盘代劳
+  let fsTarget = 'workspace';      // 'workspace' | 'repo' | 'site'（v2.5 新增站点目录）
+  let fsCurPath = '';              // 当前浏览的绝对路径
+  let fsParentPath = null;         // 上一级（null = 已在起点，禁用「↑ 上级」）
+  const fsInput = () => $(fsTarget === 'repo' ? 'repoPath' : (fsTarget === 'site' ? 'siteDir' : 'workspacePath'));
+  const fsHint = msg => { $('fsHint').textContent = msg || ''; };
+  const joinPath = (base, name) => (base.endsWith('/') || base.endsWith('\\') ? base : base + '/') + name;
+
+  function closeFsPicker() {
+    $('fsMask').classList.add('hidden');
+    $('fsList').querySelectorAll('.fs-item.active').forEach(el => el.classList.remove('active'));
+  }
+  // 渲染目录列表：单击进入该目录，双击 = 选中并确认
+  // 注意：单击若立刻重绘列表，双击的第二个 click 会落在新节点上，dblclick 就永远触发不了。
+  // 所以单击延后 300ms 再进入，给双击留出取消窗口。
+  let fsClickTimer = null;
+  async function fsBrowse(p) {
+    fsHint('');
+    try {
+      const r = await api('/api/fs/browse?path=' + encodeURIComponent(p || ''));
+      if (r.error) { fsHint(r.error); return; }   // 服务端对不可读目录返回 200 + error，不清空当前路径
+      fsCurPath = r.path || '';
+      fsParentPath = r.parent || null;
+      $('fsCur').textContent = fsCurPath || '（请选择目录）';
+      $('fsUp').disabled = !fsParentPath;
+      $('fsList').innerHTML = (r.entries || []).length
+        ? (r.entries || []).map(e =>
+            '<div class="fs-item" data-path="' + esc(e.path) + '" title="' + esc(e.path) + '">' +
+              '<span class="fs-name">' + esc(e.name) + '</span>' +
+              (e.isRepo ? '<span class="fs-badge repo">git 仓库</span>'
+                        : (e.nonEmpty ? '<span class="fs-badge">非空</span>' : '')) +
+            '</div>').join('')
+        : '<div class="empty">这里没有子目录</div>';
+      $('fsList').querySelectorAll('.fs-item').forEach(el => {
+        el.addEventListener('click', () => {
+          $('fsList').querySelectorAll('.fs-item.active').forEach(x => x.classList.remove('active'));
+          el.classList.add('active');
+          clearTimeout(fsClickTimer);
+          fsClickTimer = setTimeout(() => fsBrowse(el.dataset.path), 300);   // 单击：进入（可被打断）
+        });
+        el.addEventListener('dblclick', () => {
+          clearTimeout(fsClickTimer);               // 双击：取消进入，直接选中并确认
+          fsChoose(el.dataset.path);
+        });
+      });
+    } catch (e) { fsHint(e.message || String(e)); }
+  }
+  // 回填到目标输入框 + 关闭 + 触发该输入框的后续逻辑
+  async function fsChoose(p) {
+    const input = fsInput();
+    input.value = p || fsCurPath;
+    closeFsPicker();
+    if (fsTarget === 'workspace') { input.classList.remove('req-miss'); await probeWorkspace(); }
+    input.focus();
+  }
+  function openFsPicker(target) {
+    fsTarget = target === 'repo' ? 'repo' : (target === 'site' ? 'site' : 'workspace');
+    $('fsTitle').textContent = fsTarget === 'repo' ? '选择本地仓库目录'
+      : (fsTarget === 'site' ? '选择站点工作目录' : '选择代码存放目录');
+    $('fsNewName').value = '';
+    fsHint('');
+    $('fsMask').classList.remove('hidden');
+    fsBrowse(fsInput().value.trim());   // 空值 → 服务端返回盘符 / 根目录起点
+  }
+  $('btnPickWorkspace').addEventListener('click', () => openFsPicker('workspace'));
+  $('btnPickRepo').addEventListener('click', () => openFsPicker('repo'));
+  $('fsClose').addEventListener('click', closeFsPicker);
+  $('fsCancel').addEventListener('click', closeFsPicker);
+  $('fsUp').addEventListener('click', () => { if (fsParentPath) fsBrowse(fsParentPath); });
+  $('fsOk').addEventListener('click', () => fsChoose(fsCurPath));
+  $('fsMkdir').addEventListener('click', async () => {
+    const name = $('fsNewName').value.trim();
+    if (!name) { fsHint('请先填写文件夹名称'); return; }
+    try {
+      const r = await api('/api/fs/mkdir', { path: joinPath(fsCurPath, name) });
+      $('fsNewName').value = '';
+      await fsBrowse(r.path);
+    } catch (e) { fsHint(e.message || String(e)); }
+  });
+  $('fsNewName').addEventListener('keydown', e => { if (e.key === 'Enter') $('fsMkdir').click(); });
+  // 遮罩空白处关闭 / ESC 关闭由 v2.2 的通用弹窗逻辑统一处理（见 hideMask / topVisibleMask）
+
+  // ---------- v2.4：克隆 / 拉取进度 ----------
+  // 专用版本，不复用 pollJob：克隆阶段还没有 state.key，pollJob 完成时会去 refreshStore/render
+  // v2.5：可选 onDone —— 历史恢复拉取完远端后，继续回填 base/target 并 loadDiff()
+  function pollClone(jobId, targetPath, name, doneText, onDone) {
+    $('cfgMsg').textContent = '';
+    let box = document.getElementById('cloneProgress');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'cloneProgress'; box.className = 'progress';
+      const msg = $('cfgMsg');
+      msg.parentNode.insertBefore(box, msg.nextSibling);
+    }
+    box.innerHTML = '<div>正在拉取 ' + esc(name || '仓库') + '…</div>';
+    const timer = setInterval(async () => {
+      try {
+        const j = await api('/api/job?id=' + encodeURIComponent(jobId));
+        box.innerHTML = (j.progress || []).map(p => '<div>' + esc(p) + '</div>').join('');
+        box.scrollTop = box.scrollHeight;
+        if (!j.done) return;
+        clearInterval(timer);
+        box.remove();
+        if (j.error) { cfgError('拉取失败：' + j.error); return; }
+        await openRepoAt(targetPath);
+        cfgMsgHtml(doneText ||
+          '已拉取到 <code>' + esc(targetPath) + '</code>，请选择 base / target 分支后点「查看差异」。');
+        if (typeof onDone === 'function') await onDone();
+      } catch (e) {
+        clearInterval(timer);
+        box.remove();
+        cfgError('拉取失败：' + (e.message || String(e)));
+      }
+    }, 1200);
+  }
+
+  // 已加载仓库后：拉远端最新并刷新分支（只 fetch 元数据，不碰工作区——与「绝不覆盖本地目录」一致）
+  $('btnFetch').addEventListener('click', async () => {
+    if (!state.repo) { cfgError('请先加载仓库'); return; }
+    $('cfgMsg').textContent = '';
+    try {
+      const r = await api('/api/repo/fetch', { repo: state.repo });
+      pollClone(r.jobId, state.repo, '远端更新', '远端更新已拉取，分支列表已刷新。');
+    } catch (e) { cfgError(e.message); }
+  });
+
+  // ---------- v2.4 / v2.5：加载仓库 ----------
+  // v2.5：站点工作目录已在启动时选好；这里「代码存放目录」只是 Git 来源的可选覆盖，留空就走站点默认目录。
+  // 铁律不变：本地已有同名仓库 → 提示并给两条路，绝不克隆、绝不覆盖。
+  $('btnLoadRepo').addEventListener('click', async () => {
+    const ws = $('workspacePath').value.trim();
+    $('cfgMsg').textContent = '';
+    $('workspacePath').classList.remove('req-miss');
+
+    if (state.src === 'git') {
+      const gitUrl = $('gitUrl').value.trim();
+      if (!gitUrl) {
+        cfgError('请填写 git 地址');
+        $('gitUrl').classList.add('req-miss'); $('gitUrl').focus();
+        return;
+      }
+      $('gitUrl').classList.remove('req-miss');
+      // workspace 留空就不传：后端落到 site.codeDir || <dataDir>/repos
+      const payload = { gitUrl };
+      if (ws) payload.workspace = ws;
+      const branch = $('gitBranch').value.trim();
+      if (branch) payload.branch = branch;
+      try {
+        const r = await api('/api/repo/prepare', payload);
+        pollClone(r.jobId, r.path, r.name);
+      } catch (e) {
+        if (e.code === 'EXISTS') {
+          // 本地工作目录里已经有这个仓库了：不克隆、不覆盖，让用户自己选
+          const existPath = (e.data && e.data.path) || '';
+          cfgMsgHtml(
+            '<div>' + esc(e.message) + '</div>' +
+            '<div>系统不会覆盖或删除本地已有内容。</div>' +
+            '<div class="cfg-actions">' +
+              '<button class="mini primary" id="btnOpenExisting">直接打开本地已有的</button>' +
+              '<button class="mini" id="btnChangeWorkspace">更换代码存放目录</button>' +
+            '</div>'
+          );
+          const openBtn = $('btnOpenExisting');
+          if (openBtn) openBtn.addEventListener('click', async () => {
+            cfgError('');
+            setSrc('local');                 // 已有的是本地仓库 → 切回「本地目录」
+            $('repoPath').value = existPath;
+            try { await openRepoAt(existPath); } catch (err) { cfgError(err.message); }
+          });
+          const chgBtn = $('btnChangeWorkspace');
+          if (chgBtn) chgBtn.addEventListener('click', () => {
+            cfgError('');
+            $('workspacePath').classList.remove('req-miss');
+            $('workspacePath').focus();
+            openFsPicker('workspace');     // 打开「代码存放目录」的浏览弹窗
+          });
+          return;
+        }
+        cfgError(e.message);
+      }
+      return;
+    }
+
+    // 来源 = 本地目录：只需要本地仓库路径（为空时沿用工作目录探针的 repo 判定）
+    let repo = $('repoPath').value.trim();
+    if (!repo) {
+      // 没填仓库路径：先看代码存放目录本身是不是 git 仓库（探针可能还没跑完，这里补一次）
+      if (!state.wsState) await probeWorkspace();
+      if (state.wsState === 'repo') repo = ws;
+    }
+    if (!repo) {
+      cfgError('请选择本地仓库路径（也可以把代码存放目录直接指向一个 git 仓库）');
+      $('repoPath').classList.add('req-miss'); $('repoPath').focus();
+      return;
+    }
+    $('repoPath').classList.remove('req-miss');
+    try { await openRepoAt(repo); } catch (e) { cfgError(e.message); }
+  });
+
+  function fillBranches(sel, r, preferCurrent, defaultValue) {
+    sel.innerHTML = '';
+    const sorted = [...r.branches].sort((a, b) => (a === r.current ? -1 : b === r.current ? 1 : a.localeCompare(b)));
+    for (const b of sorted) {
+      const o = document.createElement('option');
+      o.value = b; o.textContent = b + (b === r.current ? '（当前）' : '');
+      sel.appendChild(o);
+    }
+    const prefer = defaultValue || (preferCurrent && r.branches.includes(preferCurrent) ? preferCurrent : null);
+    if (prefer) sel.value = prefer;
+  }
+
+  // ---------- 差异加载 ----------
+  $('btnDiff').addEventListener('click', () => loadDiff().catch(e => { cfgError(e.message); }));
+
+  async function loadDiff() {
+    const base = $('baseBranch').value, target = $('targetBranch').value;
+    if (!base || !target) return;
+    if (base === target) { cfgError('基准分支与目标分支不能相同'); return; }
+    $('cfgMsg').textContent = '';
+    // v2.5：把来源信息一起交给后端持久化，历史记录据此展示来源并在恢复时先更新代码
+    const r = await api('/api/diff', { repo: state.repo, base, target, source: currentSource() });
+    state.base = base; state.target = target;
+    state.key = r.key; state.files = r.files; state.mr = r.mr || null;
+    state.blobs = {}; state.blobLoading.clear();
+    state.fileCache.clear(); state.fileLoading.clear();
+    pendingLoads.clear();
+    state.gapCount.clear();
+    state.openFolders.clear();
+    hideSelHint(); closeSelCard();
+    state.filter = ''; $('fileFilter').value = '';
+    if (r.files.length <= 60) {
+      // 文件不多时默认展开所有层级，避免深层目录藏文件
+      const keys = new Set();
+      for (const f of r.files) {
+        const parts = f.path.split('/');
+        let pref = '';
+        for (let d = 0; d < parts.length - 1; d++) { pref += parts[d] + '/'; keys.add(pref.slice(0, -1)); }
+      }
+      for (const k of keys) state.openFolders.add(k);
+    }
+    if (!r.files.length) toast('两个分支没有代码差异');
+    await refreshStore();
+    renderAll();
+    updateReviewBar(r);
+    refreshEstimate();
+    saveState();
+    maybePromptStale(r.stale);
+    autoFoldConfig();   // 差异出来后把配置区收起来，把版面让给 diff
+    if (r.hasReview) toast(`已复用已有产物（${Object.keys(state.store.hunks).length} 处说明）`);
+  }
+
+  // GitLab MR 打开（复用同一渲染链路）：r 形状与 /api/diff 一致
+  async function loadMr(key) {
+    $('cfgMsg').textContent = '';
+    const r = await api('/api/gitlab/open', { key });
+    state.repo = r.repo; state.base = r.base; state.target = r.target;
+    state.key = r.key; state.files = r.files; state.mr = r.mr;
+    state.branches = [];
+    state.blobs = {}; state.blobLoading.clear();
+    state.fileCache.clear(); state.fileLoading.clear();
+    pendingLoads.clear();
+    state.gapCount.clear();
+    state.openFolders.clear();
+    hideSelHint(); closeSelCard();
+    state.filter = ''; $('fileFilter').value = '';
+    if (r.files.length <= 60) {
+      const keys = new Set();
+      for (const f of r.files) {
+        const parts = f.path.split('/');
+        let pref = '';
+        for (let d = 0; d < parts.length - 1; d++) { pref += parts[d] + '/'; keys.add(pref.slice(0, -1)); }
+      }
+      for (const k of keys) state.openFolders.add(k);
+    }
+    await refreshStore();
+    renderAll();
+    updateReviewBar(r);
+    autoFoldConfig();
+    toast(`已打开 MR !${state.mr.iid}：${state.mr.title || ''}`);
+  }
+
+  // 页面状态落盘：刷新 / 下次打开能回到同一个仓库与分支
+  const STATE_KEY = 'dw_state';
+  function saveState() {
+    try {
+      localStorage.setItem(STATE_KEY, JSON.stringify({
+        repo: state.repo, repoPath: $('repoPath').value.trim() || state.repo,
+        base: state.base, target: state.target,
+        workspace: $('workspacePath').value.trim(),   // v2.5：可选的代码存放目录（刷新后要还在）
+        gitUrl: $('gitUrl').value.trim(),             // v2.5：刷新后 /api/diff 仍能带上完整来源
+        src: state.src                                // v2.4：仓库来源
+      }));
+    } catch (e) { /* 隐私模式下写不进去就算了 */ }
+  }
+
+  async function restoreState() {
+    let s = null;
+    try { s = JSON.parse(localStorage.getItem(STATE_KEY) || 'null'); } catch (e) { s = null; }
+    if (!s || !(s.repo || s.repoPath)) return;
+    const repoPath = s.repoPath || s.repo;
+    $('repoPath').value = repoPath;
+    // v2.4：恢复工作目录与来源（旧数据没有这两个字段 → 跳过，正常降级）
+    if (s.workspace) $('workspacePath').value = s.workspace;
+    if (s.gitUrl) $('gitUrl').value = s.gitUrl;
+    if (s.src === 'git' || s.src === 'local') setSrc(s.src, { persist: false });
+    probeWorkspace();     // 只是提示，不 await，别拖慢恢复
+    try {
+      const r = await openRepoAt(repoPath);
+      if (s.base && r.branches.includes(s.base)) $('baseBranch').value = s.base;
+      if (s.target && r.branches.includes(s.target)) $('targetBranch').value = s.target;
+      if ($('baseBranch').value && $('targetBranch').value && $('baseBranch').value !== $('targetBranch').value) {
+        await loadDiff();
+      }
+      toast('已恢复上次的走读现场');
+    } catch (e) {
+      cfgError('上次的仓库打不开了：' + e.message);
+    }
+  }
+
+  function applyRepo(r) {
+    state.repo = r.repo; state.branches = r.branches;
+    fillBranches($('baseBranch'), r, 'main');
+    fillBranches($('targetBranch'), r, null, r.current);
+    $('baseBranch').disabled = $('targetBranch').disabled = false;
+    $('btnDiff').disabled = false;
+    $('btnFetch').classList.remove('hidden');   // v2.4：仓库加载后允许「拉取更新」
+    refreshKbCount();
+  }
+
+  // ---------- 代码有更新：提示 + 只重建有差异的部分 ----------
+  function maybePromptStale(stale) {
+    state.stale = stale || null;
+    if (!stale || !stale.hasMeta || !stale.changed) return;
+    const missing = stale.missingCount || 0;
+    const orphan = stale.orphanCount || 0;
+    $('staleBody').innerHTML =
+      `<div>上次生成说明：<b>${esc(fmtTime(stale.generatedAt) || '未知时间')}</b></div>` +
+      `<div>当前改动 <b>${stale.total}</b> 处 · 已有说明 <b>${stale.covered}</b> 处 · 需要重建 <b>${missing}</b> 处` +
+      (orphan ? ` · 已消失 <b>${orphan}</b> 处` : '') + `</div>` +
+      `<div>内容变过的改动会得到新的锚点，所以会被算作「需要重建」。</div>`;
+    $('btnStaleRebuild').textContent = missing ? `重建这 ${missing} 处` : '没有需要重建的';
+    $('btnStaleRebuild').disabled = !missing;
+    $('staleMask').classList.remove('hidden');
+  }
+
+  $('btnStaleSkip').addEventListener('click', () => $('staleMask').classList.add('hidden'));
+  $('btnStaleRebuild').addEventListener('click', () => {
+    $('staleMask').classList.add('hidden');
+    const ids = (state.stale && state.stale.missing) || [];
+    if (ids.length) doGenerate(null, false, ids);
+  });
+
+  // ---------- 历史记录 ----------
+  $('btnHistory').addEventListener('click', openHistory);
+  $('btnHistClose').addEventListener('click', () => $('histMask').classList.add('hidden'));
+
+  async function openHistory() {
+    const list = $('histList');
+    list.innerHTML = '<div class="empty">读取中…</div>';
+    $('histMask').classList.remove('hidden');
+    let r;
+    try { r = await api('/api/history'); }
+    catch (e) { list.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`; return; }
+    if (!r.items.length) {
+      list.innerHTML = '<div class="empty">还没有历史记录。加载仓库并查看差异后，这里会自动出现。</div>';
+      return;
+    }
+    list.innerHTML = r.items.map((it, i) => {
+      const name = it.repo ? it.repo.split(/[/\\]/).filter(Boolean).pop() : '(未知仓库)';
+      const cover = it.hunks ? `${it.covered}/${it.hunks} 处有说明` : '未记录改动数';
+      const badge = it.covered ? '' : 'none';
+      const src = (it.source && it.source.src === 'git') ? 'git' : 'local';
+      // v2.5：来源徽章 —— git 显示「Git · 仓库名（或 gitUrl 简写）」，本地显示「本地」
+      const gitLabel = (name && name !== '(未知仓库)') ? name : (gitUrlShort(it.source && it.source.gitUrl) || '仓库');
+      const srcBadge = src === 'git'
+        ? `<span class="src-badge git" title="${esc((it.source && it.source.gitUrl) || '')}">Git · ${esc(gitLabel)}</span>`
+        : '<span class="src-badge local">本地</span>';
+      // git 来源即使目录被删了也能按原地址重新克隆，所以不算 disabled；本地来源则必须路径还在
+      const canRestore = !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
+      return '<div class="hist-item' + (canRestore ? '' : ' disabled') + '" data-idx="' + i + '">' +
+        '<div class="hist-top">' +
+          srcBadge +
+          `<span class="hist-repo" title="${esc(it.repo)}">${esc(name)}</span>` +
+          `<span class="hist-branch">${esc(it.base)} → ${esc(it.target)}</span>` +
+          `<span class="hist-time">${esc(fmtTime(it.openedAt) || '')}</span>` +
+        '</div>' +
+        '<div class="hist-sub">' +
+          `<span class="hist-badge ${badge}">${esc(cover)}</span>` +
+          (it.generatedAt ? `<span>生成于 ${esc(fmtTime(it.generatedAt))}</span>` : '<span>尚未生成说明</span>') +
+          (it.files !== null && it.files !== undefined ? `<span>${it.files} 个文件</span>` : '') +
+          (it.repoExists ? '' : (src === 'git'
+            ? '<span class="hist-badge warn">仓库目录已不存在，将重新拉取</span>'
+            : '<span class="hist-badge warn">仓库路径不存在</span>')) +
+        '</div></div>';
+    }).join('');
+    list.querySelectorAll('.hist-item').forEach(el => {
+      el.addEventListener('click', () => {
+        const it = r.items[+el.dataset.idx];
+        const src = (it && it.source && it.source.src === 'git') ? 'git' : 'local';
+        const canRestore = it && (it.repoExists || (src === 'git' && !!(it.source.gitUrl)));
+        if (!canRestore) return;
+        $('histMask').classList.add('hidden');
+        restoreFromHistory(it);
+      });
+    });
+  }
+
+  // 分支下拉回填 + 重新看差异（历史恢复的最后一步，git/local 共用）
+  async function finishRestoreFromHistory(it) {
+    const baseSel = $('baseBranch'), targetSel = $('targetBranch');
+    const hasOption = (sel, v) => Array.prototype.some.call(sel.options || [], o => o.value === v);
+    if (it.base && hasOption(baseSel, it.base)) baseSel.value = it.base;
+    if (it.target && hasOption(targetSel, it.target)) targetSel.value = it.target;
+    if (baseSel.value && targetSel.value) await loadDiff();
+    toast(`已恢复到 ${it.base} → ${it.target}`);
+  }
+
+  // v2.5：从历史恢复 —— git 来源先更新代码（目录还在就 fetch，被删了就按原地址重新克隆），再看差异
+  async function restoreFromHistory(it) {
+    $('cfgMsg').textContent = '';
+    const src = (it.source && it.source.src === 'git') ? 'git' : 'local';
+    const source = it.source || {};
+    const repo = it.repo || '';
+
+    // 先把来源信息回填到配置区：后续 /api/diff 才能继续持久化完整 source
+    setSrc(src, { persist: false });
+    $('repoPath').value = repo;
+    $('gitUrl').value = source.gitUrl || '';
+    $('workspacePath').value = source.codeDir || '';
+    state.wsState = null;
+
+    if (src !== 'git') {
+      if (!it.repoExists) { cfgError('仓库路径不存在：' + repo); return; }
+      try {
+        await openRepoAt(repo);
+        await finishRestoreFromHistory(it);
+      } catch (e) { cfgError(e.message); }
+      return;
+    }
+
+    // git 来源：仓库目录还在 → 只刷新远端分支元数据，不改动工作区文件
+    if (it.repoExists) {
+      try {
+        const r = await api('/api/repo/fetch', { repo });
+        pollClone(r.jobId, repo, '远端更新', '远端更新已拉取，分支列表已刷新。',
+          () => finishRestoreFromHistory(it));
+      } catch (e) { cfgError(e.message); }
+      return;
+    }
+
+    // git 来源：目录被删了 → 按历史里的 git 地址重新克隆到原代码目录
+    const gitUrl = String(source.gitUrl || '').trim();
+    if (!gitUrl) {
+      cfgError('仓库目录已不存在，且历史里没有 git 地址，无法重新拉取：' + repo);
+      return;
+    }
+    try {
+      const payload = { gitUrl };
+      if (source.codeDir) payload.workspace = source.codeDir;
+      const r = await api('/api/repo/prepare', payload);
+      pollClone(r.jobId, r.path, r.name,
+        '已从 git 重新拉取到 <code>' + esc(r.path) + '</code>，正在恢复分支与差异…',
+        () => finishRestoreFromHistory(it));
+    } catch (e) {
+      if (e.code === 'EXISTS' && e.data && e.data.path) {
+        try {
+          await openRepoAt(e.data.path);
+          await finishRestoreFromHistory(it);
+        } catch (err) { cfgError(err.message); }
+      } else cfgError(e.message);
+    }
+  }
+
+  async function refreshStore() {
+    try { state.store = await api('/api/store?key=' + state.key); }
+    catch (e) { state.store = null; }
+    state.threads = (state.store && state.store.threads) || {};
+    loadSelThreads();
+  }
+
+  function coveredHunkIds() {
+    return state.store && state.store.hunks ? new Set(Object.keys(state.store.hunks)) : new Set();
+  }
+
+  // ---------- 成本评估 ----------
+  async function refreshEstimate(paths) {
+    if (!state.key) { state.estimate = null; return; }
+    try {
+      state.estimate = await api('/api/estimate', {
+        repo: state.repo, base: state.base, target: state.target,
+        paths: paths || null, useKb: state.useKb
+      });
+    } catch (e) { state.estimate = null; }
+    updateEstimateLabel();
+  }
+
+  function updateEstimateLabel() {
+    const el = $('genEstimate');
+    const e = state.estimate;
+    if (!e || !e.fileCount) { el.textContent = ''; return; }
+    el.textContent = `≈输入 ${fmtTok(e.totalIn)} / 输出 ${fmtTok(e.totalOut)} token · 约 ¥${e.estCost}`;
+    el.title = e.priceNote;
+  }
+
+  // ---------- 文件树 ----------
+  $('fileFilter').addEventListener('input', e => {
+    state.filter = e.target.value.trim();
+    renderFileList();
+  });
+
+  function buildTree(entries) {
+    const root = { dirs: new Map(), files: [] };
+    for (const ent of entries) {
+      const parts = ent.path.split('/');
+      let node = root;
+      for (let d = 0; d < parts.length - 1; d++) {
+        if (!node.dirs.has(parts[d])) node.dirs.set(parts[d], { dirs: new Map(), files: [] });
+        node = node.dirs.get(parts[d]);
+      }
+      node.files.push(ent);
+    }
+    return root;
+  }
+
+  function aggCounts(node, covered) {
+    let hit = 0, total = 0;
+    for (const f of node.files) {
+      hit += f.hunks.filter(h => covered.has(h.id)).length;
+      total += f.hunks.length;
+    }
+    for (const c of node.dirs.values()) { const a = aggCounts(c, covered); hit += a.hit; total += a.total; }
+    return { hit, total };
+  }
+
+  function renderFileList() {
+    const covered = coveredHunkIds();
+    const listEl = $('fileTree'); listEl.innerHTML = '';
+    const q = state.filter.toLowerCase();
+    const entries = state.files
+      .map((f, i) => ({ path: f.path, i, hunks: f.hunks }))
+      .filter(e => !q || e.path.toLowerCase().includes(q));
+    if (!entries.length) { listEl.innerHTML = '<div class="empty">无匹配文件</div>'; return; }
+    const tree = buildTree(entries);
+    renderTreeNode(tree, 0, listEl, '', covered, !!q);
+  }
+
+  const FST_LABEL = { A: '新增', M: '修改', D: '删除', R: '重命名' };
+  // v2.2：文件状态徽章（git 的 A/M/D/R；R 带旧路径提示）
+  function stBadgeHTML(f) {
+    const st = f.status || '';
+    if (!FST_LABEL[st]) return '';
+    const tip = st === 'R' && f.oldPath ? `${FST_LABEL[st]}（原路径：${f.oldPath}）` : FST_LABEL[st];
+    return `<span class="fst st-${st}" title="${esc(tip)}">${st}</span>`;
+  }
+
+  function renderTreeNode(node, depth, container, prefix, covered, forceOpen) {
+    const dirs = [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    for (const [name, child] of dirs) {
+      const key = prefix + name;
+      const open = forceOpen || state.openFolders.has(key);
+      const agg = aggCounts(child, covered);
+      const row = document.createElement('div');
+      row.className = 'titem dir';
+      row.style.paddingLeft = (8 + depth * 14) + 'px';
+      row.innerHTML = `<span class="tw">${open ? '▾' : '▸'}</span><span class="dname">${esc(name)}/</span>` +
+        `<span class="cnt ${agg.hit ? '' : 'none'}">${agg.hit}/${agg.total}</span>`;
+      row.addEventListener('click', () => {
+        if (state.openFolders.has(key)) state.openFolders.delete(key); else state.openFolders.add(key);
+        renderFileList();
+      });
+      container.appendChild(row);
+      if (open) renderTreeNode(child, depth + 1, container, key + '/', covered, forceOpen);
+    }
+    for (const ent of node.files.sort((a, b) => a.path.localeCompare(b.path))) {
+      const f = state.files[ent.i];
+      const hit = f.hunks.filter(h => covered.has(h.id)).length;
+      const row = document.createElement('div');
+      row.className = 'titem file';
+      row.style.paddingLeft = (8 + (depth + 1) * 14) + 'px';
+      row.title = f.path;
+      row.dataset.path = f.path;
+      if (state.activePath === f.path) row.classList.add('active');
+      row.innerHTML = `<span class="fname">${esc(f.path.split('/').pop())}</span>` +
+        stBadgeHTML(f) +
+        `<span class="cnt ${hit ? '' : 'none'}">${hit}/${f.hunks.length}</span>`;
+      row.addEventListener('click', () => scrollToFile(ent.i, row));
+      container.appendChild(row);
+    }
+  }
+
+  function scrollToFile(i, row) {
+    document.querySelectorAll('#fileTree .titem').forEach(x => x.classList.remove('active'));
+    row.classList.add('active');
+    state.activePath = state.files[i].path;
+    state.pendingScroll = state.files[i].path;   // 加载完成后重新对齐
+    scheduleLoad(i);                 // 懒加载：点文件树即刻拉这块差异
+    const block = document.getElementById('fb-' + i);
+    if (block) block.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function renderAll() {
+    // 重渲染时保住已打开的说明卡片（生成完成、复用产物后不丢）
+    const cardOpen = card && !card.classList.contains('hidden') && state.currentHunkId;
+    state.switching = true;
+    renderFileList();
+    renderDiff();
+    if (cardOpen) reanchorCard();
+    setTimeout(() => { state.switching = false; }, 350);
+  }
+
+  // ---------- diff 渲染 ----------
+  function parseHeader(h) {
+    const m = /^@@\s*-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?/.exec(h);
+    return m ? { os: +m[1], oc: m[2] !== undefined ? +m[2] : 1, ns: +m[3], nc: m[4] !== undefined ? +m[4] : 1 }
+             : { os: 1, oc: 1, ns: 1, nc: 1 };
+  }
+
+  function setViewMode(mode) {
+    if (mode === state.viewMode && state.files.length) {
+      // 首次初始化时也要同步按钮态，但不重渲染
+      $('vmUnified').classList.toggle('active', mode === 'unified');
+      $('vmSplit').classList.toggle('active', mode === 'split');
+      return;
+    }
+    state.viewMode = mode;
+    localStorage.setItem('dw_view', mode);
+    $('vmUnified').classList.toggle('active', mode === 'unified');
+    $('vmSplit').classList.toggle('active', mode === 'split');
+    if (!state.files.length) { renderDiff(); return; }
+
+    // 无损切换：保住滚动位置、展开状态、当前文件高亮与已打开的说明卡片
+    const y = window.scrollY;
+    const cardOpen = !card.classList.contains('hidden') && state.currentHunkId;
+    state.switching = true;
+    renderDiff();
+    window.scrollTo(0, y);
+    if (cardOpen) reanchorCard();
+    setTimeout(() => { state.switching = false; }, 350);
+  }
+  $('vmUnified').addEventListener('click', () => setViewMode('unified'));
+  $('vmSplit').addEventListener('click', () => setViewMode('split'));
+
+  // ---------- 懒加载：文件差异按需拉取（大 diff 首屏只渲染占位块） ----------
+  const fileObserver = ('IntersectionObserver' in window)
+    ? new IntersectionObserver(entries => {
+        for (const en of entries) {
+          if (!en.isIntersecting) continue;
+          fileObserver.unobserve(en.target);
+          scheduleLoad(Number(en.target.dataset.fi));
+        }
+      }, { rootMargin: '800px 0px' })
+    : null;
+  let flushTimer = null;
+  const pendingLoads = new Set();
+  const LOAD_BATCH = 12;          // 一次请求最多带多少个文件
+  const LOAD_CONCURRENCY = 3;     // 同时在飞的请求数
+  let inflight = 0;
+
+  function scheduleLoad(i) {
+    const f = state.files[i];
+    if (!f || state.fileCache.has(f.path) || state.fileLoading.has(f.path)) return;
+    pendingLoads.add(i);
+    const ph = document.querySelector('#fb-' + i + ' .file-ph');
+    if (ph) {
+      ph.classList.add('loading');
+      const hint = ph.querySelector('.ph-hint');
+      if (hint) hint.textContent = '加载中…';
+    }
+    if (!flushTimer) flushTimer = setTimeout(flushLoads, 40);
+  }
+
+  async function flushLoads() {
+    flushTimer = null;
+    while (inflight < LOAD_CONCURRENCY && pendingLoads.size) {
+      const idxs = [...pendingLoads].slice(0, LOAD_BATCH);
+      idxs.forEach(i => pendingLoads.delete(i));
+      const paths = [];
+      const picked = [];
+      for (const i of idxs) {
+        const f = state.files[i];
+        if (!f || state.fileCache.has(f.path) || state.fileLoading.has(f.path)) continue;
+        state.fileLoading.add(f.path); paths.push(f.path); picked.push(i);
+      }
+      if (!paths.length) continue;
+      inflight++;
+      api('/api/files', { repo: state.repo, base: state.base, target: state.target, paths })
+        .then(r => {
+          for (const [p, v] of Object.entries((r && r.files) || {})) state.fileCache.set(p, v.hunks);
+        })
+        .catch(e => toast('加载差异失败：' + e.message))
+        .finally(() => {
+          inflight--;
+          for (const p of paths) state.fileLoading.delete(p);
+          for (const i of picked) {
+            const f = state.files[i];
+            if (f && state.fileCache.has(f.path)) refreshFileBlock(i);
+          }
+          // 从文件树点过来的：加载完把目标文件对齐到顶部，避免上方块变高把它顶走
+          if (state.pendingScroll && state.fileCache.has(state.pendingScroll)) {
+            const idx = state.files.findIndex(f => f.path === state.pendingScroll);
+            const b = idx >= 0 ? document.getElementById('fb-' + idx) : null;
+            if (b) b.scrollIntoView({ block: 'start' });
+            state.pendingScroll = null;
+          }
+          if (pendingLoads.size) flushLoads();
+        });
+    }
+  }
+
+  function renderDiff() {
+    const view = $('diffView'); view.innerHTML = '';
+    hideSelHint();                    // 旧 DOM 被清掉，选区锚点失效
+    state.files.forEach((f, i) => view.appendChild(renderFileBlock(i)));
+    bindHover();
+    updateLoadStat();
+  }
+
+  function renderFileBlock(i) {
+    const f = state.files[i];
+    const covered = coveredHunkIds();
+    const hit = f.hunks.filter(h => covered.has(h.id)).length;
+    const block = document.createElement('div');
+    block.className = 'file-block'; block.id = 'fb-' + i;
+    block.dataset.path = f.path;      // 划词分析用它反查文件路径
+    block.dataset.fi = i;
+    const title = document.createElement('div');
+    title.className = 'file-title';
+    title.innerHTML = `<span class="ft-path">${esc(f.path)}</span>` +
+      stBadgeHTML(f) +
+      `<span class="covered">${hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明'}</span>` +
+      `<span class="spacer"></span>` +
+      `<button class="mini" data-gen-file="${esc(f.path)}" title="只为这个文件生成说明（成本最小）">仅生成此文件</button>`;
+    block.appendChild(title);
+
+    const loaded = state.fileCache.get(f.path);
+    if (!loaded) {
+      // 占位块：不渲染任何代码行，滚动到附近或点按钮才拉取
+      const ph = document.createElement('div');
+      ph.className = 'file-ph';
+      const stat = [
+        f.hunks.length ? `${f.hunks.length} 处改动` : '无改动',
+        f.added ? `+${f.added}` : '', f.removed ? `−${f.removed}` : ''
+      ].filter(Boolean).join(' · ');
+      ph.innerHTML = `<span class="ph-stat">${stat}</span>` +
+        `<span class="ph-hint">滚动到这里会自动加载</span>` +
+        `<button class="mini" data-load-file="${i}">加载差异</button>`;
+      ph.querySelector('[data-load-file]').addEventListener('click', () => scheduleLoad(i));
+      block.appendChild(ph);
+      if (fileObserver) fileObserver.observe(block);
+      else scheduleLoad(i);
+      return block;
+    }
+
+    const wrap = document.createElement('div');
+    wrap.className = 'diff-wrap';
+    const table = document.createElement('table');
+    table.className = 'diff ' + (state.viewMode === 'split' ? 'split' : 'unified');
+    const view = { path: f.path, hunks: loaded, added: f.added, removed: f.removed };
+    if (state.viewMode === 'split') renderFileSplit(i, view, covered, table);
+    else renderFileUnified(i, view, covered, table);
+    wrap.appendChild(table);
+    block.appendChild(wrap);
+    return block;
+  }
+
+  // 展开行/折叠行的公共动作
+  async function ensureBlob(fi) {
+    const f = state.files[fi];
+    if (state.blobs[f.path] || state.blobLoading.has(f.path)) return state.blobs[f.path];
+    state.blobLoading.add(f.path);
+    try {
+      state.blobs[f.path] = await api('/api/blob?repo=' + encodeURIComponent(state.repo) +
+        '&base=' + encodeURIComponent(state.base) +
+        '&target=' + encodeURIComponent(state.target) +
+        '&path=' + encodeURIComponent(f.path));
+    } catch (e) { state.blobs[f.path] = { baseLines: null, targetLines: null }; }
+    state.blobLoading.delete(f.path);
+    return state.blobs[f.path];
+  }
+
+  function refreshFileBlock(fi) {
+    const old = document.getElementById('fb-' + fi);
+    if (!old) { renderDiff(); return; }
+    if (fileObserver) fileObserver.unobserve(old);
+    state.switching = true;
+    const prevRect = old.getBoundingClientRect();
+    const nu = renderFileBlock(fi);
+    old.replaceWith(nu);
+    // 占位块换成真实代码行后高度会暴涨：如果这块已经整体滚到视口上方，
+    // 它变高会把正在看的内容整体往下推，必须补偿滚动量，否则页面会突然跳走
+    const delta = nu.getBoundingClientRect().height - prevRect.height;
+    if (delta && prevRect.bottom <= 0) window.scrollBy(0, delta);
+    bindHover(nu);
+    updateLoadStat();
+    if (!card.classList.contains('hidden')) reanchorCard();
+    setTimeout(() => { state.switching = false; }, 300);
+  }
+
+  // 生成/落库/发现更新后只刷新标记，不重建整棵 diff DOM（大 diff 下重建会卡）
+  function updateCoverage() {
+    const covered = coveredHunkIds();
+    state.files.forEach((f, i) => {
+      const block = document.getElementById('fb-' + i);
+      if (!block) return;
+      const hit = f.hunks.filter(h => covered.has(h.id)).length;
+      const nf = f.hunks.reduce((s, h) => s + findingsOf(h.id).filter(x => x.status !== 'dismissed').length, 0);
+      const span = block.querySelector('.file-title .covered');
+      if (span) span.textContent = (hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明') +
+        (nf ? ` · ${nf} 条待处理发现` : '');
+      block.querySelectorAll('tr.hunk-head').forEach(head => {
+        const span = head.querySelector('.hh-text');
+        if (!span) return;
+        const m = /^(.*?)\s·\s锚点 ([0-9a-f]{8})/.exec(span.textContent || '');
+        if (!m) return;
+        const isCov = covered.has(m[2]);
+        const fs = findingsOf(m[2]).filter(x => x.status !== 'dismissed');
+        span.textContent = `${m[1]} · 锚点 ${m[2]}` +
+          (isCov ? ' · 悬停查看说明' : '（未生成说明）') +
+          (fs.length ? ` · ${fs.length} 条发现` : '');
+        // v2.2：该处评论话题数（含 AI 草稿采纳的评论）
+        const nCmt = commentsOf(m[2]).length;
+        const cnt = head.querySelector('.hh-cmt-n');
+        if (cnt) cnt.textContent = nCmt ? ` ${nCmt}` : '';
+        const btn = head.querySelector('.hh-cmt');
+        if (btn) btn.classList.toggle('has', !!nCmt);
+      });
+      block.querySelectorAll('tr.hunk-row').forEach(tr => {
+        tr.classList.toggle('covered', covered.has(tr.dataset.hunkId));
+        // v2：有未驳回发现的行，右缘按最高严重度着色（风险优先可见）
+        tr.classList.remove('has-findings', 'sev-major', 'sev-minor', 'sev-info');
+        const fs = findingsOf(tr.dataset.hunkId).filter(x => x.status !== 'dismissed');
+        if (fs.length) {
+          tr.classList.add('has-findings');
+          const top = SEV_ORDER.find(s => fs.some(x => x.severity === s)) || 'info';
+          if (top !== 'blocker') tr.classList.add('sev-' + top); // blocker 用默认右缘色
+        }
+      });
+    });
+    renderRiskBadges();
+  }
+
+  function updateLoadStat() {
+    const el = $('loadStat');
+    if (!el) return;
+    const total = state.files.length;
+    const loaded = state.files.filter(f => state.fileCache.has(f.path)).length;
+    el.textContent = total ? `已加载 ${loaded}/${total} 个文件` : '';
+    const btn = $('btnLoadAll');
+    if (btn) btn.disabled = !total || loaded >= total;
+  }
+
+  $('btnLoadAll').addEventListener('click', () => {
+    const rest = state.files.filter(f => !state.fileCache.has(f.path));
+    if (!rest.length) { toast('已经全部加载'); return; }
+    if (rest.length > 60 && !confirm(`还有 ${rest.length} 个文件未加载，全部加载会占用较多内存、可能卡顿，继续？`)) return;
+    state.files.forEach((f, i) => { if (!state.fileCache.has(f.path)) scheduleLoad(i); });
+    toast(`开始加载剩余 ${rest.length} 个文件…`);
+  });
+
+  // 折叠行（点击展开；每次只展开 EXPAND_N 行，避免一次塞入上千行）
+  function collapseRow(fi, gi, label) {
+    const colspan = state.viewMode === 'split' ? 4 : 2;
+    const tr = document.createElement('tr');
+    tr.className = 'expand-row';
+    tr.innerHTML = `<td colspan="${colspan}"><button class="expander">⤵ ${label}</button></td>`;
+    tr.querySelector('.expander').addEventListener('click', async () => {
+      await ensureBlob(fi);
+      const k = fi + ':' + gi;
+      state.gapCount.set(k, (state.gapCount.get(k) || 0) + EXPAND_N);
+      refreshFileBlock(fi);
+    });
+    return tr;
+  }
+
+  // 画一段上下文：已展开多少画多少，剩余部分继续保留折叠行
+  function drawGap(table, fi, gi, start, end, draw) {
+    if (end < start) return;
+    const key = fi + ':' + gi;
+    const len = end - start + 1;
+    const shown = Math.min(len, state.gapCount.get(key) || 0);
+    if (shown > 0) draw(start, start + shown - 1);
+    if (shown < len) {
+      table.appendChild(collapseRow(fi, gi, shown > 0 ? `继续展开 ${len - shown} 行` : `展开 ${len} 行上下文`));
+    }
+  }
+
+  function renderFileUnified(fi, f, covered, table) {
+    const blob = state.blobs[f.path];
+    const ranges = f.hunks.map(h => parseHeader(h.header));
+    let prevEnd = 0; // 已渲染到的新文件行号
+
+    const appendCtx = (from, to) => {
+      for (let n = from; n <= to; n++) {
+        const tr = document.createElement('tr'); tr.className = 'ctx expanded-ctx';
+        const w = document.createElement('td'); w.className = 'lnum'; w.textContent = n;
+        const c = document.createElement('td'); c.className = 'code';
+        c.textContent = blob && blob.targetLines ? (blob.targetLines[n - 1] ?? '') : '';
+        tr.appendChild(w); tr.appendChild(c);
+        table.appendChild(tr);
+      }
+    };
+
+    f.hunks.forEach((h, hi) => {
+      const r = ranges[hi];
+      const gapStart = hi === 0 ? 1 : ranges[hi - 1].ns + ranges[hi - 1].nc;
+      const gapEnd = r.ns - 1;
+      if (gapEnd >= gapStart) {
+        if (blob && blob.targetLines) drawGap(table, fi, hi, gapStart, gapEnd, appendCtx);
+        else table.appendChild(collapseRow(fi, hi, `展开 ${gapEnd - gapStart + 1} 行上下文`));
+      }
+      // hunk 头（v2.2：结构化为 hh-text + 行内评论按钮，updateCoverage 只更新文本不重建按钮）
+      const head = document.createElement('tr');
+      head.className = 'hunk-head';
+      const isCovered = covered.has(h.id);
+      head.innerHTML = `<td colspan="2"><div class="hh-wrap"><span class="hh-text">${esc(h.header)} · ${isCovered ? '锚点 ' + h.id + ' · 悬停查看说明' : '锚点 ' + h.id + '（未生成说明）'}</span>` +
+        `<button class="mini hh-cmt" data-cmt-hunk="${h.id}" title="直接评论这处改动（自动锚定，无需去评论面板找）">💬 评论<span class="hh-cmt-n"></span></button></div></td>`;
+      table.appendChild(head);
+      // hunk 内容（单行号列：删除行显示旧行号，新增/上下文显示新行号）
+      let oldNo = r.os, newNo = r.ns;
+      for (const line of h.lines) {
+        const tr = document.createElement('tr');
+        const w = document.createElement('td'); w.className = 'lnum';
+        const c = document.createElement('td'); c.className = 'code';
+        if (line.startsWith('+')) {
+          tr.className = 'add hunk-row'; tr.dataset.hunkId = h.id;
+          if (isCovered) tr.classList.add('covered');
+          w.textContent = newNo++;
+        } else if (line.startsWith('-')) {
+          tr.className = 'del hunk-row'; tr.dataset.hunkId = h.id;
+          if (isCovered) tr.classList.add('covered');
+          w.textContent = oldNo++;
+        } else {
+          tr.className = 'ctx';
+          oldNo++; w.textContent = newNo++;
+        }
+        c.textContent = line.slice(1);
+        tr.appendChild(w); tr.appendChild(c);
+        table.appendChild(tr);
+      }
+      prevEnd = r.ns + r.nc - 1;
+    });
+
+    // 文件尾
+    const gi = f.hunks.length;
+    const total = blob && blob.targetLines ? blob.targetLines.length : null;
+    if (total === null) {
+      if (prevEnd > 0) table.appendChild(collapseRow(fi, gi, '展开文件后续内容'));
+    } else if (total > prevEnd) {
+      drawGap(table, fi, gi, prevEnd + 1, total, appendCtx);
+    }
+  }
+
+  function renderFileSplit(fi, f, covered, table) {
+    const blob = state.blobs[f.path];
+    const ranges = f.hunks.map(h => parseHeader(h.header));
+
+    // 表头：明确标注左右两侧分别是什么
+    const sh = document.createElement('tr');
+    sh.className = 'split-head';
+    sh.innerHTML = '<td colspan="2">原版本（base）</td><td colspan="2">新版本（target）</td>';
+    table.appendChild(sh);
+
+    const appendCtxSplit = (from, to, baseStart) => {
+      for (let n = from; n <= to; n++) {
+        const tr = document.createElement('tr'); tr.className = 'ctx expanded-ctx';
+        const o = document.createElement('td'); o.className = 'lnum';
+        const oc = document.createElement('td'); oc.className = 'code old-side';
+        const w = document.createElement('td'); w.className = 'lnum';
+        const nc = document.createElement('td'); nc.className = 'code new-side';
+        const text = blob && blob.targetLines ? (blob.targetLines[n - 1] ?? '') : '';
+        o.textContent = baseStart !== null ? baseStart + (n - from) : '';
+        w.textContent = n;
+        oc.textContent = text; nc.textContent = text;
+        tr.appendChild(o); tr.appendChild(oc); tr.appendChild(w); tr.appendChild(nc);
+        table.appendChild(tr);
+      }
+    };
+
+    f.hunks.forEach((h, hi) => {
+      const r = ranges[hi];
+      const gapStart = hi === 0 ? 1 : ranges[hi - 1].ns + ranges[hi - 1].nc;
+      const gapEnd = r.ns - 1;
+      if (gapEnd >= gapStart) {
+        if (blob && blob.targetLines) drawGap(table, fi, hi, gapStart, gapEnd, (from, to) =>
+          appendCtxSplit(from, to, hi === 0 ? (r.os > 0 ? r.os - (gapEnd - gapStart + 1) : null) : (ranges[hi - 1].os + ranges[hi - 1].oc)));
+        else table.appendChild(collapseRow(fi, hi, `展开 ${gapEnd - gapStart + 1} 行上下文`));
+      }
+      const head = document.createElement('tr');
+      head.className = 'hunk-head';
+      const isCovered = covered.has(h.id);
+      head.innerHTML = `<td colspan="4"><div class="hh-wrap"><span class="hh-text">${esc(h.header)} · ${isCovered ? '锚点 ' + h.id + ' · 悬停查看说明' : '锚点 ' + h.id + '（未生成说明）'}</span>` +
+        `<button class="mini hh-cmt" data-cmt-hunk="${h.id}" title="直接评论这处改动（自动锚定，无需去评论面板找）">💬 评论<span class="hh-cmt-n"></span></button></div></td>`;
+      table.appendChild(head);
+
+      // 先算每行的行号描述符
+      const rows = [];
+      let oldNo = r.os, newNo = r.ns;
+      for (const line of h.lines) {
+        if (line.startsWith('+')) rows.push({ t: 'add', n: newNo++, text: line.slice(1) });
+        else if (line.startsWith('-')) rows.push({ t: 'del', o: oldNo++, text: line.slice(1) });
+        else rows.push({ t: 'ctx', o: oldNo++, n: newNo++, text: line.slice(1) });
+      }
+      // 成对渲染：连续 del/add 合并对齐
+      let k = 0;
+      while (k < rows.length) {
+        const row = rows[k];
+        if (row.t === 'ctx') { emitSplitRow(table, row.o, row.text, row.n, row.text, h.id, isCovered); k++; continue; }
+        const dels = [], adds = [];
+        while (k < rows.length && rows[k].t === 'del') dels.push(rows[k++]);
+        while (k < rows.length && rows[k].t === 'add') adds.push(rows[k++]);
+        const n = Math.max(dels.length, adds.length);
+        for (let x = 0; x < n; x++) {
+          const d = dels[x], a = adds[x];
+          emitSplitRow(table,
+            d ? d.o : null, d ? d.text : null,
+            a ? a.n : null, a ? a.text : null,
+            h.id, isCovered);
+        }
+      }
+    });
+
+    const gi = f.hunks.length;
+    const prevEnd = ranges.length ? ranges[ranges.length - 1].ns + ranges[ranges.length - 1].nc - 1 : 0;
+    const total = blob && blob.targetLines ? blob.targetLines.length : null;
+    if (total === null) {
+      if (prevEnd > 0) table.appendChild(collapseRow(fi, gi, '展开文件后续内容'));
+    } else if (total > prevEnd) {
+      const lastRange = ranges[ranges.length - 1];
+      drawGap(table, fi, gi, prevEnd + 1, total, (from, to) =>
+        appendCtxSplit(from, to, lastRange && lastRange.os > 0
+          ? lastRange.os + lastRange.oc + (from - (lastRange.ns + lastRange.nc)) : null));
+    }
+  }
+
+  function emitSplitRow(table, oNo, oText, nNo, nText, hunkId, isCovered) {
+    const tr = document.createElement('tr');
+    const o = document.createElement('td'); o.className = 'lnum';
+    const oc = document.createElement('td'); oc.className = 'code old-side';
+    const w = document.createElement('td'); w.className = 'lnum';
+    const nc = document.createElement('td'); nc.className = 'code new-side';
+    o.textContent = oNo ?? ''; w.textContent = nNo ?? '';
+    oc.textContent = oText ?? ''; nc.textContent = nText ?? '';
+    if (oText != null && nText == null) { oc.classList.add('del'); tr.classList.add('hunk-row'); }
+    if (nText != null && oText == null) { nc.classList.add('add'); tr.classList.add('hunk-row'); }
+    if (oText != null && nText != null && oText !== nText) { oc.classList.add('del'); nc.classList.add('add'); tr.classList.add('hunk-row'); }
+    if (hunkId) tr.dataset.hunkId = hunkId;
+    if (isCovered) tr.classList.add('covered');
+    tr.appendChild(o); tr.appendChild(oc); tr.appendChild(w); tr.appendChild(nc);
+    table.appendChild(tr);
+  }
+
+  function bindHover(root) {
+    const scope = root || document;
+    scope.querySelectorAll('tr[data-hunk-id]').forEach(tr => {
+      tr.addEventListener('mouseenter', () => {
+        if (state.selecting) return;      // 正在拖选：别让卡片盖住选区
+        const id = tr.dataset.hunkId;
+        const ctx = findHunk(id);
+        if (ctx) showCard(ctx.file, ctx.hunk, id, tr);
+      });
+      tr.addEventListener('mouseleave', scheduleHide);
+    });
+    // 每文件生成按钮
+    scope.querySelectorAll('button[data-gen-file]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        generateForPaths([btn.dataset.genFile]);
+      });
+    });
+    // v2.2：hunk 头的行内评论按钮（免到评论面板手动找改动处）
+    scope.querySelectorAll('button[data-cmt-hunk]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        openInlineComment(btn.dataset.cmtHunk, btn);
+      });
+    });
+  }
+
+  // 重渲染后把已打开的卡片重新锚定到对应改动行（保持内容与位置）
+  function reanchorCard() {
+    const id = state.currentHunkId;
+    if (!id) return;
+    const rows = [...document.querySelectorAll('tr[data-hunk-id]')].filter(tr => tr.dataset.hunkId === id);
+    if (!rows.length) return;
+    clearTimeout(hideTimer);
+    card.classList.remove('hidden');
+    if (state.pinned) return;
+    const rect = rows[0].getBoundingClientRect();
+    card.style.left = Math.min(window.innerWidth - 440, Math.max(8, rect.right + 16)) + 'px';
+    card.style.top = Math.min(window.innerHeight - 300, Math.max(8, rect.top - 8)) + 'px';
+  }
+
+  function findHunk(id) {
+    for (const f of state.files) {
+      const hunk = f.hunks.find(h => h.id === id);
+      if (hunk) return { file: f.path, hunk };
+    }
+    return null;
+  }
+
+  // ---------- 悬浮卡片 ----------
+  let card = $('card'), hideTimer = null;
+
+  function scheduleHide() {
+    if (state.pinned || state.switching) return;
+    // 触发时再查一次：定时的 250ms 里用户可能已点按钮/输入把卡片钉住
+    hideTimer = setTimeout(() => {
+      if (!state.pinned && !state.switching) card.classList.add('hidden');
+    }, 250);
+  }
+  // 鼠标在卡片上时别收起；离开卡片后再延时收起
+  card.addEventListener('mouseenter', () => clearTimeout(hideTimer));
+  card.addEventListener('mouseleave', scheduleHide);
+
+  function showCard(file, hunk, id, anchorRow) {
+    if (state.selecting) return;
+    clearTimeout(hideTimer);
+    state.currentHunkId = id;
+    state.currentFile = file;
+    syncFindNavWith(id);
+    $('cardFile').textContent = file;
+    $('cardPos').textContent = hunk.header;
+    $('cardErr').textContent = '';
+    renderCardBody(id);
+    renderThread(id);
+    updateKeepBtn();
+    card.classList.remove('hidden');
+    if (!state.pinned) {
+      const rect = anchorRow.getBoundingClientRect();
+      const left = Math.min(window.innerWidth - 440, Math.max(8, rect.right + 16));
+      const top = Math.min(window.innerHeight - 300, Math.max(8, rect.top - 8));
+      card.style.left = left + 'px';
+      card.style.top = top + 'px';
+    }
+  }
+
+  function renderCardBody(id) {
+    const body = $('cardBody');
+    const pre = state.store && state.store.hunks && state.store.hunks[id];
+    $('btnExplain').style.display = pre ? 'none' : '';
+    let html;
+    if (pre) {
+      html = pre.body.split('\n').filter(Boolean).map(line => {
+        const m = /^\*\*(.+?)\*\*[：:]\s*(.*)$/.exec(line);
+        if (m) return `<div class="card-sec"><span class="t">${esc(m[1])}</span>${esc(m[2])}</div>`;
+        return `<div class="card-sec">${esc(line)}</div>`;
+      }).join('');
+    } else {
+      html = '<div class="loading">该处暂无预生成说明，可点击下方按钮实时解读。</div>';
+    }
+    // v2：本处 AI 评审发现（若有）
+    const fs = findingsOf(id);
+    if (fs.length) {
+      html += '<div class="card-findings"><div class="cf-title">本处 AI 评审发现（' + fs.length + ' 条 · 处置在「评审发现」面板）</div>' +
+        fs.map(f =>
+          `<div class="card-sec"><span class="t" style="background:var(--sev-${f.severity}-soft);color:var(--sev-${f.severity})">${esc(SEV_LABEL[f.severity] || f.severity)} · ${esc(CAT_LABEL[f.category] || f.category)}</span>` +
+          `${esc(f.title)}${f.status !== 'draft' ? '（' + esc(ST_LABEL[f.status] || f.status) + '）' : ''}</div>` +
+          (f.description ? `<div class="card-sec" style="color:var(--muted)">${esc(f.description)}</div>` : '')
+        ).join('') + '</div>';
+    }
+    body.innerHTML = html;
+  }
+
+  function renderThread(id) {
+    const th = $('cardThread');
+    const hist = state.threads[id] || [];
+    if (!hist.length) { th.innerHTML = ''; return; }
+    th.innerHTML = hist.map(h => {
+      const via = h.via === 'agent' ? '<span class="tagx">本地 Agent</span>' : '';
+      return h.q
+        ? `<div class="m"><div class="q">问：${esc(h.q)}</div>${via}<div class="a">${h.pending ? '<span class="loading">思考中…</span>' : esc(h.a)}</div></div>`
+        : `<div class="m"><span class="tagx">${h.via === 'agent' ? '本地 Agent 解读' : 'AI 实时解读'}</span><div class="a">${h.pending ? '<span class="loading">解读中…</span>' : esc(h.a)}</div></div>`;
+    }).join('');
+    th.scrollTop = th.scrollHeight;
+  }
+
+  function setPending(id, entry, pending) {
+    entry.pending = pending;
+    if (!pending) delete entry.pending;
+    renderThread(id);
+  }
+
+  $('cardClose').addEventListener('click', () => {
+    state.pinned = false;
+    card.classList.add('hidden');
+    $('btnKeepHunk').classList.add('hidden');
+    state.findNav = null; renderFindNav();   // 关卡片即退出「发现跳转」导航
+  });
+  $('askInput').addEventListener('focus', () => { state.pinned = true; });
+
+  // 从评审发现跳转后的导航：上一条 / 下一条 / 回到列表
+  $('btnFindPrev').addEventListener('click', () => gotoFindOffset(-1));
+  $('btnFindNext').addEventListener('click', () => gotoFindOffset(1));
+  $('btnFindBackList').addEventListener('click', () => {
+    renderFindingsPanel();
+    $('findingsMask').classList.remove('hidden');
+  });
+
+  // 卡片里也能直接「仅生成此文件」：不用滚回文件头去找按钮
+  $('btnGenFile').addEventListener('click', () => {
+    const file = state.currentFile;
+    if (!file) return;
+    state.pinned = false;
+    card.classList.add('hidden');
+    $('btnKeepHunk').classList.add('hidden');
+    generateForPaths([file]);
+  });
+
+  // 方案 1：agent 实时解读后可一键「保存为该处说明」落库
+  const keepBodies = {};
+  function updateKeepBtn() {
+    const id = state.currentHunkId;
+    const pre = state.store && state.store.hunks && state.store.hunks[id];
+    $('btnKeepHunk').classList.toggle('hidden', !(keepBodies[id] && !pre));
+  }
+  $('btnKeepHunk').addEventListener('click', async () => {
+    const id = state.currentHunkId;
+    if (!id || !keepBodies[id]) return;
+    try {
+      await api('/api/hunk/keep', { key: state.key, hunkId: id, body: keepBodies[id] });
+      await refreshStore();
+      renderCardBody(id);
+      renderThread(id);
+      updateCoverage(); renderFileList(); updateReviewBar({});
+      refreshEstimate();
+      $('btnKeepHunk').classList.add('hidden');
+      toast('已保存为该处的正式说明');
+    } catch (e) { toast(e.message); }
+  });
+
+  // 拖拽
+  (() => {
+    const head = document.querySelector('.card-head');
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    head.addEventListener('mousedown', e => {
+      if (e.target.tagName === 'BUTTON') return;
+      dragging = true; state.pinned = true; clearTimeout(hideTimer);
+      sx = e.clientX; sy = e.clientY;
+      ox = card.offsetLeft; oy = card.offsetTop;
+      e.preventDefault();
+    });
+    document.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      card.style.left = Math.max(4, Math.min(window.innerWidth - 100, ox + e.clientX - sx)) + 'px';
+      card.style.top = Math.max(4, Math.min(window.innerHeight - 60, oy + e.clientY - sy)) + 'px';
+    });
+    document.addEventListener('mouseup', () => { dragging = false; });
+  })();
+
+  // ---------- AI 交互 ----------
+  $('btnExplain').addEventListener('click', async () => {
+    const id = state.currentHunkId;
+    if (!id) return;
+    state.pinned = true;
+    $('cardErr').textContent = '';
+    if (!state.threads[id]) state.threads[id] = [];
+    const entry = { q: null, a: '', pending: true };
+    state.threads[id].push(entry);
+    renderThread(id);
+    try {
+      const r = await api('/api/explain', { key: state.key, hunkId: id, useKb: state.useKb, repo: state.repo });
+      entry.a = r.answer;
+      entry.via = r.via;
+      if (r.warning) toast(r.warning);
+      setPending(id, entry, false);
+      if (r.via === 'agent') {
+        keepBodies[id] = r.answer;
+        updateKeepBtn();
+      }
+    } catch (e) {
+      state.threads[id] = state.threads[id].filter(x => x !== entry);
+      renderThread(id);
+      $('cardErr').textContent = e.message;
+    }
+  });
+
+  async function doAsk() {
+    const id = state.currentHunkId;
+    const q = $('askInput').value.trim();
+    if (!id || !q) return;
+    state.pinned = true;
+    $('cardErr').textContent = '';
+    $('askInput').value = '';
+    if (!state.threads[id]) state.threads[id] = [];
+    const entry = { q, a: '', pending: true };
+    state.threads[id].push(entry);
+    renderThread(id);
+    try {
+      const r = await api('/api/ask', { key: state.key, hunkId: id, question: q, useKb: state.useKb, repo: state.repo });
+      entry.a = r.answer;
+      entry.via = r.via;
+      if (r.warning) toast(r.warning);
+      setPending(id, entry, false);
+    } catch (e) {
+      entry.a = '（提问失败：' + e.message + '）';
+      setPending(id, entry, false);
+    }
+  }
+  $('btnAsk').addEventListener('click', doAsk);
+  $('askInput').addEventListener('keydown', e => { if (e.key === 'Enter') doAsk(); });
+
+  // ---------- 划词分析：选中几行代码 → 右上角小按钮 → 对话卡 ----------
+  const SEL_MIN_CHARS = 4, SEL_MAX_CHARS = 6000, SEL_MAX_ROWS = 80;
+  const selThreads = {};        // selId -> [{q, a, pending}]
+  let lastSel = null;           // 选区快照（含 Range，用于滚动时重算位置）
+  let hintOn = false;           // 小按钮是否处于激活态
+  let followTick = 0;
+  let selBound = false;
+  let selId = null;             // 当前打开的选区对话
+  let selPinned = false;
+
+  const selHintEl = $('selHint');
+  const selCardEl = $('selCard');
+
+  function fnv(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+  }
+
+  function isOurUi(node) {
+    const el = node && node.nodeType === 3 ? node.parentElement : node;
+    return !!(el && el.closest && el.closest('.card, #selHint, .mask, #toast'));
+  }
+
+  function selRowOf(node) {
+    const el = node && node.nodeType === 3 ? node.parentElement : node;
+    if (!el || !el.closest) return null;
+    const tr = el.closest('tr');
+    return tr && tr.closest('table.diff') ? tr : null;
+  }
+
+  function hunkHeadOf(tr) {
+    let p = tr.previousElementSibling;
+    while (p) {
+      if (p.classList.contains('hunk-head')) return (p.textContent || '').split(' · ')[0].trim();
+      p = p.previousElementSibling;
+    }
+    return '';
+  }
+
+  // 逐行还原成「行号 + 标记 + 代码」：左右对比视图下取选区真正跨到的半边
+  function selRowInfo(tr, range) {
+    const cells = [...tr.children];
+    const codeCells = cells.filter(td => td.classList && td.classList.contains('code'));
+    if (!codeCells.length) return null;
+    let cell = codeCells[0];
+    if (codeCells.length > 1) {
+      cell = codeCells.find(c => { try { return range.intersectsNode(c); } catch (e) { return false; } })
+        || codeCells[codeCells.length - 1];
+    }
+    const idx = cells.indexOf(cell);
+    const lnCell = idx > 0 ? cells[idx - 1] : null;
+    const lnText = lnCell ? (lnCell.textContent || '').trim() : '';
+    const lineNo = /^\d+$/.test(lnText) ? Number(lnText) : null;
+    const marker = cell.classList.contains('add') || tr.classList.contains('add') ? '+'
+      : cell.classList.contains('del') || tr.classList.contains('del') ? '-'
+      : ' ';
+    return { marker, lineNo, text: (cell.textContent || '').replace(/\s+$/, '') };
+  }
+
+  function selectionPayload() {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+    const raw = String(sel.toString() || '');
+    if (raw.trim().length < SEL_MIN_CHARS) return null;
+    if (raw.length > SEL_MAX_CHARS) return null;
+
+    const range = sel.getRangeAt(0);
+    if (!range) return null;
+    if (isOurUi(range.startContainer) || isOurUi(range.endContainer)) return null;
+
+    const firstRow = selRowOf(range.startContainer);
+    if (!firstRow) return null;
+    const table = firstRow.closest('table.diff');
+    const block = firstRow.closest('.file-block');
+    const filePath = (block && block.dataset.path) || '(未知文件)';
+
+    let rows = [...table.querySelectorAll('tr')].filter(tr => {
+      if (tr.classList.contains('hunk-head') || tr.classList.contains('split-head') || tr.classList.contains('expand-row')) return false;
+      if (!tr.querySelector('td.code')) return false;
+      try { return range.intersectsNode(tr); } catch (e) { return tr === firstRow; }
+    });
+    if (!rows.length) rows = [firstRow];
+    rows = rows.slice(0, SEL_MAX_ROWS);
+
+    const picked = rows.map(tr => selRowInfo(tr, range)).filter(Boolean);
+    if (!picked.length) return null;
+    const code = picked.map(r => `${r.lineNo !== null ? String(r.lineNo).padStart(5) : '     '} ${r.marker}${r.text}`).join('\n');
+
+    const nums = picked.map(r => r.lineNo).filter(n => n !== null);
+    const lines = nums.length
+      ? (nums[0] === nums[nums.length - 1] ? `第 ${nums[0]} 行` : `第 ${nums[0]}-${nums[nums.length - 1]} 行`)
+      : '';
+
+    const hunkId = rows.map(tr => tr.dataset.hunkId).filter(Boolean)[0] || '';
+    const ctx = hunkId ? findHunk(hunkId) : null;
+    const hunkContext = ctx && ctx.hunk.diffText ? ctx.hunk.diffText.slice(0, 1600) : '';
+
+    const rect = range.getBoundingClientRect();
+    return {
+      id: 'sel:' + fnv([filePath, lines, code].join('|')),
+      file: filePath,
+      lines,
+      hunkHeader: hunkHeadOf(firstRow),
+      code,
+      hunkContext,
+      rows: picked.length,
+      raw: raw.slice(0, 2000),
+      rect,
+      range: range.cloneRange(),
+      anchor: {
+        left: rect.left + window.scrollX, right: rect.right + window.scrollX,
+        top: rect.top + window.scrollY, bottom: rect.bottom + window.scrollY
+      }
+    };
+  }
+
+  // 选区此刻在视口里的位置：滚动、缩放、展开上下文后都能重新算
+  function liveSelRect() {
+    if (!lastSel) return null;
+    const r = lastSel.range;
+    if (r && r.startContainer && r.startContainer.isConnected) {
+      try {
+        const rect = r.getBoundingClientRect();
+        if (rect && (rect.width || rect.height)) return rect;
+      } catch (e) { /* 节点被重建：退回快照 */ }
+    }
+    const a = lastSel.anchor;
+    if (!a) return lastSel.rect || null;
+    return {
+      left: a.left - window.scrollX, right: a.right - window.scrollX,
+      top: a.top - window.scrollY, bottom: a.bottom - window.scrollY
+    };
+  }
+
+  // 锚在「选中代码的右上角」：右边缘对齐选区，整体压在选区上沿之外
+  function positionSelHint(rect) {
+    if (!rect) return;
+    const w = selHintEl.offsetWidth || 132;
+    const h = selHintEl.offsetHeight || 26;
+    let left = rect.right - w;
+    let top = rect.top - h - 6;
+    if (top < 6) top = rect.bottom + 6;                 // 选区贴顶就翻到下方
+    left = Math.min(Math.max(6, left), Math.max(6, window.innerWidth - w - 6));
+    top = Math.min(Math.max(6, top), Math.max(6, window.innerHeight - h - 6));
+    selHintEl.style.left = Math.round(left) + 'px';
+    selHintEl.style.top = Math.round(top) + 'px';
+
+    // 别和说明卡片叠在一起：重叠时把小按钮放前面（卡片的对话仍保留）
+    if (!card.classList.contains('hidden')) {
+      const r = card.getBoundingClientRect();
+      if (r.width && left < r.right && left + w > r.left && top < r.bottom && top + h > r.top) {
+        clearTimeout(hideTimer);
+        card.classList.add('hidden');
+        state.pinned = false;
+      }
+    }
+  }
+
+  function followSelHint() {
+    if (!hintOn) return;
+    const rect = liveSelRect();
+    if (!rect) { hideSelHint(); return; }
+    const inView = rect.bottom > 2 && rect.top < window.innerHeight - 2 &&
+                   rect.right > 2 && rect.left < window.innerWidth - 2;
+    if (!inView) { selHintEl.classList.add('hidden'); return; }
+    selHintEl.classList.remove('hidden');
+    positionSelHint(rect);
+  }
+
+  function scheduleFollow() {
+    if (!hintOn || followTick) return;
+    followTick = requestAnimationFrame(() => { followTick = 0; followSelHint(); });
+  }
+
+  function hideSelHint() {
+    hintOn = false;
+    lastSel = null;
+    selHintEl.classList.add('hidden');
+  }
+
+  function maybeShowSelHint() {
+    if (!state.files.length) return;
+    const ctx = selectionPayload();
+    if (!ctx) { hideSelHint(); return; }
+    lastSel = ctx;
+    hintOn = true;
+    if (selCardEl.classList.contains('hidden') && !state.pinned) {
+      clearTimeout(hideTimer);
+      card.classList.add('hidden');
+    }
+    followSelHint();
+  }
+
+  function positionSelCard(rect) {
+    const w = selCardEl.offsetWidth || 480;
+    const h = selCardEl.offsetHeight || 320;
+    let left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - w - 16));
+    let top = rect.bottom + 12;
+    if (top + h > window.innerHeight - 12) top = rect.top - h - 12;
+    top = Math.max(12, Math.min(top, Math.max(12, window.innerHeight - h - 12)));
+    selCardEl.style.left = Math.round(left) + 'px';
+    selCardEl.style.top = Math.round(top) + 'px';
+  }
+
+  function closeSelCard() {
+    selCardEl.classList.add('hidden');
+    selId = null;
+    selPinned = false;
+  }
+
+  function openSelCard(ctx) {
+    clearTimeout(hideTimer);
+    card.classList.add('hidden');
+    selId = ctx.id;
+    selPinned = false;
+    $('selFile').textContent = ctx.file;
+    $('selPos').textContent = (ctx.lines || '未取到行号') + ` · ${ctx.rows} 行`;
+    $('selErr').textContent = '';
+    const pv = $('selPreview');
+    pv.textContent = ctx.code.length > 1400 ? ctx.code.slice(0, 1400) + '\n…' : ctx.code;
+    selCardEl.classList.remove('hidden');
+    positionSelCard(ctx.rect);
+    const autoLeft = selCardEl.style.left, autoTop = selCardEl.style.top;
+    renderSelThread();
+    requestAnimationFrame(() => {
+      if (!selCardEl.classList.contains('hidden') && !selPinned &&
+          selCardEl.style.left === autoLeft && selCardEl.style.top === autoTop) {
+        positionSelCard(ctx.rect);
+      }
+    });
+
+    const hist = selThreads[ctx.id] || [];
+    if (!hist.length) runSelAnalysis(ctx);
+  }
+
+  function renderSelThread() {
+    const th = $('selThread');
+    const hist = (selId && selThreads[selId]) || [];
+    if (!hist.length) { th.innerHTML = ''; th.classList.add('hidden'); return; }
+    th.classList.remove('hidden');
+    th.innerHTML = hist.map(h => h.q
+      ? `<div class="m"><div class="q">问：${esc(h.q)}</div>${h.via === 'agent' ? '<span class="tagx">本地 Agent</span>' : ''}<div class="a">${h.pending ? '<span class="loading">思考中…</span>' : esc(h.a)}</div></div>`
+      : `<div class="m"><span class="tagx">${h.via === 'agent' ? '本地 Agent · 选中代码' : 'AI 解读选中代码'}</span><div class="a">${h.pending ? '<span class="loading">正在读这段代码…</span>' : esc(h.a)}</div></div>`
+    ).join('');
+    th.scrollTop = th.scrollHeight;
+  }
+
+  async function runSelAnalysis(ctx) {
+    const entry = { q: null, a: '', pending: true };
+    (selThreads[ctx.id] = selThreads[ctx.id] || []).push(entry);
+    if (selId === ctx.id) renderSelThread();
+    try {
+      const r = await api('/api/sel-explain', {
+        key: state.key, selId: ctx.id, file: ctx.file, lines: ctx.lines,
+        hunkHeader: ctx.hunkHeader, code: ctx.code, hunkContext: ctx.hunkContext,
+        useKb: state.useKb, repo: state.repo
+      });
+      entry.a = r.answer;
+      entry.via = r.via;
+      if (r.warning) toast(r.warning);
+      delete entry.pending;
+    } catch (e) {
+      selThreads[ctx.id] = (selThreads[ctx.id] || []).filter(x => x !== entry);
+      if (selId === ctx.id) $('selErr').textContent = e.message;
+    }
+    if (selId === ctx.id) renderSelThread();
+  }
+
+  async function askSel() {
+    const q = $('selAskInput').value.trim();
+    if (!selId || !q) return;
+    const id = selId;
+    selPinned = true;
+    $('selErr').textContent = '';
+    $('selAskInput').value = '';
+    const entry = { q, a: '', pending: true };
+    (selThreads[id] = selThreads[id] || []).push(entry);
+    renderSelThread();
+    try {
+      const r = await api('/api/sel-ask', {
+        key: state.key, selId: id, question: q, useKb: state.useKb, repo: state.repo
+      });
+      entry.a = r.answer;
+      entry.via = r.via;
+      if (r.warning) toast(r.warning);
+      delete entry.pending;
+    } catch (e) {
+      entry.a = '（提问失败：' + e.message + '）';
+      delete entry.pending;
+    }
+    if (selId === id) renderSelThread();
+  }
+
+  $('selAskBtn').addEventListener('click', askSel);
+  $('selAskInput').addEventListener('input', () => { selPinned = true; });
+  $('selAskInput').addEventListener('keydown', e => { if (e.key === 'Enter') askSel(); });
+  $('selClose').addEventListener('click', () => { selPinned = false; closeSelCard(); });
+
+  // 小按钮：按下时阻止默认，否则浏览器会先清掉选区
+  selHintEl.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); });
+  selHintEl.addEventListener('click', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    const ctx = lastSel;
+    if (!ctx) return;
+    // 页面可能已经滚动过：按当前实时位置定位对话卡
+    const rect = liveSelRect() || ctx.rect;
+    hideSelHint();
+    openSelCard(rect ? Object.assign({}, ctx, { rect }) : ctx);
+  });
+
+  // 选区对话卡拖拽
+  (() => {
+    const head = selCardEl.querySelector('.card-head');
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    head.addEventListener('mousedown', e => {
+      if (e.target.tagName === 'BUTTON') return;
+      dragging = true; selPinned = true;
+      sx = e.clientX; sy = e.clientY;
+      ox = selCardEl.offsetLeft; oy = selCardEl.offsetTop;
+      e.preventDefault();
+    });
+    document.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      selCardEl.style.left = Math.max(4, Math.min(window.innerWidth - 120, ox + e.clientX - sx)) + 'px';
+      selCardEl.style.top = Math.max(4, Math.min(window.innerHeight - 80, oy + e.clientY - sy)) + 'px';
+    });
+    document.addEventListener('mouseup', () => { dragging = false; });
+  })();
+
+  // 从产物里恢复选区对话（重开页面还能接着聊）
+  function loadSelThreads() {
+    const sels = (state.store && state.store.sels) || {};
+    for (const [id, s] of Object.entries(sels)) {
+      if (selThreads[id] && selThreads[id].length) continue;    // 页面内的更新优先
+      if (!s || !Array.isArray(s.thread) || !s.thread.length) continue;
+      selThreads[id] = s.thread.map(t => ({ q: t.q, a: t.a, via: t.via }));
+    }
+  }
+
+  function bindSelection() {
+    if (selBound) return;
+    selBound = true;
+
+    document.addEventListener('mousedown', e => {
+      if (isOurUi(e.target)) return;
+      hideSelHint();
+      if (selRowOf(e.target)) {
+        state.selecting = true;                 // 拖选期间不弹说明卡
+        if (!state.pinned) { clearTimeout(hideTimer); card.classList.add('hidden'); }
+      }
+    }, true);
+
+    document.addEventListener('mouseup', e => {
+      const wasRow = state.selecting;
+      state.selecting = false;
+      if (isOurUi(e.target)) return;
+      setTimeout(() => { if (wasRow || !window.getSelection().isCollapsed) maybeShowSelHint(); }, 10);
+    }, true);
+
+    // 键盘扩选（Shift+方向键 / Cmd+A）与 Esc 收起
+    document.addEventListener('keyup', e => {
+      if (e.key === 'Escape') { hideSelHint(); closeSelCard(); return; }
+      const extend = (e.shiftKey && /^Arrow/.test(e.key)) || (e.key === 'a' && (e.metaKey || e.ctrlKey));
+      if (extend) setTimeout(maybeShowSelHint, 10);
+    }, true);
+
+    // 滚动 / 缩放：小按钮跟着选中代码走
+    window.addEventListener('scroll', scheduleFollow, { capture: true, passive: true });
+    window.addEventListener('resize', scheduleFollow);
+  }
+
+  // ---------- 产物管理 ----------
+  function updateReviewBar(info) {
+    const bar = $('reviewBar');
+    if (!state.files.length) { bar.classList.add('hidden'); return; }
+    bar.classList.remove('hidden');
+    const meta = state.store && state.store.meta;
+    const n = state.store && state.store.hunks ? Object.keys(state.store.hunks).length : 0;
+    const total = state.files.reduce((s, f) => s + f.hunks.length, 0);
+    $('reviewMeta').textContent = meta
+      ? `产物：${meta.model} · ${meta.generatedAt.slice(0, 16).replace('T', ' ')} · 已覆盖 ${n}/${total} 处` +
+        (meta.kbUsed ? ` · 知识库命中 ${meta.kbUsed} 段` : '') +
+        (meta.findingsModel ? ` · 发现模型 ${meta.findingsModel}` : '')
+      : `尚未生成说明（共 ${total} 处改动可解读）`;
+    $('btnRegen').disabled = !state.key || !!state.mr;
+    $('btnClear').disabled = !state.key;
+    $('btnExport').disabled = !(state.store && state.store.md);
+    $('btnFindings').disabled = !state.key;
+    $('btnReport').disabled = !state.key;
+    $('btnArchive').disabled = !state.key;
+    $('kbToggle').checked = state.useKb;
+    updateKbCountLabel();
+    // MR 模式：说明生成/知识库不可用（无本地 git），显示 MR 徽章与回写按钮
+    const mrB = $('mrBadge');
+    if (mrB) {
+      mrB.classList.toggle('hidden', !state.mr);
+      if (state.mr) mrB.textContent = `GitLab MR !${state.mr.iid} · ${state.mr.title || ''}`.slice(0, 80);
+    }
+    const push = $('btnGitlabPush');
+    if (push) push.classList.toggle('hidden', !state.mr);
+    if (state.mr) {
+      $('btnGenerate').disabled = true;
+      $('btnGenerate').title = 'MR 模式：说明生成需本地仓库（可用「AI 评审发现」）';
+      $('kbToggle').disabled = true;
+    } else {
+      $('kbToggle').disabled = !state.kbDocs;
+    }
+    // 评审模式段：并行仅在配置了副模型时可用
+    syncFindingsModeSeg();
+    renderRiskBadges();
+    refreshCommentCount();
+  }
+
+  function syncFindingsModeSeg() {
+    const seg = $('findingsModeSeg');
+    if (!seg) return;
+    const models = state.reviewModelCount || 1;
+    const agents = state.reviewAgentCount || 0;
+    const parallelable = (models + agents) > 1;
+    seg.style.display = parallelable ? '' : 'none';
+    $('fmSingle').classList.toggle('active', state.findingsMode !== 'parallel');
+    $('fmParallel').classList.toggle('active', state.findingsMode === 'parallel');
+    $('fmParallel').textContent = `并行评审 ×${models + agents}` +
+      (agents ? `（含 agent ×${agents}）` : '');
+  }
+
+  // v2：风险总览徽章（严重度四色，全站同义）
+  function renderRiskBadges() {
+    const el = $('riskBadges');
+    if (!el) return;
+    const all = allFindings();
+    if (!all.length) { el.innerHTML = ''; return; }
+    const open = all.filter(f => f.status === 'draft');
+    const counts = { blocker: 0, major: 0, minor: 0, info: 0 };
+    for (const f of open) if (counts[f.severity] !== undefined) counts[f.severity]++;
+    el.innerHTML = SEV_ORDER.map(s => {
+      const on = counts[s] > 0;
+      const active = state.sevFilter === s;
+      return `<span class="risk-chip sev-chip ${s === 'blocker' ? '' : 'sev-' + s}${active ? ' active' : ''}${on ? '' : ' off'}"` +
+        ` data-sev="${s}" title="${on ? '点击只看「' + SEV_LABEL[s] + '」级发现（再点取消筛选）' : '当前没有该等级的待处理发现'}">${SEV_LABEL[s]} <b>${counts[s]}</b></span>`;
+    }).join('') + (open.length < all.length
+      ? `<span class="risk-chip none">已处置 ${all.length - open.length}</span>` : '');
+    el.querySelectorAll('.sev-chip:not(.off)').forEach(chip => {
+      chip.addEventListener('click', () => openFindingsFiltered(chip.dataset.sev));
+    });
+  }
+
+  // 点风险徽章 = 打开评审发现面板并按该严重度筛选；再点同等级 = 取消筛选
+  function openFindingsFiltered(sev) {
+    state.sevFilter = (state.sevFilter === sev) ? null : sev;
+    renderRiskBadges();
+    renderFindingsPanel();
+    $('findingsMask').classList.remove('hidden');
+  }
+
+  function updateKbCountLabel() {
+    $('kbCount').textContent = state.kbDocs ? `（${state.kbDocs} 篇）` : '（空，点右上角「知识库」导入）';
+    $('kbToggle').disabled = !state.kbDocs;
+  }
+
+  $('btnClear').addEventListener('click', async () => {
+    if (!state.key) return;
+    if (!confirm('确定清除已保存的说明与问答记录？此操作不可恢复。')) return;
+    await api('/api/store/clear', { key: state.key });
+    state.store = null; state.threads = {};
+    card.classList.add('hidden'); state.pinned = false;
+    updateCoverage(); renderFileList(); updateReviewBar({});
+    refreshEstimate();
+    toast('已清除记录，下次可重新生成');
+  });
+
+  $('btnRegen').addEventListener('click', () => openCostModal('all'));
+
+  $('btnExport').addEventListener('click', () => {
+    if (state.key) window.location.href = '/api/export?key=' + state.key;
+  });
+
+  // ---------- 生成流程（含成本确认） ----------
+  $('btnGenerate').addEventListener('click', () => openCostModal('missing'));
+
+  async function generateForPaths(paths) {
+    // 单文件生成：先估成本，贵才弹确认
+    let est = null;
+    try {
+      est = await api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, paths, useKb: state.useKb });
+    } catch (e) { /* 忽略，直接生成 */ }
+    if (est && est.confirmNeeded) {
+      openCostModal('paths', paths, est);
+      return;
+    }
+    doGenerate(paths, true);
+  }
+
+  function openCostModal(defaultScope, fixedPaths, fixedEst, fixedHunks, viaAgent) {
+    if (!state.key) return;
+    const scopeAll = defaultScope === 'all';
+    $('costMask').classList.remove('hidden');
+    $('costMask').dataset.fixedPaths = fixedPaths ? JSON.stringify(fixedPaths) : '';
+    $('costMask').dataset.fixedHunks = fixedHunks && fixedHunks.length ? JSON.stringify(fixedHunks) : '';
+    // 固定了文件/改动（「仅生成此文件」「重建这几处」）时范围没得选，只保留生成方式
+    const fixedOnly = !!($('costMask').dataset.fixedPaths || $('costMask').dataset.fixedHunks);
+    $('scopeGroup').classList.toggle('hidden', fixedOnly);
+    if (!fixedOnly) {
+      document.querySelector('input[name="genScope"][value="' + (scopeAll ? 'all' : 'missing') + '"]').checked = true;
+    }
+    // agent 没开启时，方式里不能选本地 agent
+    const agentOff = !state.agentEnabled;
+    const agentRadio = document.querySelector('input[name="genMode"][value="agent"]');
+    agentRadio.disabled = agentOff;
+    $('lblGenAgent').classList.toggle('disabled', agentOff);
+    $('lblGenAgent').title = agentOff ? '先在右上角「设置」里开启本地 agent' : '';
+    document.querySelector('input[name="genMode"][value="' + (viaAgent && !agentOff ? 'agent' : 'model') + '"]').checked = true;
+    lastPriceNote = '';
+    syncScopeNote();
+    // 估算
+    const render = est => {
+      const e = est || state.estimate;
+      $('costBody').innerHTML = e && e.fileCount ? (
+        `<div>文件数：<b>${e.fileCount}</b> · 改动处：<b>${e.totalHunks}</b></div>` +
+        `<div>预估输入：<b>${fmtTok(e.totalIn)}</b> token · 预估输出：<b>${fmtTok(e.totalOut)}</b> token</div>` +
+        `<div>预估费用：<b>≈ ¥${e.estCost}</b>${state.useKb ? '（已含知识库检索片段）' : ''}</div>`
+      ) : '<div>暂无差异，无法估算。</div>';
+      lastPriceNote = e ? e.priceNote : '';
+      $('costNote').textContent = costNoteText();
+    };
+    if (fixedEst) { render(fixedEst); return; }
+    refreshCostEstimate(render);
+  }
+
+  // 按当前「范围 + 方式」拉一次估算（切换范围时也用它重算）
+  function refreshCostEstimate(render) {
+    const rawP = $('costMask').dataset.fixedPaths;
+    const rawH = $('costMask').dataset.fixedHunks;
+    const fixed = rawP && rawP !== 'undefined' && rawP !== '' ? JSON.parse(rawP) : null;
+    const fixedHunks = rawH && rawH !== 'undefined' && rawH !== '' ? JSON.parse(rawH) : null;
+    const scopeEl = document.querySelector('input[name="genScope"]:checked');
+    const scope = scopeEl ? scopeEl.value : 'missing';
+    const draw = render || (est => {
+      const e = est;
+      $('costBody').innerHTML = e && e.fileCount ? (
+        `<div>文件数：<b>${e.fileCount}</b> · 改动处：<b>${e.totalHunks}</b></div>` +
+        `<div>预估输入：<b>${fmtTok(e.totalIn)}</b> token · 预估输出：<b>${fmtTok(e.totalOut)}</b> token</div>` +
+        `<div>预估费用：<b>≈ ¥${e.estCost}</b>${state.useKb ? '（已含知识库检索片段）' : ''}</div>`
+      ) : '<div>暂无差异，无法估算。</div>';
+      lastPriceNote = e ? e.priceNote : '';
+      $('costNote').textContent = costNoteText();
+    });
+
+    if (fixedHunks && fixedHunks.length) {
+      api('/api/estimate', {
+        repo: state.repo, base: state.base, target: state.target, useKb: state.useKb,
+        paths: fixed && fixed.length ? fixed : null, hunkIds: fixedHunks
+      }).then(draw).catch(() => draw(null));
+      return;
+    }
+    if (fixed && fixed.length) {
+      api('/api/estimate', {
+        repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: fixed
+      }).then(draw).catch(() => draw(null));
+      return;
+    }
+    if (scope === 'all') {
+      api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, useKb: state.useKb })
+        .then(draw).catch(() => draw(null));
+      return;
+    }
+    const missing = filesMissingCoverage();
+    if (!missing.length) {
+      $('costBody').innerHTML = '<div>所有改动都已有 AI 说明。</div>';
+      $('costNote').textContent = '想重做可以选「全部重新生成」，或只重建某几处。';
+      return;
+    }
+    api('/api/estimate', {
+      repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: missing
+    }).then(draw).catch(() => draw(null));
+  }
+
+  function filesMissingCoverage() {
+    const covered = coveredHunkIds();
+    return state.files.filter(f => !f.hunks.every(h => covered.has(h.id))).map(f => f.path);
+  }
+
+  $('btnCostCancel').addEventListener('click', () => $('costMask').classList.add('hidden'));
+
+  const SCOPE_NOTES = {
+    'missing|model': '仅对尚未有说明的文件调用模型，费用最低。',
+    'all|model': '清空现有说明并全部重做，费用最高，适合大改后。',
+    'missing|agent': '由本地 agent 逐文件深读仓库，只为还没有说明的文件撰写；慢（每文件约 30~60 秒），费用按本地 CLI 计费，上方估算仅供参考。',
+    'all|agent': '由本地 agent 逐文件深读仓库，把现有说明全部重做（覆盖旧说明）；慢（每文件约 30~60 秒），费用按本地 CLI 计费，上方估算仅供参考。',
+    'fixed|model': '只处理所选范围，走模型直连。',
+    'fixed|agent': '只处理所选范围，由本地 agent 深读仓库后撰写（慢，费用按本地 CLI 计费）。'
+  };
+  function currentMode() {
+    const el = document.querySelector('input[name="genMode"]:checked');
+    return el ? el.value : 'model';
+  }
+  // 走本地 agent 时，模型单价那条说明会误导，换成 CLI 计费口径
+  let lastPriceNote = '';
+  function costNoteText() {
+    if (currentMode() === 'agent') return '本地 agent 由你本机 CLI 计费；上面的 token / 费用只是同等量级走模型的参考值。';
+    return lastPriceNote;
+  }
+  function syncScopeNote() {
+    const el = document.querySelector('input[name="genScope"]:checked');
+    const scope = $('scopeGroup').classList.contains('hidden') ? 'fixed' : (el ? el.value : 'missing');
+    $('scopeNote').textContent = SCOPE_NOTES[scope + '|' + currentMode()] || '';
+    $('costNote').textContent = costNoteText();
+  }
+  document.querySelectorAll('input[name="genScope"]').forEach(r => r.addEventListener('change', () => {
+    syncScopeNote();
+    refreshCostEstimate();
+  }));
+  document.querySelectorAll('input[name="genMode"]').forEach(r => r.addEventListener('change', syncScopeNote));
+
+  $('btnCostGo').addEventListener('click', () => {
+    const scope = document.querySelector('input[name="genScope"]:checked').value;
+    const viaAgent = currentMode() === 'agent';
+    const fixed = $('costMask').dataset.fixedPaths;
+    const fixedHunks = $('costMask').dataset.fixedHunks;
+    $('costMask').classList.add('hidden');
+    if (fixedHunks && fixedHunks !== 'undefined' && fixedHunks !== '') {
+      doGenerate(fixed && fixed !== 'undefined' && fixed !== '' ? JSON.parse(fixed) : null,
+        true, JSON.parse(fixedHunks), viaAgent);
+      return;
+    }
+    if (fixed && fixed !== 'undefined' && fixed !== '') {
+      doGenerate(JSON.parse(fixed), true, null, viaAgent);
+      return;
+    }
+    if (scope === 'all') { doGenerate(null, true, null, viaAgent); return; }
+    const missing = filesMissingCoverage();
+    if (!missing.length) { toast('所有改动都已有 AI 说明，想重做请选「全部重新生成」'); return; }
+    doGenerate(missing, true, null, viaAgent);
+  });
+
+  // hunkIds：增量重建，只处理这批改动（内容变过 = 新锚点）
+  // viaAgent：true = 用本地 agent 逐文件深读生成（方案 2 全量 agent）
+  async function doGenerate(paths, confirmCost, hunkIds, viaAgent) {
+    try {
+      const r = await api('/api/generate', {
+        repo: state.repo, base: state.base, target: state.target, key: state.key,
+        force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
+        viaAgent: !!viaAgent
+      });
+      if (r.reused) { await loadDiff(); toast('已有产物可直接复用'); return; }
+      if (r.needConfirm) { openCostModal(paths ? 'missing' : 'all', paths, r.estimate, hunkIds, viaAgent); return; }
+      pollJob(r.jobId);
+    } catch (e) { toast(e.message); }
+  }
+
+  function pollJob(jobId, label) {
+    let box = document.getElementById('progressBox');
+    if (!box) {
+      box = document.createElement('div'); box.id = 'progressBox';
+      box.className = 'progress';
+      $('diffView').prepend(box);
+    }
+    const what = label || '生成';
+    box.innerHTML = `<div>${esc(what)}中…</div>`;
+    const timer = setInterval(async () => {
+      try {
+        const j = await api('/api/job?id=' + jobId);
+        box.innerHTML = j.progress.map(p => `<div>${esc(p)}</div>`).join('');
+        box.scrollTop = box.scrollHeight;
+        if (j.done) {
+          clearInterval(timer);
+          if (j.error) toast(esc(what) + '失败：' + j.error);
+          else {
+            await refreshStore();
+            state.stale = null;
+            updateCoverage(); renderFileList(); updateReviewBar({});
+            renderFindingsPanelIfOpen();
+            refreshEstimate();
+            toast(esc(what) + '完成并已保存');
+          }
+          setTimeout(() => box.remove(), 6000);
+        }
+      } catch (e) { clearInterval(timer); toast(e.message); }
+    }, 1200);
+  }
+
+  // ---------- 知识库 ----------
+  $('btnKb').addEventListener('click', async () => {
+    await renderKbList();
+    $('kbMask').classList.remove('hidden');
+  });
+  $('btnKbClose').addEventListener('click', () => $('kbMask').classList.add('hidden'));
+
+  async function refreshKbCount() {
+    if (!state.repo) return;
+    try {
+      const r = await api('/api/kb/list?repo=' + encodeURIComponent(state.repo));
+      state.kbDocs = r.docs.length;
+    } catch (e) { state.kbDocs = 0; }
+    updateKbCountLabel();
+  }
+
+  async function renderKbList() {
+    if (!state.repo) { $('kbList').innerHTML = '<div class="empty">请先加载仓库</div>'; return; }
+    const r = await api('/api/kb/list?repo=' + encodeURIComponent(state.repo));
+    state.kbDocs = r.docs.length;
+    updateKbCountLabel();
+    const list = $('kbList');
+    if (!r.docs.length) { list.innerHTML = '<div class="empty">还没有文档。导入设计文档后，AI 解读会自动引用它们。</div>'; return; }
+    list.innerHTML = r.docs.map(d =>
+      `<div class="kb-doc"><span class="kb-name">${esc(d.name)}</span>` +
+      `<span class="kb-meta">${d.chars} 字 · ${d.addedAt.slice(0, 10)}</span>` +
+      `<button class="mini danger" data-kb-del="${d.id}">删除</button></div>`
+    ).join('');
+    list.querySelectorAll('button[data-kb-del]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        await api('/api/kb/delete', { repo: state.repo, id: btn.dataset.kbDel });
+        await renderKbList();
+        refreshEstimate();
+      });
+    });
+  }
+
+  $('kbFile').addEventListener('change', e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      $('kbText').value = reader.result;
+      if (!$('kbName').value) $('kbName').value = file.name.replace(/\.(md|markdown|txt)$/i, '');
+    };
+    reader.readAsText(file);
+  });
+
+  $('btnKbAdd').addEventListener('click', async () => {
+    const content = $('kbText').value.trim();
+    if (!content) { $('kbMsg').textContent = '请先选择文件或粘贴内容'; return; }
+    try {
+      await api('/api/kb/add', { repo: state.repo, name: $('kbName').value.trim() || '未命名文档', content });
+      $('kbText').value = ''; $('kbName').value = ''; $('kbFile').value = '';
+      $('kbMsg').textContent = '';
+      await renderKbList();
+      refreshEstimate();
+      toast('已加入知识库');
+    } catch (e) { $('kbMsg').textContent = e.message; }
+  });
+
+  $('kbToggle').addEventListener('change', e => {
+    state.useKb = e.target.checked;
+    localStorage.setItem('dw_usekb', state.useKb ? '1' : '0');
+    refreshEstimate();
+  });
+
+  // ---------- 设置（模型 + 本地 agent） ----------
+  let settingsCache = null;
+
+  const AGENT_PRESET_FALLBACK = [
+    { name: 'deepseek-anthropic', label: 'DeepSeek（Anthropic 兼容端点）' },
+    { name: 'anthropic', label: 'Anthropic 官方' },
+    { name: 'glm-anthropic', label: '智谱 GLM（Anthropic 兼容端点）' },
+    { name: 'kimi-anthropic', label: '月之暗面 Kimi（Anthropic 兼容端点）' },
+    { name: 'openai-compatible', label: 'OpenAI 兼容端点' },
+    { name: 'none', label: '不带预设（只用自定义环境变量）' }
+  ];
+
+  function fillAgentPresets(presets) {
+    const sel = $('setAgentPreset');
+    const keep = sel.value;
+    const list = presets && presets.length ? presets : AGENT_PRESET_FALLBACK;
+    sel.innerHTML = '<option value="">跟随桥接配置文件（~/.gde-agent/config.json）</option>' +
+      list.map(p => `<option value="${esc(p.name)}">${esc(p.label || p.name)}${p.model ? '（默认 ' + esc(p.model) + '）' : ''}</option>`).join('');
+    sel.value = keep || '';
+    if (sel.value !== keep) sel.value = '';
+  }
+
+  function syncAgentBox() {
+    $('agentBox').classList.toggle('hidden', !$('setAgentOn').checked);
+  }
+  $('setAgentOn').addEventListener('change', syncAgentBox);
+
+  function agentFormOptions() {
+    return {
+      agent: $('setAgentName').value,
+      preset: $('setAgentPreset').value,
+      model: $('setAgentModel').value.trim(),
+      envText: $('setAgentEnv').value.trim()
+    };
+  }
+
+  function renderAgentStatus(st) {
+    const el = $('agentStatus');
+    if (!st || !st.ok) {
+      el.innerHTML = `<div class="bad">连接失败：${esc((st && st.error) || '未知错误')}</div>`;
+      return;
+    }
+    const agents = st.agents || {};
+    const chips = Object.keys(agents).map(n =>
+      `<span class="chip ${agents[n].available ? 'ok' : 'no'}">${esc(n)} ${agents[n].available ? '已安装' : '未安装'}</span>`).join('');
+    const envKeys = (st.envKeys || []).join(', ') || '（未设置额外环境变量）';
+    const res = st.resolved ? `${st.resolved.repo || '未找到仓库'}（${st.resolved.how || ''}）` : '';
+    el.innerHTML =
+      `<div class="kv ok">✓ 桥接已连通 · v${esc(st.version || '?')}${st.autoStarted ? '（本次已自动启动）' : ''}</div>` +
+      `<div class="kv">生效 agent：<b>${esc(st.agent || '')}</b>` +
+        (st.model ? ` · 模型 ${esc(st.model)}` : '') + (st.preset && st.preset !== 'none' ? ` · 预设 ${esc(st.preset)}` : '') + '</div>' +
+      `<div class="kv">环境变量：${esc(envKeys)}</div>` +
+      `<div class="kv">本轮请求的仓库：${esc(res)}</div>` +
+      `<div class="kv">${chips}</div>`;
+  }
+
+  $('btnAgentTest').addEventListener('click', async () => {
+    $('agentMsg').textContent = '检测中…';
+    $('agentStatus').innerHTML = '';
+    try {
+      const st = await api('/api/agent/status', {
+        repo: state.repo || '',
+        bridgeUrl: $('setAgentUrl').value.trim(),
+        agentOptions: agentFormOptions()
+      });
+      renderAgentStatus(st);
+      if (st.presets) fillAgentPresets(st.presets);
+      $('agentMsg').textContent = st.ok ? '' : '未连通，按提示启动桥接服务';
+    } catch (e) {
+      $('agentMsg').textContent = e.message;
+    }
+  });
+
+  $('btnSettings').addEventListener('click', async () => {
+    const s = await api('/api/settings');
+    settingsCache = s;
+    $('setProvider').value = s.provider || 'glm';
+    $('setApiKey').value = s.apiKey || '';
+    $('setModel').value = s.model || '';
+    $('setBaseUrl').value = s.baseUrl || '';
+    $('setAgentOn').checked = !!s.agentEnabled;
+    $('setAgentUrl').value = s.agentBridgeUrl || 'http://127.0.0.1:8790';
+    $('setAgentName').value = s.agentName || 'auto';
+    $('setAgentModel').value = s.agentModel || '';
+    $('setAgentEnv').value = s.agentEnv || '';
+    fillAgentPresets(null);
+    $('setAgentPreset').value = s.agentPreset || '';
+    syncAgentBox();
+    renderReviewModels(s.reviewModels || []);
+    renderReviewAgents(s.reviewAgents || []);
+    $('setArbitrator').checked = !!s.arbitratorEnabled;
+    state.agentEnabled = !!s.agentEnabled;
+    $('agentStatus').innerHTML = '';
+    $('agentMsg').textContent = '';
+    $('setMsg').textContent = '';
+    $('settingsMask').classList.remove('hidden');
+  });
+  $('btnSettingsCancel').addEventListener('click', () => $('settingsMask').classList.add('hidden'));
+  $('btnSettingsSave').addEventListener('click', async () => {
+    try {
+      await api('/api/settings', {
+        provider: $('setProvider').value,
+        apiKey: $('setApiKey').value.trim(),
+        model: $('setModel').value.trim(),
+        baseUrl: $('setBaseUrl').value.trim(),
+        agentEnabled: $('setAgentOn').checked,
+        agentBridgeUrl: $('setAgentUrl').value.trim() || 'http://127.0.0.1:8790',
+        agentName: $('setAgentName').value,
+        agentPreset: $('setAgentPreset').value,
+        agentModel: $('setAgentModel').value.trim(),
+        agentEnv: $('setAgentEnv').value.trim(),
+        agentToken: (settingsCache && settingsCache.agentToken) || '',
+        reviewModels: collectReviewModels(),
+        reviewAgents: collectReviewAgents(),
+        arbitratorEnabled: $('setArbitrator').checked
+      });
+      $('settingsMask').classList.add('hidden');
+      toast($('setAgentOn').checked ? '已保存：解读将交给本地 agent' : '模型设置已保存');
+      refreshAgentBadge();
+      refreshModelCount();
+      refreshEstimate();
+    } catch (e) { $('setMsg').textContent = e.message; }
+  });
+
+  // ---------- 多模型评审：副模型编辑（settings 内嵌） ----------
+  let reviewModelsDraft = [];
+  function renderReviewModels(list) {
+    reviewModelsDraft = (list || []).map(m => ({ ...m }));
+    const el = $('reviewModelsList');
+    if (!reviewModelsDraft.length) {
+      el.innerHTML = '<p class="hint">还没有副模型。添加后，「AI 评审发现」可切并行模式（每个模型独立检查，相同问题合并并标注共识）。</p>';
+      return;
+    }
+    el.innerHTML = reviewModelsDraft.map((m, i) =>
+      `<div class="rm-item" data-i="${i}">` +
+        `<label class="kb-toggle"><input type="checkbox" data-rm-en="${i}" ${m.enabled !== false ? 'checked' : ''}> 启用</label>` +
+        `<b>${esc(m.name || m.model || '模型')}</b>` +
+        `<span class="hint">${esc(m.provider)} · ${esc(m.model || '')}${m.baseUrl ? ' · ' + esc(m.baseUrl) : ''} · ${esc(m.apiKey || '')}</span>` +
+        `<button class="mini danger" data-rm-del="${i}">删除</button>` +
+      '</div>').join('');
+    el.querySelectorAll('button[data-rm-del]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        reviewModelsDraft.splice(Number(btn.dataset.rmDel), 1);
+        renderReviewModels(reviewModelsDraft);
+      });
+    });
+    el.querySelectorAll('input[data-rm-en]').forEach(chk => {
+      chk.addEventListener('change', () => {
+        reviewModelsDraft[Number(chk.dataset.rmEn)].enabled = chk.checked;
+      });
+    });
+  }
+  function collectReviewModels() {
+    return reviewModelsDraft;
+  }
+  $('btnRmAdd').addEventListener('click', () => {
+    const name = $('rmName').value.trim();
+    const model = $('rmModel').value.trim();
+    if (!name && !model) { $('setMsg').textContent = '请填写模型标签或模型名'; return; }
+    reviewModelsDraft.push({
+      id: 'rm' + Date.now().toString(36),
+      name: name || model,
+      provider: $('rmProvider').value,
+      model,
+      baseUrl: $('rmBaseUrl').value.trim(),
+      apiKey: $('rmApiKey').value.trim(),
+      enabled: true
+    });
+    $('rmName').value = ''; $('rmModel').value = ''; $('rmBaseUrl').value = ''; $('rmApiKey').value = '';
+    $('setMsg').textContent = '';
+    renderReviewModels(reviewModelsDraft);
+  });
+
+  // ---------- v2.2：多本地 Agent 并行评审（settings 内嵌） ----------
+  let reviewAgentsDraft = [];
+  function renderReviewAgents(list) {
+    reviewAgentsDraft = (list || []).map(a => ({ ...a }));
+    const el = $('reviewAgentsList');
+    if (!reviewAgentsDraft.length) {
+      el.innerHTML = '<p class="hint">还没有本地 agent。添加后，并行评审会让多个 agent（如 claude 与 codex）各自深读仓库找问题。</p>';
+      return;
+    }
+    el.innerHTML = reviewAgentsDraft.map((a, i) =>
+      `<div class="rm-item" data-i="${i}">` +
+        `<label class="kb-toggle"><input type="checkbox" data-ra-en="${i}" ${a.enabled !== false ? 'checked' : ''}> 启用</label>` +
+        `<b>${esc(a.name || a.agent || 'agent')}</b>` +
+        `<span class="hint">${esc(a.agent || 'auto')}${a.model ? ' · ' + esc(a.model) : ''}${a.env ? ' · 自定义环境变量' : ''}</span>` +
+        `<button class="mini danger" data-ra-del="${i}">删除</button>` +
+      '</div>').join('');
+    el.querySelectorAll('button[data-ra-del]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        reviewAgentsDraft.splice(Number(btn.dataset.raDel), 1);
+        renderReviewAgents(reviewAgentsDraft);
+      });
+    });
+    el.querySelectorAll('input[data-ra-en]').forEach(chk => {
+      chk.addEventListener('change', () => {
+        reviewAgentsDraft[Number(chk.dataset.raEn)].enabled = chk.checked;
+      });
+    });
+  }
+  function collectReviewAgents() { return reviewAgentsDraft; }
+  $('btnRaAdd').addEventListener('click', () => {
+    const name = $('raName').value.trim();
+    const agent = $('raAgent').value;
+    if (!name && agent === 'auto') { $('setMsg').textContent = '请填写 agent 标签或选择具体 agent'; return; }
+    reviewAgentsDraft.push({
+      id: 'ra' + Date.now().toString(36),
+      name: name || agent,
+      agent,
+      model: $('raModel').value.trim(),
+      env: $('raEnv').value.trim(),
+      enabled: true
+    });
+    $('raName').value = ''; $('raModel').value = ''; $('raEnv').value = '';
+    $('setMsg').textContent = '';
+    renderReviewAgents(reviewAgentsDraft);
+  });
+
+  async function refreshModelCount() {
+    try {
+      const s = await api('/api/settings');
+      state.reviewModelCount = 1 + (s.reviewModels || []).filter(m => m.enabled !== false).length;
+      state.reviewAgentCount = (s.reviewAgents || []).filter(a => a.enabled !== false).length;
+    } catch (e) { state.reviewModelCount = 1; state.reviewAgentCount = 0; }
+    syncFindingsModeSeg();
+  }
+
+  // 顶栏提示：当前是否走本地 agent
+  async function refreshAgentBadge() {
+    try {
+      const s = await api('/api/settings');
+      settingsCache = s;
+      state.agentEnabled = !!s.agentEnabled;
+    } catch (e) { state.agentEnabled = false; }
+    const b = $('agentBadge');
+    if (b) b.classList.toggle('hidden', !state.agentEnabled);
+  }
+
+  // ================= v2 新增：主题 / 评审发现 / 一键报告 =================
+
+  // ---------- 明暗双主题（跟随系统 + 手动切换 + 记忆） ----------
+  function applyTheme(t) {
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem('crv_theme', t); } catch (e) { /* 忽略 */ }
+    const b = $('btnTheme');
+    if (b) b.textContent = t === 'dark' ? '浅色' : '深色';
+  }
+  (function initTheme() {
+    let saved = null;
+    try { saved = localStorage.getItem('crv_theme'); } catch (e) { /* 忽略 */ }
+    const prefersDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    applyTheme(saved || (prefersDark ? 'dark' : 'light'));
+    $('btnTheme').addEventListener('click', () => {
+      applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+    });
+  })();
+
+  // ---------- AI 评审发现：生成 ----------
+  $('btnFindings').addEventListener('click', doFindings);
+
+  async function doFindings() {
+    if (!state.key) return;
+    const mode = state.findingsMode === 'parallel' ? 'parallel' : 'single';
+    const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
+    let est = null;
+    try {
+      est = await api('/api/estimate', {
+        repo: state.repo, base: state.base, target: state.target,
+        useKb: state.useKb, kind: 'findings', mode, mr: mrParam
+      });
+    } catch (e) { toast(e.message); return; }
+    if (!est.fileCount) { toast(state.mr ? '该 MR 没有代码变更' : '两个分支没有代码差异'); return; }
+    if (est.confirmNeeded) {
+      const go = confirm(
+        '本次 AI 评审发现预估：\n' +
+        `文件 ${est.fileCount} · 改动 ${est.totalHunks} 处` +
+        (mode === 'parallel' ? ` · ${est.modelCount || state.reviewModelCount} 个模型并行${est.agentCount ? ` + 本地 agent ×${est.agentCount}（按本机 CLI 计费）` : ''}` : '') + '\n' +
+        `输入 ≈${fmtTok(est.totalIn)} / 输出 ≈${fmtTok(est.totalOut)} token · 约 ¥${est.estCost}\n` +
+        est.priceNote + '\n\n确认开始检查？');
+      if (!go) return;
+    }
+    try {
+      const r = await api('/api/findings/generate', {
+        repo: state.repo, base: state.base, target: state.target, key: state.key,
+        useKb: state.useKb, confirmCost: true, mode, mr: mrParam
+      });
+      if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
+      pollJob(r.jobId, '评审发现检查');
+    } catch (e) { toast(e.message); }
+  }
+
+  // ---------- AI 评审发现：面板 ----------
+  $('btnFindingsPanel').addEventListener('click', () => {
+    renderFindingsPanel();
+    $('findingsMask').classList.remove('hidden');
+  });
+  $('btnFindingsClose').addEventListener('click', () => $('findingsMask').classList.add('hidden'));
+
+  function renderFindingsPanelIfOpen() {
+    if (!$('findingsMask').classList.contains('hidden')) renderFindingsPanel();
+  }
+
+  function renderFindingsPanel() {
+    const all = allFindings();
+    const head = $('findingsHead');
+    const list = $('findingsList');
+    if (!all.length) {
+      head.innerHTML = '';
+      list.innerHTML = '<div class="empty">还没有 AI 评审发现。点评审栏的「AI 评审发现」开始检查（按严重度/类别/置信度输出结构化问题）。</div>';
+      return;
+    }
+    const open = all.filter(f => f.status === 'draft');
+    const counts = { blocker: 0, major: 0, minor: 0, info: 0 };
+    for (const f of open) if (counts[f.severity] !== undefined) counts[f.severity]++;
+    // 头部徽章与评审栏风险徽章同义：点击即筛选，当前筛选中的等级高亮
+    head.innerHTML = SEV_ORDER.map(s => {
+      const on = counts[s] > 0;
+      const active = state.sevFilter === s;
+      return `<span class="risk-chip sev-chip ${s === 'blocker' ? '' : 'sev-' + s}${active ? ' active' : ''}${on ? '' : ' off'}" data-sev="${s}" title="${on ? '点击只看该等级' : '当前没有该等级的待处理发现'}">${SEV_LABEL[s]} <b>${counts[s]}</b></span>`;
+    }).join('') +
+      (state.sevFilter
+        ? `<span class="risk-chip none sev-clear" title="清除筛选，显示全部等级">✕ 只看「${SEV_LABEL[state.sevFilter]}」· 清除筛选</span>`
+        : '') +
+      (open.length < all.length ? `<span class="risk-chip none">已处置 ${all.length - open.length}</span>` : '');
+    head.querySelectorAll('.sev-chip:not(.off)').forEach(chip => {
+      chip.addEventListener('click', () => {
+        state.sevFilter = (state.sevFilter === chip.dataset.sev) ? null : chip.dataset.sev;
+        renderFindingsPanel(); renderRiskBadges();
+      });
+    });
+    const clr = head.querySelector('.sev-clear');
+    if (clr) clr.addEventListener('click', () => { state.sevFilter = null; renderFindingsPanel(); renderRiskBadges(); });
+
+    // 按当前严重度筛选列表（data-fi 仍指向 all 的下标，保证采纳/驳回/跳转不受影响）
+    const shown = all.map((f, i) => ({ f, i })).filter(x => !state.sevFilter || x.f.severity === state.sevFilter);
+    list.innerHTML = shown.length ? shown.map(({ f, idx }) => {
+      const ctx = (state.store && state.store.contexts) || {};
+      const file = (ctx[f._hid] && ctx[f._hid].file) || '';
+      return `<div class="fitem ${f.severity} ${f.status === 'dismissed' ? 'dismissed' : ''}" data-fi="${idx}">` +
+        '<div class="fi-head">' +
+          `<span class="sev-tag">${esc(SEV_LABEL[f.severity] || f.severity)}</span>` +
+          `<span class="cat-tag">${esc(CAT_LABEL[f.category] || f.category)}</span>` +
+          `<span class="conf-tag">置信 ${esc(f.confidence)}</span>` +
+          `<span class="st-tag ${f.status}">${esc(ST_LABEL[f.status] || f.status)}</span>` +
+        '</div>' +
+        `<div class="fi-title">${esc(f.title)}</div>` +
+        `<div class="fi-file">${esc(file)} · ${esc(f._hid)}${f.detectedBy ? ' · ' + esc(f.detectedBy) : ''}</div>` +
+        (f.description ? `<div class="fi-desc">${esc(f.description)}</div>` : '') +
+        (f.suggestion ? `<div class="fi-sug"><b>建议：</b>${esc(f.suggestion)}</div>` : '') +
+        '<div class="fi-acts">' +
+          (f.status === 'draft'
+            ? `<button class="mini" data-act="adopt" data-hunk="${f._hid}" data-li="${f._li}">采纳（落为评审笔记）</button>` +
+              `<button class="mini danger" data-act="dismiss" data-hunk="${f._hid}" data-li="${f._li}">驳回（误报）</button>`
+            : `<button class="mini" data-act="reopen" data-hunk="${f._hid}" data-li="${f._li}">重新打开</button>`) +
+          `<button class="mini" data-jump="${f._hid}">跳到代码</button>` +
+        '</div></div>';
+    }).join('') : `<div class="empty">「${esc(SEV_LABEL[state.sevFilter] || state.sevFilter)}」等级下没有发现。点上方「清除筛选」查看全部。</div>`;
+
+    list.querySelectorAll('button[data-act]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        actFinding(btn.dataset.hunk, Number(btn.dataset.li), btn.dataset.act);
+      });
+    });
+    // 跳转序列 = 当前筛选后的顺序（去重），跳过去后卡片上能「上一条/下一条」
+    const navIds = [...new Set(shown.map(x => x.f._hid).filter(Boolean))];
+    const jumpFrom = (hunkId) => {
+      const i = navIds.indexOf(hunkId);
+      setFindNav(navIds, i < 0 ? 0 : i);
+      $('findingsMask').classList.add('hidden');
+      jumpToHunk(hunkId);
+    };
+    list.querySelectorAll('button[data-jump]').forEach(btn => {
+      btn.addEventListener('click', () => jumpFrom(btn.dataset.jump));
+    });
+    list.querySelectorAll('.fi-title').forEach(el => {
+      el.style.cursor = 'pointer';
+      el.addEventListener('click', () => {
+        const item = el.closest('.fitem');
+        if (!item) return;
+        const f = all[Number(item.dataset.fi)];
+        if (f) jumpFrom(f._hid);
+      });
+    });
+  }
+
+  async function actFinding(hunkId, index, action) {
+    try {
+      const r = await api('/api/findings/act', { key: state.key, hunkId, index, action });
+      const list = ((state.store && state.store.findings) || {})[hunkId] || [];
+      if (list[index]) list[index] = r.finding;
+      updateCoverage(); renderFindingsPanel(); updateReviewBar({});
+      if (state.currentHunkId === hunkId) renderCardBody(hunkId);
+      toast(action === 'adopt' ? '已采纳并落为评审评论' : (action === 'dismiss' ? '已驳回（标记为误报）' : '已重新打开为待处理'));
+    } catch (e) { toast(e.message); }
+  }
+
+  // 跳转后短暂高亮这一处，避免「滚过去了但不知道是哪块」
+  function flashHunk(rows) {
+    rows.forEach(tr => { tr.classList.remove('hunk-flash'); void tr.offsetWidth; tr.classList.add('hunk-flash'); });
+    setTimeout(() => rows.forEach(tr => tr.classList.remove('hunk-flash')), 2400);
+  }
+
+  function jumpToHunk(hunkId, opts) {
+    const o = opts || {};
+    const ctx = findHunk(hunkId);
+    if (!ctx) { toast('该处改动不在当前差异里（代码可能已变化）'); return; }
+    const idx = state.files.findIndex(f => f.path === ctx.file);
+    if (idx < 0) return;
+    scheduleLoad(idx);
+    const tryScroll = (n) => {
+      const rows = [...document.querySelectorAll(`tr[data-hunk-id="${hunkId}"]`)];
+      if (rows.length) {
+        rows[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flashHunk(rows);
+        // 自动钉住说明卡片：鼠标一移开也不会消失，问题说明始终可见
+        if (o.openCard !== false) {
+          state.pinned = true;
+          setTimeout(() => showCard(ctx.file, ctx.hunk, hunkId, rows[0]), 80);
+        }
+      } else if (n > 0) setTimeout(() => tryScroll(n - 1), 300);
+    };
+    setTimeout(() => tryScroll(12), 150);
+  }
+
+  // 卡片跟随交互同步导航：看的是序列内的块 → 更新「第 n/N 条」；
+  // 看的是序列外的块 → 退出导航，卡片显示该块自身状态（否则导航会一直停在跳转时那条）
+  function syncFindNavWith(hunkId) {
+    const n = state.findNav;
+    if (!n) return;
+    const i = n.ids.indexOf(hunkId);
+    if (i >= 0) { if (n.i !== i) { n.i = i; renderFindNav(); } }
+    else { state.findNav = null; renderFindNav(); }
+  }
+
+  // ---------- 从评审发现跳转后的「上一条 / 下一条 / 回到列表」 ----------
+  function setFindNav(ids, i) {
+    state.findNav = { ids: ids || [], i: i || 0 };
+    renderFindNav();
+  }
+  function renderFindNav() {
+    const nav = $('cardFindNav');
+    if (!nav) return;
+    const n = state.findNav;
+    if (!n || !n.ids.length) { nav.classList.add('hidden'); return; }
+    nav.classList.remove('hidden');
+    $('findNavPos').textContent = `第 ${n.i + 1}/${n.ids.length} 条` + (state.sevFilter ? `（${SEV_LABEL[state.sevFilter]}）` : '');
+    $('btnFindPrev').disabled = n.i <= 0;
+    $('btnFindNext').disabled = n.i >= n.ids.length - 1;
+  }
+  function gotoFindOffset(d) {
+    const n = state.findNav;
+    if (!n) return;
+    const i = n.i + d;
+    if (i < 0 || i >= n.ids.length) return;
+    n.i = i; renderFindNav();
+    jumpToHunk(n.ids[i]);
+  }
+
+  // ---------- 一键评审报告（HTML 自包含，可打印成 PDF） ----------
+  $('btnReport').addEventListener('click', () => {
+    if (!state.key) return;
+    window.location.href = '/api/report?key=' + state.key + '&format=html';
+    toast('评审报告已下载：浏览器打开后可「打印 → 另存为 PDF」');
+  });
+
+  // ================= v2.1 新增：认证 / 用户管理 / 在线评论 / 规则库 / 报告中心 / GitLab =================
+
+  // ---------- 认证（本地/团队模式通用：v2.3 起默认登录） ----------
+  const ROLE_LABELS = { viewer: '只读访客', developer: '开发者', reviewer: '评审员', admin: '管理员', owner: '所有者' };
+
+  // 登录模式：'login' | 'register'
+  let loginMode = 'login';
+  function setLoginMode(mode) {
+    loginMode = mode === 'register' ? 'register' : 'login';
+    const isReg = loginMode === 'register';
+    $('loginTitle').textContent = isReg ? (state.needSetup ? '创建所有者账号' : '注册新账号') : '登录 · 智鉴 Argus';
+    $('loginHint').textContent = isReg
+      ? (state.needSetup ? '这是本实例的第一个账号：创建后即为所有者，可管理成员与权限。' : '注册后即可发表署名评论并 @ 其他成员。')
+      : '登录后评论才会署名，也才能 @ 到具体成员。';
+    $('loginSetupTip').classList.toggle('hidden', !state.needSetup);
+    $('loginRegFields').classList.toggle('hidden', !isReg);
+    $('btnLoginGo').classList.toggle('hidden', isReg);
+    $('btnRegGo').classList.toggle('hidden', !isReg);
+    $('btnLoginSwitch').textContent = isReg ? '已有账号，去登录' : '注册新账号';
+    // 未初始化时（还没有任何账号）没有可登录的账号：只给「创建所有者账号」入口；
+    // 邀请制（allowSignup: false）时不展示注册入口
+    $('btnLoginSwitch').classList.toggle('hidden', (state.needSetup && isReg) || (!state.needSetup && !state.allowSignup && !isReg));
+    $('loginPass').setAttribute('autocomplete', isReg ? 'new-password' : 'current-password');
+    $('loginMsg').textContent = '';
+  }
+  function showLogin() {
+    if (!state.authEnabled) return;
+    $('loginMsg').textContent = '';
+    setLoginMode(state.needSetup ? 'register' : loginMode);
+    $('loginMask').classList.remove('hidden');
+    $('loginUser').focus();
+  }
+  $('btnLoginSwitch').addEventListener('click', () => setLoginMode(loginMode === 'register' ? 'login' : 'register'));
+  $('btnLoginGo').addEventListener('click', doLogin);
+  $('btnRegGo').addEventListener('click', doRegister);
+  $('loginPass').addEventListener('keydown', e => { if (e.key === 'Enter') (loginMode === 'register' ? doRegister : doLogin)(); });
+  $('loginDisplayName').addEventListener('keydown', e => { if (e.key === 'Enter') doRegister(); });
+
+  async function doLogin() {
+    const username = $('loginUser').value.trim();
+    const password = $('loginPass').value;
+    if (!username || !password) { $('loginMsg').textContent = '请输入用户名和密码'; return; }
+    try {
+      const r = await api('/api/auth/login', { username, password });
+      $('loginMask').classList.add('hidden');
+      if (!r.enabled || !r.user || r.user.username === 'local') { applyAuthState(null); return; }
+      applyAuthState(r.user);
+      location.reload();
+    } catch (e) { $('loginMsg').textContent = e.message; }
+  }
+  async function doRegister() {
+    const username = $('loginUser').value.trim();
+    const password = $('loginPass').value;
+    const displayName = $('loginDisplayName').value.trim();
+    if (!username || !password) { $('loginMsg').textContent = '请输入用户名和密码'; return; }
+    if (password.length < 6) { $('loginMsg').textContent = '密码至少 6 位'; return; }
+    try {
+      const r = await api('/api/auth/register', { username, password, displayName });
+      $('loginMask').classList.add('hidden');
+      state.needSetup = false;
+      applyAuthState(r.user || null);
+      location.reload();
+    } catch (e) { $('loginMsg').textContent = e.message; }
+  }
+  $('btnLogout').addEventListener('click', async () => {
+    try { await api('/api/auth/logout', {}); } catch (e) { /* 忽略 */ }
+    location.reload();
+  });
+
+  function applyAuthState(user) {
+    state.user = user;
+    const chip = $('userChip');
+    if (state.authEnabled && user && user.username !== 'local') {
+      chip.textContent = `${user.displayName || user.username} · ${ROLE_LABELS[user.role] || user.role}`;
+      chip.classList.remove('hidden');
+      $('btnLogout').classList.remove('hidden');
+      const canAdmin = ['admin', 'owner'].includes(user.role);
+      $('btnUsers').classList.toggle('hidden', !canAdmin);
+    } else if (!state.authEnabled) {
+      // 免登录个人模式：顶栏仍标明「本地模式」，作者记为 local
+      chip.textContent = '本地模式';
+      chip.classList.remove('hidden');
+      $('btnLogout').classList.add('hidden');
+      $('btnUsers').classList.add('hidden');
+    } else {
+      chip.classList.add('hidden');
+      $('btnLogout').classList.add('hidden');
+      $('btnUsers').classList.add('hidden');
+    }
+  }
+
+  // 成员列表（评论 @ 提示用）：已登录即可读（viewer 起）
+  async function loadMembers(force) {
+    if (!state.authEnabled || !state.user) { state.members = []; return state.members; }
+    if (state.members.length && !force) return state.members;
+    try {
+      const r = await api('/api/users/list');
+      state.members = (r.users || []).map(u => ({
+        id: u.id, username: u.username, displayName: u.displayName || u.username, role: u.role
+      }));
+    } catch (e) { state.members = state.members || []; }
+    return state.members;
+  }
+  function memberOf(username) {
+    return (state.members || []).find(m => m.username === username) || null;
+  }
+  // 作者显示名：有成员记录用显示名，否则回落到用户名（AI 草稿 / local 原样显示）
+  function authorLabel(author) {
+    const m = memberOf(author);
+    return m ? (m.displayName || m.username) : author;
+  }
+  // 在光标处插入文本（@用户名）
+  function insertAtCursor(el, text) {
+    const start = el.selectionStart === null ? el.value.length : el.selectionStart;
+    const end = el.selectionEnd === null ? el.value.length : el.selectionEnd;
+    el.value = el.value.slice(0, start) + text + el.value.slice(end);
+    const pos = start + text.length;
+    try { el.setSelectionRange(pos, pos); } catch (e) { /* 忽略不支持的浏览器 */ }
+    el.focus();
+  }
+  // 头像色块：按用户名稳定取色（同一人始终是同一个颜色）
+  const AVATAR_COLORS = ['#3B5BDB', '#C92A2A', '#2F9E44', '#D97706', '#7048E8', '#0C8599', '#E8590C'];
+  function avatarColor(name) {
+    let h = 0;
+    for (const ch of String(name || '')) h = (h * 31 + ch.charCodeAt(0)) % 100000;
+    return AVATAR_COLORS[h % AVATAR_COLORS.length];
+  }
+  async function renderMentionBar(barId, textareaId) {
+    const bar = $(barId);
+    if (!bar) return;
+    if (!state.authEnabled || !state.user) { bar.innerHTML = ''; bar.classList.add('hidden'); return; }
+    const members = await loadMembers();
+    if (!members.length) { bar.innerHTML = ''; bar.classList.add('hidden'); return; }
+    bar.classList.remove('hidden');
+    bar.innerHTML = '<span class="mention-label">@ 提及</span>' +
+      members.filter(m => m.username !== (state.user && state.user.username)).map(m =>
+        `<span class="mention-chip" data-muser="${esc(m.username)}" title="@${esc(m.username)} · ${ROLE_LABELS[m.role] || m.role}">` +
+          `<i class="avatar-dot" style="background:${avatarColor(m.username)}"></i>${esc(m.displayName || m.username)}` +
+        '</span>').join('');
+    bar.querySelectorAll('span[data-muser]').forEach(chip => {
+      chip.addEventListener('click', () => {
+        const ta = $(textareaId);
+        if (ta) insertAtCursor(ta, '@' + chip.dataset.muser + ' ');
+      });
+    });
+  }
+
+  async function initAuth() {
+    try {
+      const r = await api('/api/auth/me');
+      state.authEnabled = !!r.enabled;
+      state.needSetup = !!r.needSetup;
+      state.allowSignup = r.allowSignup !== false;
+      if (!state.authEnabled) {
+        applyAuthState(null);
+        return true; // 免登录个人模式：直接可用
+      }
+      applyAuthState(r.user || null);
+      if (!r.user) { showLogin(); return false; }
+      await loadMembers();
+      return true;
+    } catch (e) { return true; /* 接口异常按个人模式继续 */ }
+  }
+
+  // ---------- 用户管理（admin/owner） ----------
+  $('btnUsers').addEventListener('click', openUsers);
+  $('btnUsersClose').addEventListener('click', () => $('usersMask').classList.add('hidden'));
+  async function openUsers() {
+    $('usersMsg').textContent = '';
+    await renderUsers();
+    $('usersMask').classList.remove('hidden');
+  }
+  async function renderUsers() {
+    let r;
+    try { r = await api('/api/users/list'); }
+    catch (e) { $('usersList').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+    const el = $('usersList');
+    el.innerHTML = r.users.map(u =>
+      `<div class="user-item">` +
+        `<b>${esc(u.displayName || u.username)}</b>` +
+        `<span class="hint">@${esc(u.username)} · ${ROLE_LABELS[u.role] || u.role} · ${fmtTime(u.createdAt)}</span>` +
+        `<span class="spacer"></span>` +
+        (u.disabled ? '<span class="risk-chip none">已停用</span>' : '') +
+        `<select data-urole="${u.id}">` +
+          ['viewer', 'developer', 'reviewer', 'admin', 'owner'].map(ro =>
+            `<option value="${ro}" ${ro === u.role ? 'selected' : ''}>${ROLE_LABELS[ro]}</option>`).join('') +
+        `</select>` +
+        `<button class="mini" data-ureset="${u.id}" title="重置密码">重置密码</button>` +
+        `<button class="mini" data-udis="${u.id}">${u.disabled ? '启用' : '停用'}</button>` +
+        `<button class="mini danger" data-udel="${u.id}">删除</button>` +
+      '</div>').join('');
+    el.querySelectorAll('select[data-urole]').forEach(sel => {
+      sel.addEventListener('change', async () => {
+        try {
+          await api('/api/users/update', { id: sel.dataset.urole, role: sel.value });
+          toast('角色已更新'); renderUsers();
+        } catch (e) { $('usersMsg').textContent = e.message; renderUsers(); }
+      });
+    });
+    el.querySelectorAll('button[data-ureset]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const pw = prompt('输入新密码（≥6 位）：');
+        if (!pw) return;
+        try {
+          await api('/api/users/update', { id: btn.dataset.ureset, password: pw });
+          toast('密码已重置');
+        } catch (e) { $('usersMsg').textContent = e.message; }
+      });
+    });
+    el.querySelectorAll('button[data-udis]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          const u = r.users.find(x => x.id === btn.dataset.udis);
+          await api('/api/users/update', { id: btn.dataset.udis, disabled: !(u && u.disabled) });
+          renderUsers();
+        } catch (e) { $('usersMsg').textContent = e.message; }
+      });
+    });
+    el.querySelectorAll('button[data-udel]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('确定删除该用户？')) return;
+        try {
+          await api('/api/users/delete', { id: btn.dataset.udel });
+          renderUsers();
+        } catch (e) { $('usersMsg').textContent = e.message; }
+      });
+    });
+  }
+  $('btnUserCreate').addEventListener('click', async () => {
+    try {
+      await api('/api/users/create', {
+        username: $('newUserName').value.trim(),
+        password: $('newUserPass').value,
+        role: $('newUserRole').value
+      });
+      $('newUserName').value = ''; $('newUserPass').value = '';
+      $('usersMsg').textContent = '';
+      toast('用户已创建');
+      renderUsers();
+    } catch (e) { $('usersMsg').textContent = e.message; }
+  });
+
+  // ---------- v2.2：行内评论浮层（diff 改动行直接评论，自动锚定 hunk） ----------
+  const icBox = $('icBox');
+  let icHunkId = null;
+  function openInlineComment(hunkId, anchorEl) {
+    if (!state.key) { toast('先加载仓库差异或 MR'); return; }
+    const ctx = findHunk(hunkId);
+    if (!ctx) { toast('找不到该处改动'); return; }
+    icHunkId = hunkId;
+    $('icFile').textContent = ctx.file;
+    $('icPos').textContent = ctx.hunk.header;
+    $('icBody').value = '';
+    $('icType').value = 'note';
+    renderIcThread(hunkId);
+    renderMentionBar('icMentionBar', 'icBody');   // 成员 @ 提示
+    icBox.classList.remove('hidden');
+    if (anchorEl) {
+      const r = anchorEl.getBoundingClientRect();
+      const w = icBox.offsetWidth || 380;
+      let left = Math.min(Math.max(8, r.right - w), Math.max(8, window.innerWidth - w - 16));
+      let top = r.bottom + 8;
+      if (top + 260 > window.innerHeight - 12) top = Math.max(12, r.top - 270);
+      icBox.style.left = Math.round(left) + 'px';
+      icBox.style.top = Math.round(top) + 'px';
+    }
+    setTimeout(() => $('icBody').focus(), 50);
+  }
+  function closeInlineComment() { icBox.classList.add('hidden'); icHunkId = null; }
+  function renderIcThread(hunkId) {
+    const el = $('icThread');
+    const list = commentsOf(hunkId);
+    if (!list.length) { el.innerHTML = '<div class="hint">该处还没有评论，你将是第一条。</div>'; return; }
+    el.innerHTML = list.map(commentHtml).join('');
+  }
+  $('icClose').addEventListener('click', closeInlineComment);
+  $('icCancel').addEventListener('click', closeInlineComment);
+  $('icBody').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('icSend').click();
+  });
+  $('icSend').addEventListener('click', async () => {
+    if (!icHunkId || !state.key) return;
+    const text = $('icBody').value.trim();
+    if (!text) { toast('评论内容为空'); return; }
+    try {
+      const r = await api('/api/comments/add', {
+        key: state.key, hunkId: icHunkId, body: text, type: $('icType').value, parentId: null
+      });
+      // 本地同步产物缓存（免整轮刷新）
+      const store = state.store || (state.store = {});
+      store.comments = store.comments || {};
+      store.comments[icHunkId] = [...(store.comments[icHunkId] || []), r.comment];
+      $('icBody').value = '';
+      renderIcThread(icHunkId);
+      updateCoverage();
+      refreshCommentCount();
+      if (!$('commentsMask').classList.contains('hidden')) renderComments();
+      toast('评论已发布（锚定该处改动）');
+    } catch (e) { toast(e.message); }
+  });
+  // 悬浮卡上「评论此改动」
+  $('btnCardComment').addEventListener('click', () => {
+    const id = state.currentHunkId;
+    if (!id) return;
+    state.pinned = false;
+    card.classList.add('hidden');
+    openInlineComment(id, card);
+  });
+  // 行内评论浮层拖拽（与说明卡一致的体验）
+  (() => {
+    const head = icBox.querySelector('.card-head');
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    head.addEventListener('mousedown', e => {
+      if (e.target.tagName === 'BUTTON') return;
+      dragging = true;
+      sx = e.clientX; sy = e.clientY;
+      ox = icBox.offsetLeft; oy = icBox.offsetTop;
+      e.preventDefault();
+    });
+    document.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      icBox.style.left = Math.max(4, Math.min(window.innerWidth - 120, ox + e.clientX - sx)) + 'px';
+      icBox.style.top = Math.max(4, Math.min(window.innerHeight - 80, oy + e.clientY - sy)) + 'px';
+    });
+    document.addEventListener('mouseup', () => { dragging = false; });
+  })();
+
+  // ---------- v2.2 / v2.5：弹窗交互（免滚到底才能关） ----------
+  // 每个弹窗右上角注入 ✕；点遮罩空白处关闭；ESC 关闭最上层。
+  // 例外：登录弹窗（团队模式必须登录）与站点工作目录引导（只能选完 / 用默认目录，不许 ESC、点遮罩、✕ 关掉）。
+  function topVisibleMask() {
+    const masks = [...document.querySelectorAll('.mask')].filter(m => !m.classList.contains('hidden'));
+    return masks.length ? masks[masks.length - 1] : null;
+  }
+  function hideMask(m) {
+    if (!m) return;
+    if (m.id === 'loginMask' || m.id === 'siteMask') return;
+    m.classList.add('hidden');
+  }
+  document.querySelectorAll('.mask').forEach(mask => {
+    if (mask.id !== 'siteMask' && !mask.querySelector('.mask-x')) {
+      // v2.4：目录选择弹窗在 HTML 里已有 #fsClose，别再注入一个重复的 ✕
+      const x = document.createElement('button');
+      x.className = 'mask-x';
+      x.textContent = '✕';
+      x.title = '关闭（ESC）';
+      x.addEventListener('click', e => { e.stopPropagation(); hideMask(mask); });
+      mask.querySelector('.modal').appendChild(x);
+    }
+    mask.addEventListener('mousedown', e => {
+      if (e.target === mask) hideMask(mask);   // 只有点在遮罩空白处才关（modal 内部点击不误关）
+    });
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (!icBox.classList.contains('hidden')) return closeInlineComment();
+      const m = topVisibleMask();
+      if (m && m.id !== 'siteMask') hideMask(m);
+    }
+  });
+
+  // ---------- 在线评论（M2a） ----------
+  const CM_TYPE_LABEL = { blocking: '阻塞意见', suggestion: '建议', question: '提问', note: '笔记' };
+  function commentsOf(hunkId) {
+    return ((state.store && state.store.comments) || {})[hunkId] || [];
+  }
+  function allCommentThreads() {
+    const out = [];
+    const comments = (state.store && state.store.comments) || {};
+    for (const [hid, list] of Object.entries(comments)) {
+      const ctx = (state.store.contexts || {})[hid];
+      const file = (ctx && ctx.file) || '';
+      const roots = [];
+      const byId = new Map();
+      for (const c of list || []) {
+        byId.set(c.id, c);
+        if (!c.parentId || !byId.has(c.parentId)) roots.push({ root: c, replies: [] });
+        else {
+          const p = byId.get(c.parentId);
+          const t = roots.find(r => r.root === p || r.root.id === c.parentId);
+          if (t) t.replies.push(c); else roots.push({ root: c, replies: [] });
+        }
+      }
+      for (const t of roots) {
+        t.resolved = t.root.status === 'resolved' || t.replies.some(r => r.status === 'resolved');
+        out.push({ hid, file, header: ctx ? ctx.header : '', ...t });
+      }
+    }
+    return out;
+  }
+  function refreshCommentCount() {
+    const el = $('commentCount');
+    if (!el) return;
+    const threads = allCommentThreads();
+    el.textContent = threads.length ? ` ${threads.length}` : '';
+  }
+  $('btnComments').addEventListener('click', openComments);
+  $('btnCommentsClose').addEventListener('click', () => $('commentsMask').classList.add('hidden'));
+
+  async function openComments() {
+    if (!state.key) { toast('先加载仓库差异或 MR'); return; }
+    await refreshStore();
+    renderComments();
+    $('commentsMask').classList.remove('hidden');
+  }
+
+  function renderComments() {
+    const list = $('commentsList');
+    const threads = allCommentThreads();
+    const open = threads.filter(t => !t.resolved).length;
+    $('commentsStat').textContent = threads.length ? `（${threads.length} 个话题 · 讨论中 ${open}）` : '';
+    if (!threads.length) {
+      list.innerHTML = '<div class="empty">还没有评论。在上方选择一处改动发布第一条评审意见；采纳的 AI 发现也会出现在这里。</div>';
+    } else {
+      list.innerHTML = threads.map((t, i) =>
+        `<div class="cm-thread ${t.resolved ? 'resolved' : ''}" data-i="${i}">` +
+          `<div class="cmt-file" data-jump="${t.hid}">${esc(t.file || t.hid)} <span class="hint">${esc((t.header || '').slice(0, 40))}</span></div>` +
+          commentHtml(t.root, true) +
+          t.replies.map(r => commentHtml(r, false)).join('') +
+          `<div class="cmt-acts">` +
+            (t.resolved
+              ? `<button class="mini" data-cact="reopen" data-hid="${t.hid}" data-cid="${t.root.id}">重新打开</button>`
+              : `<button class="mini" data-cact="resolve" data-hid="${t.hid}" data-cid="${t.root.id}">✓ 解决（resolve）</button>`) +
+            `<button class="mini" data-creply="${t.hid}" data-cid="${t.root.id}">回复</button>` +
+          `</div>` +
+          `<div class="cmt-reply hidden" data-replybox="${t.hid}-${t.root.id}">` +
+            `<textarea rows="2" placeholder="回复…支持 @用户名"></textarea>` +
+            `<button class="mini primary" data-rsend="${t.hid}" data-cid="${t.root.id}">发送</button>` +
+          `</div>` +
+        '</div>').join('');
+      list.querySelectorAll('button[data-cact]').forEach(btn => {
+        btn.addEventListener('click', () => actComment(btn.dataset.hid, btn.dataset.cid, btn.dataset.cact));
+      });
+      list.querySelectorAll('button[data-creply]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const box = list.querySelector(`[data-replybox="${btn.dataset.creply}-${btn.dataset.cid}"]`);
+          if (box) { box.classList.toggle('hidden'); if (!box.classList.contains('hidden')) box.querySelector('textarea').focus(); }
+        });
+      });
+      list.querySelectorAll('button[data-rsend]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const box = list.querySelector(`[data-replybox="${btn.dataset.rsend}-${btn.dataset.cid}"]`);
+          if (!box) return;
+          const text = box.querySelector('textarea').value.trim();
+          if (!text) return;
+          await addComment(text, 'note', { hid: btn.dataset.rsend, parentId: btn.dataset.cid });
+          renderComments();
+        });
+      });
+      list.querySelectorAll('.cmt-file[data-jump]').forEach(el => {
+        el.style.cursor = 'pointer';
+        el.addEventListener('click', () => { $('commentsMask').classList.add('hidden'); jumpToHunk(el.dataset.jump); });
+      });
+    }
+    // 新增评论的改动处选择器
+    const sel = $('cmHunk');
+    sel.innerHTML = '<option value="">选择要评论的改动处…</option>' +
+      state.files.map(f => f.hunks.map(h =>
+        `<option value="${h.id}">${esc(f.path)} · ${esc(h.header.slice(0, 30))}</option>`).join('')).join('');
+    if (state.currentHunkId) sel.value = state.currentHunkId;
+    renderMentionBar('cmMentionBar', 'cmBody');   // 成员 @ 提示（异步填充，不阻塞渲染）
+  }
+
+  function commentHtml(c, isRoot) {
+    const ai = String(c.author || '').startsWith('ai:') || c.via === 'ai';
+    const who = authorLabel(c.author);
+    return `<div class="cm-msg${ai ? ' cm-ai' : ''}">` +
+      `<b>${esc(who)}</b>${ai ? ' <span class="ai-tag">AI 草稿</span>' : ''}` +
+      `<span class="cm-meta">${CM_TYPE_LABEL[c.type] || c.type} · ${fmtTime(c.createdAt)}${c.mentions && c.mentions.length ? ' · @' + esc(c.mentions.join(' @')) : ''}</span>` +
+      `<div class="cm-body">${esc(c.body)}</div></div>`;
+  }
+
+  async function addComment(body, type, target) {
+    const hunkId = target && target.hid || $('cmHunk').value;
+    if (!hunkId) { toast('请先选择要评论的改动处'); return false; }
+    try {
+      const r = await api('/api/comments/add', {
+        key: state.key, hunkId, body, type: type || $('cmType').value,
+        parentId: target && target.parentId || null
+      });
+      if (target && target.parentId) { /* 回复 */ }
+      else { $('cmBody').value = ''; }
+      toast('评论已发布');
+      return r.comment;
+    } catch (e) { toast(e.message); return false; }
+  }
+  $('btnCommentAdd').addEventListener('click', async () => {
+    const text = $('cmBody').value.trim();
+    if (!text) { toast('评论内容为空'); return; }
+    const c = await addComment(text);
+    if (c) { renderComments(); refreshCommentCount(); }
+  });
+
+  async function actComment(hunkId, commentId, action) {
+    try {
+      await api('/api/comments/act', { key: state.key, hunkId, commentId, action });
+      toast(action === 'resolve' ? '话题已标记解决' : '话题已重新打开');
+      await refreshStore();
+      renderComments(); refreshCommentCount();
+      updateCoverage();
+    } catch (e) { toast(e.message); }
+  }
+
+  // ---------- 评审规则库（M4） ----------
+  let rulesDraft = null;
+  $('btnRules').addEventListener('click', openRules);
+  $('btnRulesClose').addEventListener('click', () => $('rulesMask').classList.add('hidden'));
+  const RULE_CAT_LABEL = {
+    bug: '缺陷（逻辑/边界/空值）', security: '安全（注入/越权/密钥）', concurrency: '并发（竞态/锁）',
+    performance: '性能（N+1/重活/内存）', design: '设计（职责/抽象）',
+    'test-missing': '缺测试覆盖', style: '风格（默认停用，防吹毛求疵）'
+  };
+  async function openRules() {
+    try { rulesDraft = await api('/api/rules'); }
+    catch (e) { toast(e.message); return; }
+    renderRules();
+    $('rulesMsg').textContent = '';
+    $('rulesMask').classList.remove('hidden');
+  }
+  function renderRules() {
+    $('rulesCats').innerHTML = rulesDraft.categories.map((c, i) =>
+      `<label class="kb-toggle"><input type="checkbox" data-rc="${c.id}" ${c.enabled ? 'checked' : ''}> ${RULE_CAT_LABEL[c.id] || c.id}</label>`
+    ).join('');
+    $('rulesCats').querySelectorAll('input[data-rc]').forEach(chk => {
+      chk.addEventListener('change', () => {
+        const c = rulesDraft.categories.find(x => x.id === chk.dataset.rc);
+        if (c) c.enabled = chk.checked;
+      });
+    });
+    const rc = $('rulesCustom');
+    rc.innerHTML = rulesDraft.custom.length
+      ? rulesDraft.custom.map((r, i) =>
+        `<div class="rm-item">` +
+          `<label class="kb-toggle"><input type="checkbox" data-rr="${i}" ${r.enabled !== false ? 'checked' : ''}> 启用</label>` +
+          `<b>${esc(r.name)}</b>` +
+          `<span class="hint">${esc(String(r.content).slice(0, 80))}</span>` +
+          `<button class="mini danger" data-rdel="${r.id}">删除</button>` +
+        '</div>').join('')
+      : '<p class="hint">还没有自定义规则。</p>';
+    rc.querySelectorAll('input[data-rr]').forEach(chk => {
+      chk.addEventListener('change', () => {
+        const r = rulesDraft.custom[Number(chk.dataset.rr)];
+        if (r) r.enabled = chk.checked;
+      });
+    });
+    rc.querySelectorAll('button[data-rdel]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try {
+          rulesDraft = (await api('/api/rules/delete', { id: btn.dataset.rdel })).rules;
+          renderRules();
+        } catch (e) { toast(e.message); }
+      });
+    });
+  }
+  $('btnRuleAdd').addEventListener('click', () => {
+    const name = $('ruleName').value.trim();
+    const content = $('ruleContent').value.trim();
+    if (!name || !content) { $('rulesMsg').textContent = '规则名称和内容都要填'; return; }
+    rulesDraft.custom.push({ id: 'r' + Date.now().toString(36), name, content, enabled: true });
+    $('ruleName').value = ''; $('ruleContent').value = '';
+    $('rulesMsg').textContent = '';
+    renderRules();
+  });
+  $('btnRulesSave').addEventListener('click', async () => {
+    try {
+      const r = await api('/api/rules/save', { categories: rulesDraft.categories, custom: rulesDraft.custom });
+      rulesDraft = r.rules;
+      toast('规则库已保存，下次「AI 评审发现」即生效');
+      $('rulesMask').classList.add('hidden');
+    } catch (e) { $('rulesMsg').textContent = e.message; }
+  });
+
+  // ---------- 报告中心（M5b） ----------
+  $('btnReports').addEventListener('click', openReports);
+  $('btnReportsClose').addEventListener('click', () => $('reportsMask').classList.add('hidden'));
+  async function openReports() {
+    const el = $('reportsList');
+    el.innerHTML = '<div class="empty">读取中…</div>';
+    $('reportsMask').classList.remove('hidden');
+    let r;
+    try { r = await api('/api/reports'); }
+    catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+    if (!r.items.length) { el.innerHTML = '<div class="empty">还没有归档报告。评审完成后点评审栏「归档报告」生成快照。</div>'; return; }
+    el.innerHTML = r.items.map(it => {
+      const sev = it.findings && it.findings.bySeverity || {};
+      return `<div class="report-item">` +
+        `<div class="rep-top"><b>${esc(it.repoName)}${it.mr ? ' · MR !' + esc(String(it.mr.iid)) : ''}</b>` +
+          `<span class="rep-verdict ${it.verdict === '建议修复后合并' ? 'bad' : (it.verdict === '可视情况合并' ? 'ok' : '')}">${esc(it.verdict)}</span>` +
+          `<span class="hint">${fmtTime(it.createdAt)}</span></div>` +
+        `<div class="rep-sub">` +
+          `<span>${esc(it.base)} → ${esc(it.target)}</span>` +
+          `<span>阻塞 ${sev.blocker || 0} · 严重 ${sev.major || 0} · 一般 ${sev.minor || 0} · 提示 ${sev.info || 0}</span>` +
+          (it.findingsModel ? `<span>模型 ${esc(it.findingsModel)}</span>` : '') +
+          (it.createdBy && it.createdBy !== 'local' ? `<span>归档人 ${esc(it.createdBy)}</span>` : '') +
+        `</div>` +
+        `<div class="rep-acts"><button class="mini primary" data-rep-open="${it.id}">查看</button>` +
+          `<button class="mini danger" data-rep-del="${it.id}">删除</button></div>` +
+      '</div>';
+    }).join('');
+    el.querySelectorAll('button[data-rep-open]').forEach(btn => {
+      btn.addEventListener('click', () => window.open('/api/report/file?id=' + btn.dataset.repOpen, '_blank'));
+    });
+    el.querySelectorAll('button[data-rep-del]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('确定删除该归档报告？')) return;
+        await api('/api/reports/delete', { id: btn.dataset.repDel });
+        openReports();
+      });
+    });
+  }
+
+  // 归档当前评审
+  $('btnArchive').addEventListener('click', async () => {
+    if (!state.key) return;
+    try {
+      const r = await api('/api/report/archive', { key: state.key });
+      toast(`已归档报告（${r.report.verdict}）→ 报告中心可查看`);
+    } catch (e) { toast(e.message); }
+  });
+
+  // ---------- GitLab MR（M2b） ----------
+  let glConfigured = false;
+  async function initGitlab() {
+    try {
+      const r = await api('/api/gitlab/status');
+      glConfigured = !!r.configured;
+      $('btnGitlab').classList.toggle('hidden', !glConfigured);
+    } catch (e) { glConfigured = false; }
+  }
+  $('btnGitlab').addEventListener('click', openGitlab);
+  $('btnGitlabClose').addEventListener('click', () => $('gitlabMask').classList.add('hidden'));
+  async function openGitlab() {
+    $('gitlabStatus').textContent = glConfigured ? '' : 'GitLab 未配置：在 config.yaml 里填写 gitlab.baseUrl 与 gitlab.token 后重启。';
+    $('glProjects').innerHTML = '';
+    $('glMrsWrap').classList.add('hidden');
+    $('gitlabMsg').textContent = '';
+    $('gitlabMask').classList.remove('hidden');
+    if (glConfigured) await searchProjects('');
+  }
+  async function searchProjects(text) {
+    const el = $('glProjects');
+    el.innerHTML = '<div class="empty">读取中…</div>';
+    try {
+      const r = await api('/api/gitlab/projects?search=' + encodeURIComponent(text));
+      el.innerHTML = (r.projects || []).slice(0, 20).map(p =>
+        `<div class="gl-item"><b>${esc(p.name_with_namespace || p.name)}</b>` +
+          `<span class="hint">${esc(p.web_url || '')}</span>` +
+          `<button class="mini primary" data-gl-proj="${p.id}">查看 MR</button></div>`).join('') ||
+        '<div class="empty">没有找到项目</div>';
+      el.querySelectorAll('button[data-gl-proj]').forEach(btn => {
+        btn.addEventListener('click', () => listMRs(btn.dataset.glProj));
+      });
+    } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  }
+  $('btnGlSearch').addEventListener('click', () => searchProjects($('glSearch').value.trim()));
+  $('glSearch').addEventListener('keydown', e => { if (e.key === 'Enter') searchProjects($('glSearch').value.trim()); });
+
+  async function listMRs(projectId) {
+    const el = $('glMrs');
+    el.innerHTML = '<div class="empty">读取中…</div>';
+    $('glMrsWrap').classList.remove('hidden');
+    try {
+      const r = await api('/api/gitlab/mrs?projectId=' + encodeURIComponent(projectId));
+      $('glMrsTitle').textContent = `打开的 Merge Request（${(r.mrs || []).length}）`;
+      el.innerHTML = (r.mrs || []).map(m =>
+        `<div class="gl-item">` +
+          `<div><b>!${m.iid} ${esc(m.title)}</b>` +
+            `<span class="hint">${esc(m.author ? m.author.username : '')} · ${esc(m.source_branch)} → ${esc(m.target_branch)} · 更新于 ${fmtTime(m.updated_at)}</span></div>` +
+          `<button class="mini primary" data-gl-import="${m.project_id}" data-iid="${m.iid}">导入评审</button>` +
+        '</div>').join('') || '<div class="empty">该分支没有打开的 MR</div>';
+      el.querySelectorAll('button[data-gl-import]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            const r = await api('/api/gitlab/import', { projectId: btn.dataset.glImport, iid: btn.dataset.iid });
+            $('gitlabMask').classList.add('hidden');
+            await loadMr(r.key);
+          } catch (e) { $('gitlabMsg').textContent = e.message; btn.disabled = false; }
+        });
+      });
+    } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  }
+
+  // 回写 MR 评论
+  $('btnGitlabPush').addEventListener('click', async () => {
+    if (!state.mr || !state.key) return;
+    const scope = prompt('回写范围：\n1 = 只回写已采纳的发现\n2 = 回写全部待处理发现\n3 = 回写全部发现\n（AI 发现仅辅助判断，回写后由人在 MR 上继续讨论）', '1');
+    if (!scope) return;
+    const scopeVal = scope === '2' ? 'open' : (scope === '3' ? 'all' : 'adopted');
+    try {
+      const r = await api('/api/gitlab/push', { key: state.key, scope: scopeVal });
+      toast(`已回写 ${r.pushed + 1} 条评论到 MR !${state.mr.iid}`);
+    } catch (e) { toast(e.message); }
+  });
+
+  // ---------- 评审模式段（单模型 / 并行） ----------
+  $('fmSingle').addEventListener('click', () => {
+    state.findingsMode = 'single';
+    localStorage.setItem('crv_fmode', 'single');
+    syncFindingsModeSeg();
+  });
+  $('fmParallel').addEventListener('click', () => {
+    state.findingsMode = 'parallel';
+    localStorage.setItem('crv_fmode', 'parallel');
+    syncFindingsModeSeg();
+  });
+
+  // ---------- 启动 ----------
+  // v2.5：最前面先问 /api/site/config —— 站点工作目录没定时强制引导，且必须发生在登录（账号表在 dataDir 里）之前。
+  // 接口报错 / 旧后端 → initSite 降级为「已配置」，绝不会卡死页面。
+  (async function bootstrap() {
+    const siteReady = await initSite();
+    // 折叠最先接线：它只依赖静态 DOM，放在最前面可避免后续初始化异常导致按钮失效
+    initFolds();
+    setSrc(state.src, { persist: false });   // v2.4：恢复上次选择的仓库来源（本地目录 / Git 地址）
+    // 初始化视图模式
+    setViewMode(state.viewMode);
+    if (state.useKb) $('kbToggle').checked = true;
+    bindSelection();          // 划词分析：只绑一次
+    refreshAgentBadge();
+    initGitlab();             // GitLab 已配置时显示「GitLab MR」入口
+    refreshModelCount();      // 多模型并行可用性
+    if (!siteReady) return;   // 引导未完成：不要触发登录 / 恢复状态，选完会 reload
+    initAuth().then(loggedIn => {
+      if (loggedIn !== false) restoreState();   // 刷新后回到上次的仓库 / 分支 / 差异
+    });
+  })();
+})();

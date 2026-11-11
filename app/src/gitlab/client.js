@@ -1,0 +1,110 @@
+// gitlab/client.js —— M2b GitLab 集成适配器（零依赖，Node >= 18 全局 fetch）
+// 职责（只读 + 评论回写，不接管合并 —— 设计方案 D2 决策）：
+//   listProjects / listMRs / getMR / getMRDiff：拉取 MR 及其 diff 文本
+//   postMRNote：把采纳的评审发现回写为 MR 评论（notes API）
+//   verifyWebhook：webhook 令牌校验 + merge_request 事件解析（幂等键 = projectId+iid+lastCommit）
+// 未配置 GitLab（config 无 gitlab 段）时全平台功能不受影响（个人模式不变）。
+'use strict';
+
+function createGitlab(cfg) {
+  const conf = cfg && cfg.gitlab;
+  const baseUrl = (conf && conf.baseUrl || '').replace(/\/+$/, '');
+  const token = (conf && conf.token) || '';
+  const webhookSecret = (conf && conf.webhookSecret) || '';
+
+  function configured() { return !!(baseUrl && token); }
+  function assertConfigured() {
+    if (!configured()) throw new Error('GitLab 未配置（config.yaml 的 gitlab.baseUrl / gitlab.token）');
+  }
+
+  async function call(apiPath, opts = {}) {
+    assertConfigured();
+    const res = await fetch(baseUrl + apiPath, {
+      method: opts.method || 'GET',
+      headers: {
+        'PRIVATE-TOKEN': token,
+        'Content-Type': 'application/json'
+      },
+      body: opts.body ? JSON.stringify(opts.body) : undefined
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`GitLab HTTP ${res.status}：${text.slice(0, 200)}`);
+    }
+    if (res.status === 204) return null;
+    return res.json();
+  }
+
+  // ---- 只读 ----
+  async function listProjects(search, page = 1, perPage = 20) {
+    const s = search ? `&search=${encodeURIComponent(search)}` : '';
+    return call(`/api/v4/projects?membership=true&simple=true&per_page=${perPage}&page=${page}${s}`);
+  }
+  async function listMRs(projectId, state = 'opened') {
+    return call(`/api/v4/projects/${encodeURIComponent(projectId)}/merge_requests?state=${state}&per_page=50`);
+  }
+  async function getMR(projectId, mrIid) {
+    return call(`/api/v4/projects/${encodeURIComponent(projectId)}/merge_requests/${encodeURIComponent(mrIid)}`);
+  }
+  // MR 的全部变更 diff 文本（changes API）
+  // 每段 change 合成标准 `diff --git` 头 + 状态标记（new file / deleted file / rename），
+  // 保证 parseUnifiedDiff 能可靠切分文件并捕获 A/M/D/R 状态（GitLab 的 diff 字段常缺这些头）。
+  async function getMRDiff(projectId, mrIid) {
+    const mr = await call(`/api/v4/projects/${encodeURIComponent(projectId)}/merge_requests/${encodeURIComponent(mrIid)}/changes`);
+    const changes = mr.changes || [];
+    return {
+      mr: {
+        projectId: String(mr.project_id), iid: mr.iid, title: mr.title,
+        author: mr.author && mr.author.username, state: mr.state,
+        sourceBranch: mr.source_branch, targetBranch: mr.target_branch,
+        webUrl: mr.web_url, lastCommit: mr.sha || (mr.diff_refs && mr.diff_refs.head_sha) || '',
+        description: mr.description || ''
+      },
+      diffText: changes.map(c => {
+        const newPath = c.new_path || c.path || '';
+        const oldPath = c.old_path || newPath;
+        const head = ['diff --git a/' + oldPath + ' b/' + newPath];
+        if (c.new_file) head.push('new file mode ' + (c.b_mode || '100644'));
+        if (c.deleted_file) head.push('deleted file mode ' + (c.a_mode || '100644'));
+        if (c.renamed_file) head.push('rename from ' + oldPath, 'rename to ' + newPath);
+        return head.join('\n') + '\n' + (c.diff || '');
+      }).join('\n')
+    };
+  }
+
+  // ---- 回写（D2：只写评论，不碰合并状态） ----
+  async function postMRNote(projectId, mrIid, body) {
+    return call(`/api/v4/projects/${encodeURIComponent(projectId)}/merge_requests/${encodeURIComponent(mrIid)}/notes`, {
+      method: 'POST',
+      body: { body: String(body || '').slice(0, 1000000) }
+    });
+  }
+
+  // ---- webhook ----
+  // 校验 X-Gitlab-Token；解析 merge_request 事件 → {projectId, iid, action, lastCommit, title} 或 null
+  function verifyWebhook(req, body) {
+    if (!webhookSecret) return { ok: false, error: '未配置 gitlab.webhookSecret，webhook 入口关闭' };
+    const got = req.headers['x-gitlab-token'];
+    if (got !== webhookSecret) return { ok: false, error: 'webhook 令牌不匹配' };
+    if (body.object_kind !== 'merge_request') return { ok: false, error: null }; // 非 MR 事件：安静忽略
+    const attrs = body.object_attributes || {};
+    return {
+      ok: true,
+      event: {
+        projectId: String(body.project && body.project.id || attrs.project_id || ''),
+        iid: String(attrs.iid || ''),
+        action: attrs.action || 'open',
+        lastCommit: attrs.last_commit && attrs.last_commit.id || attrs.sha || '',
+        title: attrs.title || '',
+        sourceBranch: attrs.source_branch, targetBranch: attrs.target_branch
+      }
+    };
+  }
+
+  // 幂等键：同一 MR 的同一头提交只触发一次自动评审
+  function idempotencyKey(ev) { return `mr-${ev.projectId}-${ev.iid}-${ev.lastCommit || 'na'}`; }
+
+  return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, postMRNote, verifyWebhook, idempotencyKey };
+}
+
+module.exports = { createGitlab };

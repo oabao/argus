@@ -1,0 +1,141 @@
+// queue/inqueue.js —— InProcessQueue：进程内任务队列 + 状态落盘（重启续跑）
+// 零依赖实现（6.3 Queue 契约）：enqueue/claim/heartbeat/complete。
+// 断点续跑：任务与 progress 持久化到 MetadataRepo；重启时 pending/running 的任务重新入队，
+// handler 按 job.payload 里自己维护的「剩余文件列表」继续，已完成部分不重跑（S-5）。
+// 企业模式的 BullMQ 实现属于后续里程碑，接口不变。
+'use strict';
+const crypto = require('crypto');
+
+class InProcessQueue {
+  constructor(metaRepo, { concurrency = 1 } = {}) {
+    this.meta = metaRepo;           // MetadataRepo
+    this.handlers = new Map();      // type -> async (job, ctx) => {}
+    this.concurrency = Math.max(1, concurrency);
+    this.active = 0;
+    this.waiting = [];              // 待执行 jobId
+    this.known = new Map();         // id -> job（内存镜像）
+  }
+
+  on(type, handler) { this.handlers.set(type, handler); }
+
+  _load(job) { this.known.set(job.id, job); }
+
+  async _persist(job) {
+    try {
+      const r = this.meta.put('jobs', job);
+      if (r && typeof r.then === 'function') r.catch(() => { /* 落盘失败不阻断任务本身 */ });
+    } catch (e) { /* 同步实现失败同样忽略 */ }
+  }
+
+  enqueue(type, payload, label) {
+    const job = {
+      id: crypto.randomBytes(6).toString('hex'),
+      type, label: label || type,
+      status: 'pending',
+      progress: [],
+      payload: payload || {},
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    this._load(job);
+    this._persist(job);
+    if (this._pushWaiting) { const w = this._pushWaiting(job.id); if (w && w.then) w.catch(() => {}); }
+    this.waiting.push(job.id);
+    this._pump();
+    return job;
+  }
+
+  async get(id) {
+    const j = this.known.get(id);
+    if (j) return j;
+    try { return await this.meta.get('jobs', id); } catch (e) { return null; }
+  }
+
+  report(job, line) {
+    job.progress.push(line);
+    job.updatedAt = new Date().toISOString();
+    this._persist(job);
+  }
+
+  cancel(id) {
+    const job = this.known.get(id);
+    if (!job) return false;
+    if (job.status === 'pending') {
+      job.status = 'canceled';
+      job.updatedAt = new Date().toISOString();
+      this.waiting = this.waiting.filter(x => x !== id);
+      this._persist(job);
+      return true;
+    }
+    if (job.status === 'running') {
+      job.canceled = true; // 运行中的任务由 handler 在文件间检查并优雅退出
+      this._persist(job);
+      return true;
+    }
+    return false;
+  }
+
+  _pump() {
+    while (this.active < this.concurrency && this.waiting.length) {
+      const id = this.waiting.shift();
+      const job = this.known.get(id);
+      if (!job || job.status !== 'pending') continue;
+      job.status = 'running';
+      job.updatedAt = new Date().toISOString();
+      this._persist(job);
+      this.active++;
+      this._run(job).catch(e => {
+        job.error = e.message || String(e);
+        job.status = 'failed';
+        job.updatedAt = new Date().toISOString();
+        this._persist(job);
+      }).finally(() => { this.active--; this._pump(); });
+    }
+  }
+
+  async _run(job) {
+    const handler = this.handlers.get(job.type);
+    if (!handler) throw new Error('没有注册的任务类型：' + job.type);
+    const ctx = {
+      report: (line) => this.report(job, line),
+      touch: () => { job.updatedAt = new Date().toISOString(); this._persist(job); },
+      isCanceled: () => !!job.canceled
+    };
+    await handler(job, ctx);
+    if (job.canceled) job.status = 'canceled';
+    else job.status = 'done';
+    job.updatedAt = new Date().toISOString();
+    job.done = true;
+    this._persist(job);
+  }
+
+  // 重启恢复：把磁盘上未完成的任务重新入队（断点续跑）
+  async resume() {
+    let resumed = 0;
+    let jobs = [];
+    try { jobs = await this.meta.list('jobs'); } catch (e) { jobs = []; }
+    for (const job of jobs) {
+      if (job.status !== 'pending' && job.status !== 'running') continue;
+      this._load(job);
+      job.status = 'pending';
+      this.report(job, '服务重启，任务续跑');
+      this.waiting.push(job.id);
+      resumed++;
+    }
+    this._pump();
+    return resumed;
+  }
+}
+
+function createQueue(cfg, metaRepo) {
+  // cfg = config.queue 段本身：driver: inprocess|redis；redis 配置在 cfg.redis
+  const kind = (cfg && (cfg.driver || cfg.queue)) || 'inprocess';
+  if (kind === 'inprocess') return new InProcessQueue(metaRepo, { concurrency: 2 });
+  if (kind === 'redis' || kind === 'bullmq') {
+    const { RedisQueue } = require('./redisqueue');
+    return new RedisQueue((cfg && cfg.redis) || {}, metaRepo, { concurrency: 2 });
+  }
+  throw new Error('未知的队列类型：' + kind);
+}
+
+module.exports = { InProcessQueue, createQueue };
