@@ -682,7 +682,11 @@
   $('btnStaleRebuild').addEventListener('click', () => {
     $('staleMask').classList.add('hidden');
     const ids = (state.stale && state.stale.missing) || [];
-    if (ids.length) doGenerate(null, false, ids);
+    if (!ids.length) return;
+    // v2.6：已有流程图产物时，说明重建后流程图同步重建（保持「说明重生成 = 流程图重生成」语义）
+    const keepFc = !!(state.agentEnabled && state.store && state.store.flowcharts &&
+      Object.keys(state.store.flowcharts).length);
+    doGenerate(null, false, ids, keepFc || undefined, keepFc || undefined);
   });
 
   // ---------- 历史记录 ----------
@@ -1473,6 +1477,9 @@
     const body = $('cardBody');
     const pre = state.store && state.store.hunks && state.store.hunks[id];
     $('btnExplain').style.display = pre ? 'none' : '';
+    // v2.6：本处有流程图才显示查看按钮（流程图只随预生成说明产出）
+    const hasFc = !!(state.store && state.store.flowcharts && state.store.flowcharts[id]);
+    $('btnFlowchart').classList.toggle('hidden', !hasFc);
     let html;
     if (pre) {
       html = pre.body.split('\n').filter(Boolean).map(line => {
@@ -1583,6 +1590,13 @@
   })();
 
   // ---------- AI 交互 ----------
+  // v2.6：查看详细流程图（新窗口打开独立 HTML）
+  $('btnFlowchart').addEventListener('click', () => {
+    const id = state.currentHunkId;
+    if (!id || !state.key) return;
+    window.open('/api/flowchart?key=' + encodeURIComponent(state.key) + '&hunkId=' + encodeURIComponent(id), '_blank');
+  });
+
   $('btnExplain').addEventListener('click', async () => {
     const id = state.currentHunkId;
     if (!id) return;
@@ -2152,6 +2166,7 @@
     $('lblGenAgent').title = agentOff ? '先在右上角「设置」里开启本地 agent' : '';
     document.querySelector('input[name="genMode"][value="' + (viaAgent && !agentOff ? 'agent' : 'model') + '"]').checked = true;
     lastPriceNote = '';
+    syncFcRow(); // v2.6：流程图勾选项只在 agent 模式下出现
     syncScopeNote();
     // 估算
     const render = est => {
@@ -2250,38 +2265,80 @@
   document.querySelectorAll('input[name="genScope"]').forEach(r => r.addEventListener('change', () => {
     syncScopeNote();
     refreshCostEstimate();
+    updateFcNote(); // v2.6：范围变了，流程图预估跟着变
   }));
-  document.querySelectorAll('input[name="genMode"]').forEach(r => r.addEventListener('change', syncScopeNote));
+  document.querySelectorAll('input[name="genMode"]').forEach(r => r.addEventListener('change', () => {
+    syncScopeNote();
+    syncFcRow();
+  }));
+
+  // ---------- v2.6：流程图勾选项与额度预估 ----------
+  // 与服务端 engine/flowchart.js 的过滤口径保持一致：测试/规格文件不生成
+  const FC_TEST_RE = /(^|\/)(__tests__|tests?|specs?|fixtures?|mocks?)\/|\.(test|spec)\.[cm]?[jt]sx?$|(?:^|\/)(test|spec)_|_(test|spec)\.[a-z0-9]+$/i;
+  function syncFcRow() {
+    const isAgent = currentMode() === 'agent';
+    $('fcGroup').classList.toggle('hidden', !isAgent);
+    if (!isAgent) { $('chkFlowchart').checked = false; }
+    updateFcNote();
+  }
+  // 当前「范围」下会进入生成队列的非测试文件（与 refreshCostEstimate 同口径）
+  function fcScopeFiles() {
+    const rawP = $('costMask').dataset.fixedPaths;
+    const rawH = $('costMask').dataset.fixedHunks;
+    const fixed = rawP && rawP !== 'undefined' && rawP !== '' ? JSON.parse(rawP) : null;
+    const fixedHunks = rawH && rawH !== 'undefined' && rawH !== '' ? JSON.parse(rawH) : null;
+    let paths;
+    if (fixedHunks && fixedHunks.length) paths = fixed && fixed.length ? fixed : state.files.map(f => f.path);
+    else if (fixed && fixed.length) paths = fixed;
+    else {
+      const scopeEl = document.querySelector('input[name="genScope"]:checked');
+      const scope = $('scopeGroup').classList.contains('hidden') ? 'fixed' : (scopeEl ? scopeEl.value : 'missing');
+      paths = scope === 'all' ? state.files.map(f => f.path) : filesMissingCoverage();
+    }
+    const want = new Set(paths);
+    return state.files.filter(f => want.has(f.path) && !FC_TEST_RE.test(f.path));
+  }
+  function updateFcNote() {
+    if (currentMode() !== 'agent') { $('fcNote').textContent = ''; return; }
+    const files = fcScopeFiles();
+    const hunks = files.reduce((s, f) => s + f.hunks.length, 0);
+    $('fcNote').textContent = files.length
+      ? `流程图额度预估：${files.length} 个非测试文件 / ${hunks} 处改动，约 ${files.length} 次 agent 深读调用，额外耗时约 ${files.length * 30}~${files.length * 60} 秒；按你本机 agent CLI 计费（额度取决于本地订阅，上方模型费用估算不含此项）。`
+      : '当前范围内没有需要生成流程图的非测试改动。';
+  }
+  $('chkFlowchart').addEventListener('change', updateFcNote);
 
   $('btnCostGo').addEventListener('click', () => {
     const scope = document.querySelector('input[name="genScope"]:checked').value;
     const viaAgent = currentMode() === 'agent';
+    const wantFc = viaAgent && $('chkFlowchart').checked; // v2.6：仅 agent 模式可勾选
     const fixed = $('costMask').dataset.fixedPaths;
     const fixedHunks = $('costMask').dataset.fixedHunks;
     $('costMask').classList.add('hidden');
     if (fixedHunks && fixedHunks !== 'undefined' && fixedHunks !== '') {
       doGenerate(fixed && fixed !== 'undefined' && fixed !== '' ? JSON.parse(fixed) : null,
-        true, JSON.parse(fixedHunks), viaAgent);
+        true, JSON.parse(fixedHunks), viaAgent, wantFc);
       return;
     }
     if (fixed && fixed !== 'undefined' && fixed !== '') {
-      doGenerate(JSON.parse(fixed), true, null, viaAgent);
+      doGenerate(JSON.parse(fixed), true, null, viaAgent, wantFc);
       return;
     }
-    if (scope === 'all') { doGenerate(null, true, null, viaAgent); return; }
+    if (scope === 'all') { doGenerate(null, true, null, viaAgent, wantFc); return; }
     const missing = filesMissingCoverage();
     if (!missing.length) { toast('所有改动都已有 AI 说明，想重做请选「全部重新生成」'); return; }
-    doGenerate(missing, true, null, viaAgent);
+    doGenerate(missing, true, null, viaAgent, wantFc);
   });
 
   // hunkIds：增量重建，只处理这批改动（内容变过 = 新锚点）
   // viaAgent：true = 用本地 agent 逐文件深读生成（方案 2 全量 agent）
-  async function doGenerate(paths, confirmCost, hunkIds, viaAgent) {
+  // flowchart：true = 同时生成流程图（仅 agent 模式生效，v2.6）
+  async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart) {
     try {
       const r = await api('/api/generate', {
         repo: state.repo, base: state.base, target: state.target, key: state.key,
         force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
-        viaAgent: !!viaAgent
+        viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent)
       });
       if (r.reused) { await loadDiff(); toast('已有产物可直接复用'); return; }
       if (r.needConfirm) { openCostModal(paths ? 'missing' : 'all', paths, r.estimate, hunkIds, viaAgent); return; }

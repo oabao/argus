@@ -15,7 +15,29 @@ class LocalFsArtifactStore {
     this.dataDir = dataDir;
     this.reviewsDir = path.join(dataDir, 'reviews');
     this.kbDir = path.join(dataDir, 'kb');
-    for (const d of [this.dataDir, this.reviewsDir, this.kbDir]) fs.mkdirSync(d, { recursive: true });
+    this.flowDir = path.join(dataDir, 'flowcharts'); // v2.6：流程图 HTML 独立成文件，不进 store JSON（防产物膨胀）
+    for (const d of [this.dataDir, this.reviewsDir, this.kbDir, this.flowDir]) fs.mkdirSync(d, { recursive: true });
+  }
+
+  // ---- 流程图 HTML（v2.6，按评审 key + hunkId 存取） ----
+  _flowPath(key, hunkId) { return path.join(this.flowDir, String(key), String(hunkId) + '.html'); }
+  saveFlowchartHtml(key, hunkId, html) {
+    const p = this._flowPath(key, hunkId);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const tmp = p + '.tmp';
+    fs.writeFileSync(tmp, html, 'utf8');
+    fs.renameSync(tmp, p); // 原子写
+  }
+  loadFlowchartHtml(key, hunkId) {
+    try { return fs.readFileSync(this._flowPath(key, hunkId), 'utf8'); } catch (e) { return null; }
+  }
+  deleteFlowchartHtml(key, hunkId) {
+    const p = this._flowPath(key, hunkId);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  }
+  deleteFlowcharts(key) {
+    const dir = path.join(this.flowDir, String(key));
+    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
   }
 
   // ---- 评审产物（store JSON，格式 = v1 + findings/comments 扩展字段） ----

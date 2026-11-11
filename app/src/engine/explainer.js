@@ -8,6 +8,9 @@ const { parseUnifiedDiff, decorateHunks, hunkIdsOf, fingerprintOf } = require('.
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape } = require('../core/contract');
 const { buildMarkdown } = require('../report/report');
+const { FLOWCHART_PROMPT, isTestPath, validateFlowcharts, renderFlowchartHtml } = require('./flowchart');
+// 注意：不能顶层 require('./detector') —— detector 也 require 本模块（hunkBlock），
+// 顶层互相 require 会形成循环依赖、拿到半成品导出。extractJson 改为调用时惰性获取。
 
 const SYSTEM_PROMPT =
   '你是资深代码评审助手。会给你同一文件内的若干处代码变更（diff hunk），' +
@@ -56,6 +59,53 @@ function createExplainer(deps) {
     return files;
   }
 
+  // v2.6：勾选流程图时，对本文件的非测试 hunk 调一次 agent（深读仓库），按 hunk 渲染独立 HTML。
+  // 返回 {hunkId: {html, agent, at}}；失败返回 {} 且不影响说明本身。
+  async function genFlowchartsForFile(f, repo, ctx) {
+    if (isTestPath(f.path)) { ctx.report(`  ↷ ${f.path} 是测试/规格文件，跳过流程图`); return {}; }
+    const { extractJson } = require('./detector'); // 惰性：规避与 detector 的循环依赖
+    const validIds = new Set(f.hunks.map(h => h.id));
+    const header = f.hunks.map(h => h.header).join(' / ').slice(0, 200);
+    const diffAll = hunkBlock(f.hunks).slice(0, 24000);
+    const ask = (extra) => agent.agentExplain({
+      kind: 'flowchart', repoPath: repo, filePath: f.path, header, diffText: diffAll,
+      question: FLOWCHART_PROMPT + (extra || '')
+    });
+    let r = null, parsed = null;
+    try {
+      r = await ask();
+      parsed = extractJson(r.answer);
+    } catch (e) {
+      ctx.report(`  ⚠ 流程图生成失败（${String(e.message).slice(0, 120)}），不影响说明`);
+      return {};
+    }
+    let v = parsed ? validateFlowcharts(parsed.flowcharts, validIds) : { items: [], dropped: [] };
+    if (!parsed || !v.items.length) {
+      try {
+        const r2 = await ask('\n注意：上一次输出不是合法 JSON 或缺少 flowcharts 数组。请只输出一个 JSON 对象，我给的每个 [HUNK_ID] 都必须有一条。');
+        const p2 = extractJson(r2.answer);
+        const v2 = p2 ? validateFlowcharts(p2.flowcharts, validIds) : { items: [], dropped: [] };
+        if (v2.items.length >= v.items.length) { v = v2; r = r2; }
+      } catch (e) { /* 重试失败保留首轮结果 */ }
+    }
+    const out = {};
+    const at = new Date().toISOString();
+    const agentName = (r && r.agent) || '';
+    for (const it of v.items) {
+      const h = f.hunks.find(x => x.id === it.hunkId);
+      out[it.hunkId] = {
+        html: renderFlowchartHtml(it, {
+          file: f.path, header: h ? normalizeHeader(h.header) : '',
+          diffText: h ? h.diffText : '', agent: agentName, at
+        }),
+        agent: agentName, at
+      };
+    }
+    if (v.dropped.length) ctx.report(`  ⚠ 流程图拒收越界锚点 ${v.dropped.length} 条`);
+    ctx.report(`  ✓ 流程图 ${Object.keys(out).length}/${f.hunks.length} 处（本地 agent 深读仓库）`);
+    return out;
+  }
+
   async function handler(job, ctx) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, viaAgent } = payload;
@@ -66,9 +116,14 @@ function createExplainer(deps) {
 
     const hunks = { ...(store.hunks || {}) };
     const contexts = { ...(store.contexts || {}) };
+    const flowcharts = { ...(store.flowcharts || {}) }; // v2.6：hunkId -> {file, at, agent}（HTML 存独立文件）
     let kbUsedTotal = 0;
     let agentNameUsed = '';
     let agentFiles = 0; // 实际由 agent 成功产出的文件数（退回直连的不算）
+    let fcTotal = 0;    // 本轮新产出的流程图数
+    // 流程图仅本地 agent 深读仓库才有意义（直连模型看不到仓库全貌）；存储不支持时静默跳过
+    const wantFc = !!(payload.flowchart && viaAgent && agent && typeof artifacts.saveFlowchartHtml === 'function');
+    if (wantFc) ctx.report('已勾选流程图：每处非测试改动将额外生成「代码调用链 + 业务链路」HTML');
 
     const files = deriveFiles(payload);
     if (!files.length) { ctx.report('这些改动已经不存在了（或已全部完成），无需处理'); return; }
@@ -165,6 +220,19 @@ function createExplainer(deps) {
         }
       }
       for (const h of f.hunks) contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
+      // v2.6：流程图跟说明同生命周期 —— 本文件的说明本轮被（重新）生成，其流程图也（重新）生成
+      if (wantFc) {
+        try {
+          const fc = await genFlowchartsForFile(f, repo, ctx);
+          for (const [id, item] of Object.entries(fc)) {
+            try {
+              await artifacts.saveFlowchartHtml(key, id, item.html);
+              flowcharts[id] = { file: f.path, at: item.at, agent: item.agent };
+              fcTotal++;
+            } catch (e) { ctx.report(`  ⚠ 流程图保存失败（${id}）：${String(e.message).slice(0, 80)}`); }
+          }
+        } catch (e) { ctx.report(`  ⚠ 流程图生成异常（不影响说明）：${String(e.message).slice(0, 120)}`); }
+      }
       // 断点续跑：完成一个文件就更新剩余清单并落盘
       payload.remaining = files.slice(i + 1).map(x => x.path);
       ctx.touch();
@@ -181,6 +249,13 @@ function createExplainer(deps) {
     for (const id of Object.keys(hunks)) {
       if (!alive.has(id)) { delete hunks[id]; delete contexts[id]; }
     }
+    // v2.6：已消失改动的流程图同步清理（产物随改动消失，防止陈旧流程图错位）
+    for (const id of Object.keys(flowcharts)) {
+      if (!alive.has(id)) {
+        delete flowcharts[id];
+        try { await artifacts.deleteFlowchartHtml(key, id); } catch (e) { /* 忽略 */ }
+      }
+    }
 
     let modelLabel = '';
     try { modelLabel = llm.resolveLLM().model; } catch (e) { modelLabel = '（未配置直连模型）'; }
@@ -192,6 +267,7 @@ function createExplainer(deps) {
     const prevMeta = store.meta || null;
     store.hunks = hunks;
     store.contexts = contexts;
+    store.flowcharts = flowcharts;
     store.md = buildMarkdown(store.meta, hunks);
     store.meta = {
       repo: path.resolve(repo), base, target,
@@ -199,13 +275,16 @@ function createExplainer(deps) {
       generator: allAgent ? 'local-agent' : (mixed ? 'mixed' : 'model'),
       kbUsed: kbUsedTotal,
       files: files.length, totalHunks: Object.keys(hunks).length,
+      flowcharts: Object.keys(flowcharts).length, // v2.6
       diffIds: allIds,
       diffFingerprint: fingerprintOf(allIds),
       generatedAt: new Date().toISOString(),
       findingsModel: prevMeta && prevMeta.findingsModel // 说明重算不冲掉 findings 元信息
     };
     await artifacts.saveReview(key, store);
-    ctx.report(`完成：共 ${Object.keys(hunks).length} 处说明，已保存，可在评审页复用`);
+    ctx.report(`完成：共 ${Object.keys(hunks).length} 处说明` +
+      (wantFc ? `，本轮新产出 ${fcTotal} 份流程图（当前共 ${Object.keys(flowcharts).length} 份）` : '') +
+      `，已保存，可在评审页复用`);
   }
 
   queue.on('generate', handler);

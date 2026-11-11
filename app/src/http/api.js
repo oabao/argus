@@ -619,7 +619,7 @@ function createApi(deps) {
 
     // ================= AI 说明生成（队列化，断点续跑） =================
     if (req.method === 'POST' && pathname === '/api/generate') {
-      const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent } = body;
+      const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart } = body;
       const store = await loadStore(key);
       const hasHunks = store && store.meta && Object.keys(store.hunks).length;
       if (!force && !paths && !(hunkIds && hunkIds.length) && hasHunks) {
@@ -648,8 +648,8 @@ function createApi(deps) {
 
       const job = queue.enqueue('generate', {
         repo, base, target, key, paths: paths || null, hunkIds: hunkIds || null,
-        useKb: !!useKb, viaAgent: !!viaAgent, remaining: null
-      }, `AI 说明：${files.length} 个文件`);
+        useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent), remaining: null
+      }, `AI 说明：${files.length} 个文件${flowchart && viaAgent ? '（含流程图）' : ''}`);
       return json(res, 200, { jobId: job.id, key });
     }
 
@@ -773,7 +773,25 @@ function createApi(deps) {
     }
     if (req.method === 'POST' && pathname === '/api/store/clear') {
       await artifacts.deleteReview(body.key);
+      if (typeof artifacts.deleteFlowcharts === 'function') {
+        try { await artifacts.deleteFlowcharts(body.key); } catch (e) { /* 忽略 */ }
+      }
       return json(res, 200, { ok: true });
+    }
+
+    // ================= v2.6：流程图 HTML（独立文件存储，按 key + hunkId 取） =================
+    if (req.method === 'GET' && pathname === '/api/flowchart') {
+      const key = String(q.get('key') || '');
+      const hunkId = String(q.get('hunkId') || '');
+      if (!/^[0-9a-f]{16}$/.test(key) || !/^[0-9a-f]{8}$/.test(hunkId)) {
+        return json(res, 400, { error: '参数不合法' });
+      }
+      if (typeof artifacts.loadFlowchartHtml !== 'function') return json(res, 404, { error: '当前存储不支持流程图' });
+      const html = await artifacts.loadFlowchartHtml(key, hunkId);
+      if (!html) return json(res, 404, { error: '流程图不存在（可能尚未生成或已被清理）' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(html);
+      return;
     }
     if (req.method === 'GET' && pathname === '/api/export') {
       const store = await loadStore(q.get('key'));

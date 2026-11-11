@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
-<link rel="stylesheet" href="/styles.css?v=2.3.9">
+<link rel="stylesheet" href="/styles.css?v=2.6.0">
 </head>
 <body>
 <header>
@@ -195,6 +195,7 @@
   <div id="cardThread" class="card-thread"></div>
   <div class="card-actions">
     <button id="btnExplain" class="primary">AI 实时解读</button>
+    <button id="btnFlowchart" class="ghost hidden" title="查看本处改动的代码调用链 + 业务链路流程图（本地 agent 深读仓库生成）">🗺 查看详细流程图</button>
     <button id="btnCardComment" class="ghost" title="对当前查看的这处改动发表评审评论（自动锚定）">💬 评论此改动</button>
     <button id="btnKeepHunk" class="ghost hidden">保存为该处说明</button>
     <button id="btnGenFile" class="ghost" title="只给这个文件生成说明（成本最小）">仅生成此文件</button>
@@ -412,6 +413,12 @@
       <label><input type="radio" name="genMode" value="model" checked> 模型直连（快）</label>
       <label id="lblGenAgent"><input type="radio" name="genMode" value="agent"> 本地 agent（逐文件深读仓库，慢但更能落到业务）</label>
     </div>
+    <!-- v2.6：流程图 —— 仅本地 agent 模式可选（直连模型读不到仓库全貌，画不出真实调用链） -->
+    <div class="scope-row hidden" id="fcGroup">
+      <label class="hint">附加产物</label>
+      <label id="lblGenFc"><input type="checkbox" id="chkFlowchart"> 同时生成流程图（代码调用链 + 业务链路，每处非测试改动一份 HTML）</label>
+    </div>
+    <div id="fcNote" class="hint"></div>
     <div id="scopeNote" class="hint"></div>
     <div id="costNote" class="hint"></div>
     <div class="modal-actions">
@@ -594,6 +601,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=2.3.9"></script>
+<script src="/app.js?v=2.6.0"></script>
 </body>
 </html>
