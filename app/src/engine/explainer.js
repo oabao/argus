@@ -205,6 +205,7 @@ function createExplainer(deps) {
     for (let i = 0; i < files.length; i++) {
       if (ctx.isCanceled()) { ctx.report(`已取消：剩余 ${files.length - i} 个文件未处理，可重新发起续跑`); return; }
       const f = files[i];
+      const tFile = Date.now();
       ctx.report(`(${i + 1}/${files.length}) 解读 ${f.path} …${viaAgent ? '（本地 agent 深读仓库）' : ''}`);
       const diffAll = f.hunks.map(h => h.diffText).join('\n');
       const kbRes = useKb ? await kb.buildBlock(repo, f.path + '\n' + diffAll, 3) : { block: '', used: 0 };
@@ -296,6 +297,12 @@ function createExplainer(deps) {
           for (const [id, body] of Object.entries(got)) {
             if (f.hunks.some(h => h.id === id)) { hunks[id] = { file: f.path, body }; gotIds.add(id); }
           }
+          // v2.6.19：整文件只有 1 处改动时，模型几乎从不写 `### [HUNK_ID]` 标题（只回四段正文），
+          // 首轮就直接整段采纳，别再走「重试 → 单点补」白烧两次调用（新增/整文件重写的 .md 必踩）
+          if (!gotIds.size && f.hunks.length === 1) {
+            const body0 = fallbackBody(content);
+            if (body0) { hunks[f.hunks[0].id] = { file: f.path, body: body0 }; gotIds.add(f.hunks[0].id); }
+          }
           const missing = f.hunks.filter(h => !gotIds.has(h.id));
           if (missing.length) {
             ctx.report(`  ↻ ${missing.length} 个 hunk 未返回（${missing.map(h => h.id).join('、')}），重试一次…`);
@@ -339,6 +346,8 @@ function createExplainer(deps) {
             const still = f.hunks.filter(h => !gotIds.has(h.id));
             if (still.length) ctx.report(`  ⚠ ${f.path} 仍有 ${still.length} 个 hunk 未返回说明（${still.map(h => h.id).join('、')}，可重试该文件）`);
           }
+          // 直连模式补一行结果+耗时：单文件耗时可见，便于判断是「慢」还是「卡住」
+          ctx.report(`  ✓ ${gotIds.size}/${f.hunks.length} 处说明（${((Date.now() - tFile) / 1000).toFixed(0)}s）`);
         } catch (e) {
           ctx.report(`  ✗ ${f.path} 生成失败：${e.message}`);
         }
@@ -367,6 +376,13 @@ function createExplainer(deps) {
           }
         } catch (e) { ctx.report(`  ⚠ 流程图生成异常（不影响说明）：${String(e.message).slice(0, 120)}`); }
       }
+      // v2.6.19：逐文件落盘 —— 界面按文件实时看到结果（不必等 128 个文件全跑完），
+      // 进程中断/重启也不会丢掉已完成的部分（此前只在整轮结束才写一次，崩在最后等于全白跑）
+      store.hunks = hunks;
+      store.contexts = contexts;
+      store.flowcharts = flowcharts;
+      try { await artifacts.saveReview(key, store); }
+      catch (e) { ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续生成后面的文件`); }
       // 断点续跑：完成一个文件就更新剩余清单并落盘
       payload.remaining = files.slice(i + 1).map(x => x.path);
       ctx.touch();

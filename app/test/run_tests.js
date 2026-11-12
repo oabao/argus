@@ -768,6 +768,47 @@ async function okAsync(name, fn) {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
+  // v2.6.19 回归：整文件只有 1 处改动（新增 .md 必踩）时，模型只回四段正文不写标题，
+  // 首轮就要整段采纳 —— 不能走「重试 → 单点补」白烧两次调用；且每处理完一个文件就落盘
+  await okAsync('说明生成：单 hunk 文件首轮即采纳无标题正文 + 逐文件落盘', async () => {
+    const { createExplainer } = require(path.join(APP, 'src/engine/explainer.js'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-md1-'));
+    const git = (...a) => execFileSync('git', a, { cwd: tmp, stdio: 'pipe' });
+    git('init', '-q', '.');
+    git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    fs.writeFileSync(path.join(tmp, 'seed.txt'), 'seed\n');
+    git('add', '-A'); git('commit', '-qm', 'v1');
+    // 新增一个 200 行 md（整文件一个 hunk：@@ -0,0 +1,200 @@）
+    fs.writeFileSync(path.join(tmp, 'brief.md'), Array.from({ length: 200 }, (_, i) => '# 行 ' + i).join('\n'));
+    git('add', '-A'); git('commit', '-qm', 'v2');
+
+    let calls = 0;
+    const saves = [];
+    const store = {};
+    const llm = {
+      loadSettings: () => ({}), resolveLLM: () => ({ model: 'fake' }),
+      llmChat: async () => { calls++; return '**改动逻辑**：新增文档\n**为什么这样改**：任务推进\n**影响面**：无\n**风险点**：无'; }
+    };
+    let handler = null;
+    createExplainer({
+      artifacts: {
+        loadReview: async () => null,
+        saveReview: async (k, s) => { saves.push(Object.keys(s.hunks || {}).length); Object.assign(store, JSON.parse(JSON.stringify(s))); }
+      },
+      llm, kb: { buildBlock: async () => ({ block: '', used: 0 }) }, agent: null,
+      queue: { on: (t, h) => { if (t === 'generate') handler = h; } }
+    });
+    const logs = [];
+    await handler({ payload: { repo: tmp, base: 'HEAD~1', target: 'HEAD', key: 'k', useKb: false, viaAgent: false } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    assert.strictEqual(calls, 1, '单 hunk 文件应一次调用搞定，实际 ' + calls + ' 次；日志：' + logs.join(' | '));
+    assert.strictEqual(Object.keys(store.hunks || {}).length, 1, '说明应落盘');
+    assert.ok(!logs.some(l => l.includes('未返回')), '不应出现「未返回」告警，日志：' + logs.join(' | '));
+    assert.ok(saves.length >= 2, '应逐文件落盘（至少 1 次过程保存 + 1 次收尾保存），实际 ' + saves.length);
+    assert.ok(saves[0] >= 1, '第一次过程保存就应包含该文件说明，实际 ' + JSON.stringify(saves));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
   console.log(`\n结果：${passed} 通过，${failed} 失败`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });
