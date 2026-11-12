@@ -279,7 +279,8 @@ function createExplainer(deps) {
           agentFiles++;
           done = true;
         } catch (e) {
-          ctx.report(`  ⚠ 本地 agent 失败（${String(e.message).slice(0, 160)}），该文件退回模型直连`);
+          // v2.6.20：截断放宽到 400 字 —— 此前 160 字会把桥接附在末尾的排查提示整段吃掉
+          ctx.report(`  ⚠ 本地 agent 失败（${String(e.message).slice(0, 400)}），该文件退回模型直连`);
         }
       }
 
