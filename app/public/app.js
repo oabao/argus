@@ -2379,14 +2379,38 @@
       $('diffView').prepend(box);
     }
     const what = label || '生成';
-    box.innerHTML = `<div>${esc(what)}中…</div>`;
+    // v2.6.14：进度条头部加「停止」按钮（服务端在文件间检查取消标记，优雅停 + 已完成部分保留）
+    box.innerHTML =
+      `<div class="progress-head"><span>${esc(what)}中…</span>` +
+      `<button class="mini danger" id="btnJobStop" title="当前文件跑完后停止，已生成的部分会保留">停止</button></div>` +
+      '<div class="progress-lines"></div>';
+    const linesEl = box.querySelector('.progress-lines');
+    const stopBtn = box.querySelector('#btnJobStop');
+    let stopRequested = false;
+    stopBtn.addEventListener('click', async () => {
+      if (stopRequested) return;
+      stopRequested = true;
+      stopBtn.disabled = true;
+      stopBtn.textContent = '停止中…';
+      try {
+        await api('/api/job/cancel', { id: jobId });
+        toast('已请求停止：当前文件跑完后即停，已生成的部分会保留');
+      } catch (e) {
+        stopRequested = false; stopBtn.disabled = false; stopBtn.textContent = '停止';
+        toast(e.message);
+      }
+    });
     const timer = setInterval(async () => {
       try {
         const j = await api('/api/job?id=' + jobId);
-        box.innerHTML = j.progress.map(p => `<div>${esc(p)}</div>`).join('');
+        linesEl.innerHTML = j.progress.map(p => `<div>${esc(p)}</div>`).join('');
         box.scrollTop = box.scrollHeight;
+        // 任务被（本页或其他客户端）取消：状态为 canceled，或运行中已打取消标记
+        const isCanceled = j.status === 'canceled' || !!j.canceled;
+        if (j.canceled && !stopRequested) { stopBtn.disabled = true; stopBtn.textContent = '停止中…'; }
         if (j.done) {
           clearInterval(timer);
+          stopBtn.disabled = true;
           if (j.error) toast(esc(what) + '失败：' + j.error);
           else {
             await refreshStore();
@@ -2394,9 +2418,11 @@
             updateCoverage(); renderFileList(); updateReviewBar({});
             renderFindingsPanelIfOpen();
             refreshEstimate();
-            toast(esc(what) + '完成并已保存');
+            toast(isCanceled
+              ? esc(what) + '已停止：已生成的部分已保留，可用「只补缺失」继续'
+              : esc(what) + '完成并已保存');
           }
-          setTimeout(() => box.remove(), 6000);
+          setTimeout(() => box.remove(), isCanceled ? 10000 : 6000);
         }
       } catch (e) { clearInterval(timer); toast(e.message); }
     }, 1200);

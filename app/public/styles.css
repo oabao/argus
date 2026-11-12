@@ -516,6 +516,14 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
   max-height: 180px; overflow: auto;
 }
 .progress div { padding: 1px 0; }
+/* v2.6.14：进度条头部（标题 + 停止按钮），日志行单独成区，按钮不被滚走 */
+.progress .progress-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  position: sticky; top: -10px; background: var(--panel); padding: 2px 0 6px; margin: -2px 0 2px;
+  border-bottom: 1px dashed var(--border, #d0d7de); font-weight: 600;
+}
+.progress .progress-head button { flex: 0 0 auto; }
+.progress .progress-lines div { padding: 1px 0; }
 
 /* ============ v2.1 新增组件：认证 / 用户 / 评论 / 规则库 / 报告中心 / GitLab / 多模型 ============ */
 
