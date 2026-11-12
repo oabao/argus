@@ -693,6 +693,25 @@
   $('btnHistory').addEventListener('click', openHistory);
   // 使用文档（独立页面，新窗口打开不丢当前现场）
   $('btnDocs').addEventListener('click', () => window.open('/docs.html', '_blank'));
+
+  // 页脚：点击微信号复制（http 局域网访问时 navigator.clipboard 不可用，退回 execCommand）
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+    } catch (e) { /* 落回下面的兜底 */ }
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+  $('wxContact').addEventListener('click', async () => {
+    const wx = $('wxContact').textContent.trim();
+    const ok = await copyText(wx);
+    toast(ok ? `微信号已复制：${wx}` : `微信号：${wx}（复制失败，请手动记录）`);
+  });
   $('btnHistClose').addEventListener('click', () => $('histMask').classList.add('hidden'));
 
   async function openHistory() {

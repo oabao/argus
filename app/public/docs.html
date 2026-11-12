@@ -33,8 +33,16 @@
   .doc-link:hover{background:var(--hover)}
   .doc-link.active{background:var(--hover);border-left:3px solid var(--brand);padding-left:7px;font-weight:600}
   .doc-link.hidden{display:none}
-  .sb-foot{padding:10px 18px;border-top:1px solid var(--line);font-size:12px}
+  .sb-foot{padding:10px 18px;border-top:1px solid var(--line);font-size:12px;line-height:1.9}
   .sb-foot a{color:var(--brand);text-decoration:none}
+  .sb-foot .muted{color:var(--muted)}
+  .sb-foot .wx{cursor:pointer;border-bottom:1px dashed var(--line);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted)}
+  .sb-foot .wx:hover{color:var(--brand);border-bottom-color:var(--brand)}
+  /* 文档页脚 */
+  .doc-footer{margin-top:34px;padding-top:16px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:8px;justify-content:center}
+  .doc-footer .sep{opacity:.4}
+  .doc-footer .wx{cursor:pointer;border-bottom:1px dashed var(--line);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);background:none;border-top:none;border-left:none;border-right:none;padding:0;font-size:inherit}
+  .doc-footer .wx:hover{color:var(--brand);border-bottom-color:var(--brand)}
   /* ---------- 主区 ---------- */
   .main{margin-left:var(--sb-w);padding:36px 48px 90px;max-width:980px}
   .crumb{color:var(--muted);font-size:13px;margin-bottom:14px}
@@ -79,12 +87,22 @@
     <input class="sb-search" id="sbSearch" placeholder="搜索文档标题…">
   </div>
   <div class="sb-nav" id="sbNav"></div>
-  <div class="sb-foot"><a href="/">← 返回工作台</a></div>
+  <div class="sb-foot">
+    <a href="/">← 返回工作台</a><br>
+    <span class="muted">作者 张明宝 · <button type="button" class="wx" data-wx>zmb13037107301</button></span>
+  </div>
 </nav>
 <main class="main">
   <div class="crumb" id="crumb"></div>
   <article class="doc" id="doc"><div class="loading">加载中…</div></article>
   <div class="prevnext" id="prevnext"></div>
+  <footer class="doc-footer">
+    <span>作者：张明宝</span>
+    <span class="sep">·</span>
+    <span>微信联系：<button type="button" class="wx" data-wx>zmb13037107301</button></span>
+    <span class="sep">·</span>
+    <span>点击微信号可复制</span>
+  </footer>
 </main>
 <script>
 (function(){
@@ -157,6 +175,30 @@ function renderMd(src){
 }
 /* ---------- 目录与加载 ---------- */
 const $=id=>document.getElementById(id);
+
+/* 页脚微信号：点击复制（http 局域网访问时 clipboard 不可用，退回 execCommand） */
+async function copyText(text){
+  try{
+    if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(text);return true;}
+  }catch(e){}
+  const ta=document.createElement('textarea');
+  ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.select();
+  let ok=false;
+  try{ok=document.execCommand('copy');}catch(e){ok=false;}
+  ta.remove();return ok;
+}
+document.querySelectorAll('[data-wx]').forEach(btn=>{
+  btn.addEventListener('click',async()=>{
+    const wx=btn.textContent.trim();
+    const ok=await copyText(wx);
+    const tip=document.createElement('div');
+    tip.textContent=ok?'微信号已复制：'+wx:'微信号：'+wx;
+    tip.style.cssText='position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--line);color:var(--ink);padding:8px 16px;border-radius:10px;font-size:13px;z-index:99;box-shadow:0 6px 24px rgba(0,0,0,.18)';
+    document.body.appendChild(tip);
+    setTimeout(()=>tip.remove(),1800);
+  });
+});
 let MANIFEST=null,FLAT=[];
 async function init(){
   try{
