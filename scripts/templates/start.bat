@@ -163,6 +163,8 @@ echo.
 
 REM 2 秒后自动打开浏览器（不阻塞服务启动）
 start "" cmd /c "timeout /t 2 >nul & start "" http://127.0.0.1:%PORT%"
+REM 关键：把 HOST 交给 server.js（它读环境变量 CRV_HOST）；不设的话改本脚本默认地址不生效
+set "CRV_HOST=%HOST%"
 "!NODE_EXE!" server.js %PORT%
 
 echo.

@@ -470,4 +470,7 @@ say " 停止   : Ctrl+C"
 line
 
 cd "$APP" || { echo "[错误] 无法进入 ${APP}"; exit 5; }
+# 关键：HOST 只是脚本局部变量，必须导出成 CRV_HOST 才会被 server.js 读到。
+# 没有这行的话，改脚本默认监听地址只改了上面的显示文案，实际仍绑 127.0.0.1。
+export CRV_HOST="$HOST"
 exec "$NODE_RESOLVED" server.js "$PORT"
