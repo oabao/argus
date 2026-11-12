@@ -9,10 +9,15 @@ AI 代码评审平台。零外部依赖（不需要数据库 / Redis / 对象存
 tar -xzf argus-v*-linux.tar.gz
 cd argus-v*-linux
 
-./start.sh 8799                                   # 前台运行，仅本机访问
+./start.sh --check                                # ① 先自检环境（缺什么、怎么装，一次说清）
+./start.sh 8799                                   # ② 前台运行，仅本机访问
 CRV_HOST=0.0.0.0 ./start.sh 8799                  # 对局域网开放
 CRV_HOST=0.0.0.0 nohup ./start.sh 8799 > argus.log 2>&1 &   # 后台常驻
 ```
+
+`start.sh` 会在**启动前**把环境过一遍（Node 是否存在 / 版本、git、端口占用、文件完整性、data 目录可写），
+任一项不满足就**不启动**，并直接打印对应操作系统的安装命令与代理/镜像配置——避免"服务起来了才报错"。
+Windows 用户解压后双击 `start.bat`，做的是同一套自检。
 
 浏览器打开 `http://<服务器IP>:8799`：
 
@@ -23,28 +28,88 @@ CRV_HOST=0.0.0.0 nohup ./start.sh 8799 > argus.log 2>&1 &   # 后台常驻
 
 ## 二、环境要求
 
-| 项 | 要求 |
-|---|---|
-| Node.js | **>= 18**（推荐 20 LTS）。`node -v` 检查 |
-| 操作系统 | Linux x86_64 / arm64（macOS 同样可用） |
-| 依赖 | 无。不需要 npm install，不需要数据库 |
-| 磁盘 | 视产物规模，百 MB 级起步 |
+| 项 | 要求 | 缺失后果 |
+|---|---|---|
+| Node.js | **>= 18**（推荐 20 LTS）；`config.yaml` 用 `metadata: sqlite` 时需 **>= 22.5** | 无法启动 |
+| git | 任意较新版本 | 仓库走读 / Git 地址克隆 / MR 集成不可用 |
+| 操作系统 | Linux x86_64 / arm64、macOS（Intel / Apple Silicon）；Windows 用 `start.bat` | — |
+| 依赖 | 无。不需要 `npm install`，不需要数据库 / Redis | — |
+| 磁盘 | 视产物规模，百 MB 级起步 | — |
 
-安装 Node（二选一）：
+### 2.1 安装 Node.js（按操作系统）
 
 ```bash
-# Ubuntu / Debian
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs
+# Ubuntu / Debian / 麒麟 / 统信
+curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+sudo apt-get install -y nodejs
 
-# 或 nvm（不需要 root）
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash && nvm install 20
+# RHEL / CentOS / Rocky / Alma / Fedora
+curl -fsSL https://rpm.nodesource.com/setup_20.x | sudo bash -
+sudo dnf install -y nodejs            # CentOS 7 用 yum
+
+# Alpine
+apk add --no-cache nodejs npm
+
+# macOS
+brew install node@20
+
+# 通用（免 root，可多版本共存）
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
+nvm install 20
 ```
+
+Windows：`winget install OpenJS.NodeJS.LTS`、`scoop install nodejs-lts`，或下载官方 `.msi`（勾选 Add to PATH）。
+
+### 2.2 国内网络加速
+
+```bash
+# nvm 换 Node 二进制镜像
+export NVM_NODEJS_ORG_MIRROR=https://npmmirror.com/mirrors/node/
+
+# Homebrew 换清华镜像（macOS）
+export HOMEBREW_API_DOMAIN="https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/api"
+export HOMEBREW_BOTTLE_DOMAIN="https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles"
+
+# Alpine 换阿里云源
+sed -i 's#dl-cdn.alpinelinux.org#mirrors.aliyun.com#g' /etc/apk/repositories && apk update
+
+# npm（本项目零依赖，只有装可选 pg 驱动时才用到）
+npm config set registry https://registry.npmmirror.com
+```
+
+### 2.3 离线 / 内网安装
+
+在有网机器下载对应架构的官方二进制包，解压后把 `bin` 加进 `PATH`：
+
+```bash
+# 官方：https://nodejs.org/dist/v20.18.0/
+# 国内：https://npmmirror.com/mirrors/node/v20.18.0/
+tar -xf node-v20.18.0-linux-x64.tar.xz -C /opt
+export PATH=/opt/node-v20.18.0-linux-x64/bin:$PATH      # 写进 ~/.bashrc 更省事
+node -v
+```
+
+macOS 用 `darwin-x64` / `darwin-arm64` 包，Windows 用 `win-x64.zip`（解压后加进系统变量 `PATH`）。
+
+### 2.4 代理
+
+模型 API 与 GitLab 访问走企业代理时，**在启动脚本前导出**（服务继承该环境）：
+
+```bash
+export HTTPS_PROXY=http://proxy.example.com:8080
+export HTTP_PROXY=http://proxy.example.com:8080
+export NO_PROXY=127.0.0.1,localhost,.example.com
+./start.sh 8799
+```
+
+`./start.sh --check` 会显示当前是否已识别到代理变量。git 走代理：`git config --global http.proxy http://proxy.example.com:8080`。
 
 ## 三、目录结构
 
 ```
 argus-v*-linux/
-  start.sh                启动脚本（端口 / CRV_HOST 见上文）
+  start.sh                启动脚本（含启动前自检，--check 只检查不启动）
+  start.bat               同一套自检的 Windows 版（解压到 Windows 上可直接双击）
   VERSION                 版本号
   app/
     server.js             服务入口
@@ -125,6 +190,15 @@ console.log("owner:",o.username,"新密码:",pw);'
 
 ## 六、常见问题
 
+- **启动脚本直接退出并打印「环境自检未通过」**：按提示处理即可，对照表：
+  | 提示 | 含义 | 处理 |
+  |---|---|---|
+  | 未找到 Node.js | PATH 里没有 node | 按 2.1 安装；离线见 2.3 |
+  | Node.js 版本过低 | 低于 18（或 sqlite 场景低于 22.5） | 升级 Node，或把 `metadata` 改回 `json` |
+  | 缺少全局 fetch | 用了精简运行时 | 换官方 Node 18+ |
+  | 端口已被占用 | 有别的进程占着 | `./start.sh 8799` 换端口，或停掉占用进程（脚本会给出命令） |
+  | 数据目录不可写 | 属主/权限不对 | `sudo chown -R $(id -un) app/data` |
+  | 程序文件不完整 | 解压缺文件 | 重新解压发布包 |
 - **打开是空白 / 连不上**：确认端口未被占用（`lsof -i:8799`），且启动时看到"已启动"日志；对局域网访问需 `CRV_HOST=0.0.0.0`。
 - **页面提示未配置模型**：右上角「设置」填 API Key（Key 只在本地保存，接口返回时脱敏）。
 - **agent 模式不可用**：说明本机没有装 claude / costrict / opencode / codex 任一 CLI，或桥接未启动；详见页面内「📖 文档 → 常见问题排查」。

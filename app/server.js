@@ -185,6 +185,26 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// 监听失败时给可操作提示，而不是抛一整段堆栈（start.sh 会提前探测，这里兜住直接 node 启动的情况）
+server.on('error', (e) => {
+  const code = e && e.code;
+  if (code === 'EADDRINUSE') {
+    console.error(`[启动失败] 端口 ${PORT} 已被占用（${HOST}:${PORT}）`);
+    console.error(`  换个端口：node server.js ${PORT + 1}`);
+    console.error(`  查占用：  lsof -nP -iTCP:${PORT} -sTCP:LISTEN   # Linux: ss -ltnp | grep :${PORT}`);
+    console.error(`           Windows: netstat -ano | findstr :${PORT}   → taskkill /PID <PID> /F`);
+  } else if (code === 'EACCES') {
+    console.error(`[启动失败] 无权限绑定 ${HOST}:${PORT}（<1024 的端口需要 root）`);
+    console.error(`  建议改用 8788 / 8799 这类 >1024 的端口。`);
+  } else if (code === 'EADDRNOTAVAIL') {
+    console.error(`[启动失败] 监听地址不可用：${HOST}（本机没有这个 IP）`);
+    console.error(`  CRV_HOST 只能填本机已有的地址，或用 0.0.0.0 监听全部网卡。`);
+  } else {
+    console.error('[启动失败] ' + (e && e.message ? e.message : String(e)));
+  }
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, () => {
   // 断点续跑：重启时未完成任务重新入队（异步实现（Redis）同样适用）
   Promise.resolve(queue.resume()).then(resumed => {

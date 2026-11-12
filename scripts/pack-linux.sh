@@ -37,6 +37,8 @@ fi
 # ---- 启动脚本与部署说明 ----
 cp "$ROOT/scripts/templates/start.sh" "$STAGE/start.sh"
 chmod +x "$STAGE/start.sh"
+# Windows 版启动脚本随包附带：解压到 Windows 上可直接双击（同一套自检，Node 要求一致）
+[ -f "$ROOT/scripts/templates/start.bat" ] && cp "$ROOT/scripts/templates/start.bat" "$STAGE/start.bat"
 cp "$ROOT/scripts/templates/README-DEPLOY.md" "$STAGE/README.md"
 echo "$VERSION" > "$STAGE/VERSION"
 
