@@ -3654,6 +3654,33 @@
     syncFindingsModeSeg();
   });
 
+  // ---------- 版本可见性（v2.6.10） ----------
+  // 目的：一眼看出「浏览器里跑的前端」和「服务端」是不是同一版。
+  // 排查「页面缺功能/像是旧版」时，先看顶栏徽标，再看是不是需要强刷。
+  function ownBuildVer() {
+    const s = document.querySelector('script[src*="app.js"]');
+    const m = s && /[?&]v=([0-9.]+)/.exec(s.getAttribute('src') || '');
+    return m ? m[1] : '';
+  }
+  async function initVersionBadge() {
+    const el = $('verBadge');
+    const fe = ownBuildVer();
+    let srv = null;
+    try { srv = await api('/api/version'); } catch (e) { srv = null; } // 旧服务端没有该接口
+    const srvVer = (srv && srv.version) || '';
+    if (el) {
+      el.textContent = 'v' + (srvVer || fe || '?');
+      el.title = `前端资源 ${fe || '?'} / 服务端 ${srvVer || '未知'}${srv && srv.node ? '（Node ' + srv.node + '）' : ''}`;
+      el.classList.toggle('warn', !!(fe && srvVer && fe !== srvVer));
+    }
+    if (srvVer) document.title = `智鉴 Argus v${srvVer} · AI 代码评审平台`;
+    if (!srv && fe) {
+      console.warn('[Argus] 服务端没有 /api/version：可能跑的是旧版本，或前后端不是同一份代码');
+    } else if (srvVer && fe && fe !== srvVer) {
+      toast(`前端资源 v${fe} 与服务端 v${srvVer} 不一致，请强制刷新（Ctrl/Cmd+Shift+R）`);
+    }
+  }
+
   // ---------- 启动 ----------
   // v2.5：最前面先问 /api/site/config —— 站点工作目录没定时强制引导，且必须发生在登录（账号表在 dataDir 里）之前。
   // 接口报错 / 旧后端 → initSite 降级为「已配置」，绝不会卡死页面。
@@ -3661,6 +3688,7 @@
     const siteReady = await initSite();
     // 折叠最先接线：它只依赖静态 DOM，放在最前面可避免后续初始化异常导致按钮失效
     initFolds();
+    initVersionBadge();                       // 顶栏版本徽标 + 前后端版本一致性检查（不阻塞启动）
     setSrc(state.src, { persist: false });   // v2.4：恢复上次选择的仓库来源（本地目录 / Git 地址）
     // 初始化视图模式
     setViewMode(state.viewMode);

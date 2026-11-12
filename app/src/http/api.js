@@ -22,6 +22,13 @@ const { estimateGeneration, estimateFromFiles } = require('../engine/cost');
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
 const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = require('../core/site');
 
+// 版本号：包根目录的 VERSION（app/ 的上一级）。前端据此分辨「页面是不是旧版」。
+const APP_VERSION = (() => {
+  try { return fs.readFileSync(path.join(__dirname, '..', '..', '..', 'VERSION'), 'utf8').trim(); }
+  catch (e) { return 'unknown'; }
+})();
+const STARTED_AT = new Date().toISOString();
+
 function json(res, code, obj, headers) {
   const body = JSON.stringify(obj);
   res.writeHead(code, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, headers || {}));
@@ -131,6 +138,14 @@ function createApi(deps) {
     };
     if (req.method === 'GET' && pathname === '/api/auth/config') {
       return json(res, 200, authFlags());
+    }
+    // 版本自报：前端展示 + 排查「页面像是旧版/缺功能」（v2.6.10）
+    if (req.method === 'GET' && pathname === '/api/version') {
+      return json(res, 200, {
+        app: 'argus-v2', version: APP_VERSION, node: process.version,
+        pid: process.pid, startedAt: STARTED_AT,
+        uptimeSec: Math.round(process.uptime())
+      });
     }
     if (req.method === 'POST' && pathname === '/api/auth/login') {
       if (!(auth && auth.enabled)) return json(res, 200, { ok: true, user: { username: 'local', displayName: '本地模式', role: 'owner' }, enabled: false });

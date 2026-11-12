@@ -84,6 +84,16 @@ header .ver {
   -webkit-background-clip: text; background-clip: text; color: transparent;
 }
 header .sub { color: var(--header-sub); font-size: 11px; letter-spacing: 0.3px; opacity: 0.85; }
+/* 版本徽标：一眼分辨跑的是哪一版（排查「页面像旧版」时最有用） */
+header .ver-badge {
+  font-size: 10px; font-weight: 600; letter-spacing: 0.3px; line-height: 1;
+  padding: 3px 6px; border-radius: 999px; align-self: center;
+  color: var(--header-sub); background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14);
+  cursor: default; user-select: none;
+}
+header .ver-badge.warn {
+  color: #FFE3A3; background: rgba(255,183,0,0.16); border-color: rgba(255,183,0,0.45);
+}
 
 /* 主导航（文字式，弱化边框，靠 hover 反馈） */
 header .hdr-nav { display: flex; align-items: center; gap: 2px; }

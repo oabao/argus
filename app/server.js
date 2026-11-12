@@ -154,7 +154,8 @@ function serveStatic(res, urlPath) {
 // site/config + site/init（v2.5：站点引导发生在创建账号之前 —— 账号表就在 dataDir 里，必须先定 dataDir）
 const PUBLIC_APIS = new Set([
   '/api/auth/login', '/api/auth/register', '/api/auth/config', '/api/auth/me', '/api/webhook/gitlab',
-  '/api/site/config', '/api/site/init'
+  '/api/site/config', '/api/site/init',
+  '/api/version'   // 版本自报：未登录也要能看，用于排查「页面是不是旧版」
 ]);
 
 function authGate(req, pathname) {
