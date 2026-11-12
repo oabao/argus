@@ -207,7 +207,10 @@ class Auth {
     if (!USERNAME_RE.test(username)) return { ok: false, error: USERNAME_RULE_MSG };
     if (password.length < 6) return { ok: false, error: '密码至少 6 位' };
     const users = this._readUsers();
-    if (users.some(u => u.username === username)) return { ok: false, error: '用户名已存在' };
+    if (users.some(u => u.username === username)) {
+      // code 供前端区分「撞名」与其它校验失败：撞名应引导去登录，而不是让用户反复试
+      return { ok: false, error: '用户名已存在', code: 'USERNAME_TAKEN' };
+    }
     const bootstrapping = users.length === 0;           // 首个账号 = 所有者（不受邀请制限制）
     if (!bootstrapping && !this.allowSignup) {
       return { ok: false, error: '注册已关闭，请联系管理员创建账号' };
@@ -272,7 +275,7 @@ class Auth {
     if (!ROLES.includes(role)) return { ok: false, error: '未知角色：' + role };
     const err = this._assertManager(actor, role);
     if (err) return { ok: false, error: err };
-    if (this._readUsers().some(u => u.username === username)) return { ok: false, error: '用户名已存在' };
+    if (this._readUsers().some(u => u.username === username)) return { ok: false, error: '用户名已存在', code: 'USERNAME_TAKEN' };
     const salt = crypto.randomBytes(12).toString('hex');
     const u = {
       id: crypto.randomBytes(6).toString('hex'), username,

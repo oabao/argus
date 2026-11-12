@@ -2999,7 +2999,17 @@
       state.needSetup = false;
       applyAuthState(r.user || null);
       location.reload();
-    } catch (e) { $('loginMsg').textContent = e.message; }
+    } catch (e) {
+      if (e.code === 'USERNAME_TAKEN') {
+        // 撞名 = 这个实例（或它指向的站点工作目录）里已经有这个账号：
+        // 直接切到登录并保留已填用户名，别让用户对着注册框反复试
+        state.needSetup = false;
+        setLoginMode('login');
+        $('loginMsg').textContent = `「${username}」已存在，请输入密码直接登录（忘记密码：管理员可在「用户管理」重置，owner 见文档「常见问题」）`;
+      } else {
+        $('loginMsg').textContent = e.message;
+      }
+    }
   }
   $('btnLogout').addEventListener('click', async () => {
     try { await api('/api/auth/logout', {}); } catch (e) { /* 忽略 */ }

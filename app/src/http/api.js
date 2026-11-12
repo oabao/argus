@@ -143,7 +143,7 @@ function createApi(deps) {
       // 自助注册：空表 → owner；否则 developer（allowSignup: false 时明确拒绝，不静默成功）
       if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: '当前为免登录模式，无需注册' });
       const r = auth.register({ username: body.username, password: body.password, displayName: body.displayName });
-      if (!r.ok) return json(res, 400, { ok: false, error: r.error });
+      if (!r.ok) return json(res, 400, { ok: false, error: r.error, code: r.code || null });
       res.setHeader('Set-Cookie', `crv_token=${r.token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax`);
       return json(res, 200, { ok: true, token: r.token, user: r.user, ...authFlags() });
     }

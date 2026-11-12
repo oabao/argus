@@ -215,7 +215,14 @@ server.listen(PORT, HOST, () => {
     if (resumed) console.log(`已恢复 ${resumed} 个未完成任务（断点续跑）`);
     if (auth.enabled) {
       if (auth.needsSetup()) console.log('登录已开启（默认）：首次打开页面请「创建所有者账号」，第一个注册的账号即为所有者');
-      else console.log(`登录已开启：共 ${auth.listUsers().length} 个账号，打开页面登录（评论会署名，可 @ 成员）`);
+      else {
+        // 明确列出已有账号（尤其 owner）：换目录/复用旧数据时，一眼看出「为什么提示账号已存在」
+        const list = auth.listUsers();
+        const owner = list.find(u => u.role === 'owner');
+        const names = list.slice(0, 3).map(u => u.username).join('、') + (list.length > 3 ? ' 等' : '');
+        console.log(`登录已开启：共 ${list.length} 个账号（${names}）${owner ? '，owner：' + owner.username : ''}` +
+          ' —— 打开页面用已有账号登录，不需要再注册');
+      }
       if (!auth.allowSignup) console.log('自助注册已关闭（auth.allowSignup: false）：新账号需管理员在「用户管理」里创建');
     } else {
       console.log('免登录个人模式（auth.enabled: false）：评论作者记为 local；需要署名与 @成员请开启登录');

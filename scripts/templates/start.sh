@@ -360,6 +360,34 @@ if [ "$MODE" != "help" ]; then
     fail "数据目录不可写：${DATA_DIR}（sudo chown -R \$(id -un) 该目录）"
   fi
 
+  # --- 已有账号（直接回答「首次运行为什么说用户名已存在」）---
+  if [ "$MAJ" -ge 18 ]; then
+    ACC_INFO="$("$NODE_RESOLVED" -e '
+      const fs = require("fs"), path = require("path");
+      const appDir = process.argv[1];
+      let dir = path.join(appDir, "data");
+      try {
+        const s = JSON.parse(fs.readFileSync(path.join(dir, "site.json"), "utf8"));
+        if (s && s.dataDir) dir = s.dataDir;
+      } catch (e) {}
+      let list = null;
+      try {
+        const u = JSON.parse(fs.readFileSync(path.join(dir, "users.json"), "utf8"));
+        list = Array.isArray(u) ? u : (u.users || []);
+      } catch (e) {}
+      if (list && list.length) {
+        const names = list.slice(0, 3).map(x => x.username + "(" + (x.role || "-") + ")").join("、") + (list.length > 3 ? " 等" : "");
+        process.stdout.write("EXISTS 已有 " + list.length + " 个：" + names + "（数据目录 " + dir + "）");
+      } else {
+        process.stdout.write("NONE 尚未创建（数据目录 " + dir + "，首次打开会引导创建所有者）");
+      }
+    ' "$APP" 2>/dev/null)"
+    case "$ACC_INFO" in
+      EXISTS*) okline "账号" "${ACC_INFO#EXISTS }" ;;
+      NONE*)   infoline "账号" "${ACC_INFO#NONE }" ;;
+    esac
+  fi
+
   # --- 可选能力 ---
   if [ -f "$DIR/local-agent/server.js" ]; then
     infoline "agent 桥接" "已内置（装 CLI 后可用，未装自动退回模型直连）"
