@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
-<link rel="stylesheet" href="/styles.css?v=2.6.22">
+<link rel="stylesheet" href="/styles.css?v=2.6.23">
 </head>
 <body>
 <header>
@@ -83,31 +83,43 @@
 </section>
 
 <section id="reviewBar" class="review-bar hidden">
-  <span id="reviewMeta"></span>
-  <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request"></span>
-  <span id="riskBadges" class="risk-badges keep-on-fold" title="AI 评审发现按严重度统计（点击「评审发现」查看明细并处置）"></span>
-  <span id="agentBadge" class="agent-badge hidden keep-on-fold" title="解读由本地 code agent 完成（能读整个仓库）">本地 Agent</span>
-  <span id="barSummary" class="bar-summary keep-on-fold hidden" title="当前评审策略要点"></span>
-  <span class="spacer keep-on-fold"></span>
-  <span class="seg" id="findingsModeSeg" title="AI 评审发现的模型策略：单模型（主模型）或多模型并行（相同问题跨模型合并，标注共识来源）">
-    <button id="fmSingle" class="seg-btn active">单模型</button>
-    <button id="fmParallel" class="seg-btn">并行评审</button>
-  </span>
-  <label class="kb-toggle" id="kbToggleWrap" title="生成说明与提问时自动检索知识库相关片段注入模型上下文">
-    <input type="checkbox" id="kbToggle"> 结合知识库<span id="kbCount"></span>
-  </label>
-  <span class="seg" id="viewSeg" title="差异展示方式">
-    <button id="vmUnified" class="seg-btn active">行内</button>
-    <button id="vmSplit" class="seg-btn">左右对比</button>
-  </span>
-  <button id="btnGenerate" class="primary" title="为差异生成 AI 改动说明（可先查看成本评估）">生成 AI 说明</button>
-  <span id="genEstimate" class="estimate"></span>
-  <button id="btnFindings" class="primary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是草稿（人守门）">AI 评审发现</button>
-  <button id="btnGitlabPush" class="ghost hidden" title="把评审结论回写为 MR 评论（采纳的发现/待处理发现），不触碰合并状态">回写 MR 评论</button>
-  <button id="btnArchive" class="ghost" title="把当前评审结论归档到报告中心（快照，不随后续变化而变）">归档报告</button>
-  <button id="btnRegen" class="ghost" title="忽略已有产物，全部重新生成">全部重算</button>
-  <button id="btnClear" class="ghost danger" title="删除已保存的说明与问答记录">清除记录</button>
-  <button id="btnBarFold" class="mini keep-on-fold" title="收起/展开评审工具条（选择会被记住）">收起</button>
+  <!-- 第一行：状态（只读信息 + 展示偏好），视觉最轻 -->
+  <div class="rb-row rb-status">
+    <span id="reviewMeta" class="rb-meta"></span>
+    <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request"></span>
+    <span id="riskBadges" class="risk-badges keep-on-fold" title="AI 评审发现按严重度统计（点击「评审发现」查看明细并处置）"></span>
+    <span id="agentBadge" class="agent-badge hidden keep-on-fold" title="解读由本地 code agent 完成（能读整个仓库）">本地 Agent</span>
+    <span id="barSummary" class="bar-summary keep-on-fold hidden" title="当前评审策略要点"></span>
+    <span class="spacer"></span>
+    <span class="seg seg-sm" id="viewSeg" title="差异展示方式">
+      <button id="vmUnified" class="seg-btn active">行内</button>
+      <button id="vmSplit" class="seg-btn">左右对比</button>
+    </span>
+    <button id="btnBarFold" class="mini keep-on-fold" title="收起/展开评审工具条（选择会被记住）">收起</button>
+  </div>
+  <!-- 第二行：操作（策略选择 + 主操作 + 低频操作收纳） -->
+  <div class="rb-row rb-actions">
+    <span class="seg seg-sm" id="findingsModeSeg" title="AI 评审发现的模型策略：单模型（主模型）或多模型并行（相同问题跨模型合并，标注共识来源）">
+      <button id="fmSingle" class="seg-btn active">单模型</button>
+      <button id="fmParallel" class="seg-btn">并行评审</button>
+    </span>
+    <label class="kb-toggle" id="kbToggleWrap" title="生成说明与提问时自动检索知识库相关片段注入模型上下文">
+      <input type="checkbox" id="kbToggle"><span>知识库</span><span id="kbCount" class="kb-count"></span>
+    </label>
+    <span class="spacer"></span>
+    <span id="genEstimate" class="estimate"></span>
+    <button id="btnGenerate" class="primary" title="为差异生成 AI 改动说明（可先查看成本评估）">生成 AI 说明</button>
+    <button id="btnFindings" class="secondary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是草稿（人守门）">AI 评审发现</button>
+    <details class="more-menu" id="moreMenu">
+      <summary class="mini" title="归档报告 / 全部重算 / 清除记录 / 回写 MR 评论">更多</summary>
+      <div class="more-body">
+        <button id="btnGitlabPush" class="ghost hidden" title="把评审结论回写为 MR 评论（采纳的发现/待处理发现），不触碰合并状态">回写 MR 评论</button>
+        <button id="btnArchive" class="ghost" title="把当前评审结论归档到报告中心（快照，不随后续变化而变）">归档报告</button>
+        <button id="btnRegen" class="ghost" title="忽略已有产物，全部重新生成">全部重算</button>
+        <button id="btnClear" class="ghost danger" title="删除已保存的说明与问答记录">清除记录</button>
+      </div>
+    </details>
+  </div>
 </section>
 
 <main>
@@ -618,6 +630,6 @@
   <a class="doc-link-mini" href="/docs.html" target="_blank" rel="noopener">使用文档</a>
 </footer>
 
-<script src="/app.js?v=2.6.22"></script>
+<script src="/app.js?v=2.6.23"></script>
 </body>
 </html>

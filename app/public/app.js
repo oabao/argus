@@ -2096,8 +2096,11 @@
     seg.style.display = parallelable ? '' : 'none';
     $('fmSingle').classList.toggle('active', state.findingsMode !== 'parallel');
     $('fmParallel').classList.toggle('active', state.findingsMode === 'parallel');
-    $('fmParallel').textContent = `并行评审 ×${models + agents}` +
-      (agents ? `（含 agent ×${agents}）` : '');
+    // 段控只显示规模（并行 ×N），「含 agent ×N」放 title —— 否则按钮文字太长、看着像输入框
+    $('fmParallel').textContent = `并行 ×${models + agents}`;
+    seg.title = (state.findingsMode === 'parallel'
+      ? `当前并行评审：${models + agents} 个评审器（模型 ×${models}${agents ? `，本地 agent ×${agents}` : ''}）`
+      : '当前单模型评审：只用主模型找问题') + '；点按钮切换策略';
   }
 
   // v2：风险总览徽章（严重度四色，全站同义）
@@ -2130,7 +2133,15 @@
   }
 
   function updateKbCountLabel() {
-    $('kbCount').textContent = state.kbDocs ? `（${state.kbDocs} 篇）` : '（空，点右上角「知识库」导入）';
+    // 工具条只放结论（空 / N 篇），完整说明放 title，避免一长串提示把工具条撑乱
+    const el = $('kbCount');
+    if (el) el.textContent = state.kbDocs ? `${state.kbDocs} 篇` : '空';
+    const wrap = $('kbToggleWrap');
+    if (wrap) {
+      wrap.title = state.kbDocs
+        ? `知识库已导入 ${state.kbDocs} 篇：生成说明与提问时自动检索相关片段注入上下文`
+        : '知识库为空：点右上角「知识库」导入后，生成说明与提问会自动检索相关片段';
+    }
     $('kbToggle').disabled = !state.kbDocs;
   }
 
@@ -2146,6 +2157,21 @@
   });
 
   $('btnRegen').addEventListener('click', () => openCostModal('all'));
+
+  // 「更多」菜单：点任一项后自动收起；点面板外面 / 按 Esc 也收起（原生 details 不会自己关）
+  (() => {
+    const menu = $('moreMenu');
+    if (!menu) return;
+    menu.querySelectorAll('.more-body button').forEach(b => {
+      b.addEventListener('click', () => { menu.open = false; });
+    });
+    document.addEventListener('click', (e) => {
+      if (menu.open && !menu.contains(e.target)) menu.open = false;
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && menu.open) menu.open = false;
+    });
+  })();
 
   $('btnExport').addEventListener('click', () => {
     if (state.key) window.location.href = '/api/export?key=' + state.key;
