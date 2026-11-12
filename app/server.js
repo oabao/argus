@@ -2,12 +2,14 @@
 // 渐进式部署（6.0）：不装任何外部组件即可运行（个人模式默认值）；
 // config.yaml 只写需要改的项（storage / queue / auth / gitlab / agent / title）。
 // 启动：node server.js [端口]   默认 8788
+// 监听：默认只绑 127.0.0.1；部署到服务器需要对局域网/公网提供服务时设 CRV_HOST=0.0.0.0
 'use strict';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
 const PORT = Number(process.argv[2]) || Number(process.env.CRV_PORT) || 8788;
+const HOST = process.env.CRV_HOST || '127.0.0.1';
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 
@@ -183,10 +185,11 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
+server.listen(PORT, HOST, () => {
   // 断点续跑：重启时未完成任务重新入队（异步实现（Redis）同样适用）
   Promise.resolve(queue.resume()).then(resumed => {
-    console.log(`${appTitle} v2 已启动：http://127.0.0.1:${PORT}`);
+    console.log(`${appTitle} v2 已启动：http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}` +
+      (HOST === '0.0.0.0' ? '（已监听 0.0.0.0，局域网可访问）' : ''));
     console.log('零依赖个人模式 · 产物存储：' + ((config.storage && config.storage.artifacts) || 'local') +
       '（' + path.join(DATA_DIR, 'reviews') + '，格式兼容 v1）');
     if (resumed) console.log(`已恢复 ${resumed} 个未完成任务（断点续跑）`);

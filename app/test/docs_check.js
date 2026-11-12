@@ -54,7 +54,7 @@ const FEATURES = [
   ['GitLab', 'GitLab 集成'], ['回写', '回写评论'], ['Webhook', 'Webhook'], ['幂等', 'Webhook 幂等'],
   ['归档', '报告归档'], ['讨论纪要', '讨论纪要'], ['模型透明度', '模型透明度'],
   ['viewer', '角色 viewer'], ['owner', '角色 owner'], ['scrypt', '口令散列'],
-  ['v1', 'v1 迁移'], ['S3', 'S3 企业组件'], ['Redis', 'Redis 队列'],
+  ['v1', 'v1 迁移'], ['S3', 'S3 企业组件'], ['Redis', 'Redis 队列'], ['CRV_HOST', '监听地址（Linux 部署）'],
   // 入口
   ['文档', '文档入口（导航）']
 ];
