@@ -228,6 +228,69 @@ function createApi(deps) {
       llm.saveSettings(next); return json(res, 200, { ok: true });
     }
 
+    // ================= 模型连通性测试（v2.6.18：设置页「测试模型」） =================
+    // 用与生产完全相同的请求形状打一次最小调用，成功返回耗时与模型回复；
+    // 失败返回可贴回的诊断包（请求 URL/脱敏头/请求体 + 响应状态/正文片段），便于反馈定位。
+    if (req.method === 'POST' && pathname === '/api/llm/test') {
+      const t0 = Date.now();
+      const preset = (llm.PROVIDERS || {})[body.provider] || (llm.PROVIDERS || {}).custom || {};
+      const base = String(body.baseUrl || preset.baseUrl || '').replace(/\/+$/, '');
+      const model = String(body.model || preset.model || '');
+      let apiKey = String(body.apiKey || '');
+      // 设置页回显的是掩码 Key（sk-****），此时用服务端已保存的真实 Key
+      if (/\*{3,}/.test(apiKey)) apiKey = String(llm.loadSettings().apiKey || '');
+      const endpoint = base + '/chat/completions';
+      const reqBody = { model, messages: [{ role: 'user', content: 'ping，请只回复 pong（连通性测试）' }], temperature: 0.3, stream: false };
+      const request = {
+        method: 'POST', url: endpoint,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + (apiKey ? apiKey.slice(0, 4) + '***' : '（空）')
+        },
+        body: reqBody
+      };
+      if (!base) return json(res, 400, { ok: false, stage: 'config', error: '未配置 Base URL（选服务商或填覆盖地址）', request });
+      if (!apiKey) return json(res, 400, { ok: false, stage: 'config', error: '未配置 API Key', request });
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 20000);
+      let res2 = null;
+      try {
+        res2 = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+          body: JSON.stringify(reqBody), signal: ctrl.signal
+        });
+      } catch (e) {
+        clearTimeout(timer);
+        return json(res, 200, {
+          ok: false, stage: 'network', ms: Date.now() - t0, request,
+          error: '请求未到达模型端点：' + (e.name === 'AbortError' ? '超时（20s）' : String(e.message || e)) +
+            '（检查：端点可达性、HTTPS_PROXY/NO_PROXY、DNS、证书）'
+        });
+      }
+      clearTimeout(timer);
+      const text = await res2.text().catch(() => '');
+      const response = {
+        status: res2.status, statusText: res2.statusText,
+        contentType: res2.headers.get('content-type') || '',
+        bodySnippet: text.slice(0, 1500)
+      };
+      const ms = Date.now() - t0;
+      if (!res2.ok) return json(res, 200, { ok: false, stage: 'http', ms, request, response, error: 'HTTP ' + res2.status + ' ' + res2.statusText });
+      const head = text.trimStart();
+      if (!head.startsWith('{') && !head.startsWith('[')) {
+        return json(res, 200, { ok: false, stage: 'parse', ms, request, response, error: '返回的不是 JSON（多半 Base URL 指到了网页，或被网关/代理拦截）' });
+      }
+      let data = null;
+      try { data = JSON.parse(text); } catch (e) {
+        return json(res, 200, { ok: false, stage: 'parse', ms, request, response, error: 'JSON 解析失败：' + e.message });
+      }
+      const reply = data && data.choices && data.choices[0] && data.choices[0].message && String(data.choices[0].message.content || '').trim();
+      if (!reply) return json(res, 200, { ok: false, stage: 'shape', ms, request, response, error: '返回缺 choices[0].message.content（可能不是标准 OpenAI 兼容端点）' });
+      return json(res, 200, { ok: true, ms, request, reply: reply.slice(0, 120), model: data.model || model });
+    }
+
     // ================= 规则库（M4） =================
     if (req.method === 'GET' && pathname === '/api/rules') {
       return json(res, 200, rules.load());

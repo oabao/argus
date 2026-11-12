@@ -45,6 +45,8 @@ const ROUTE_PERMS = {
   'POST /api/gitlab/push': 'reviewer',
   // 取消任务：有副作用（会中断正在跑的生成/评审）→ developer
   'POST /api/job/cancel': 'developer',
+  // 模型连通性测试：发起外部请求但只读、最小消耗 → developer
+  'POST /api/llm/test': 'developer',
   // 注：/api/repo（加载仓库分支）、/api/files（取文件内容）、/api/agent/status（探测 agent）
   //     都是读操作，按设计留在 viewer；/api/gitlab/status|projects|mrs 同理。
   // 规则库：保存与删除都归 admin（与 save 对齐，避免「要 admin 才能存、谁都能删」）

@@ -465,6 +465,19 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 .agent-status .chip.ok { background: var(--ok-soft); color: var(--ok-text); }
 .agent-status .chip.no { background: var(--sev-major-soft); color: var(--sev-major); }
 
+/* v2.6.18：模型连通性测试的诊断展示区（请求/响应原文，等宽滚动） */
+.llm-test-diag { margin-top: 8px; border: 1px solid var(--border, #d0d7de); border-radius: 8px; background: var(--panel-2, #f6f8fa); }
+.llm-test-diag .diag-sec { padding: 8px 10px 0; font-size: 12px; }
+.llm-test-diag .diag-sec b { display: block; margin-bottom: 4px; color: var(--muted); font-weight: 600; }
+.llm-test-diag pre {
+  margin: 0 0 8px; padding: 8px; max-height: 180px; overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+  background: var(--code-bg, #fff); border: 1px solid var(--border, #d0d7de); border-radius: 6px;
+}
+.llm-test-diag .diag-actions { display: flex; align-items: center; gap: 10px; padding: 0 10px 10px; }
+.llm-test-diag .diag-actions .hint { margin: 0; }
+
 .cost-body { background: var(--bg); border-radius: 8px; padding: 10px 14px; margin: 8px 0; line-height: 2; }
 .scope-row { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
 .scope-row + .scope-row { margin-top: 4px; padding-top: 8px; border-top: 1px dashed var(--border); }

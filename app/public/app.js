@@ -2591,6 +2591,8 @@
     $('agentStatus').innerHTML = '';
     $('agentMsg').textContent = '';
     $('setMsg').textContent = '';
+    $('modelTestMsg').textContent = '';
+    $('modelTestDiag').classList.add('hidden');
     $('settingsMask').classList.remove('hidden');
   });
   $('btnSettingsCancel').addEventListener('click', () => $('settingsMask').classList.add('hidden'));
@@ -2619,6 +2621,66 @@
       refreshModelCount();
       refreshEstimate();
     } catch (e) { $('setMsg').textContent = e.message; }
+  });
+
+  // v2.6.18：模型连通性测试 —— 用当前表单值（未保存）实测一次；
+  // 失败给完整诊断包（请求 URL/脱敏头/请求体 + 响应状态/正文片段），可一键复制反馈
+  function llmTestDiagText(r) {
+    const lines = [];
+    lines.push('[模型连通性测试] ' + (r.ok ? '成功' : '失败'));
+    lines.push('阶段: ' + (r.stage || '-'));
+    if (r.error) lines.push('错误: ' + r.error);
+    if (r.ms != null) lines.push('耗时: ' + r.ms + 'ms');
+    if (r.request) {
+      lines.push('', '== 请求 ==', r.request.method + ' ' + r.request.url);
+      Object.entries(r.request.headers || {}).forEach(([k, v]) => lines.push(k + ': ' + v));
+      lines.push('', JSON.stringify(r.request.body, null, 2));
+    }
+    if (r.response) {
+      lines.push('', '== 响应 ==',
+        'HTTP ' + r.response.status + ' ' + r.response.statusText + '（' + (r.response.contentType || '未知类型') + '）',
+        r.response.bodySnippet || '（空）');
+    }
+    return lines.join('\n');
+  }
+  function renderLlmTestDiag(r) {
+    let html = '<div class="diag-body">';
+    if (r.request) {
+      html += '<div class="diag-sec"><b>请求</b><pre>' + esc(r.request.method + ' ' + r.request.url + '\n' +
+        Object.entries(r.request.headers || {}).map(([k, v]) => k + ': ' + v).join('\n') + '\n\n' +
+        JSON.stringify(r.request.body, null, 2)) + '</pre></div>';
+    }
+    if (r.response) {
+      html += '<div class="diag-sec"><b>响应</b><pre>' + esc('HTTP ' + r.response.status + ' ' + r.response.statusText +
+        '（' + (r.response.contentType || '未知类型') + '）\n' + (r.response.bodySnippet || '（空）')) + '</pre></div>';
+    }
+    html += '<div class="diag-actions"><button id="btnCopyDiag" type="button" class="ghost">复制诊断信息</button>' +
+      '<span class="hint">复制后直接粘贴给我即可，API Key 已脱敏</span></div></div>';
+    return html;
+  }
+  $('btnModelTest').addEventListener('click', async () => {
+    const msg = $('modelTestMsg'), diag = $('modelTestDiag');
+    msg.textContent = '测试中…（20s 超时）';
+    diag.classList.add('hidden'); diag.innerHTML = '';
+    try {
+      const r = await api('/api/llm/test', {
+        provider: $('setProvider').value,
+        apiKey: $('setApiKey').value.trim(),
+        model: $('setModel').value.trim(),
+        baseUrl: $('setBaseUrl').value.trim()
+      });
+      if (r.ok) {
+        msg.innerHTML = '<span style="color:var(--ok-text)">✓ 连通成功（' + r.ms + 'ms）：' + esc(r.reply || '') + '</span>';
+      } else {
+        msg.innerHTML = '<span style="color:var(--sev-blocker)">✗ ' + esc(r.error || '失败') + '</span>';
+        diag.innerHTML = renderLlmTestDiag(r);
+        diag.classList.remove('hidden');
+        diag.querySelector('#btnCopyDiag').addEventListener('click', async () => {
+          const okc = await copyText(llmTestDiagText(r));
+          toast(okc ? '诊断信息已复制，可直接粘贴反馈' : '复制失败，请手动选择复制');
+        });
+      }
+    } catch (e) { msg.textContent = e.message; }
   });
 
   // ---------- 多模型评审：副模型编辑（settings 内嵌） ----------
