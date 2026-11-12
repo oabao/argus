@@ -133,6 +133,7 @@ const MIME = {
 };
 function serveStatic(res, urlPath) {
   let p = urlPath === '/' ? '/index.html' : urlPath;
+  try { p = decodeURIComponent(p); } catch (e) { /* 非法编码按原样，必然 404 */ } // 支持中文文件名（如内置文档）
   const file = path.join(PUBLIC_DIR, path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
   if (!file.startsWith(PUBLIC_DIR) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     res.writeHead(404); res.end('Not Found'); return;

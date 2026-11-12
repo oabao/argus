@@ -691,6 +691,8 @@
 
   // ---------- 历史记录 ----------
   $('btnHistory').addEventListener('click', openHistory);
+  // 使用文档（独立页面，新窗口打开不丢当前现场）
+  $('btnDocs').addEventListener('click', () => window.open('/docs.html', '_blank'));
   $('btnHistClose').addEventListener('click', () => $('histMask').classList.add('hidden'));
 
   async function openHistory() {

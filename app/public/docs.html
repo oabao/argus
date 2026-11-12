@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>使用文档 · 智鉴 Argus</title>
+<style>
+  :root{
+    --bg:#f6f7fb; --panel:#fff; --ink:#1c2233; --muted:#5b6b82; --line:#e2e8f0;
+    --brand:#3B5BDB; --ai:#7048E8; --hover:#eef2ff; --code-bg:#f1f3f8;
+    --sb-w:290px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#12151d; --panel:#1a1e2a; --ink:#e6e9f2; --muted:#8b96ad; --line:#2a3040;
+      --brand:#7c97f5; --ai:#9f7cf3; --hover:#232838; --code-bg:#161a26;
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.75 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+  /* ---------- 侧栏 ---------- */
+  .sidebar{position:fixed;inset:0 auto 0 0;width:var(--sb-w);background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;z-index:10}
+  .sb-head{padding:18px 18px 12px;border-bottom:1px solid var(--line)}
+  .sb-title{font-size:17px;font-weight:700;display:flex;align-items:center;gap:8px}
+  .sb-title .logo{background:var(--brand);color:#fff;border-radius:7px;padding:2px 8px;font-size:13px}
+  .sb-sub{color:var(--muted);font-size:12px;margin-top:4px}
+  .sb-search{margin-top:10px;width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font-size:13px;outline:none}
+  .sb-search:focus{border-color:var(--brand)}
+  .sb-nav{flex:1;overflow:auto;padding:10px 10px 20px}
+  .grp{font-size:12px;color:var(--muted);font-weight:700;margin:16px 8px 6px;letter-spacing:.05em}
+  .doc-link{display:block;padding:8px 10px;border-radius:8px;text-decoration:none;color:var(--ink);font-size:14px;line-height:1.4}
+  .doc-link .d{color:var(--muted);font-size:12px;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .doc-link:hover{background:var(--hover)}
+  .doc-link.active{background:var(--hover);border-left:3px solid var(--brand);padding-left:7px;font-weight:600}
+  .doc-link.hidden{display:none}
+  .sb-foot{padding:10px 18px;border-top:1px solid var(--line);font-size:12px}
+  .sb-foot a{color:var(--brand);text-decoration:none}
+  /* ---------- 主区 ---------- */
+  .main{margin-left:var(--sb-w);padding:36px 48px 90px;max-width:980px}
+  .crumb{color:var(--muted);font-size:13px;margin-bottom:14px}
+  .doc h1{font-size:26px;margin:0 0 6px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+  .doc h2{font-size:19px;margin:30px 0 10px;padding-left:10px;border-left:4px solid var(--brand)}
+  .doc h3{font-size:16px;margin:22px 0 8px;color:var(--ai)}
+  .doc p{margin:10px 0}
+  .doc ul,.doc ol{padding-left:24px;margin:10px 0}
+  .doc li{margin:4px 0}
+  .doc code{background:var(--code-bg);border-radius:5px;padding:1px 6px;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ai)}
+  .doc pre{background:var(--code-bg);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow:auto;font:13px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace}
+  .doc pre code{background:none;padding:0;color:var(--ink)}
+  .doc blockquote{margin:12px 0;padding:10px 16px;border-left:4px solid var(--ai);background:var(--hover);border-radius:0 8px 8px 0;color:var(--ink)}
+  .doc table{border-collapse:collapse;width:100%;margin:14px 0;font-size:14px}
+  .doc th,.doc td{border:1px solid var(--line);padding:8px 12px;text-align:left;vertical-align:top}
+  .doc th{background:var(--code-bg)}
+  .doc a{color:var(--brand)}
+  .doc hr{border:none;border-top:1px solid var(--line);margin:24px 0}
+  .doc img{max-width:100%}
+  .prevnext{display:flex;justify-content:space-between;gap:12px;margin-top:48px;border-top:1px solid var(--line);padding-top:20px}
+  .prevnext a{color:var(--brand);text-decoration:none;font-size:14px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 16px;max-width:46%}
+  .prevnext a:hover{border-color:var(--brand)}
+  .prevnext .next{text-align:right;margin-left:auto}
+  .loading,.err{color:var(--muted);padding:40px 0;text-align:center}
+  .err{color:#d64545}
+  /* ---------- 窄屏 ---------- */
+  .menu-btn{display:none;position:fixed;top:12px;left:12px;z-index:20;background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--ink);padding:6px 12px;font-size:14px}
+  @media (max-width:860px){
+    .sidebar{transform:translateX(-100%);transition:transform .2s}
+    .sidebar.open{transform:none}
+    .main{margin-left:0;padding:60px 20px 60px}
+    .menu-btn{display:block}
+  }
+</style>
+</head>
+<body>
+<button class="menu-btn" id="menuBtn">☰ 目录</button>
+<nav class="sidebar" id="sidebar">
+  <div class="sb-head">
+    <div class="sb-title"><span class="logo">智鉴</span>使用文档</div>
+    <div class="sb-sub" id="sbSub">AI 代码评审平台 · 产品说明与使用指南</div>
+    <input class="sb-search" id="sbSearch" placeholder="搜索文档标题…">
+  </div>
+  <div class="sb-nav" id="sbNav"></div>
+  <div class="sb-foot"><a href="/">← 返回工作台</a></div>
+</nav>
+<main class="main">
+  <div class="crumb" id="crumb"></div>
+  <article class="doc" id="doc"><div class="loading">加载中…</div></article>
+  <div class="prevnext" id="prevnext"></div>
+</main>
+<script>
+(function(){
+'use strict';
+/* ---------- 轻量 Markdown 渲染（零依赖）：标题/列表/代码/表格/引用/粗斜体/链接 ---------- */
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function inline(s){
+  return s
+    .replace(/`([^`]+)`/g,(m,c)=>'<code>'+esc(c)+'</code>')
+    .replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
+    .replace(/\*([^*\n]+)\*/g,'<em>$1</em>')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>');
+}
+function renderMd(src){
+  const lines=String(src||'').replace(/\r\n?/g,'\n').split('\n');
+  const out=[];let i=0;
+  while(i<lines.length){
+    const line=lines[i];
+    // 代码块
+    if(/^```/.test(line)){
+      const buf=[];i++;
+      while(i<lines.length&&!/^```/.test(lines[i])){buf.push(lines[i]);i++;}
+      i++;
+      out.push('<pre><code>'+esc(buf.join('\n'))+'</code></pre>');
+      continue;
+    }
+    // 表格
+    if(/^\s*\|.*\|\s*$/.test(line)&&i+1<lines.length&&/^\s*\|[\s:|-]+\|\s*$/.test(lines[i+1])){
+      const rows=[];rows.push(line);i+=2;
+      while(i<lines.length&&/^\s*\|.*\|\s*$/.test(lines[i])){rows.push(lines[i]);i++;}
+      const cells=r=>r.trim().replace(/^\||\|$/g,'').split('|').map(c=>inline(esc(c.trim())));
+      let h='<table><thead><tr>'+cells(rows[0]).map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>';
+      for(let r=1;r<rows.length;r++)h+='<tr>'+cells(rows[r]).map(c=>'<td>'+c+'</td>').join('')+'</tr>';
+      out.push(h+'</tbody></table>');
+      continue;
+    }
+    // 标题
+    const h=/^(#{1,4})\s+(.*)$/.exec(line);
+    if(h){const lv=h[1].length;out.push('<h'+lv+'>'+inline(esc(h[2]))+'</h'+lv+'>');i++;continue;}
+    // 引用
+    if(/^>\s?/.test(line)){
+      const buf=[];
+      while(i<lines.length&&/^>\s?/.test(lines[i])){buf.push(lines[i].replace(/^>\s?/,''));i++;}
+      out.push('<blockquote>'+inline(esc(buf.join('\n'))).replace(/\n/g,'<br>')+'</blockquote>');
+      continue;
+    }
+    // 分割线
+    if(/^\s*(-{3,}|\*{3,})\s*$/.test(line)){out.push('<hr>');i++;continue;}
+    // 无序列表
+    if(/^\s*[-*]\s+/.test(line)){
+      const buf=[];
+      while(i<lines.length&&/^\s*[-*]\s+/.test(lines[i])){buf.push('<li>'+inline(esc(lines[i].replace(/^\s*[-*]\s+/,'')))+'</li>');i++;}
+      out.push('<ul>'+buf.join('')+'</ul>');
+      continue;
+    }
+    // 有序列表
+    if(/^\s*\d+\.\s+/.test(line)){
+      const buf=[];
+      while(i<lines.length&&/^\s*\d+\.\s+/.test(lines[i])){buf.push('<li>'+inline(esc(lines[i].replace(/^\s*\d+\.\s+/,'')))+'</li>');i++;}
+      out.push('<ol>'+buf.join('')+'</ol>');
+      continue;
+    }
+    // 空行 / 段落
+    if(!line.trim()){i++;continue;}
+    const buf=[line];i++;
+    while(i<lines.length&&lines[i].trim()&&!/^(#{1,4}\s|```|>\s?|\s*[-*]\s|\s*\d+\.\s|\s*\|)/.test(lines[i])){buf.push(lines[i]);i++;}
+    out.push('<p>'+inline(esc(buf.join(' ')))+'</p>');
+  }
+  return out.join('\n');
+}
+/* ---------- 目录与加载 ---------- */
+const $=id=>document.getElementById(id);
+let MANIFEST=null,FLAT=[];
+async function init(){
+  try{
+    const r=await fetch('/docs/index.json',{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    MANIFEST=await r.json();
+  }catch(e){
+    $('doc').innerHTML='<div class="err">文档清单加载失败：'+esc(e.message)+'</div>';
+    return;
+  }
+  if(MANIFEST.title)$('sbSub').textContent=MANIFEST.title;
+  FLAT=[];
+  $('sbNav').innerHTML=(MANIFEST.groups||[]).map(g=>
+    '<div class="grp">'+esc(g.name)+'</div>'+
+    (g.docs||[]).map(d=>{
+      FLAT.push(d);
+      return '<a class="doc-link" data-file="'+esc(d.file)+'" href="#'+encodeURIComponent(d.file)+'">'+
+        esc(d.title)+(d.desc?'<div class="d">'+esc(d.desc)+'</div>':'')+'</a>';
+    }).join('')
+  ).join('');
+  $('sbSearch').addEventListener('input',e=>{
+    const q=e.target.value.trim().toLowerCase();
+    document.querySelectorAll('.doc-link').forEach(a=>{
+      a.classList.toggle('hidden',!!q&&!a.textContent.toLowerCase().includes(q));
+    });
+  });
+  document.querySelectorAll('.doc-link').forEach(a=>a.addEventListener('click',()=>{
+    if(window.innerWidth<=860)$('sidebar').classList.remove('open');
+  }));
+  $('menuBtn').addEventListener('click',()=>$('sidebar').classList.toggle('open'));
+  window.addEventListener('hashchange',loadFromHash);
+  loadFromHash();
+}
+function currentFile(){
+  const f=decodeURIComponent(location.hash.replace(/^#/,''));
+  return FLAT.some(d=>d.file===f)?f:(FLAT[0]&&FLAT[0].file);
+}
+async function loadFromHash(){
+  const file=currentFile();
+  if(!file)return;
+  document.querySelectorAll('.doc-link').forEach(a=>a.classList.toggle('active',a.dataset.file===file));
+  const meta=FLAT.find(d=>d.file===file);
+  $('crumb').textContent='文档 / '+(meta?meta.title:file);
+  $('doc').innerHTML='<div class="loading">加载中…</div>';
+  try{
+    const r=await fetch('/docs/'+encodeURIComponent(file),{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    $('doc').innerHTML=renderMd(await r.text());
+    window.scrollTo(0,0);
+    // 上一篇 / 下一篇
+    const idx=FLAT.findIndex(d=>d.file===file);
+    const p=FLAT[idx-1],n=FLAT[idx+1];
+    $('prevnext').innerHTML=
+      (p?'<a href="#'+encodeURIComponent(p.file)+'">← '+esc(p.title)+'</a>':'<span></span>')+
+      (n?'<a class="next" href="#'+encodeURIComponent(n.file)+'">'+esc(n.title)+' →</a>':'');
+  }catch(e){
+    $('doc').innerHTML='<div class="err">文档加载失败：'+esc(e.message)+'</div>';
+  }
+}
+init();
+})();
+</script>
+</body>
+</html>
