@@ -725,6 +725,49 @@ async function okAsync(name, fn) {
     assert.strictEqual(h1, h2);
   });
 
+  // v2.6.17 回归：模型直连时「1 个 hunk 未返回」的真实成因 ——
+  // 重试只发单个 hunk，模型通常只回四段正文、不写 `### [HUNK_ID]` 标题，
+  // 旧逻辑用 parseHunkSections 解析结果为 {}，于是判定「仍未返回」并放弃。
+  // 现在单点补一律接受 fallbackBody，保证每个 hunk 都有说明。
+  await okAsync('说明生成：单 hunk 重试只回正文（无 HUNK_ID 标题）也能补回', async () => {
+    const { createExplainer } = require(path.join(APP, 'src/engine/explainer.js'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-md-'));
+    const git = (...a) => execFileSync('git', a, { cwd: tmp, stdio: 'pipe' });
+    git('init', '-q', '.');
+    git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    const md = ['# 任务', '', '## 背景', 'A', '', '## 设计', 'B', '']
+      .concat(Array.from({ length: 40 }, (_, i) => '说明行 ' + i))
+      .concat(['', '## 风险', 'C', '']).join('\n');
+    fs.writeFileSync(path.join(tmp, 'plan.md'), md);
+    git('add', '-A'); git('commit', '-qm', 'v1');
+    fs.writeFileSync(path.join(tmp, 'plan.md'), md.replace('\nA\n', '\nA-v2\n').replace('\nC\n', '\nC-v2\n'));
+    git('add', '-A'); git('commit', '-qm', 'v2');
+
+    let calls = 0;
+    const llm = {
+      loadSettings: () => ({}), resolveLLM: () => ({ model: 'fake' }),
+      llmChat: async (msgs) => {
+        calls++;
+        const ids = [...msgs[msgs.length - 1].content.matchAll(/\[HUNK_ID\] ([0-9a-f]{8})/g)].map(m => m[1]);
+        if (calls === 1) return `### [${ids[0]}] plan.md @@ -1,7 +1,7 @@\n**改动逻辑**：x\n**为什么这样改**：y\n**影响面**：z\n**风险点**：w`;
+        return '**改动逻辑**：风险段落更新\n**为什么这样改**：任务推进\n**影响面**：无\n**风险点**：无';  // 故意不带标题
+      }
+    };
+    const store = {};
+    let handler = null;
+    createExplainer({
+      artifacts: { loadReview: async () => null, saveReview: async (k, s) => Object.assign(store, s) },
+      llm, kb: { buildBlock: async () => ({ block: '', used: 0 }) }, agent: null,
+      queue: { on: (t, h) => { if (t === 'generate') handler = h; } }
+    });
+    const logs = [];
+    const ctx = { report: l => logs.push(l), touch: () => {}, isCanceled: () => false };
+    await handler({ payload: { repo: tmp, base: 'HEAD~1', target: 'HEAD', key: 'k', useKb: false, viaAgent: false } }, ctx);
+    assert.strictEqual(Object.keys(store.hunks || {}).length, 2, '两处 hunk 都要有说明，日志：' + logs.join(' | '));
+    assert.ok(!logs.some(l => l.includes('仍有')), '不应再有「仍有 N 个 hunk 未返回」，日志：' + logs.join(' | '));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
   console.log(`\n结果：${passed} 通过，${failed} 失败`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

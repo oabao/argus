@@ -298,7 +298,7 @@ function createExplainer(deps) {
           }
           const missing = f.hunks.filter(h => !gotIds.has(h.id));
           if (missing.length) {
-            ctx.report(`  ↻ ${missing.length} 个 hunk 未返回，重试一次…`);
+            ctx.report(`  ↻ ${missing.length} 个 hunk 未返回（${missing.map(h => h.id).join('、')}），重试一次…`);
             const retryPrompt = [`文件路径：${f.path}`];
             if (kbRes.block) retryPrompt.push(kbRes.block);
             retryPrompt.push(hunkBlock(missing));
@@ -313,8 +313,31 @@ function createExplainer(deps) {
                 if (missing.some(h => h.id === id)) { hunks[id] = { file: f.path, body }; gotIds.add(id); }
               }
             } catch (e) { /* 重试失败不阻塞整体 */ }
+
+            // v2.6.17：重试仍缺 → 逐处单点补。
+            // 关键：单 hunk 调用时模型经常只回四段正文、不写 `### [HUNK_ID]` 标题，
+            // 只用 parseHunkSections 会再次判为「未返回」（这就是「仍有 1 个 hunk 未返回」的主因），
+            // 因此单点补一律接受 fallbackBody（从 **改动逻辑** 起截取整段）。
+            const still0 = f.hunks.filter(h => !gotIds.has(h.id));
+            for (const h of still0.slice(0, 5)) {
+              try {
+                const content3 = await llm.llmChat([
+                  { role: 'system', content: SYSTEM_PROMPT },
+                  { role: 'user', content: [`文件路径：${f.path}`, kbRes.block || '', hunkBlock([h]),
+                    '\n只输出四段正文（**改动逻辑** / **为什么这样改** / **影响面** / **风险点**），不要写任何标题或 HUNK_ID。'
+                  ].filter(Boolean).join('\n') }
+                ]);
+                const g3 = parseHunkSections(content3);
+                const body3 = g3[h.id] || fallbackBody(content3);
+                if (body3) {
+                  hunks[h.id] = { file: f.path, body: body3 };
+                  gotIds.add(h.id);
+                  ctx.report(`    ↻ 单点补回 ${h.id}`);
+                }
+              } catch (e) { ctx.report(`    ⚠ 单点补失败 ${h.id}：${String(e.message).slice(0, 80)}`); }
+            }
             const still = f.hunks.filter(h => !gotIds.has(h.id));
-            if (still.length) ctx.report(`  ⚠ ${f.path} 仍有 ${still.length} 个 hunk 未返回说明（可重试该文件）`);
+            if (still.length) ctx.report(`  ⚠ ${f.path} 仍有 ${still.length} 个 hunk 未返回说明（${still.map(h => h.id).join('、')}，可重试该文件）`);
           }
         } catch (e) {
           ctx.report(`  ✗ ${f.path} 生成失败：${e.message}`);
