@@ -190,6 +190,15 @@ console.log("owner:",o.username,"新密码:",pw);'
 
 ## 六、常见问题
 
+- **解压时刷一屏 `tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'`，目录里还多出 `._app`、`._start.sh` 这类文件**：
+  macOS 打的包里带了 mac 扩展属性（pax 头 + AppleDouble 文件），Linux 的 GNU tar 不认识。**v2.6.8 起已修正**（改用 GNU 格式打包，解压零警告、无 `._` 文件）。
+  手上是旧包时的处理（`._` 只是元数据，删掉不影响运行）：
+
+  ```bash
+  tar -xzf argus-v2.6.7-linux.tar.gz 2>/dev/null   # 警告可忽略
+  find argus-v2.6.7-linux -name '._*' -delete
+  ```
+
 - **启动脚本直接退出并打印「环境自检未通过」**：按提示处理即可，对照表：
   | 提示 | 含义 | 处理 |
   |---|---|---|

@@ -52,7 +52,69 @@ done
 if [ -n "$(find "$STAGE/app/data" -mindepth 1 2>/dev/null | head -1)" ]; then echo "[中止] app/data 非空"; exit 1; fi
 
 # ---- 打包 ----
+# macOS 的 bsdtar 会把扩展属性写成 pax 扩展头，并为每个文件生成 ._xxx（AppleDouble）。
+# 后果：Linux 的 GNU tar 解压时刷一屏 "Ignoring unknown extended header keyword
+#       'LIBARCHIVE.xattr.com.apple.provenance'"，还落一地 ._ 文件。
+# 注意 com.apple.provenance 是受系统保护的属性，xattr -c 清不掉、--no-xattrs/--no-mac-metadata
+# 也压不住，所以这里改用 python 的 tarfile 直接写 GNU 格式（不产生任何 pax 头）。
+export COPYFILE_DISABLE=1
+find "$STAGE" -name '._*' -type f -delete 2>/dev/null || true
+if command -v xattr >/dev/null 2>&1; then xattr -cr "$STAGE" 2>/dev/null || true; fi
+
 TGZ="$OUT_DIR/${NAME}.tar.gz"
-tar -czf "$TGZ" -C "$(dirname "$STAGE")" "$NAME"
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$TGZ" "$(dirname "$STAGE")" "$NAME" <<'PY'
+import os, sys, tarfile
+out, parent, name = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3]
+def walk(p):
+    yield p
+    if os.path.isdir(p) and not os.path.islink(p):
+        for e in sorted(os.listdir(p)):
+            yield from walk(os.path.join(p, e))
+with tarfile.open(out, 'w:gz', format=tarfile.GNU_FORMAT, compresslevel=9) as t:
+    for p in walk(os.path.join(parent, name)):
+        t.add(p, arcname=os.path.relpath(p, parent), recursive=False)
+print('  打包格式：GNU tar（不含任何 mac 扩展属性）')
+PY
+else
+  TAR_OPTS=""
+  if tar --no-mac-metadata -cf /dev/null -T /dev/null >/dev/null 2>&1; then TAR_OPTS="--no-mac-metadata"; fi
+  # shellcheck disable=SC2086
+  tar $TAR_OPTS -czf "$TGZ" -C "$(dirname "$STAGE")" "$NAME"
+  echo "  [警告] 未找到 python3，退回系统 tar；若在 Linux 解压出现扩展头警告可忽略"
+fi
+
+# ---- 打包自检：Linux 解压必须干净（无 ._ 文件，也无 pax 扩展属性）----
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$TGZ" <<'PY'
+import sys, tarfile
+bad = []
+with tarfile.open(sys.argv[1]) as t:
+    for m in t.getmembers():
+        if m.name.split('/')[-1].startswith('._'):
+            bad.append('AppleDouble 文件: ' + m.name)
+        if getattr(m, 'pax_headers', None):
+            bad.append('pax 扩展属性: %s → %s' % (m.name, ','.join(sorted(m.pax_headers))))
+if bad:
+    print('[中止] 包内仍含 mac 元数据，Linux 解压会有垃圾文件/警告：')
+    for b in bad[:8]:
+        print('  ' + b)
+    sys.exit(1)
+print('  校验通过：无 ._ 文件、无 pax 扩展属性')
+PY
+fi
+
+# 若有 GNU tar，再真实解压一次（完全模拟 Linux 用户的操作）看有没有警告
+if command -v gtar >/dev/null 2>&1; then
+  XDIR="$(mktemp -d)"; XLOG="$(mktemp)"
+  if gtar -xzf "$TGZ" -C "$XDIR" 2>"$XLOG"; then
+    if grep -q 'Ignoring unknown extended header' "$XLOG"; then
+      echo "[中止] GNU tar 解压仍有扩展头警告，见 $XLOG"; rm -rf "$XDIR"; exit 1
+    fi
+    echo "  GNU tar 试解压通过：无扩展头警告、无 ._ 文件"
+  fi
+  rm -rf "$XDIR" "$XLOG"
+fi
+
 echo "✓ 已生成：${TGZ}（$(du -h "$TGZ" | cut -f1)）"
 echo "  解压：tar -xzf $(basename "$TGZ") && cd ${NAME} && ./start.sh"
