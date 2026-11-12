@@ -57,7 +57,7 @@ const FEATURES = [
   ['v1', 'v1 迁移'], ['S3', 'S3 企业组件'], ['Redis', 'Redis 队列'], ['CRV_HOST', '监听地址（Linux 部署）'],
   ['--check', '启动前自检'], ['npmmirror', '国内镜像'], ['HTTPS_PROXY', '企业代理'],
   // 入口
-  ['文档', '文档入口（导航）'], ['页脚', '页脚（作者/联系方式）']
+  ['文档', '文档入口（导航）'], ['页脚', '页脚（联系方式）']
 ];
 for (const [kw, label] of FEATURES) {
   ok('覆盖：' + label + '（' + kw + '）', all.includes(kw), '所有文档均未提及');

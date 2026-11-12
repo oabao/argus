@@ -495,7 +495,7 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 .hist-badge.none { background: var(--bg); color: var(--faint); }
 
 .toast {
-  /* 抬到页脚之上，避免提示条压住作者信息（页脚高 34px） */
+  /* 抬到页脚之上，避免提示条压住联系方式（页脚高 34px） */
   position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%);
   background: var(--header-bg); color: #fff; border-radius: 999px;
   padding: 8px 20px; font-size: 12px; z-index: 3000;
@@ -776,7 +776,7 @@ tr.hunk-head .hh-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: 
 .src-badge.local { background: var(--ok-soft); color: var(--ok-text); }
 .hist-top .src-badge { align-self: center; }
 
-/* ================= 站点页脚（作者与联系方式） ================= */
+/* ================= 站点页脚（联系方式与文档入口） ================= */
 /* 布局改造：body 改为纵向 flex —— 页头 / 工具栏 / 主区(flex:1) / 页脚，
    主区自动吃掉剩余高度，页脚永远贴在可视区底部；不再依赖 100vh-130 这类固定算式，
    工具栏换行或多行时也不会把页脚挤到屏幕外。 */
