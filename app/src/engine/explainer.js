@@ -8,7 +8,7 @@ const { parseUnifiedDiff, decorateHunks, hunkIdsOf, fingerprintOf } = require('.
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape } = require('../core/contract');
 const { buildMarkdown } = require('../report/report');
-const { FLOWCHART_PROMPT, isTestPath, validateFlowcharts, renderFlowchartHtml } = require('./flowchart');
+const { FLOWCHART_PROMPT, isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml } = require('./flowchart');
 // 注意：不能顶层 require('./detector') —— detector 也 require 本模块（hunkBlock），
 // 顶层互相 require 会形成循环依赖、拿到半成品导出。extractJson 改为调用时惰性获取。
 
@@ -114,8 +114,14 @@ function createExplainer(deps) {
 
   // v2.6：勾选流程图时，对本文件的非测试 hunk 调一次 agent（深读仓库），按 hunk 渲染独立 HTML。
   // 返回 {hunkId: {html, agent, at}}；失败返回 {} 且不影响说明本身。
-  async function genFlowchartsForFile(f, repo, ctx) {
+  // v2.6.2：fcDocsOn 由 handler 传入（同一轮生成只读一次设置）；false 时文档文件跳过
+  async function genFlowchartsForFile(f, repo, ctx, fcDocsOn) {
     if (isTestPath(f.path)) { ctx.report(`  ↷ ${f.path} 是测试/规格文件，跳过流程图`); return {}; }
+    // 纯文档文件的流程图（描述其指向的代码链路）默认生成，可在设置里关掉
+    if (isDocPath(f.path) && fcDocsOn === false) {
+      ctx.report(`  ↷ ${f.path} 是文档文件，按设置跳过流程图`);
+      return {};
+    }
     const { extractJson } = require('./detector'); // 惰性：规避与 detector 的循环依赖
     // v2.6.1：JSON 输出更长，单批最多 2 处，避免后段被截断
     const batches = splitHunkBatches(f.hunks, 2);
@@ -188,6 +194,7 @@ function createExplainer(deps) {
     let fcTotal = 0;    // 本轮新产出的流程图数
     // 流程图仅本地 agent 深读仓库才有意义（直连模型看不到仓库全貌）；存储不支持时静默跳过
     const wantFc = !!(payload.flowchart && viaAgent && agent && typeof artifacts.saveFlowchartHtml === 'function');
+    const fcDocsOn = wantFc ? llm.loadSettings().flowchartForDocs !== false : true; // v2.6.2：文档改动默认生成，可关
     if (wantFc) ctx.report('已勾选流程图：每处非测试改动将额外生成「代码调用链 + 业务链路」HTML');
 
     const files = deriveFiles(payload);
@@ -317,13 +324,23 @@ function createExplainer(deps) {
       // v2.6：流程图跟说明同生命周期 —— 本文件的说明本轮被（重新）生成，其流程图也（重新）生成
       if (wantFc) {
         try {
-          const fc = await genFlowchartsForFile(f, repo, ctx);
+          const fc = await genFlowchartsForFile(f, repo, ctx, fcDocsOn);
           for (const [id, item] of Object.entries(fc)) {
             try {
               await artifacts.saveFlowchartHtml(key, id, item.html);
               flowcharts[id] = { file: f.path, at: item.at, agent: item.agent };
               fcTotal++;
             } catch (e) { ctx.report(`  ⚠ 流程图保存失败（${id}）：${String(e.message).slice(0, 80)}`); }
+          }
+          // v2.6.2：说明本轮重建、但流程图按设置不生成（文档跳过）时，旧流程图一并清理，
+          // 避免「新说明 + 旧流程图」错位回填（同 orphan 语义，只是原因是有意跳过）
+          if (fcDocsOn === false && isDocPath(f.path)) {
+            for (const h of f.hunks) {
+              if (flowcharts[h.id]) {
+                delete flowcharts[h.id];
+                try { await artifacts.deleteFlowchartHtml(key, h.id); } catch (e) { /* 忽略 */ }
+              }
+            }
           }
         } catch (e) { ctx.report(`  ⚠ 流程图生成异常（不影响说明）：${String(e.message).slice(0, 120)}`); }
       }

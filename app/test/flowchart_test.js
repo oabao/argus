@@ -5,7 +5,7 @@ const assert = require('assert');
 const path = require('path');
 
 const APP = path.join(__dirname, '..');
-const { isTestPath, validateFlowcharts, renderFlowchartHtml } = require(path.join(APP, 'src/engine/flowchart'));
+const { isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml } = require(path.join(APP, 'src/engine/flowchart'));
 
 let passed = 0, failed = 0;
 function ok(name, fn) {
@@ -28,6 +28,21 @@ ok('测试文件过滤：业务代码不误伤', () => {
     'src/main.js', 'app/contest/winner.ts', 'lib/latest/news.py',
     'src/attest.js', 'pkg/testing_util/prod.go'.replace('testing_util', 'testingutil')
   ]) assert.strictEqual(isTestPath(p), false, p + ' 不应判为测试文件');
+});
+
+// ---------- 1b. 纯文档文件识别（v2.6.2：flowchartForDocs 开关的判定口径） ----------
+ok('文档文件识别：常见纯文档后缀', () => {
+  for (const p of [
+    'docs/en/admin/FE_configuration.md', 'docs/cover_pages/bi_tools.mdx',
+    'README.markdown', 'docs/spec.mkd', 'notes.rst', 'manual.adoc',
+    'design/flow.asciidoc', 'docs/legacy.txt'
+  ]) assert.strictEqual(isDocPath(p), true, p + ' 应判为文档文件');
+});
+ok('文档文件识别：代码/配置不误伤', () => {
+  for (const p of [
+    'src/main.js', 'src/md.js', 'src/format/mdx.ts', 'docs/config.json',
+    'app/modk.go', 'lib/rest.go'
+  ]) assert.strictEqual(isDocPath(p), false, p + ' 不应判为文档文件');
 });
 
 // ---------- 2. 契约校验 ----------

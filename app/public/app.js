@@ -2273,8 +2273,11 @@
   }));
 
   // ---------- v2.6：流程图勾选项与额度预估 ----------
-  // 与服务端 engine/flowchart.js 的过滤口径保持一致：测试/规格文件不生成
+  // 与服务端 engine/flowchart.js 的过滤口径保持一致：测试/规格文件不生成；
+  // 纯文档文件默认生成（v2.6.2，可按设置关闭）
   const FC_TEST_RE = /(^|\/)(__tests__|tests?|specs?|fixtures?|mocks?)\/|\.(test|spec)\.[cm]?[jt]sx?$|(?:^|\/)(test|spec)_|_(test|spec)\.[a-z0-9]+$/i;
+  const FC_DOC_RE = /\.(md|mdx|markdown|mkd|rst|adoc|asciidoc|txt)$/i;
+  function fcDocsOn() { return !settingsCache || settingsCache.flowchartForDocs !== false; }
   function syncFcRow() {
     const isAgent = currentMode() === 'agent';
     $('fcGroup').classList.toggle('hidden', !isAgent);
@@ -2296,15 +2299,16 @@
       paths = scope === 'all' ? state.files.map(f => f.path) : filesMissingCoverage();
     }
     const want = new Set(paths);
-    return state.files.filter(f => want.has(f.path) && !FC_TEST_RE.test(f.path));
+    return state.files.filter(f => want.has(f.path) && !FC_TEST_RE.test(f.path) && (fcDocsOn() || !FC_DOC_RE.test(f.path)));
   }
   function updateFcNote() {
     if (currentMode() !== 'agent') { $('fcNote').textContent = ''; return; }
     const files = fcScopeFiles();
     const hunks = files.reduce((s, f) => s + f.hunks.length, 0);
+    const docTag = fcDocsOn() ? '' : '（文档文件按设置跳过）';
     $('fcNote').textContent = files.length
-      ? `流程图额度预估：${files.length} 个非测试文件 / ${hunks} 处改动，约 ${files.length} 次 agent 深读调用，额外耗时约 ${files.length * 30}~${files.length * 60} 秒；按你本机 agent CLI 计费（额度取决于本地订阅，上方模型费用估算不含此项）。`
-      : '当前范围内没有需要生成流程图的非测试改动。';
+      ? `流程图额度预估：${files.length} 个非测试文件${docTag} / ${hunks} 处改动，约 ${files.length} 次 agent 深读调用，额外耗时约 ${files.length * 30}~${files.length * 60} 秒；按你本机 agent CLI 计费（额度取决于本地订阅，上方模型费用估算不含此项）。`
+      : `当前范围内没有需要生成流程图的非测试改动。${docTag}`;
   }
   $('chkFlowchart').addEventListener('change', updateFcNote);
 
@@ -2531,6 +2535,7 @@
     $('setAgentEnv').value = s.agentEnv || '';
     fillAgentPresets(null);
     $('setAgentPreset').value = s.agentPreset || '';
+    $('setFcDocs').checked = s.flowchartForDocs !== false; // v2.6.2：文档改动是否生成流程图（默认开）
     syncAgentBox();
     renderReviewModels(s.reviewModels || []);
     renderReviewAgents(s.reviewAgents || []);
@@ -2556,6 +2561,7 @@
         agentModel: $('setAgentModel').value.trim(),
         agentEnv: $('setAgentEnv').value.trim(),
         agentToken: (settingsCache && settingsCache.agentToken) || '',
+        flowchartForDocs: $('setFcDocs').checked, // v2.6.2
         reviewModels: collectReviewModels(),
         reviewAgents: collectReviewAgents(),
         arbitratorEnabled: $('setArbitrator').checked

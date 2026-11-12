@@ -295,6 +295,10 @@
         <input id="setAgentModel" type="text" placeholder="deepseek-flash / glm-4.6">
         <label>环境变量（每行 KEY=VALUE，直接传给 agent 进程）</label>
         <textarea id="setAgentEnv" rows="5" placeholder="ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic&#10;ANTHROPIC_AUTH_TOKEN=sk-...&#10;ANTHROPIC_MODEL=deepseek-flash[1m]&#10;CLAUDE_CODE_EFFORT_LEVEL=max"></textarea>
+        <label class="agent-switch">
+          <input type="checkbox" id="setFcDocs" checked>
+          <span><b>文档改动也生成流程图</b>（.md/.mdx 等纯文档改动的流程图画的是「该文档指向的代码链路」，可核对文档更新但代码未改的错位；关闭则跳过文档文件，节省 agent 调用）</span>
+        </label>
         <div class="agent-row">
           <button id="btnAgentTest" type="button" class="ghost">测试连接</button>
           <span id="agentMsg" class="hint"></span>
@@ -601,6 +605,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=2.6.0"></script>
+<script src="/app.js?v=2.6.2"></script>
 </body>
 </html>

@@ -32,6 +32,11 @@ const FLOWCHART_PROMPT =
 const TEST_RE = /(^|\/)(__tests__|tests?|specs?|fixtures?|mocks?)\/|\.(test|spec)\.[cm]?[jt]sx?$|(?:^|\/)(test|spec)_|_(test|spec)\.[a-z0-9]+$/i;
 function isTestPath(p) { return TEST_RE.test(String(p || '')); }
 
+// v2.6.2：纯文档文件。默认仍生成流程图（文档改动的流程图画的是「它指向/依赖的代码链路」，
+// 评审人可据此核对「文档更新了但代码没改」的错位）；settings.flowchartForDocs=false 时跳过。
+const DOC_RE = /\.(md|mdx|markdown|mkd|rst|adoc|asciidoc|txt)$/i;
+function isDocPath(p) { return DOC_RE.test(String(p || '')); }
+
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -170,4 +175,4 @@ svg{width:100%;height:auto;display:block}
 </div></body></html>`;
 }
 
-module.exports = { FLOWCHART_PROMPT, isTestPath, validateFlowcharts, renderFlowchartHtml };
+module.exports = { FLOWCHART_PROMPT, isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml };
