@@ -59,6 +59,7 @@ const FEATURES = [
   ['/api/version', '版本自报'],
   ["--dir", 'agent 参数兼容降级'], ['too many arguments', '参数个数不兼容'], ['csc', 'cs / csc 两种 CLI 分流'],
   ['WebFetch', '内网预检失败'], ['未返回', 'hunk 未返回说明'], ['Unexpected token', '模型端点返回 HTML 排查'],
+  ['Input must be provided', 'csc 提示词经 stdin'],
   ['测试模型', '模型连通性测试'], ['/api/llm/test', '连通性测试接口'], ['逐文件', '逐文件落盘'],
   ['停止', '任务停止按钮'],
   // 入口
