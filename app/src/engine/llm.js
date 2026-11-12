@@ -97,8 +97,25 @@ function createLlm(dataDir) {
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
       body: JSON.stringify({ model, messages, temperature: 0.3, stream: false })
     });
-    if (!res.ok) throw new Error('LLM HTTP ' + res.status + '：' + (await res.text().catch(() => '')).slice(0, 300));
-    const data = await res.json();
+    const text = await res.text().catch(() => '');
+    if (!res.ok) throw new Error('LLM HTTP ' + res.status + '：' + text.slice(0, 300));
+    // 端点返回 HTML（典型：Base URL 指向了网页/被网关或代理拦成错误页）时，
+    // 直接 JSON.parse 只会抛 "Unexpected token '<'"，看不出原因——先识别再报可诊断的错误
+    const head = text.trimStart();
+    if (!head.startsWith('{') && !head.startsWith('[')) {
+      const kind = /^</i.test(head) ? 'HTML 页面' : '非 JSON 内容';
+      throw new Error(
+        '模型端点返回了' + kind + '而非 JSON（响应开头：' + head.slice(0, 120).replace(/\s+/g, ' ') + '）。' +
+        '通常是 Base URL 填错（指到了网站首页而不是 API）、内网网关/代理拦截，或端点要求额外鉴权。' +
+        '请检查右上角设置里的 Base URL（当前请求地址：' + endpoint + '）。'
+      );
+    }
+    let data;
+    try { data = JSON.parse(text); }
+    catch (e) { throw new Error('模型端点返回的 JSON 解析失败：' + e.message + '（响应开头：' + head.slice(0, 120) + '）'); }
+    if (!data.choices || !data.choices[0] || !data.choices[0].message) {
+      throw new Error('模型端点响应缺少 choices[0].message 字段（响应开头：' + head.slice(0, 200) + '）');
+    }
     return data.choices[0].message.content;
   }
 
