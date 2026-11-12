@@ -56,7 +56,7 @@ const FEATURES = [
   ['viewer', '角色 viewer'], ['owner', '角色 owner'], ['scrypt', '口令散列'],
   ['v1', 'v1 迁移'], ['S3', 'S3 企业组件'], ['Redis', 'Redis 队列'], ['CRV_HOST', '监听地址（Linux 部署）'],
   // 入口
-  ['文档', '文档入口（导航）']
+  ['文档', '文档入口（导航）'], ['页脚', '页脚（作者/联系方式）']
 ];
 for (const [kw, label] of FEATURES) {
   ok('覆盖：' + label + '（' + kw + '）', all.includes(kw), '所有文档均未提及');
