@@ -57,7 +57,7 @@ const FEATURES = [
   ['v1', 'v1 迁移'], ['S3', 'S3 企业组件'], ['Redis', 'Redis 队列'], ['CRV_HOST', '监听地址（Linux 部署）'],
   ['--check', '启动前自检'], ['npmmirror', '国内镜像'], ['HTTPS_PROXY', '企业代理'],
   ['/api/version', '版本自报'],
-  ["--dir", 'agent 参数兼容降级'], ['too many arguments', '参数个数不兼容'], ['Unexpected token', '模型端点返回 HTML 排查'],
+  ["--dir", 'agent 参数兼容降级'], ['too many arguments', '参数个数不兼容'], ['csc', 'cs / csc 两种 CLI 分流'], ['Unexpected token', '模型端点返回 HTML 排查'],
   ['停止', '任务停止按钮'],
   // 入口
   ['文档', '文档入口（导航）'], ['页脚', '页脚（联系方式）']
