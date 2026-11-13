@@ -2449,17 +2449,9 @@
   }
 
   async function generateForPaths(paths) {
-    // 单文件生成：先估成本，贵才弹确认；便宜就直接按当前配置覆盖重建（含流程图）
-    let est = null;
-    try {
-      est = await api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, paths, useKb: state.useKb });
-    } catch (e) { /* 忽略，直接生成 */ }
-    const prefs = genPrefs();
-    if (est && est.confirmNeeded) {
-      openCostModal('paths', paths, est, null, prefs.viaAgent);
-      return;
-    }
-    doGenerate(paths, true, null, prefs.viaAgent, prefs.flowchart);
+    // v2.6.32：单文件重建始终先弹一次确认窗——方式（模型/agent）与流程图由你亲手确认，
+    // 不再静默直跑（确认窗内会按所选文件实时估算成本，默认值跟随当前配置与既有产物）
+    openCostModal('paths', paths, null, null, genPrefs().viaAgent);
   }
 
   function openCostModal(defaultScope, fixedPaths, fixedEst, fixedHunks, viaAgent) {
