@@ -99,8 +99,13 @@ queue.on('fetch', async (job, ctx) => {
   ctx.report('已完成');
 });
 
-createExplainer({ artifacts, llm, kb, agent, queue });
-createDetector({ artifacts, llm, kb, queue, rules, agent });
+const explainer = createExplainer({ artifacts, llm, kb, agent, queue });
+const detector = createDetector({ artifacts, llm, kb, queue, rules, agent });
+// v2.8.0：评测台（bench）—— 同一 diff 多模式全量生成 + AI 评委打分 + 可归档对比报告。
+// 复用 explainer/detector 的 handler 执行各版本（产物 key 加 '#bench:' 命名空间隔离），
+// getDataDir 延迟取值以兼容站点工作目录热切换。
+const { createBench } = require('./src/engine/bench');
+const bench = createBench({ artifacts, llm, queue, explainer, detector, getDataDir: () => currentDataDir });
 
 // ---------- 站点热切换（v2.5）：改完目录不用重启 ----------
 // 依次通知所有持有目录的对象重算内部路径；最后写 site.json（指针 + 新目录自标识两处）。
@@ -125,7 +130,7 @@ const site = {
   }
 };
 
-const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site });
+const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench });
 
 // ---------- 静态资源 ----------
 const MIME = {

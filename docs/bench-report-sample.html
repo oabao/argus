@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>模式对比报告 · 智鉴 Argus 评测台</title>
+<style>
+  :root {
+    --bg: #F6F7F9; --panel: #FFFFFF; --line: #E6E8EC; --line2: #D6D9DF;
+    --text: #1F2329; --muted: #646A73; --faint: #8F959E;
+    --blue: #3370FF; --blue-soft: #EAF0FE;
+    --teal: #0F9E75; --teal-soft: #E2F5EE;
+    --amber: #B86E00; --amber-soft: #FCF0DC;
+    --red: #D83931; --red-soft: #FDEAE9;
+    --purple: #6B5CE7; --purple-soft: #EFEDFC;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.7 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 1320px; margin: 0 auto; padding: 0 28px 64px; }
+
+  /* ===== 页头 ===== */
+  .hero {
+    background: linear-gradient(135deg, #1B2A4A 0%, #27395E 55%, #33477A 100%);
+    color: #fff; padding: 34px 0 30px; margin-bottom: 26px;
+  }
+  .hero .wrap { padding-bottom: 0; }
+  .hero .kicker { font-size: 12px; letter-spacing: 2px; opacity: .65; margin-bottom: 8px; }
+  .hero h1 { font-size: 24px; font-weight: 600; letter-spacing: .5px; }
+  .hero .meta { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 14px; font-size: 13px; opacity: .85; }
+  .hero .meta b { font-weight: 600; }
+  .hero .meta .mono { font-family: var(--mono); font-size: 12px; background: rgba(255,255,255,.12); padding: 1px 8px; border-radius: 4px; }
+
+  /* ===== 版本开关 ===== */
+  .ver-toggle { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; align-items: center; }
+  .ver-toggle .lab { font-size: 13px; color: var(--muted); margin-right: 4px; }
+  .vchip {
+    display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;
+    background: var(--panel); border: 1px solid var(--line2); border-radius: 999px; padding: 6px 14px 6px 8px;
+    font-size: 13px; transition: all .15s;
+  }
+  .vchip .dot { width: 10px; height: 10px; border-radius: 50%; }
+  .vchip.off { opacity: .42; filter: grayscale(.7); }
+  .vchip:hover { border-color: var(--blue); }
+
+  /* ===== 汇总卡片 ===== */
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-bottom: 26px; }
+  .vcard { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; position: relative; }
+  .vcard.winner { border: 1.5px solid var(--teal); box-shadow: 0 4px 18px rgba(15,158,117,.10); }
+  .vcard .vtag { position: absolute; top: -9px; right: 14px; background: var(--teal); color: #fff; font-size: 11px; padding: 2px 10px; border-radius: 999px; letter-spacing: 1px; }
+  .vcard h3 { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .vcard .model { font-size: 12px; color: var(--muted); margin: 2px 0 12px; }
+  .vcard .big { font-size: 34px; font-weight: 650; line-height: 1.1; }
+  .vcard .big small { font-size: 13px; color: var(--faint); font-weight: 400; margin-left: 4px; }
+  .vcard .sub { display: flex; gap: 14px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .vcard .sub b { color: var(--text); font-weight: 600; }
+
+  /* ===== 六维对比 ===== */
+  .sec { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px 24px; margin-bottom: 26px; }
+  .sec h2 { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
+  .sec .desc { font-size: 12.5px; color: var(--muted); margin-bottom: 16px; }
+  .dim-row { display: grid; grid-template-columns: 130px 1fr; gap: 6px 16px; align-items: center; margin-bottom: 12px; }
+  .dim-row .dn { font-size: 13px; }
+  .dim-row .dn small { color: var(--faint); margin-left: 4px; }
+  .dim-bars { display: grid; gap: 4px; }
+  .dbar { display: grid; grid-template-columns: 16px 1fr 34px; align-items: center; gap: 8px; font-size: 12px; }
+  .dbar .track { height: 9px; background: var(--bg); border-radius: 5px; overflow: hidden; }
+  .dbar .fill { height: 9px; border-radius: 5px; }
+  .dbar .val { font-family: var(--mono); font-size: 12px; color: var(--muted); text-align: right; }
+
+  /* ===== 客观指标表 ===== */
+  table.obj { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.obj th, table.obj td { padding: 9px 14px; text-align: left; border-bottom: 1px solid var(--line); }
+  table.obj thead th { color: var(--muted); font-weight: 500; font-size: 12.5px; background: #FAFBFC; }
+  table.obj td:first-child { color: var(--muted); }
+  .vhead { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
+  .vhead .dot { width: 9px; height: 9px; border-radius: 50%; }
+
+  /* ===== 明细 ===== */
+  .filter-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; font-size: 13px; }
+  .filter-bar select, .filter-bar input[type=checkbox] { font: inherit; }
+  .filter-bar select { padding: 5px 10px; border: 1px solid var(--line2); border-radius: 8px; background: var(--panel); }
+  .filter-bar .chk { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); cursor: pointer; }
+  .filter-bar .cnt { margin-left: auto; color: var(--faint); font-size: 12.5px; }
+
+  .detail-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+  table.det { border-collapse: separate; border-spacing: 0; width: 100%; min-width: 900px; font-size: 13px; }
+  table.det th, table.det td { border-bottom: 1px solid var(--line); padding: 10px 14px; vertical-align: top; }
+  table.det thead th { position: sticky; top: 0; background: #FAFBFC; z-index: 3; font-size: 12.5px; color: var(--muted); font-weight: 500; text-align: left; }
+  table.det .hcol { position: sticky; left: 0; background: var(--panel); z-index: 2; min-width: 250px; max-width: 250px; border-right: 1px solid var(--line); }
+  table.det thead .hcol { z-index: 4; background: #FAFBFC; }
+  .h-id { font-family: var(--mono); font-size: 11.5px; color: var(--faint); }
+  .h-file { font-family: var(--mono); font-size: 12px; color: var(--blue); }
+  .h-sum { margin-top: 2px; line-height: 1.5; }
+  .gap-tag { display: inline-block; font-size: 11px; color: var(--amber); background: var(--amber-soft); border-radius: 4px; padding: 0 6px; margin-top: 4px; }
+
+  .pill { display: inline-block; min-width: 40px; text-align: center; font-family: var(--mono); font-size: 12.5px; font-weight: 600; border-radius: 6px; padding: 2px 8px; }
+  .p-hi { background: var(--teal-soft); color: var(--teal); }
+  .p-mid { background: var(--blue-soft); color: var(--blue); }
+  .p-lo { background: var(--amber-soft); color: var(--amber); }
+  .p-bad { background: var(--red-soft); color: var(--red); }
+  .vnote { font-size: 12px; color: var(--muted); line-height: 1.55; margin-top: 5px; }
+  .hal { display: inline-block; font-size: 11px; color: var(--red); background: var(--red-soft); border-radius: 4px; padding: 0 6px; margin-left: 6px; }
+
+  tr.hrow { cursor: pointer; }
+  tr.hrow:hover td { background: #F4F7FE; }
+  tr.hrow:hover td.hcol { background: #F4F7FE; }
+  tr.xrow td { background: #FBFCFE; }
+  .xgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; padding: 4px 0 8px; }
+  .xbox { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--panel); }
+  .xbox h4 { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .xbox .expl { font-size: 12.5px; line-height: 1.65; color: var(--text); margin-bottom: 8px; }
+  .xbox .judge { font-size: 12px; color: var(--muted); border-top: 1px dashed var(--line); padding-top: 8px; }
+  .xbox .judge b { color: var(--purple); font-weight: 600; }
+  .minidims { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; color: var(--faint); margin-bottom: 8px; font-family: var(--mono); }
+
+  .foot { text-align: center; color: var(--faint); font-size: 12px; margin-top: 34px; line-height: 1.8; }
+  @media (max-width: 720px) { .wrap { padding: 0 14px 40px; } .dim-row { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+
+<div class="hero">
+  <div class="wrap">
+    <div class="kicker">智鉴 ARGUS · 评测台 BENCH</div>
+    <h1>模式对比报告 <span style="opacity:.55; font-weight:400;">（示例数据）</span></h1>
+    <div class="meta">
+      <span>仓库 <b>diff-review-v2</b></span>
+      <span>比对 <span class="mono">v2.6.31...v2.7.0</span></span>
+      <span>改动 <b>65 处</b> / 9 个文件</span>
+      <span>评委 <b>GLM-4.6</b>（温度 0 · 未参赛）</span>
+      <span>评委-人一致率 <b>91%</b>（抽检 7 处）</span>
+      <span>生成于 <b>2026-11-14 01:20</b></span>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+
+  <div class="ver-toggle" id="verToggle">
+    <span class="lab">对比版本（点击开关列）：</span>
+  </div>
+
+  <div class="cards" id="cards"></div>
+
+  <div class="sec">
+    <h2>六维质量对比</h2>
+    <div class="desc">AI 评委对 65 处说明逐处打分后的维度均值（rubric 1–5 分；权重 = 综合分口径）</div>
+    <div id="dims"></div>
+  </div>
+
+  <div class="sec">
+    <h2>客观指标</h2>
+    <div class="desc">不占评委分，并列展示供权衡</div>
+    <table class="obj" id="objTable"></table>
+  </div>
+
+  <div class="sec">
+    <h2>逐处评分明细</h2>
+    <div class="desc">点击任意一行展开：该处的三版说明原文 + 评委举证与扣分理由</div>
+    <div class="filter-bar">
+      <label style="color:var(--muted)">按文件筛选</label>
+      <select id="fileSel"><option value="">全部文件</option></select>
+      <label class="chk"><input type="checkbox" id="gapOnly"> 只看高分歧（版本间最大分差 ≥ 1.0）</label>
+      <label class="chk"><input type="checkbox" id="halOnly"> 只看待幻觉记录</label>
+      <span class="cnt" id="cnt"></span>
+    </div>
+    <div class="detail-scroll">
+      <table class="det" id="detTable"></table>
+    </div>
+  </div>
+
+  <div class="foot">
+    智鉴 Argus 评测台 · 本页为自包含 HTML，可直接归档或发送<br>
+    评委输出含举证与幻觉清单，原始 JSON 存于 data/bench/&lt;runId&gt;/judge/
+  </div>
+</div>
+
+<script>
+'use strict';
+/* ================= 示例数据（种子随机，汇总实时计算保证自洽） ================= */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+const rnd = mulberry32(20261114);
+
+const VERSIONS = [
+  { id:'A', name:'单模型直连', model:'GLM-4.6 · 模型直连', color:'#3370FF',
+    cost:'¥0.42', tokens:'38.2 万', time:'2m10s', coverage:96, bias:-0.62,
+    note:'快而省；洞察多停留在复述代码，个别处把降级分支当成主流程。' },
+  { id:'B', name:'单 agent 深读', model:'Claude Code · 本机 agent', color:'#0F9E75',
+    cost:'本机额度', tokens:'—', time:'8m45s', coverage:100, bias:0.28,
+    note:'能追到调用链上游与配置默认值，evidence 全部可定位；耗时最长。' },
+  { id:'C', name:'多模型交叉', model:'GLM-4.6 + DeepSeek-V3.2 · 并行仲裁', color:'#6B5CE7',
+    cost:'¥0.95', tokens:'71.6 万', time:'4m30s', coverage:98, bias:-0.08,
+    note:'两模型互证基本消灭幻觉；洞察深度介于 A、B 之间。' },
+];
+const DIMS = [
+  ['factual','事实准确',.30], ['insight','业务洞察',.20], ['completeness','完整性',.15],
+  ['actionable','可操作性',.15], ['clarity','表达质量',.10], ['grounding','锚定质量',.10],
+];
+const FILES = [
+  ['src/core/worktree.js', 6, ['临时检出引用计数：并发同 key 共用目录不再互删','预检改用 --untracked-files=no，带 node_modules 仓库可达 exact','worktree add 改异步 execFile，不再阻塞事件循环','gc 跳过仍被引用的目录','降级路径：脏工作区回退本地 ref','子模块未初始化进 warning 不阻断']],
+  ['src/engine/explainer.js', 8, ['handler 改薄壳：prepare/finally release','逐文件 mergeSave 落盘，中途崩了不丢','genFlowchartsForFile 传 agentRepo','hunk 截断显式打标','三处 repoPath 对齐临时检出','job.partial 进度可见','单点补回逻辑保留','成本估算复用 diffCache']],
+  ['src/engine/detector.js', 7, ['detectAgentOnce 薄壳化','Finding 补 evidence 字段','逐文件落盘','MR 模式 repoPath 置空守卫','并行仲裁合并去重','严重度映射统一','跳过文件打标 skipped']],
+  ['src/http/api.js', 12, ['withAgentRepo 收口追问四条链路','repo 白名单只约束 viewer','key 校验防路径穿越','设置接口 agentEnv 对象归一','webhook 幂等三层防护','登录限流按 IP 计数','repoFileIndex@sha 锚定','isSafeRef 校验','bridgeUrl 回环白名单','错误文案改 viewer 口径','ask key 用 sha1 派生','终态记录 7 天清理']],
+  ['src/storage/s3store.js', 3, ['storeKey 加 gitlab-mr 防 cwd 守卫','SigV4 签名头补 host','404 语义统一']],
+  ['public/app.js', 14, ['仅生成此文件始终弹确认窗','genPrefs/fcDefaultOn 本地记忆','modal genMode 跟随 agentEnabled','发现卡展示依据 evidence','创建账号补显示名输入','重置密码改随机生成一次性展示','MR 模式生成入口禁用并说明原因','j/k/n/p 快捷键集中分发','失败态可重试','角色门控按钮禁用态','版本徽标悬停双版本','文件树滚动位置保持','评论锚点去重','空 diff 空状态']],
+  ['public/styles.css', 6, ['--code-bg 双主题定义','button.primary 主次分层','语义色去混用：已驳回改中性','字号收敛最小 12px','窄屏 720px 降级','uiPatch 15 类入库']],
+  ['test/hardening_test.js', 4, ['白名单用例改 viewer/dev 分角色','gc(0) Number.isFinite 回归','幂等并发用例','子模块提示用例']],
+  ['docs/审计清单-2026-11-13.md', 5, ['补三波进度','遗留产品确认项','第三波结项','口径统一 viewer','示例数据说明']],
+];
+const EXPL_POOL = {
+  hi:  '这次改动把{o}收口到统一入口：{d}。调用链上游的 {u} 随之对齐，避免了此前两条链路语义不一致的问题。影响面限于本模块，风险点是并发下的计数归零时机，已用 finally 保证释放。',
+  mid: '修改了{o}相关逻辑，{d}。实现上是合理的，与周边代码风格一致。需要注意的是配置缺省时的行为变化。',
+  lo:  '{o}有改动。代码新增了一些处理逻辑，改了几个函数。整体是为了修复之前的问题。',
+};
+const JUDGE_OK   = ['举证成立：论断与 diff 中 {e} 对应，未发现幻觉。','evidence 指向 {e}，可定位；四段齐全。','推断链完整，引用了 {e}；表达简洁。'];
+const JUDGE_WARN = ['{e} 的表述与 diff 略有出入（把降级分支说成主流程），事实维扣 1 分。','洞察停留在复述「做了什么」，未讲清「为什么」。','建议段较泛（「注意边界情况」），无可执行动作。'];
+const JUDGE_BAD  = ['幻觉：提到{hx}，但 diff 中不存在该改动。','锚定错误：引用的行号对应的是另一个函数。'];
+
+/* ---- 生成 65 处 hunk 数据 ---- */
+const hunks = [];
+let seq = 0;
+for (const [file, n, sums] of FILES) {
+  for (let i = 0; i < n; i++) {
+    seq++;
+    const trait = (rnd() - 0.5) * 0.9;                 // 该处本身的难易
+    const h = { id: 'H' + String(seq).padStart(2, '0'), file, sum: sums[i % sums.length], vers: {} };
+    for (const v of VERSIONS) {
+      const s = {};
+      for (const [d, , w] of DIMS) {
+        let base = 3.55 + v.bias + trait + (rnd() - 0.5) * 0.9;
+        if (d === 'insight') base += v.bias * 0.8 - 0.15;      // 洞察拉开差距
+        if (d === 'grounding' && v.id === 'B') base += 0.35;   // agent 锚定强
+        if (d === 'factual' && v.id === 'C') base += 0.25;     // 交叉互证事实强
+        s[d] = Math.max(1.5, Math.min(5, Math.round(base * 10) / 10));
+      }
+      const agg = Math.round(DIMS.reduce((a, [d, , w]) => a + s[d] * w, 0) * 100) / 100;
+      const qual = agg >= 4.3 ? 'hi' : agg >= 3.6 ? 'mid' : 'lo';
+      const hal = (v.id === 'A' && rnd() < 0.10) || (v.id === 'C' && rnd() < 0.03);
+      h.vers[v.id] = {
+        s, agg,
+        expl: EXPL_POOL[qual].replace('{o}', h.sum.slice(0, 12)).replace('{d}', h.sum).replace('{u}', FILES[Math.floor(rnd()*FILES.length)][0]),
+        judge: hal ? JUDGE_BAD[Math.floor(rnd()*JUDGE_BAD.length)].replace('{hx}', '「新增重试队列」') : (agg >= 4.1 ? JUDGE_OK : JUDGE_WARN)[Math.floor(rnd()*3)].replace('{e}', file + ':' + (20 + Math.floor(rnd()*400))),
+        hal,
+      };
+    }
+    hunks.push(h);
+  }
+}
+
+/* ---- 汇总 ---- */
+function vAvg(vid, dim) {
+  const arr = hunks.map(h => h.vers[vid]);
+  return dim === 'agg'
+    ? arr.reduce((a, x) => a + x.agg, 0) / arr.length
+    : arr.reduce((a, x) => a + x.s[dim], 0) / arr.length;
+}
+const state = { visible: new Set(VERSIONS.map(v => v.id)), file: '', gapOnly: false, halOnly: false, open: null };
+
+/* ================= 渲染 ================= */
+const $ = id => document.getElementById(id);
+const pillCls = v => v >= 4.4 ? 'p-hi' : v >= 3.9 ? 'p-mid' : v >= 3.3 ? 'p-lo' : 'p-bad';
+
+function renderToggle() {
+  const el = $('verToggle');
+  el.querySelectorAll('.vchip').forEach(n => n.remove());
+  for (const v of VERSIONS) {
+    const c = document.createElement('span');
+    c.className = 'vchip' + (state.visible.has(v.id) ? '' : ' off');
+    c.innerHTML = `<span class="dot" style="background:${v.color}"></span>${v.id} · ${v.name}`;
+    c.onclick = () => { state.visible.has(v.id) ? state.visible.delete(v.id) : state.visible.add(v.id); renderAll(); };
+    el.appendChild(c);
+  }
+}
+
+function renderCards() {
+  const agg = VERSIONS.map(v => [v.id, vAvg(v.id, 'agg')]).sort((a, b) => b[1] - a[1]);
+  const win = agg[0][0];
+  $('cards').innerHTML = VERSIONS.map(v => {
+    const a = vAvg(v.id, 'agg'), halN = hunks.filter(h => h.vers[v.id].hal).length;
+    return `<div class="vcard${v.id === win ? ' winner' : ''}">
+      ${v.id === win ? '<span class="vtag">本次推荐</span>' : ''}
+      <h3><span class="dot" style="width:10px;height:10px;border-radius:50%;background:${v.color};display:inline-block"></span>${v.id} · ${v.name}</h3>
+      <div class="model">${v.model}</div>
+      <div class="big" style="color:${v.color}">${a.toFixed(2)}<small>/ 5.0</small></div>
+      <div class="sub"><span>覆盖率 <b>${v.coverage}%</b></span><span>耗时 <b>${v.time}</b></span><span>成本 <b>${v.cost}</b></span><span>幻觉 <b style="color:${halN ? 'var(--red)' : 'var(--teal)'}">${halN} 处</b></span></div>
+    </div>`;
+  }).join('');
+}
+
+function renderDims() {
+  $('dims').innerHTML = DIMS.map(([d, label, w]) => {
+    const bars = VERSIONS.filter(v => state.visible.has(v.id)).map(v => {
+      const val = vAvg(v.id, d);
+      return `<div class="dbar"><b style="color:${v.color}">${v.id}</b>
+        <div class="track"><div class="fill" style="width:${(val / 5 * 100).toFixed(1)}%;background:${v.color}"></div></div>
+        <span class="val">${val.toFixed(2)}</span></div>`;
+    }).join('');
+    return `<div class="dim-row"><div class="dn">${label}<small>${Math.round(w * 100)}%</small></div><div class="dim-bars">${bars}</div></div>`;
+  }).join('');
+}
+
+function renderObj() {
+  const vis = VERSIONS.filter(v => state.visible.has(v.id));
+  const rows = [
+    ['说明覆盖率', v => v.coverage + '%'],
+    ['总耗时', v => v.time],
+    ['总成本', v => v.cost],
+    ['token 消耗', v => v.tokens],
+    ['幻觉记录', v => hunks.filter(h => h.vers[v.id].hal).length + ' 处'],
+    ['综合分', v => '<b>' + vAvg(v.id, 'agg').toFixed(2) + '</b>'],
+    ['性价比（综合/成本）', v => v.id === 'B' ? '—（本机额度）' : (vAvg(v.id, 'agg') / parseFloat(v.cost.replace(/[¥]/g, ''))).toFixed(2)],
+  ];
+  $('objTable').innerHTML =
+    '<thead><tr><th style="width:180px">指标</th>' + vis.map(v => `<th><span class="vhead"><span class="dot" style="background:${v.color}"></span>${v.id} · ${v.name}</span></th>`).join('') + '</tr></thead>' +
+    '<tbody>' + rows.map(([l, f]) => '<tr><td>' + l + '</td>' + vis.map(v => '<td>' + f(v) + '</td>').join('') + '</tr>').join('') + '</tbody>';
+}
+
+function renderDetail() {
+  const vis = VERSIONS.filter(v => state.visible.has(v.id));
+  const files = [...new Set(hunks.map(h => h.file))];
+  const sel = $('fileSel');
+  if (!sel.options.length || sel.options.length === 1) files.forEach(f => { const o = document.createElement('option'); o.value = f; o.textContent = f; sel.appendChild(o); });
+
+  const rows = hunks.filter(h => {
+    if (state.file && h.file !== state.file) return false;
+    const aggs = vis.map(v => h.vers[v.id].agg);
+    if (state.gapOnly && aggs.length > 1 && Math.max(...aggs) - Math.min(...aggs) < 1.0) return false;
+    if (state.halOnly && !vis.some(v => h.vers[v.id].hal)) return false;
+    return true;
+  });
+
+  let html = '<thead><tr><th class="hcol">改动处</th>' +
+    vis.map(v => `<th style="min-width:210px"><span class="vhead"><span class="dot" style="background:${v.color}"></span>${v.id} · ${v.name}</span></th>`).join('') + '</tr></thead><tbody>';
+  for (const h of rows) {
+    const aggs = vis.map(v => h.vers[v.id].agg);
+    const gap = aggs.length > 1 ? Math.max(...aggs) - Math.min(...aggs) : 0;
+    html += `<tr class="hrow" data-h="${h.id}">
+      <td class="hcol"><div class="h-id">${h.id}</div><div class="h-file">${h.file}</div><div class="h-sum">${h.sum}</div>
+      ${gap >= 1.0 ? `<span class="gap-tag">分歧 ${gap.toFixed(1)}</span>` : ''}</td>` +
+      vis.map(v => { const d = h.vers[v.id];
+        return `<td><span class="pill ${pillCls(d.agg)}">${d.agg.toFixed(1)}</span>${d.hal ? '<span class="hal">幻觉</span>' : ''}
+        <div class="vnote">${d.judge}</div></td>`; }).join('') + '</tr>';
+    if (state.open === h.id) {
+      html += `<tr class="xrow"><td colspan="${vis.length + 1}"><div class="xgrid">` +
+        vis.map(v => { const d = h.vers[v.id];
+          return `<div class="xbox"><h4><span class="dot" style="width:9px;height:9px;border-radius:50%;background:${v.color};display:inline-block"></span>${v.id} · ${v.name}<span class="pill ${pillCls(d.agg)}" style="margin-left:auto">${d.agg.toFixed(1)}</span></h4>
+            <div class="minidims">${DIMS.map(([k, l]) => l.slice(0, 2) + ' ' + d.s[k].toFixed(1)).join(' · ')}</div>
+            <div class="expl">${d.expl}</div>
+            <div class="judge"><b>评委：</b>${d.judge}</div></div>`; }).join('') + '</div></td></tr>';
+    }
+  }
+  $('detTable').innerHTML = html + '</tbody>';
+  $('cnt').textContent = `显示 ${rows.length} / 65 处`;
+  $('detTable').querySelectorAll('tr.hrow').forEach(tr => tr.onclick = () => {
+    state.open = state.open === tr.dataset.h ? null : tr.dataset.h; renderDetail();
+  });
+}
+
+function renderAll() { renderToggle(); renderCards(); renderDims(); renderObj(); renderDetail(); }
+$('fileSel').onchange = e => { state.file = e.target.value; renderDetail(); };
+$('gapOnly').onchange = e => { state.gapOnly = e.target.checked; renderDetail(); };
+$('halOnly').onchange = e => { state.halOnly = e.target.checked; renderDetail(); };
+renderAll();
+</script>
+</body>
+</html>

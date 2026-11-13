@@ -57,7 +57,9 @@ const ROUTE_PERMS = {
   'POST /api/rules/save': 'admin', 'POST /api/rules/delete': 'admin',
   'POST /api/settings': 'admin',
   // 用户管理：admin（admin 只能管到 reviewer；owner 全权）
-  'POST /api/users/create': 'admin', 'POST /api/users/update': 'admin', 'POST /api/users/delete': 'owner'
+  'POST /api/users/create': 'admin', 'POST /api/users/update': 'admin', 'POST /api/users/delete': 'owner',
+  // v2.8.0 评测台：运营设施（多模式全量生成 + AI 评委打分），只归 owner；GET 接口在 api 层另有 owner+benchEnabled 双门禁
+  'POST /api/bench/run': 'owner', 'POST /api/bench/judge': 'owner', 'POST /api/bench/delete': 'owner'
 };
 function routePerm(method, pathname) {
   const k = method + ' ' + pathname;

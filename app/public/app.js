@@ -3199,7 +3199,10 @@
     renderReviewModels(s.reviewModels || []);
     renderReviewAgents(s.reviewAgents || []);
     $('setArbitrator').checked = !!s.arbitratorEnabled;
+    $('setBenchOn').checked = !!s.benchEnabled; // v2.8.0：评测台开关（仅 owner 可见该行）
     state.agentEnabled = !!s.agentEnabled;
+    state.benchEnabled = !!s.benchEnabled;
+    syncBenchEntry();
     $('agentStatus').innerHTML = '';
     $('agentMsg').textContent = '';
     $('setMsg').textContent = '';
@@ -3225,8 +3228,11 @@
         flowchartForDocs: $('setFcDocs').checked, // v2.6.2
         reviewModels: collectReviewModels(),
         reviewAgents: collectReviewAgents(),
-        arbitratorEnabled: $('setArbitrator').checked
+        arbitratorEnabled: $('setArbitrator').checked,
+        benchEnabled: $('setBenchOn').checked // v2.8.0：评测台开关
       });
+      state.benchEnabled = $('setBenchOn').checked;
+      syncBenchEntry();
       closeModal($('settingsMask'));
       toast($('setAgentOn').checked ? '已保存：解读将交给本地 agent' : '模型设置已保存');
       refreshAgentBadge();
@@ -3405,9 +3411,11 @@
       const s = await api('/api/settings');
       settingsCache = s;
       state.agentEnabled = !!s.agentEnabled;
+      state.benchEnabled = !!s.benchEnabled; // v2.8.0：评测台入口跟随开关
     } catch (e) { state.agentEnabled = false; }
     const b = $('agentBadge');
     if (b) b.classList.toggle('hidden', !state.agentEnabled);
+    syncBenchEntry();
   }
 
   // ================= v2 新增：主题 / 评审发现 / 一键报告 =================
@@ -3689,7 +3697,9 @@
     'POST /api/settings': 'admin', 'POST /api/rules/save': 'admin', 'POST /api/rules/delete': 'admin',
     'POST /api/reports/delete': 'admin',
     'POST /api/users/create': 'admin', 'POST /api/users/update': 'admin',
-    'POST /api/users/delete': 'owner'
+    'POST /api/users/delete': 'owner',
+    // v2.8.0 评测台：owner 专属（与服务端 ROUTE_PERMS 对齐）
+    'POST /api/bench/run': 'owner', 'POST /api/bench/judge': 'owner', 'POST /api/bench/delete': 'owner'
   };
   const needRoleFor = route => ROUTE_PERMS[route] || 'viewer';
   // 个人模式（auth.enabled=false）= 本机单用户，服务端按 owner 处理，这里保持一致
@@ -3850,6 +3860,7 @@
       $('btnLogout').classList.add('hidden');
       $('btnUsers').classList.add('hidden');
     }
+    syncBenchEntry(); // v2.8.0：登录态变化后评测台入口重判（owner 才可见）
     // v2.7.0：角色一变，所有写操作按钮的可用性都要跟着变（生成/检查/归档/知识库/设置…）
     syncActionAvailability();
   }
@@ -4556,6 +4567,149 @@
       toast(`已归档报告（${r.report.verdict}）→ 报告中心可查看`);
     } catch (e) { toast(e.message); }
   });
+
+  // ---------- 评测台（v2.8.0 · owner 专属运营设施） ----------
+  const BENCH_DIMS = [['factual', '事实准确'], ['insight', '业务洞察'], ['completeness', '完整性'],
+    ['actionable', '可操作性'], ['clarity', '表达质量'], ['grounding', '锚定质量']];
+  const BENCH_STATUS = { pending: '排队中', running: '生成中', judging: '评分中', done: '已完成', error: '失败', canceled: '已取消' };
+  let benchOpts = null, benchPoll = null;
+
+  function syncBenchEntry() {
+    const isOwner = currentRole() === 'owner';
+    const row = $('benchSetRow');
+    if (row) row.style.display = isOwner ? '' : 'none';
+    const btn = $('btnBench');
+    if (btn) btn.classList.toggle('hidden', !(isOwner && state.benchEnabled));
+  }
+  function stopBenchPoll() { if (benchPoll) { clearInterval(benchPoll); benchPoll = null; } }
+
+  $('btnBench').addEventListener('click', openBench);
+  $('btnBenchClose').addEventListener('click', () => { closeModal($('benchMask')); stopBenchPoll(); });
+
+  async function openBench() {
+    // 带入当前评审现场
+    if (state.repo && !$('benchRepo').value) $('benchRepo').value = state.repo;
+    if (state.base && !$('benchBase').value) $('benchBase').value = state.base;
+    if (state.target && !$('benchTarget').value) $('benchTarget').value = state.target;
+    if (!$('benchLabel').value && state.base && state.target) $('benchLabel').value = `${state.base}...${state.target} 模式对比`;
+    $('benchMsg').textContent = '';
+    openModal($('benchMask'));
+    try {
+      benchOpts = await api('/api/bench/options');
+    } catch (e) { $('benchMsg').textContent = e.message; return; }
+    // 版本矩阵（按可用性禁用）
+    const av = benchOpts.availability || {};
+    const why = k => k === 'agent' ? '需先在设置里配置本地 agent' : k === 'parallel' ? '需配置副模型或本地 agent（≥2 个评审器）' : '需先配置模型';
+    $('benchKinds').innerHTML = '<label>版本矩阵</label>' + Object.entries(benchOpts.presets || {}).map(([k, p]) => {
+      const ok = av[k] !== false;
+      return `<label class="chk" style="display:inline-flex;align-items:center;gap:6px${ok ? '' : ';opacity:.45'}" title="${ok ? (k === 'agent' ? '说明走本地 agent 深读（含流程图），AI 检查走主模型' : k === 'parallel' ? '说明走主模型，AI 检查多评审器并行+仲裁' : '说明与 AI 检查都走主模型直连') : why(k)}">` +
+        `<input type="checkbox" data-bk="${k}" ${ok ? 'checked' : 'disabled'}> <b>${esc(p.label)}</b></label>`;
+    }).join('') + '<span class="hint">至少勾选 2 个；每个勾选项 = 报告里的一列</span>';
+    // 评委候选
+    $('benchJudge').innerHTML = (benchOpts.models || []).map(n =>
+      `<option value="${esc(n)}" ${n === benchOpts.judgeDefault ? 'selected' : ''}>${esc(n)}</option>`).join('') ||
+      '<option value="">（设置里还没有可用模型）</option>';
+    renderBenchWeights(benchOpts.weights || {});
+    await loadBenchList();
+    stopBenchPoll();
+    benchPoll = setInterval(async () => {
+      const running = await loadBenchList();
+      if (!running) stopBenchPoll();
+    }, 3000);
+  }
+
+  function renderBenchWeights(w) {
+    $('benchWeights').innerHTML = BENCH_DIMS.map(([k, label]) =>
+      `<label style="display:grid;gap:2px;font-size:11px;color:var(--muted)">${label}` +
+      `<input type="number" min="0" max="100" step="5" data-bw="${k}" value="${Number(w[k]) || 0}" style="width:64px"></label>`
+    ).join('');
+    $('benchWeights').querySelectorAll('input[data-bw]').forEach(inp => {
+      inp.addEventListener('input', () => {
+        const sum = [...$('benchWeights').querySelectorAll('input[data-bw]')].reduce((a, x) => a + (Number(x.value) || 0), 0);
+        $('benchWSum').textContent = `合计 ${sum}${sum === 100 ? '（已归一）' : '（服务端会按比例归一到 100）'}`;
+      });
+    });
+  }
+  function collectBenchWeights() {
+    const w = {};
+    $('benchWeights').querySelectorAll('input[data-bw]').forEach(x => { w[x.dataset.bw] = Number(x.value) || 0; });
+    return w;
+  }
+
+  $('btnBenchWSave').addEventListener('click', async () => {
+    try {
+      await api('/api/settings', { benchWeights: collectBenchWeights(), benchJudgeName: $('benchJudge').value });
+      toast('已存为评测台默认值');
+    } catch (e) { $('benchMsg').textContent = e.message; }
+  });
+
+  $('btnBenchRun').addEventListener('click', async () => {
+    const kinds = [...$('benchKinds').querySelectorAll('input[data-bk]:checked')].map(x => ({ kind: x.dataset.bk }));
+    const payload = {
+      repo: $('benchRepo').value.trim(), base: $('benchBase').value.trim(), target: $('benchTarget').value.trim(),
+      label: $('benchLabel').value.trim(), kinds,
+      judgeName: $('benchJudge').value, weights: collectBenchWeights()
+    };
+    if (!payload.repo || !payload.base || !payload.target) { $('benchMsg').textContent = '仓库 / base / target 都要填'; return; }
+    try {
+      const r = await api('/api/bench/run', payload);
+      toast('已发起对比（任务进度见页面上方任务条）');
+      $('benchMsg').textContent = '';
+      await loadBenchList();
+      if (!benchPoll) benchPoll = setInterval(async () => { if (!await loadBenchList()) stopBenchPoll(); }, 3000);
+    } catch (e) { $('benchMsg').textContent = e.message; }
+  });
+
+  async function loadBenchList() {
+    const el = $('benchList');
+    let r;
+    try { r = await api('/api/bench/list'); }
+    catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return false; }
+    if (!r.runs.length) {
+      el.innerHTML = '<div class="empty">还没有评测记录。上方选好模式矩阵，点「发起对比」。</div>';
+      return false;
+    }
+    let anyRunning = false;
+    el.innerHTML = r.runs.map(it => {
+      if (it.status === 'running' || it.status === 'judging' || it.status === 'pending') anyRunning = true;
+      const vchips = (it.versions || []).map(v =>
+        `<span class="cnt-chip" title="${esc(v.label)}：${esc(BENCH_STATUS[v.status] || v.status)}" style="${v.status === 'done' ? '' : 'opacity:.5'}">${esc(v.id)}</span>`).join(' ');
+      return `<div class="report-item">` +
+        `<div class="rep-top"><b>${esc(it.label)}</b>` +
+          `<span class="rep-verdict ${it.status === 'done' ? 'ok' : (it.status === 'error' ? 'bad' : '')}">${esc(BENCH_STATUS[it.status] || it.status)}</span>` +
+          vchips +
+          `<span class="hint">${fmtTime(it.createdAt)}</span></div>` +
+        `<div class="rep-sub"><span>${esc((it.repo || '').split(/[\\/]/).pop())} · ${esc(it.base)} → ${esc(it.target)}</span>` +
+          (it.judgeName ? `<span>评委 ${esc(it.judgeName)}</span>` : '') +
+          (it.createdBy ? `<span>发起 ${esc(it.createdBy)}</span>` : '') + `</div>` +
+        `<div class="rep-acts">` +
+          `<button class="mini primary" data-bench-open="${it.id}">打开报告</button>` +
+          `<button class="mini" data-bench-dl="${it.id}">下载</button>` +
+          `<button class="mini" data-bench-rejudge="${it.id}" title="用当前表单里的评委模型与权重重新评分（不重跑生成）">重新评分</button>` +
+          `<button class="mini danger" data-bench-del="${it.id}">删除</button>` +
+        `</div></div>`;
+    }).join('');
+    el.querySelectorAll('button[data-bench-open]').forEach(b =>
+      b.addEventListener('click', () => window.open('/api/bench/report?id=' + b.dataset.benchOpen, '_blank')));
+    el.querySelectorAll('button[data-bench-dl]').forEach(b =>
+      b.addEventListener('click', () => window.open('/api/bench/report?id=' + b.dataset.benchDl + '&download=1', '_blank')));
+    el.querySelectorAll('button[data-bench-rejudge]').forEach(b =>
+      b.addEventListener('click', async () => {
+        try {
+          await api('/api/bench/judge', { id: b.dataset.benchRejudge, judgeName: $('benchJudge').value, weights: collectBenchWeights() });
+          toast('已发起重新评分');
+          await loadBenchList();
+          if (!benchPoll) benchPoll = setInterval(async () => { if (!await loadBenchList()) stopBenchPoll(); }, 3000);
+        } catch (e) { $('benchMsg').textContent = e.message; }
+      }));
+    el.querySelectorAll('button[data-bench-del]').forEach(b =>
+      b.addEventListener('click', async () => {
+        if (!confirm('删除该评测运行？其全部版本产物与评分记录一并清除（不影响正常评审数据）。')) return;
+        try { await api('/api/bench/delete', { id: b.dataset.benchDel }); await loadBenchList(); }
+        catch (e) { $('benchMsg').textContent = e.message; }
+      }));
+    return anyRunning;
+  }
 
   // ---------- GitLab MR（M2b） ----------
   let glConfigured = false;
