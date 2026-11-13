@@ -187,6 +187,39 @@ async function ensureSession() {
     assert.ok(/GitLab 未配置/.test(mrs.data.error));
   });
 
+  // v2.6.26：流程图节点 → 代码抽屉（/api/code）。真实仓库里读文件 + 越权/越界防护。
+  await step('代码片段：正常取行区间（含上下文与高亮区间）', async () => {
+    const r = await api(`/api/code?key=${key}&path=a.js&start=2&end=2&ctx=1`);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+    assert.strictEqual(r.data.path, 'a.js');
+    assert.strictEqual(r.data.start, 2);
+    assert.strictEqual(r.data.end, 2);
+    assert.strictEqual(r.data.total, 4);
+    assert.strictEqual(r.data.from, 1, 'ctx=1 应带上上一行');
+    assert.ok(r.data.lines.some(l => l.n === 2 && /typeof/.test(l.text)), '应返回目标行内容');
+    // 目标行必须落在 [start,end] 里，前端据此上高亮
+    const hit = r.data.lines.filter(l => l.n >= r.data.start && l.n <= r.data.end);
+    assert.strictEqual(hit.length, 1);
+  });
+
+  await step('代码片段：只给文件名时按仓库清单兜底定位', async () => {
+    const r = await api(`/api/code?key=${key}&path=no/such/dir/c.js&start=1&end=1&ctx=0`);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+    assert.strictEqual(r.data.path, 'c.js', '应兜底到仓库里同名文件');
+    assert.strictEqual(r.data.requested, 'no/such/dir/c.js');
+  });
+
+  await step('代码片段：越权与越界都要挡住（key/路径/缺文件）', async () => {
+    const badKey = await api('/api/code?key=zzzz&path=a.js&start=1&end=1');
+    assert.strictEqual(badKey.status, 400);
+    for (const p of ['../../etc/passwd', '/etc/passwd', 'a/../../b.js']) {
+      const r = await api('/api/code?key=' + key + '&path=' + encodeURIComponent(p) + '&start=1&end=1');
+      assert.strictEqual(r.status, 400, p + ' 应被拒');
+    }
+    const miss = await api(`/api/code?key=${key}&path=definitely-missing.js&start=1&end=1`);
+    assert.strictEqual(miss.status, 404);
+  });
+
   await step('历史记录：含评论统计', async () => {
     const h = await api('/api/history');
     const it = h.data.items.find(x => x.key === key);

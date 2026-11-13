@@ -49,6 +49,18 @@ function fullFilesFor(repo, base, target, paths) {
   return decorateHunks(parseUnifiedDiff(text));
 }
 
+// 仓库文件清单缓存（v2.6.26：/api/code 按「只有文件名」的 loc 兜底定位时用）
+const repoFileIdxCache = new Map();
+function repoFileIndex(repo, ref) {
+  const k = path.resolve(repo) + '|' + ref;
+  if (repoFileIdxCache.has(k)) return repoFileIdxCache.get(k);
+  let list = [];
+  try { list = runGit(repo, ['ls-tree', '-r', '--name-only', ref]).split('\n').filter(Boolean); } catch (_) { list = []; }
+  if (repoFileIdxCache.size > 40) repoFileIdxCache.clear();
+  repoFileIdxCache.set(k, list);
+  return list;
+}
+
 function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site } = deps;
 
@@ -855,6 +867,78 @@ function createApi(deps) {
         try { await artifacts.deleteFlowcharts(body.key); } catch (e) { /* 忽略 */ }
       }
       return json(res, 200, { ok: true });
+    }
+
+    // ================= v2.6.26：流程图节点 → 取代码片段（右侧抽屉用） =================
+    // 只按「评审 key + 仓库相对路径」读，不接受绝对路径，也不允许 ../ 逃逸。
+    if (req.method === 'GET' && pathname === '/api/code') {
+      const key = String(q.get('key') || '');
+      if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: '参数不合法' });
+      const store = await loadStore(key);
+      if (!store) return json(res, 404, { error: '评审记录不存在' });
+      const repo = store.repo || (store.meta && store.meta.repo) || '';
+      if (!repo || !validateRepo(repo)) return json(res, 404, { error: '仓库不可用（可能已被移动或删除）' });
+      const ref = String(store.target || 'HEAD');
+      // 先按原样判危险形态（绝对路径 / 盘符 / .. 段 / NUL），再归一化：否则 "/etc/x" 会被
+      // 前缀清洗成 "etc/x"，看起来像仓库内相对路径，安全性就靠运气了
+      const rawIn = String(q.get('path') || '').replace(/\\/g, '/').trim();
+      if (!rawIn || path.isAbsolute(rawIn) || /^[A-Za-z]:/.test(rawIn) ||
+        rawIn.includes('\0') || rawIn.split('/').includes('..')) {
+        return json(res, 400, { error: '路径不合法' });
+      }
+      const rawPath = rawIn.replace(/^(\.\/)+/, '').replace(/^\/+/, '').trim();
+      if (!rawPath) return json(res, 400, { error: '路径不合法' });
+      const start = Math.max(1, parseInt(q.get('start'), 10) || 1);
+      const end = Math.max(start, parseInt(q.get('end'), 10) || start);
+      const ctx = Math.min(80, Math.max(0, parseInt(q.get('ctx'), 10) || 12));
+      const hint = String(q.get('hint') || '').replace(/\\/g, '/').trim();
+
+      let resolved = '';
+      let lines = fileLines(repo, ref, rawPath);
+      if (lines && lines.length) resolved = rawPath;
+      let ambiguous = 0;
+      if (!resolved) {
+        // 兜底：agent 常只给「文件名:行」，按文件名在仓库里找唯一同名文件
+        const base = rawPath.split('/').pop();
+        if (base) {
+          const idx = repoFileIndex(repo, ref);
+          const hits = idx.filter(p => p === base || p.endsWith('/' + base));
+          if (hits.length) {
+            ambiguous = hits.length;
+            const hintDir = hint.includes('/') ? hint.slice(0, hint.lastIndexOf('/')) : '';
+            const sameDir = hintDir ? hits.filter(p => p.startsWith(hintDir + '/')) : [];
+            resolved = (sameDir[0] || hits[0]);
+            lines = fileLines(repo, ref, resolved);
+          }
+        }
+      }
+      if (!resolved || !lines || !lines.length) {
+        // 工作区里可能有未提交的新文件
+        try {
+          const abs = path.resolve(repo, rawPath);
+          if (abs.startsWith(path.resolve(repo) + path.sep)) {
+            const txt = fs.readFileSync(abs, 'utf8');
+            lines = txt.split('\n');
+            resolved = rawPath;
+          }
+        } catch (_) { /* 忽略 */ }
+      }
+      if (!resolved || !lines || !lines.length) {
+        return json(res, 404, { error: '文件不存在或不在当前分支：' + rawPath });
+      }
+      if (lines.length && lines[lines.length - 1] === '') lines = lines.slice(0, -1);
+      const total = lines.length;
+      const s = Math.min(start, total);
+      const e = Math.min(Math.max(end, s), total);
+      let from = Math.max(1, s - ctx);
+      let to = Math.min(total, e + ctx);
+      if (to - from > 400) to = from + 400; // 单次最多回 400 行，避免超大文件拖垮页面
+      const out = [];
+      for (let n = from; n <= to; n++) out.push({ n, text: lines[n - 1] });
+      return json(res, 200, {
+        path: resolved, requested: rawPath, ref, ambiguous,
+        start: s, end: e, from, to, total, lines: out
+      });
     }
 
     // ================= v2.6：流程图 HTML（独立文件存储，按 key + hunkId 取） =================

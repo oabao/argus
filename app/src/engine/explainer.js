@@ -115,7 +115,7 @@ function createExplainer(deps) {
   // v2.6：勾选流程图时，对本文件的非测试 hunk 调一次 agent（深读仓库），按 hunk 渲染独立 HTML。
   // 返回 {hunkId: {html, agent, at}}；失败返回 {} 且不影响说明本身。
   // v2.6.2：fcDocsOn 由 handler 传入（同一轮生成只读一次设置）；false 时文档文件跳过
-  async function genFlowchartsForFile(f, repo, ctx, fcDocsOn) {
+  async function genFlowchartsForFile(f, repo, ctx, fcDocsOn, key) {
     if (isTestPath(f.path)) { ctx.report(`  ↷ ${f.path} 是测试/规格文件，跳过流程图`); return {}; }
     // 纯文档文件的流程图（描述其指向的代码链路）默认生成，可在设置里关掉
     if (isDocPath(f.path) && fcDocsOn === false) {
@@ -167,7 +167,7 @@ function createExplainer(deps) {
       out[it.hunkId] = {
         html: renderFlowchartHtml(it, {
           file: f.path, header: h ? normalizeHeader(h.header) : '',
-          diffText: h ? h.diffText : '', agent: agentName, at
+          diffText: h ? h.diffText : '', agent: agentName, at, key
         }),
         agent: agentName, at
       };
@@ -357,7 +357,7 @@ function createExplainer(deps) {
       // v2.6：流程图跟说明同生命周期 —— 本文件的说明本轮被（重新）生成，其流程图也（重新）生成
       if (wantFc) {
         try {
-          const fc = await genFlowchartsForFile(f, repo, ctx, fcDocsOn);
+          const fc = await genFlowchartsForFile(f, repo, ctx, fcDocsOn, key);
           for (const [id, item] of Object.entries(fc)) {
             try {
               await artifacts.saveFlowchartHtml(key, id, item.html);

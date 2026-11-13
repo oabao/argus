@@ -127,10 +127,45 @@ function fcNode(name, loc, role, extra) {
   return Object.assign({ name: String(name || ''), loc: String(loc || ''), role: role || 'peer' }, extra || {});
 }
 
+// 从 "路径:行" / "路径:行-行" 里解出可跳转目标。必须指向具体文件才算，
+// "JDK"、"guava"、"com.foo.Bar"（Java 类名）、"模块名" 这类定位不了 → 返回 null（节点不可点）
+const CODE_EXT = new Set(('js ts jsx tsx mjs cjs vue svelte py java kt kts scala go rs rb php cs c h cc cpp cxx hpp m mm swift ' +
+  'sh bash zsh sql lua dart pl r ex exs erl clj cljs groovy gradle proto graphql yaml yml json toml ini xml html css scss less').split(' '));
+function parseLoc(loc) {
+  const s = String(loc || '').trim();
+  const m = /^(.+?):(\d+)(?:\s*[-~]\s*(\d+))?$/.exec(s);
+  if (!m) return null;
+  const p = m[1].trim().replace(/\\/g, '/');
+  const em = /\.[A-Za-z0-9]+$/.exec(p);
+  if (!em) return null;
+  // 带目录的按文件处理；只有一段的（A.java / com.foo.Bar）要求后缀是已知代码后缀，
+  // 否则 agent 给的类名/FQN 会被误判成文件
+  if (!p.includes('/') && !CODE_EXT.has(em[0].slice(1).toLowerCase())) return null;
+  const start = parseInt(m[2], 10);
+  if (!start) return null;
+  const end = m[3] ? parseInt(m[3], 10) : start;
+  return { path: p, start, end: Math.max(start, end) };
+}
+
+// hunk 头 "@@ -a,b +c,d @@" 里取新文件区间（本改动节点用它定位）
+function parseHeaderRange(header) {
+  const m = /\+(\d+)(?:,(\d+))?/.exec(String(header || ''));
+  if (!m) return null;
+  const start = parseInt(m[1], 10);
+  const len = m[2] ? parseInt(m[2], 10) : 1;
+  return start ? { start, end: start + Math.max(0, len - 1) } : null;
+}
+
 function svgCallChain(cf, opt) {
   const cfg = opt || {};
-  const callers = (cf.callers || []).map(c => fcNode(c.name, c.loc, 'up', { depth: fcDepth(c.depth) }));
-  const callees = (cf.callees || []).map(c => fcNode(c.name, c.loc, 'down', { depth: fcDepth(c.depth) }));
+  const withLink = (n, loc) => { n.link = parseLoc(loc); return n; };
+  const withSelfLink = (n, changed) => {
+    const ch = changed || {};
+    n.link = ch.path && ch.start ? { path: ch.path, start: ch.start, end: ch.end || ch.start } : null;
+    return n;
+  };
+  const callers = (cf.callers || []).map(c => withLink(fcNode(c.name, c.loc, 'up', { depth: fcDepth(c.depth) }), c.loc));
+  const callees = (cf.callees || []).map(c => withLink(fcNode(c.name, c.loc, 'down', { depth: fcDepth(c.depth) }), c.loc));
   if (!callers.length && !callees.length) {
     return '<div class="empty">未在仓库中定位到明确的上下游调用（可能是新引入的独立逻辑）</div>';
   }
@@ -168,7 +203,7 @@ function svgCallChain(cf, opt) {
   }));
   bands.push(...upBands);
   bands.push({ key: 'self', label: '本改动', tint: '#FFF6EA', accent: '#E8912D', depth: 0,
-    nodes: [fcNode('★ 本改动', cf.self || '', 'self', { depth: 0 })] });
+    nodes: [withSelfLink(fcNode('★ 本改动', cf.self || '', 'self', { depth: 0 }), cfg.changed)] });
   const downBands = downLevels.map(lv => ({
     key: 'dn' + lv.depth,
     label: lv.depth === 1 ? '直接下游' : `下游 · 第 ${lv.depth} 层`,
@@ -268,11 +303,17 @@ function svgCallChain(cf, opt) {
     const sw = node.role === 'self' ? 2 : 1.2;
     const title = fcClip(node.name, node.w - 26, 12.5);
     const sub = node.loc ? fcClip(node.loc, node.w - 26, 10.5) : '';
-    return `<g><title>${esc(textOf(node))}</title>` +
+    // v2.6.26：可点节点带上定位信息（点击 → 右侧抽屉看代码并高亮）
+    const target = node.link;
+    const attrs = target
+      ? ` class="fc-node is-clickable" tabindex="0" role="button" data-path="${esc(target.path)}" data-start="${target.start}" data-end="${target.end}" data-loc="${esc(node.loc || '')}" aria-label="${esc(textOf(node))}（点击查看代码）"`
+      : ` class="fc-node"`;
+    return `<g${attrs}><title>${esc(textOf(node))}</title>` +
       `<rect x="${node.x}" y="${node.y}" width="${node.w}" height="${FC_NODE_H}" rx="9" fill="${fill}" stroke="${stroke}" stroke-width="${sw}"/>` +
       `<rect x="${node.x}" y="${node.y + 8}" width="3" height="${FC_NODE_H - 16}" rx="1.5" fill="${bar}"/>` +
       `<text x="${node.x + node.w / 2}" y="${node.y + (sub ? 23 : 30)}" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1a2332">${esc(title)}</text>` +
       (sub ? `<text x="${node.x + node.w / 2}" y="${node.y + 39}" text-anchor="middle" font-size="10.5" fill="#6B7A90">${esc(sub)}</text>` : '') +
+      (target ? `<text class="fc-go" x="${node.x + node.w - 11}" y="${node.y + 15}" text-anchor="end" font-size="11" fill="#E8912D">↗</text>` : '') +
       `</g>`;
   };
   const edgeSvg = (e) => {
@@ -315,17 +356,186 @@ function svgCallChain(cf, opt) {
 }
 
 // 关联强弱图例：颜色 + 线型双编码（不只靠颜色区分，色弱也能读）
-function strengthLegend() {
+function strengthLegend(canClick) {
   return '<div class="legend">' +
     '<span class="lg lg-strong"><i></i>强 · 直接调用（改动必经）</span>' +
     '<span class="lg lg-medium"><i></i>中 · 隔层调用（多一层中转）</span>' +
     '<span class="lg lg-weak"><i></i>弱 · 业务触发 / 仅链路提及</span>' +
-    '<span class="lg-hint">悬停节点可看完整签名与文件位置</span>' +
+    '<span class="lg-hint">' + (canClick
+      ? '点击节点在右侧查看代码并高亮 · 悬停看完整签名'
+      : '悬停节点可看完整签名（导出件不支持打开代码）') + '</span>' +
     '</div>';
 }
 
+// ---- v2.6.26：右侧代码抽屉（内联实现，保持 HTML 自包含可分享） ----
+// 交互约定：点节点 → 右侧抽屉看代码并高亮目标行，不跳页、不丢图上的位置；
+// 抽屉是非模态（aria-modal=false），不阻断继续看图；Esc / 点遮罩关闭，焦点回到原节点。
+// 没有评审 key（导出件、传阅件）时只提示、不发请求。
+const FcDrawer = {
+  html() {
+    return `
+<div id="fcBackdrop" class="fc-backdrop" hidden></div>
+<aside id="fcDrawer" class="fc-drawer" role="dialog" aria-modal="false" aria-labelledby="fcDrawerTitle" hidden>
+  <div class="fc-drawer-head">
+    <div>
+      <div class="fc-drawer-path" id="fcDrawerTitle">代码</div>
+      <div class="fc-drawer-sub" id="fcDrawerSub"></div>
+    </div>
+    <button id="fcDrawerClose" class="fc-drawer-close" aria-label="关闭代码面板" title="关闭（Esc）">×</button>
+  </div>
+  <div class="fc-drawer-body" id="fcDrawerBody"></div>
+  <div class="fc-drawer-foot">
+    <button id="fcCopyLoc" class="fc-btn-ghost" title="复制 文件:行 位置">复制位置</button>
+    <button id="fcMoreCtx" class="fc-btn-ghost" title="多加载一些上下文行">更多上下文</button>
+    <span class="fc-drawer-hint">Esc 关闭 · 图上其它节点可直接接着点</span>
+  </div>
+</aside>
+<script>
+(function () {
+  var key = document.body.getAttribute('data-fc-key') || '';
+  var changedFile = document.body.getAttribute('data-fc-file') || '';
+  var drawer = document.getElementById('fcDrawer');
+  var backdrop = document.getElementById('fcBackdrop');
+  var bodyEl = document.getElementById('fcDrawerBody');
+  var pathEl = document.getElementById('fcDrawerTitle');
+  var subEl = document.getElementById('fcDrawerSub');
+  var moreBtn = document.getElementById('fcMoreCtx');
+  var copyBtn = document.getElementById('fcCopyLoc');
+  var closeBtn = document.getElementById('fcDrawerClose');
+  var nodes = Array.prototype.slice.call(document.querySelectorAll('.fc-node.is-clickable'));
+  var cur = null;
+  var lastFocus = null;
+  var ctxSize = 12;
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+  function state(msg) {
+    bodyEl.innerHTML = '<div class="fc-drawer-state">' + msg + '</div>';
+    moreBtn.disabled = true;
+  }
+  function narrow() { return window.matchMedia && window.matchMedia('(max-width:720px)').matches; }
+  function open() {
+    drawer.hidden = false;
+    // 宽屏不做模态：不加遮罩、不锁滚动 —— 抽屉只占右侧，图还能滚、别的节点还能点，
+    // 顺着一层层追调用链时不用反复开关抽屉
+    if (narrow()) {
+      backdrop.hidden = false;
+      document.body.style.overflow = 'hidden';
+    }
+    window.requestAnimationFrame(function () { drawer.classList.add('open'); });
+  }
+  function close() {
+    if (cur && cur.node) cur.node.classList.remove('selected');
+    cur = null;
+    drawer.classList.remove('open');
+    document.body.style.overflow = '';
+    window.setTimeout(function () {
+      if (!cur) { drawer.hidden = true; backdrop.hidden = true; }
+    }, 200);
+    if (lastFocus && lastFocus.focus) lastFocus.focus();
+  }
+  function head(d) {
+    var p = d.path || '';
+    var i = p.lastIndexOf('/');
+    pathEl.innerHTML = i >= 0 ? esc(p.slice(0, i + 1)) + '<b>' + esc(p.slice(i + 1)) + '</b>'
+      : '<b>' + esc(p) + '</b>';
+    var bits = ['第 ' + d.from + '–' + d.to + ' 行', '共 ' + d.total + ' 行'];
+    if (d.requested && d.requested !== d.path) bits.push('由「' + d.requested + '」定位');
+    if (d.ambiguous > 1) bits.push('仓库里有 ' + d.ambiguous + ' 个同名文件，已选最接近的一个');
+    subEl.textContent = bits.join(' · ');
+  }
+  function render(d) {
+    var out = '';
+    for (var i = 0; i < d.lines.length; i++) {
+      var ln = d.lines[i];
+      var hit = ln.n >= d.start && ln.n <= d.end;
+      out += '<div class="fc-line' + (hit ? ' hit' : '') + '">' +
+        '<span class="fc-ln">' + ln.n + '</span>' +
+        '<span class="fc-lc">' + esc(ln.text) + '</span></div>';
+    }
+    bodyEl.innerHTML = out;
+    var first = bodyEl.querySelector('.fc-line.hit');
+    if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
+    moreBtn.disabled = d.to >= d.total;
+  }
+  function load(path, start, end, ctx) {
+    if (!key) {
+      state('这是流程图的导出件：位置信息可以「复制位置」，代码请回平台内查看。');
+      return;
+    }
+    state('正在加载代码…');
+    var url = '/api/code?key=' + encodeURIComponent(key) +
+      '&path=' + encodeURIComponent(path) +
+      '&start=' + start + '&end=' + end + '&ctx=' + ctx +
+      '&hint=' + encodeURIComponent(changedFile);
+    fetch(url, { credentials: 'same-origin' }).then(function (r) {
+      if (r.status === 401) return { error: '未登录或登录已过期：请回平台重新打开本页。' };
+      return r.json().then(function (j) {
+        if (!r.ok) return { error: (j && j.error) || ('加载失败（HTTP ' + r.status + '）') };
+        return j;
+      }, function () { return { error: '加载失败（HTTP ' + r.status + '）' }; });
+    }).then(function (d) {
+      if (!d || d.error) { state(esc((d && d.error) || '加载失败')); return; }
+      cur.data = d;
+      head(d);
+      render(d);
+    }).catch(function () { state('网络错误：无法加载代码。'); });
+  }
+  function pick(node) {
+    lastFocus = node;
+    for (var i = 0; i < nodes.length; i++) nodes[i].classList.remove('selected');
+    node.classList.add('selected');
+    cur = {
+      node: node,
+      path: node.getAttribute('data-path'),
+      start: Number(node.getAttribute('data-start')) || 1,
+      end: Number(node.getAttribute('data-end')) || 1
+    };
+    pathEl.textContent = cur.path;
+    subEl.textContent = '';
+    open();
+    load(cur.path, cur.start, cur.end, ctxSize);
+  }
+  nodes.forEach(function (n) {
+    n.addEventListener('click', function () { pick(n); });
+    n.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+        e.preventDefault();
+        pick(n);
+      }
+    });
+  });
+  closeBtn.addEventListener('click', close);
+  backdrop.addEventListener('click', close);
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && cur) close();
+  });
+  moreBtn.addEventListener('click', function () {
+    if (!cur || !cur.data) return;
+    ctxSize = Math.min(80, ctxSize * 3);
+    load(cur.path, cur.start, cur.end, ctxSize);
+  });
+  copyBtn.addEventListener('click', function () {
+    if (!cur) return;
+    var text = cur.path + ':' + cur.start + (cur.end > cur.start ? '-' + cur.end : '');
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text);
+    copyBtn.textContent = '已复制';
+    window.setTimeout(function () { copyBtn.textContent = '复制位置'; }, 1200);
+  });
+})();
+</script>`;
+  }
+};
+
 function renderFlowchartHtml(item, meta) {
   const cf = item.codeFlow;
+  // v2.6.26：有评审 key 才能拉代码（导出件/传阅件没有 key，节点只做展示）
+  const canOpen = !!meta.key;
+  const hr = parseHeaderRange(meta.header);
+  const changed = meta.file && hr ? { path: meta.file, start: hr.start, end: hr.end } : null;
   const biz = item.bizChain.map((b, i) =>
     `<div class="biz-step"><div class="biz-no">${i + 1}</div><div><div class="biz-name">${esc(b.step)}</div>` +
     (b.desc ? `<div class="biz-desc">${esc(b.desc)}</div>` : '') + `</div></div>` +
@@ -374,15 +584,55 @@ svg{width:100%;height:auto;display:block}
 .legend .lg-weak i{border-top:1.4px dotted #9AA6B8}
 .legend .lg-hint{margin-left:auto;font-size:11.5px;color:#8a97a8}
 .fc-note{margin-top:10px;font-size:11.5px;color:#7b8a9e;line-height:1.7}
+/* —— v2.6.26：节点可点 → 右侧代码抽屉 —— */
+.fc-node.is-clickable{cursor:pointer}
+.fc-node.is-clickable .fc-go{opacity:0;transition:opacity .12s}
+.fc-node.is-clickable:hover .fc-go,.fc-node.is-clickable:focus .fc-go,.fc-node.is-clickable.selected .fc-go{opacity:1}
+.fc-node.is-clickable:hover rect:first-of-type{stroke:#E8912D;stroke-width:1.8}
+.fc-node.is-clickable.selected rect:first-of-type{stroke:#E8912D;stroke-width:2.2}
+.fc-node.is-clickable:focus{outline:none}
+.fc-node.is-clickable:focus-visible rect:first-of-type{stroke:#3B5BDB;stroke-width:2.2}
+.fc-backdrop{position:fixed;inset:0;background:rgba(16,22,34,.26);z-index:80;display:none}
+.fc-drawer{position:fixed;top:0;right:0;height:100vh;width:min(560px,94vw);z-index:90;display:flex;flex-direction:column;
+  background:#fff;border-left:1px solid var(--line);box-shadow:-16px 0 40px rgba(20,24,40,.18);
+  transform:translateX(100%);transition:transform .18s ease}
+.fc-drawer.open{transform:none}
+@media (max-width:720px){
+  /* 窄屏：抽屉变底部浮层，需要遮罩（否则盖满屏后无处可点） */
+  .fc-backdrop{display:block}
+  .fc-drawer{width:100vw;height:78vh;top:auto;bottom:0;border-left:none;border-top:1px solid var(--line);
+    border-radius:14px 14px 0 0;transform:translateY(100%)}
+  .fc-drawer.open{transform:none}
+}
+.fc-drawer-head{display:flex;gap:10px;align-items:flex-start;padding:14px 16px 10px;border-bottom:1px solid var(--line);background:#fff}
+.fc-drawer-path{font:600 12.5px/1.5 ui-monospace,Menlo,monospace;color:var(--ink);word-break:break-all}
+.fc-drawer-path b{color:#C2410C;font-weight:700}
+.fc-drawer-sub{margin-top:2px;font-size:11.5px;color:var(--muted);word-break:break-all}
+.fc-drawer-close{margin-left:auto;flex:none;width:26px;height:26px;border:none;border-radius:6px;background:#f1f3f7;
+  color:#4b5563;font-size:16px;line-height:1;cursor:pointer}
+.fc-drawer-close:hover{background:#e5e8ef}
+.fc-drawer-body{flex:1;overflow:auto;background:#0f1722;padding:10px 0}
+.fc-line{display:flex;font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c8d3e0;white-space:pre}
+.fc-line .fc-ln{flex:none;width:54px;padding-right:12px;text-align:right;color:#5b6b82;user-select:none}
+.fc-line .fc-lc{padding-right:16px}
+.fc-line.hit{background:rgba(232,145,45,.14);box-shadow:inset 3px 0 0 #E8912D}
+.fc-line.hit .fc-ln{color:#f0b37e;font-weight:600}
+.fc-drawer-foot{display:flex;gap:8px;align-items:center;padding:10px 16px;border-top:1px solid var(--line);background:#fff}
+.fc-btn-ghost{border:1px solid var(--line);background:#fff;color:#3b5bdb;border-radius:6px;padding:3px 10px;font-size:12px;cursor:pointer}
+.fc-btn-ghost:hover{background:#eef2ff}
+.fc-btn-ghost[disabled]{opacity:.45;cursor:default}
+.fc-drawer-hint{margin-left:auto;font-size:11px;color:#9aa6b8}
+.fc-drawer-state{padding:22px 18px;font-size:13px;line-height:1.8;color:#c8d3e0}
+[hidden]{display:none!important}
 .foot{color:var(--muted);font-size:12px;margin-top:24px;text-align:center}
-</style></head><body><div class="wrap">
+</style></head><body data-fc-key="${esc(meta.key || '')}" data-fc-file="${esc(meta.file || '')}"><div class="wrap">
 <h1>改动流程图</h1>
 <div class="meta">文件 <code>${esc(meta.file)}</code> · 位置 <code>${esc(meta.header)}</code> · 改动锚点 <code>${esc(item.hunkId)}</code><br>
 由本地 agent（${esc(meta.agent || 'agent')}）深读仓库生成 · ${esc(meta.at)}</div>
 
 <div class="card"><h2>改动概述</h2><div class="summary">${esc(item.summary || '（agent 未给出概述）')}</div></div>
 
-<div class="card"><h2>代码调用链（分层：业务入口 → 上游 → 本改动 → 下游）</h2>${strengthLegend()}${svgCallChain(cf, { bizEntry: item.bizChain.length ? item.bizChain[0].step : '', more: item.more })}</div>
+<div class="card"><h2>代码调用链（分层：业务入口 → 上游 → 本改动 → 下游）</h2>${strengthLegend(canOpen)}${svgCallChain(cf, { bizEntry: item.bizChain.length ? item.bizChain[0].step : '', more: item.more, changed })}</div>
 
 <div class="card"><h2>业务链路（从业务入口到本改动）</h2>${biz || '<div class="empty">未能还原业务入口链路</div>'}</div>
 
@@ -391,7 +641,12 @@ svg{width:100%;height:auto;display:block}
 <div class="card"><h2>本处改动原文</h2><div class="diff">${diffLines}</div></div>
 
 <div class="foot">本流程图由 AI 依据仓库代码生成，供评审参考；与代码冲突时以代码为准。</div>
-</div></body></html>`;
+</div>
+${FcDrawer.html(canOpen)}
+</body></html>`;
 }
 
-module.exports = { FLOWCHART_PROMPT, isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml };
+module.exports = {
+  FLOWCHART_PROMPT, isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml,
+  parseLoc, parseHeaderRange
+};

@@ -5,7 +5,7 @@ const assert = require('assert');
 const path = require('path');
 
 const APP = path.join(__dirname, '..');
-const { isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml } = require(path.join(APP, 'src/engine/flowchart'));
+const { isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml, parseLoc, parseHeaderRange } = require(path.join(APP, 'src/engine/flowchart'));
 
 let passed = 0, failed = 0;
 function ok(name, fn) {
@@ -254,6 +254,60 @@ ok('渲染：没有业务链路首步时不虚构「业务入口」层', () => {
   const h = renderFlowchartHtml({ ...sample, bizChain: [] }, meta);
   // 卡片标题里本来就有「业务入口」字样，这里只断言分层带标签没被渲染出来
   assert.ok(!/>\s*业务入口\s*</.test(h), '不应出现业务入口分层带');
+});
+
+// ---------- v2.6.26：节点可点 → 右侧代码抽屉 ----------
+ok('定位解析：带行号的具体文件可跳转', () => {
+  assert.deepStrictEqual(parseLoc('src/order.js:42'), { path: 'src/order.js', start: 42, end: 42 });
+  assert.deepStrictEqual(parseLoc('pkg/A.java:10-20'), { path: 'pkg/A.java', start: 10, end: 20 });
+  assert.deepStrictEqual(parseLoc('pkg/A.java:10 ~ 20'), { path: 'pkg/A.java', start: 10, end: 20 });
+  assert.deepStrictEqual(parseLoc('lib\\util.py:7'), { path: 'lib/util.py', start: 7, end: 7 });
+  assert.deepStrictEqual(parseLoc('Order.java:5'), { path: 'Order.java', start: 5, end: 5 }, '单段但后缀是代码文件');
+});
+ok('定位解析：定位不到的不硬编成链接（JDK/类名/FQN/无行号）', () => {
+  for (const s of ['JDK', 'guava', 'com.foo.Bar', 'com.foo.Bar:12', 'Order#pay:9', 'src/order.js', '', 'a:b', 'x.js:0']) {
+    assert.strictEqual(parseLoc(s), null, s + ' 不应可点');
+  }
+});
+ok('定位解析：hunk 头取本改动区间', () => {
+  assert.deepStrictEqual(parseHeaderRange('@@ -40,6 +40,9 @@'), { start: 40, end: 48 });
+  assert.deepStrictEqual(parseHeaderRange('@@ -1 +1 @@'), { start: 1, end: 1 });
+  assert.strictEqual(parseHeaderRange(''), null);
+  assert.strictEqual(parseHeaderRange('no range'), null);
+});
+ok('渲染：可点节点带定位属性，位置不可知的节点不可点', () => {
+  const h = renderFlowchartHtml({
+    ...sample,
+    codeFlow: {
+      callers: [{ name: 'createOrder', loc: 'src/order.js:42', depth: 1 }, { name: 'JdkTimer', loc: 'JDK', depth: 2 }],
+      self: 'applyCoupon()',
+      callees: [{ name: 'priceCalc', loc: 'src/price.js:10-12', depth: 1 }]
+    }
+  }, { ...meta, key: 'abcdef0123456789' });
+  assert.ok(h.includes('class="fc-node is-clickable" tabindex="0" role="button"'));
+  assert.ok(h.includes('data-path="src/order.js" data-start="42" data-end="42"'));
+  assert.ok(h.includes('data-path="src/price.js" data-start="10" data-end="12"'));
+  // 本改动节点用 hunk 区间定位（@@ -40,6 +40,9 @@ → 40..48）
+  assert.ok(h.includes('data-path="src/order.js" data-start="40" data-end="48"'));
+  assert.strictEqual((h.match(/class="fc-node is-clickable"/g) || []).length, 3, '只有 3 个节点能定位（含本改动）');
+  assert.ok(h.includes('↗'), '可点节点要有可点提示');
+});
+ok('渲染：抽屉结构齐全且非模态（不阻断继续看图）', () => {
+  const h = renderFlowchartHtml(sample, { ...meta, key: 'abcdef0123456789' });
+  for (const s of ['id="fcBackdrop"', 'id="fcDrawer"', 'aria-modal="false"', 'aria-labelledby="fcDrawerTitle"',
+    'id="fcDrawerBody"', 'id="fcCopyLoc"', 'id="fcMoreCtx"', 'id="fcDrawerClose"', '复制位置', '更多上下文', 'Esc 关闭']) {
+    assert.ok(h.includes(s), '抽屉缺少 ' + s);
+  }
+  assert.ok(h.includes('data-fc-key="abcdef0123456789"'), 'body 要带上评审 key 供抽屉取代码');
+  assert.ok(h.includes("'/api/code?key='"), '抽屉要请求 /api/code');
+  assert.ok(h.includes('class="fc-line'), '代码行要高亮渲染');
+  assert.ok(h.includes('scrollIntoView'), '打开后要滚到目标行');
+});
+ok('渲染：导出件（无 key）不发请求，提示回平台看', () => {
+  const h = renderFlowchartHtml(sample, meta); // meta 无 key
+  assert.ok(h.includes('data-fc-key=""'));
+  assert.ok(h.includes('导出件不支持打开代码'), '图例要说明导出件不支持');
+  assert.ok(h.includes('这是流程图的导出件'), '抽屉要有降级文案');
 });
 
 console.log(`\n结果：${passed} 通过，${failed} 失败`);
