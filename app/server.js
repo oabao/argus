@@ -188,7 +188,17 @@ const server = http.createServer(async (req, res) => {
     }
     return serveStatic(res, u.pathname);
   } catch (e) {
-    return api.json(res, 500, { error: e.message || String(e) });
+    // v2.6.33（加固 8）：客户端输入类错误（readBody 抛出）按其携带的状态码返回
+    // （坏 JSON → 400「请求体不是合法 JSON」、超限 → 413「请求体过大」）；
+    // 其余未处理异常统一 500 且不回显原始错误（可能含内部路径），只打服务端日志。
+    if (e && e.status) {
+      api.json(res, e.status, { error: e.message });
+      // 413 时客户端往往还在继续发送：响应写出后直接断开连接，不再陪它收剩余数据
+      if (e.status === 413) res.on('finish', () => { try { req.destroy(); } catch (_) { /* 忽略 */ } });
+      return;
+    }
+    console.error('[api] 未处理异常：' + ((e && e.message) || String(e)));
+    return api.json(res, 500, { error: '服务器内部错误' });
   }
 });
 
@@ -230,7 +240,7 @@ server.listen(PORT, HOST, () => {
         console.log(`登录已开启：共 ${list.length} 个账号（${names}）${owner ? '，owner：' + owner.username : ''}` +
           ' —— 打开页面用已有账号登录，不需要再注册');
       }
-      if (!auth.allowSignup) console.log('自助注册已关闭（auth.allowSignup: false）：新账号需管理员在「用户管理」里创建');
+      if (!auth.allowSignup) console.log('自助注册已关闭（默认：站点已有账号即关闭；开放请写 auth.allowSignup: true）：新账号需管理员在「用户管理」里创建');
     } else {
       console.log('免登录个人模式（auth.enabled: false）：评论作者记为 local；需要署名与 @成员请开启登录');
     }

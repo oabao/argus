@@ -98,6 +98,19 @@ function driftText(p, ref) {
 
 function wtDir(key) { return path.join(WT_ROOT, safeKey(key)); }
 
+// v2.6.33（加固 11）：子模块提示 —— 临时检出里若有未初始化的子模块
+// （`git submodule status` 输出里行首为 '-' 的条目），agent 读不到子模块内容。
+// 只提示、不阻断（不替用户初始化子模块：那会改仓库状态、还可能拉取失败）。
+function submoduleHint(dir) {
+  try {
+    if (!fs.existsSync(path.join(dir, '.gitmodules'))) return '';
+    const out = git(dir, ['submodule', 'status']);
+    const uninit = String(out).split('\n').filter(l => l.startsWith('-'));
+    if (uninit.length) return '该仓库含未初始化的子模块，agent 读不到子模块内容';
+  } catch (e) { /* 查不到子模块状态就不提示 */ }
+  return '';
+}
+
 // 引用计数：同一个目录可能同时被多个 job 使用（并发 2 时「说明」和「发现」同 key）
 const liveRefs = new Map();
 function retain(dir) { liveRefs.set(dir, (liveRefs.get(dir) || 0) + 1); }
@@ -188,7 +201,8 @@ async function prepareAgentWorkspace(opts) {
     idx[safeKey(key)] = { repo: path.resolve(repo), at: Date.now() };
     writeIndex(idx);
     retain(dir);
-    return Object.assign({}, base, { dir, mode: 'worktree', warning: '', reason: 'drifted' });
+    // 加固 11：检出后检查未初始化子模块，只在 warning 里提示（不阻断）
+    return Object.assign({}, base, { dir, mode: 'worktree', warning: submoduleHint(dir), reason: 'drifted' });
   } catch (e) {
     retain(repo);
     return Object.assign({}, base, {
@@ -212,6 +226,6 @@ async function releaseAgentWorkspace(ws) {
 }
 
 module.exports = {
-  preflight, prepareAgentWorkspace, releaseAgentWorkspace, driftText, gc, WT_ROOT,
+  preflight, prepareAgentWorkspace, releaseAgentWorkspace, driftText, gc, WT_ROOT, submoduleHint,
   _liveRefs: liveRefs // 仅测试用于断言引用计数，不要在业务里读写
 };

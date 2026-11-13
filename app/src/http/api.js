@@ -14,11 +14,12 @@ const crypto = require('crypto');
 const { runGit, validateRepo, listBranches, isSafeRef, fileLines } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
+const { asBool } = require('../core/auth');
 const {
   ensureStoreShape, findingsSummary, commentsSummary, threadComments,
   validateComment, validateFindings
 } = require('../core/contract');
-const { estimateGeneration, estimateFromFiles } = require('../engine/cost');
+const { estimateFromFiles, PRICE } = require('../engine/cost');
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
 const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = require('../core/site');
 const worktree = require('../core/worktree');
@@ -36,18 +37,109 @@ function json(res, code, obj, headers) {
   res.end(body);
 }
 
+// v2.6.33（加固 8）：body 解析错误按类型分流 —— 坏 JSON → 400「请求体不是合法 JSON」，
+// 超上限 → 413「请求体过大」；错误对象带 status，由 server.js 统一映射状态码，
+// 不再把原始解析错误/内部路径回显给客户端。
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let buf = '';
-    req.on('data', c => { buf += c; if (buf.length > 32e6) reject(new Error('body too large')); });
-    req.on('end', () => { try { resolve(buf ? JSON.parse(buf) : {}); } catch (e) { reject(e); } });
-    req.on('error', reject);
+    let rejected = false;
+    req.on('data', c => {
+      if (rejected) return;   // 已判超限：后续数据直接丢弃（连接由 server.js 在响应写出后关闭）
+      buf += c;
+      if (buf.length > 32e6) {
+        rejected = true;
+        const e = new Error('请求体过大'); e.status = 413;
+        reject(e);
+      }
+    });
+    req.on('end', () => {
+      if (rejected) return;
+      if (!buf) return resolve({});
+      try { resolve(JSON.parse(buf)); }
+      catch (e) {
+        const err = new Error('请求体不是合法 JSON'); err.status = 400;
+        reject(err);
+      }
+    });
+    req.on('error', e => {
+      if (rejected) return;
+      rejected = true;
+      reject(e);
+    });
   });
 }
 
 function fullFilesFor(repo, base, target, paths) {
   const text = runGit(repo, ['diff', `${base}...${target}`, '--', ...paths]);
   return decorateHunks(parseUnifiedDiff(text));
+}
+
+// ---- v2.6.33（加固 4）：diff 结果缓存 ----
+// 同一 (repo, base, target) 在 /api/diff、/api/estimate、/api/generate、/api/findings/generate
+// 会各跑一遍 git diff + 解析。缓存 key 用 rev-parse 出的两个 sha：分支前进 → sha 变化 →
+// 自动失效（无需 TTL）。上限 8 条，LRU 淘汰。
+const DIFF_CACHE_MAX = 8;
+const diffCache = new Map(); // key: path.resolve(repo)|baseSha|targetSha -> { files }
+
+// v2.6.33（加固 6）：ref → commit sha（解析失败返回 null，调用方各自兜底）
+function revResolve(repo, ref) {
+  try { return runGit(repo, ['rev-parse', String(ref) + '^{commit}']).trim(); } catch (e) { return null; }
+}
+
+// Map 的 LRU 读写（命中/写入都把条目移到最新端，超上限淘汰最旧端）
+function lruGet(map, k, max) {
+  if (!map.has(k)) return undefined;
+  const v = map.get(k);
+  map.delete(k); map.set(k, v);
+  return v;
+}
+function lruSet(map, k, v, max) {
+  if (map.has(k)) map.delete(k);
+  map.set(k, v);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+
+// 取 diff 文件的统一入口（说明/发现/估算/差异展示共用，命中缓存不再重跑 git diff + parse）。
+// sha 解析失败（仓库临时不可用等）不缓存、直接现算，保持旧行为。
+function diffFilesCached(repo, base, target) {
+  const bs = revResolve(repo, base);
+  const ts = revResolve(repo, target);
+  const k = path.resolve(repo) + '|' + bs + '|' + ts;
+  if (bs && ts) {
+    const hit = lruGet(diffCache, k, DIFF_CACHE_MAX);
+    if (hit) return hit.files;
+  }
+  const files = decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`])));
+  if (bs && ts) lruSet(diffCache, k, { files }, DIFF_CACHE_MAX);
+  return files;
+}
+
+// v2.6.33（加固 4）：/api/estimate 与 /api/generate 的成本评估改用缓存 diff。
+// 口径与 engine/cost.js 的 estimateGeneration 完全一致（该文件不在本次改动范围），
+// 区别只在「取 diff」这一步走 diffFilesCached；KB 检索量同样计入输入 token。
+async function estimateCached(repo, base, target, { paths, hunkIds, useKb, kind, kb } = {}) {
+  let files = diffFilesCached(repo, base, target);
+  if (paths && paths.length) files = files.filter(f => paths.includes(f.path));
+  if (hunkIds && hunkIds.length) {
+    const want = new Set(hunkIds);
+    files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
+      .filter(f => f.hunks.length);
+  }
+  const est = estimateFromFiles(files, kind || 'explain');
+  if (!useKb || !kb) return est;
+  for (const pf of est.files) {
+    const f = files.find(x => x.path === pf.path);
+    if (!f || !(f.hunks || []).length) continue;
+    const refs = await kb.retrieve(repo, f.path + '\n' + f.hunks.map(h => h.diffText).join('\n'), 3);
+    const kbChars = refs.reduce((s, r) => s + r.chunk.length, 0) + 200;
+    pf.inputTokens += Math.ceil(kbChars / 3);
+    est.totalIn += Math.ceil(kbChars / 3);
+  }
+  est.estCost = +(est.totalIn / 1e6 * PRICE.inPerM + est.totalOut / 1e6 * PRICE.outPerM).toFixed(2);
+  // 阈值与 engine/cost.js 保持同值（高成本二次确认）
+  est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
+  return est;
 }
 
 // ---- 安全（v2.6.30）：设置回显脱敏 ----
@@ -79,14 +171,19 @@ function restoreEnvText(submitted, original) {
 }
 
 // 仓库文件清单缓存（v2.6.26：/api/code 按「只有文件名」的 loc 兜底定位时用）
+// v2.6.33（加固 5）：缓存 key 从 repo|ref 改为 repo|ref@sha（先 rev-parse）——
+// 分支前进后 sha 变化，自动拿到新索引，不再需要「攒到 40 个 key 才 clear」的粗暴失效。
+// 上限 16 条 LRU。
+const REPO_IDX_CACHE_MAX = 16;
 const repoFileIdxCache = new Map();
 function repoFileIndex(repo, ref) {
-  const k = path.resolve(repo) + '|' + ref;
-  if (repoFileIdxCache.has(k)) return repoFileIdxCache.get(k);
+  const sha = revResolve(repo, ref);
+  const k = path.resolve(repo) + '|' + ref + '@' + (sha || String(ref || ''));
+  const hit = lruGet(repoFileIdxCache, k, REPO_IDX_CACHE_MAX);
+  if (hit) return hit;
   let list = [];
   try { list = runGit(repo, ['ls-tree', '-r', '--name-only', ref]).split('\n').filter(Boolean); } catch (_) { list = []; }
-  if (repoFileIdxCache.size > 40) repoFileIdxCache.clear();
-  repoFileIdxCache.set(k, list);
+  lruSet(repoFileIdxCache, k, list, REPO_IDX_CACHE_MAX);
   return list;
 }
 
@@ -188,6 +285,65 @@ function createApi(deps) {
   // MR 评审产物 key：与本地仓库 key 同一命名空间（repo 字符串带 gitlab-mr: 前缀）
   const mrRepoId = (projectId, iid) => `gitlab-mr:${projectId}!${iid}`;
 
+  // ---- v2.6.33（加固 · 团队模式 repo 路径白名单） ----
+  // 审计发现：团队模式（auth 开启）下 viewer 可把 repo 指向服务器任意 git 仓库逐文件读内容。
+  // 修法：auth 开启时，收 repo 绝对路径的接口要求 repo 落在站点 codeDir 之下；
+  // 个人模式（auth 关闭）不限制；可用 config 的 security.allowOutsideCodeDir: true 显式放宽。
+  // 比较优先按真实路径（fs.realpathSync）：符号链接会造成词法口径失真（macOS 的 /tmp →
+  // /private/tmp 误拒合法仓库），词法在 codeDir 之内的软链也可能指向外部（逃逸）；
+  // 任一路径解析不了（目录尚未创建等）才退回词法比较。
+  const pathUnderDir = (repoPath, dir) => {
+    const r = path.resolve(String(repoPath || ''));
+    const c = path.resolve(String(dir || ''));
+    let rReal = null, cReal = null;
+    try { rReal = fs.realpathSync(r); } catch (e) { /* 路径不存在或不可解析 */ }
+    try { cReal = fs.realpathSync(c); } catch (e) { /* 同上 */ }
+    if (rReal && cReal) return rReal === cReal || rReal.startsWith(cReal + path.sep);
+    return r === c || r.startsWith(c + path.sep);
+  };
+  const repoWhitelisted = (repo) => {
+    if (!(auth && auth.enabled)) return true;                       // 个人模式：行为完全不变
+    const sec = (config && config.security) || {};
+    if (asBool(sec.allowOutsideCodeDir, false)) return true;        // 显式放宽
+    const siteCfg = (site && site.get && site.get()) || null;
+    const codeDir = (siteCfg && siteCfg.codeDir) ||
+      path.join(site && site.getDataDir ? site.getDataDir() : siteDefaultDataDir(), 'repos');
+    return pathUnderDir(repo, codeDir);
+  };
+  const rejectOutsideRepo = (res) =>
+    json(res, 400, { error: '团队模式下只能评审代码克隆目录之内的仓库' });
+
+  // ---- v2.6.33（加固 2）：webhook 幂等并发安全 ----
+  // 此前是「先查后写且写不 await」，两个并发 webhook 会重复自动评审同一 MR（双倍花费）。
+  // 现在三层防护：① 进程内 in-flight 互斥；② 先 await 占位写（state:'running'）再执行、
+  // 完成后再写 state:'done'；③ 执行失败删除占位，同一事件后续重发可重试。
+  // 崩溃残留的 running 记录超过 30 分钟视为过期，允许新事件接管。
+  const WEBHOOK_STALE_MS = 30 * 60 * 1000;
+  const webhookInFlight = new Set();
+  async function webhookClaim(idem) {
+    if (webhookInFlight.has(idem)) return { dup: true };
+    // 进程内互斥：占坑必须在第一个 await 之前完成（否则两个并发请求都会通过哈希检查）
+    webhookInFlight.add(idem);
+    let seen = null;
+    try { seen = await metaRepoGet('webhookSeen', idem); } catch (e) { seen = null; }
+    if (seen) {
+      // 已完成（含旧格式无 state 的历史记录）→ 去重；running 且未过期 → 并发重复；
+      // running 且超过 30 分钟 → 崩溃残留，接管
+      const at = Date.parse(seen.at || '') || 0;
+      const stale = seen.state === 'running' && at > 0 && (Date.now() - at >= WEBHOOK_STALE_MS);
+      if (!stale) { webhookInFlight.delete(idem); return { dup: true }; }
+    }
+    try {
+      // 占位写必须真正落盘成功才放行（此处的失败要让请求 502，而不是静默失去幂等性）
+      await deps.meta.put('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'running' });
+    } catch (e) {
+      webhookInFlight.delete(idem);
+      throw e;
+    }
+    return { claimed: true };
+  }
+  const webhookRelease = (idem) => { webhookInFlight.delete(idem); };
+
   async function handleApi(req, res, pathname, body, user) {
     const q = new URL(req.url, 'http://x').searchParams;
     const me = user || currentUser(req);
@@ -275,7 +431,9 @@ function createApi(deps) {
     }
     if (req.method === 'POST' && pathname === '/api/auth/login') {
       if (!(auth && auth.enabled)) return json(res, 200, { ok: true, user: { username: 'local', displayName: '本地模式', role: 'owner' }, enabled: false });
-      const r = auth.login(body.username, body.password);
+      // v2.6.33（加固 10）：带上客户端 IP —— auth 内做「同一 IP+用户名 连续失败 5 次锁 10 分钟」的限流
+      const ip = (req.socket && req.socket.remoteAddress) || '';
+      const r = auth.login(body.username, body.password, ip);
       if (!r.ok) return json(res, 401, { error: r.error });
       res.setHeader('Set-Cookie', `crv_token=${r.token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax`);
       return json(res, 200, { ok: true, user: r.user, ...authFlags() });
@@ -594,6 +752,8 @@ function createApi(deps) {
     }
 
     // ================= Webhook（MR 事件 → 幂等自动评审；merge → 自动归档报告） =================
+    // v2.6.33（加固 2）：幂等改为「先 await 占位（state:'running'）→ 执行 → done」，
+    // 并发到达的同一事件只有一个真正执行（webhookClaim 内含进程内互斥 + 落盘状态双保险）。
     if (req.method === 'POST' && pathname === '/api/webhook/gitlab') {
       const v = gitlab.verifyWebhook(req, body);
       if (!v.ok) return json(res, v.error ? 401 : 200, v.error ? { error: v.error } : { ok: true, ignored: true });
@@ -601,7 +761,8 @@ function createApi(deps) {
       // ---- M6：MR 合并 → 自动归档评审报告（快照留痕，与手动「归档报告」同一入口） ----
       if (ev.action === 'merge') {
         const idem = 'merged-' + gitlab.idempotencyKey(ev);
-        if (await metaRepoGet('webhookSeen', idem)) return json(res, 200, { ok: true, deduplicated: true });
+        const claim = await webhookClaim(idem);
+        if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
         try {
           const { mr, diffText } = await gitlab.getMRDiff(ev.projectId, ev.iid);
           const repoId = mrRepoId(mr.projectId, mr.iid);
@@ -610,19 +771,28 @@ function createApi(deps) {
           if (store) {
             store.mr = Object.assign({}, store.mr, mr);
             const entry = archive.archive(store, { key, appTitle, createdBy: 'gitlab-webhook', archivedBy: 'merge' });
-            metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), key, archivedReport: entry.id });
+            await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), key, archivedReport: entry.id, state: 'done' });
             return json(res, 200, { ok: true, merged: true, archivedReport: entry.id, verdict: entry.verdict });
           }
-          metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString() });
+          await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
           return json(res, 200, { ok: true, merged: true, archived: false, note: '无评审产物，跳过归档' });
-        } catch (e) { return json(res, 502, { error: e.message }); }
+        } catch (e) {
+          await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试
+          return json(res, 502, { error: e.message });
+        } finally {
+          webhookRelease(idem);
+        }
       }
       if (!['open', 'update', 'reopen'].includes(ev.action)) return json(res, 200, { ok: true, ignored: true });
       const idem = gitlab.idempotencyKey(ev);
-      if (await metaRepoGet('webhookSeen', idem)) return json(res, 200, { ok: true, deduplicated: true });
+      const claim = await webhookClaim(idem);
+      if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
       try {
         const { mr, diffText } = await gitlab.getMRDiff(ev.projectId, ev.iid);
-        if (!diffText.trim()) { metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString() }); return json(res, 200, { ok: true, empty: true }); }
+        if (!diffText.trim()) {
+          await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
+          return json(res, 200, { ok: true, empty: true });
+        }
         const files = decorateHunks(parseUnifiedDiff(diffText));
         const repoId = mrRepoId(mr.projectId, mr.iid);
         const key = storeKey(repoId, mr.sourceBranch, mr.targetBranch);
@@ -637,10 +807,13 @@ function createApi(deps) {
           repo: null, base: mr.sourceBranch, target: mr.targetBranch, key,
           paths: null, useKb: false, mode, diffText, mr, remaining: null, via: 'webhook'
         }, `webhook 自动评审：MR !${mr.iid}`);
-        metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), jobId: job.id, key });
+        await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), jobId: job.id, key, state: 'done' });
         return json(res, 200, { ok: true, jobId: job.id, key });
       } catch (e) {
+        await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试
         return json(res, 502, { error: e.message });
+      } finally {
+        webhookRelease(idem);
       }
     }
 
@@ -704,25 +877,37 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/repo') {
       const repo = path.resolve(body.repo || '');
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
+      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       const { current, branches } = listBranches(repo);
       return json(res, 200, { repo, current, branches });
     }
     if (req.method === 'POST' && pathname === '/api/diff') {
       const { repo, base, target } = body;
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // 安全：isSafeRef 额外拒绝以 - 开头的 ref（防 git 选项注入，如 --output=/tmp/x）
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
       }
-      const diffText = runGit(repo, ['diff', `${base}...${target}`]);
-      const files = decorateHunks(parseUnifiedDiff(diffText));
+      // 加固 4：diff 解析走模块级缓存（同一 repo|baseSha|targetSha 只算一次）
+      const files = diffFilesCached(repo, base, target);
       const key = storeKey(repo, base, target);
+      // 加固 6：sha 锚定 —— 把 rev-parse 结果写进 store.meta（只在已有 meta 时合并，
+      // 不新建：新 store 无 meta 是「尚未生成」的语义，staleInfo 据此决定要不要弹变更提示）
+      const baseSha = revResolve(repo, base);
+      const targetSha = revResolve(repo, target);
 
       let store = await loadStore(key);
       if (!store) {
         store = { repo: path.resolve(repo), base, target, hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
       }
       store.base = base; store.target = target;
+      if (store.meta && (baseSha || targetSha)) {
+        const meta = Object.assign({}, store.meta);
+        if (baseSha) meta.baseSha = baseSha;
+        if (targetSha) meta.targetSha = targetSha;
+        store.meta = meta;
+      }
       // v2.5：记录评审来源（本地目录 / git 克隆），历史列表展示用。
       // 部分提交：缺失字段用旧值补齐，绝不清空已有来源信息。
       if (body.source && typeof body.source === 'object') {
@@ -739,6 +924,21 @@ function createApi(deps) {
       for (const f of files) {
         for (const h of f.hunks) {
           store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
+        }
+      }
+      // v2.6.33（加固 1）：剪掉「幽灵条目」——重建 contexts 后，不在本轮 alive 集合里的
+      // 说明/发现/评论/问答/流程图一并清除（语义对齐 explainer 的孤儿清理：删条目 +
+      // deleteFlowchartHtml），让已消失改动的发现/评论不再计入统计。
+      {
+        const alive = new Set(Object.keys(store.contexts));
+        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id)) delete store.hunks[id];
+        for (const id of Object.keys(store.findings || {})) if (!alive.has(id)) delete store.findings[id];
+        for (const id of Object.keys(store.comments || {})) if (!alive.has(id)) delete store.comments[id];
+        for (const id of Object.keys(store.threads || {})) if (!alive.has(id)) delete store.threads[id];
+        for (const id of Object.keys(store.flowcharts || {})) {
+          if (alive.has(id)) continue;
+          delete store.flowcharts[id];
+          try { await artifacts.deleteFlowchartHtml(key, id); } catch (e) { /* 文件不存在等，忽略 */ }
         }
       }
       const stale = staleInfo(store, files);
@@ -762,6 +962,7 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/files') {
       const { repo, base, target, paths } = body;
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
       }
@@ -817,11 +1018,13 @@ function createApi(deps) {
         } catch (e) { return json(res, 502, { error: e.message }); }
       } else {
         if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-        // 安全：估算也会跑 git diff，ref 必须先过校验（防选项注入；estimateGeneration 内部还有第二道）
+        if (!repoWhitelisted(repo)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
+        // 安全：估算也会跑 git diff，ref 必须先过校验（防选项注入；estimateCached 内同样有）
         for (const ref of [base, target]) {
           if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
         }
-        est = await estimateGeneration(repo, base, target, {
+        // 加固 4：估算的 diff 也走缓存（estimateCached 口径 = estimateGeneration，见函数注释）
+        est = await estimateCached(repo, base, target, {
           paths, hunkIds: hunkIds || null, useKb: !!useKb, kind: kind || 'explain', kb
         });
       }
@@ -843,6 +1046,7 @@ function createApi(deps) {
     // ================= AI 说明生成（队列化，断点续跑） =================
     if (req.method === 'POST' && pathname === '/api/generate') {
       const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart } = body;
+      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // 安全（v2.6.30）：base/target 会拼进 git diff —— 必须是真实 ref 且不得以 - 开头（防选项注入）
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
@@ -851,12 +1055,23 @@ function createApi(deps) {
       // 防止拿别的评审的合法 key 触发对任意仓库/分支的生成与写盘
       const expectKey = storeKey(repo, base, target);
       if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
+      // 加固 6：sha 锚定 —— rev-parse 结果写进 store.meta（只在已有 meta 时合并，语义同 /api/diff）
+      const baseSha = revResolve(repo, base);
+      const targetSha = revResolve(repo, target);
       const store = await loadStore(key);
+      if (store && store.meta && (baseSha || targetSha)) {
+        const meta = Object.assign({}, store.meta);
+        if (baseSha) meta.baseSha = baseSha;
+        if (targetSha) meta.targetSha = targetSha;
+        store.meta = meta;
+        await saveStore(key, store);
+      }
       const hasHunks = store && store.meta && Object.keys(store.hunks).length;
       if (!force && !paths && !(hunkIds && hunkIds.length) && hasHunks) {
         return json(res, 200, { reused: true, key });
       }
-      let files = decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`])));
+      // 加固 4：diff 解析走模块级缓存（同一 repo|baseSha|targetSha 只算一次）
+      let files = diffFilesCached(repo, base, target);
       if (paths && paths.length) {
         files = files.filter(f => paths.includes(f.path));
         if (!files.length) return json(res, 400, { error: '所选文件没有代码差异' });
@@ -869,8 +1084,8 @@ function createApi(deps) {
       }
       if (!files.length) return json(res, 400, { error: '两个分支没有代码差异' });
 
-      // 高成本二次确认（服务端复核，防绕过前端，INV-5）
-      const est = await estimateGeneration(repo, base, target, {
+      // 高成本二次确认（服务端复核，防绕过前端，INV-5）；估算同样走缓存 diff
+      const est = await estimateCached(repo, base, target, {
         paths: paths && paths.length ? paths : null, hunkIds: hunkIds || null, useKb: !!useKb, kind: 'explain', kb
       });
       if (est.confirmNeeded && !confirmCost) {
@@ -904,12 +1119,14 @@ function createApi(deps) {
         files = decorateHunks(parseUnifiedDiff(diffText));
       } else {
         // 安全（v2.6.30）：ref 校验（防选项注入）+ key 与 (repo, base, target) 绑定
+        if (!repoWhitelisted(repo)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
         for (const ref of [base, target]) {
           if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
         }
         const expectKey = storeKey(repo, base, target);
         if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
-        files = decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`])));
+        // 加固 4：diff 解析走模块级缓存（同一 repo|baseSha|targetSha 只算一次）
+        files = diffFilesCached(repo, base, target);
       }
       if (paths && paths.length) {
         files = files.filter(f => paths.includes(f.path));
@@ -973,10 +1190,14 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/job') {
       const job = await queue.get(q.get('id'));
       if (!job) return json(res, 404, { error: '任务不存在' });
-      return json(res, 200, {
+      // v2.6.33（加固 7）：job.partial 透出 —— 部分失败（P1-5）此前只写进 job 不回给前端，
+      // 用户看到 done 却不知道有文件失败；没有该字段时省略（保持旧响应形状）
+      const out = {
         id: job.id, status: job.status, done: ['done', 'failed', 'canceled'].includes(job.status),
         error: job.error || null, canceled: !!job.canceled, progress: job.progress || []
-      });
+      };
+      if (job.partial !== undefined && job.partial !== null) out.partial = job.partial;
+      return json(res, 200, out);
     }
     if (req.method === 'POST' && pathname === '/api/job/cancel') {
       const ok = queue.cancel(body.id);
@@ -1001,6 +1222,7 @@ function createApi(deps) {
       const repo = q.get('repo'), p = q.get('path');
       const base = q.get('base'), target = q.get('target');
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // v2.6.30：{fresh:true} 跳过 blob 缓存 —— 分支名指向的提交会前进，缓存会把「旧代码」当当前内容返回
       return json(res, 200, {
         baseLines: fileLines(repo, base, p, { fresh: true }),
@@ -1029,6 +1251,7 @@ function createApi(deps) {
       if (!store) return json(res, 404, { error: '评审记录不存在' });
       const repo = store.repo || (store.meta && store.meta.repo) || '';
       if (!repo || !validateRepo(repo)) return json(res, 404, { error: '仓库不可用（可能已被移动或删除）' });
+      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       const ref = String(store.target || 'HEAD');
       // 先按原样判危险形态（绝对路径 / 盘符 / .. 段 / NUL），再归一化：否则 "/etc/x" 会被
       // 前缀清洗成 "etc/x"，看起来像仓库内相对路径，安全性就靠运气了
@@ -1042,7 +1265,17 @@ function createApi(deps) {
       const hint = String(q.get('hint') || '').replace(/\\/g, '/').trim();
       const mode = String(q.get('mode') || 'snippet');
 
-      const src = readSource(repo, ref, rawPath, hint);
+      // v2.6.33（加固 6）：sha 锚定 —— store.meta.targetSha 记录了「评审时」的提交。
+      // 分支前进后，历史评审的抽屉/流程图锚点仍指向评审时那份代码：优先按 sha 读，
+      // 分支名只作兜底（meta 无 sha 或按 sha 读不到时）。响应里的 ref 仍回分支名（展示用）。
+      const anchorSha = (store.meta && store.meta.targetSha) || '';
+      let src = null;
+      if (anchorSha && /^[0-9a-f]{7,40}$/.test(anchorSha)) {
+        src = readSource(repo, anchorSha, rawPath, hint);
+      }
+      if (!src || !src.path || !src.lines || !src.lines.length) {
+        src = readSource(repo, ref, rawPath, hint);
+      }
       if (!src.path || !src.lines || !src.lines.length) {
         return json(res, 404, { error: '文件不存在或不在当前分支：' + rawPath });
       }
@@ -1363,10 +1596,20 @@ function createApi(deps) {
   }
 
   // webhook 幂等记录用的元数据助手（依赖注入的 metaRepo）
+  // v2.6.33（加固 2）：put 改为 async 并 await（此前「写不 await」，并发窗口内幂等记录丢失）；
+  // 同步实现（json/sqlite）await 同步值同样成立，异步实现（postgres）真正串行化。
   function metaRepoGet(col, id) { return deps.meta && deps.meta.get(col, id); }
-  function metaRepoPut(col, obj) { try { deps.meta && deps.meta.put(col, obj); } catch (e) { /* 忽略 */ } }
+  async function metaRepoPut(col, obj) {
+    try { if (deps.meta) await deps.meta.put(col, obj); }
+    catch (e) { /* 落盘失败不阻断主流程（webhookClaim 内的占位写除外，那里直接调用并让错误冒泡） */ }
+  }
+  async function metaRepoDelete(col, id) {
+    try { if (deps.meta && typeof deps.meta.delete === 'function') await deps.meta.delete(col, id); }
+    catch (e) { /* 忽略：清理失败不影响主流程 */ }
+  }
 
   return { handleApi, readBody, json };
 }
 
-module.exports = { createApi, isFuncLine };
+module.exports = { createApi, isFuncLine, diffFilesCached, _diffCache: diffCache, _repoFileIdxCache: repoFileIdxCache };
+// 注：diffFilesCached / _diffCache / _repoFileIdxCache 仅供测试断言缓存行为，业务代码请走 createApi。

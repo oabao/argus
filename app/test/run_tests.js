@@ -291,7 +291,8 @@ async function okAsync(name, fn) {
     const def = new Auth(path.join(tmp, 'authDef-data'), {}, metaDef);
     assert.strictEqual(def.enabled, true, '未配置 auth 时默认开启登录');
     assert.strictEqual(def.needsSetup(), true, '空用户表 → 需要创建所有者账号');
-    assert.strictEqual(def.allowSignup, true, '自助注册默认开启');
+    // v2.6.33 新默认：未配置 allowSignup 时空表（引导期）开放，有账号后关闭（此处为空表）
+    assert.strictEqual(def.allowSignup, true, '空表（首个账号引导）时注册开放');
 
     // 个人模式（auth.enabled: false）：userOf 恒为 owner/local，注册无意义
     const metaA = new JsonFileRepo(path.join(tmp, 'authA'));
@@ -325,9 +326,17 @@ async function okAsync(name, fn) {
     assert.strictEqual(dup.ok, false);
     assert.ok(/已存在/.test(dup.error), '重名应明确报错');
     // 之后的注册 = developer（受 ROUTE_PERMS 约束）
+    // v2.6.33 新默认：未配置 allowSignup 时「站点已有账号 → 默认关闭」，第二个注册被拒；
+    // 显式 allowSignup: 'true'（config 标量是字符串）才开放，bob 注册为 developer。
     const r2 = a.register({ username: 'bob', password: 'bob-pass-1' });
-    assert.strictEqual(r2.ok, true);
-    assert.strictEqual(r2.user.role, 'developer');
+    assert.strictEqual(r2.ok, false, '新默认下已有账号时第二个注册应被拒');
+    assert.ok(/注册已关闭/.test(r2.error), '拒绝文案应为注册已关闭：' + r2.error);
+    const aOpen = new Auth(dirC, { auth: { enabled: true, allowSignup: 'true' } }, metaC);
+    assert.strictEqual(aOpen.allowSignup, true, '显式 true 强制开放');
+    const r2b = aOpen.register({ username: 'bob', password: 'bob-pass-1' });
+    assert.strictEqual(r2b.ok, true);
+    assert.strictEqual(r2b.user.role, 'developer');
+    assert.strictEqual(a.login('bob', 'bob-pass-1').ok, true, '开放注册后的账号可登录');
     // 成员列表：有显示名、无敏感字段
     const list = a.listUsers();
     assert.strictEqual(list.length, 2);

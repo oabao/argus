@@ -84,6 +84,11 @@ function asBool(v, def) {
 const USERNAME_RE = /^[a-zA-Z0-9_\-\u4e00-\u9fa5]{2,32}$/;
 const USERNAME_RULE_MSG = '用户名需 2~32 位字母/数字/下划线/短横线/中文';
 
+// v2.6.33（加固 10）：登录限流 —— 同一 IP+用户名连续失败 5 次锁 10 分钟（内存级，重启即清零）
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCK_MS = 10 * 60 * 1000;
+const LOGIN_LOCK_MSG = '尝试次数过多，请 10 分钟后再试';
+
 class Auth {
   constructor(dataDir, cfg, metaRepo) {
     this.dataDir = dataDir;
@@ -92,10 +97,17 @@ class Auth {
     const authCfg = (cfg && cfg.auth) || {};
     // 默认开启登录（v2.3）；只有显式 auth.enabled: false 才回到免登录个人模式
     this.enabled = asBool(authCfg.enabled, true);
-    // 自助注册默认开启；false = 邀请制（新账号只能由管理员创建）
-    this.allowSignup = asBool(authCfg.allowSignup, true);
+    // v2.6.33（加固 10）：注册开关新语义 ——
+    //   未配置（默认）：站点已有账号 → 关闭自助注册（防止默认配置下陌生人注册进站点）；
+    //                   站点还没有账号（needSetup）→ 开放（首个所有者引导，永远允许）。
+    //   显式 auth.allowSignup: true → 强制开放；显式 false → 强制关闭（首个所有者仍可注册）。
+    // 具体判断见下方 allowSignup getter（用户表是动态的，不能只在构造时算一次）。
+    this._signupExplicit = (authCfg.allowSignup === undefined || authCfg.allowSignup === null)
+      ? null
+      : asBool(authCfg.allowSignup, true);
     this.ownerCfg = authCfg.owner || null; // {username, password}（可选：脚本化预置所有者）
     this.sessions = new Map(); // token -> {userId, createdAt, expiresAt}
+    this.loginFails = new Map(); // 'ip|username' -> { count, until }（加固 10：登录限流，内存级）
     this._ensureUsers();
     this._loadSessions();
   }
@@ -115,6 +127,14 @@ class Auth {
   }
   // 尚未初始化（用户表为空）：前端据此引导「创建所有者账号」而不是「登录」
   needsSetup() {
+    return !this.hasUsers();
+  }
+
+  // v2.6.33（加固 10）：注册是否开放（动态判断，用户表会变）。
+  // 显式配置优先；未配置时只有「站点还没有账号」才开放（首个所有者引导）。
+  get allowSignup() {
+    if (this._signupExplicit === true) return true;
+    if (this._signupExplicit === false) return false;
     return !this.hasUsers();
   }
 
@@ -197,15 +217,31 @@ class Auth {
     return { ok: true, token, user: this.sanitize(u) };
   }
 
-  login(username, password) {
+  login(username, password, ip) {
+    // v2.6.33（加固 10）：同一 IP+用户名 连续失败 5 次锁 10 分钟（内存级限流，防在线爆破口令）
+    const failKey = String(ip || '') + '|' + String(username || '').trim();
+    const rec = this.loginFails.get(failKey);
+    if (rec && rec.until) {
+      if (rec.until > Date.now()) return { ok: false, error: LOGIN_LOCK_MSG };
+      this.loginFails.delete(failKey);   // 锁已过期：重新计数
+    }
     const u = this._readUsers().find(x => x.username === String(username || '').trim());
-    if (!u || u.disabled) return { ok: false, error: '用户名或密码错误' };
-    const hash = hashPassword(String(password || ''), u.salt);
-    if (hash !== u.passHash) return { ok: false, error: '用户名或密码错误' };
+    const credsOk = !!(u && !u.disabled && hashPassword(String(password || ''), u.salt) === u.passHash);
+    if (!credsOk) {
+      const count = ((rec && rec.count) || 0) + 1;
+      if (count >= LOGIN_MAX_FAILS) {
+        this.loginFails.set(failKey, { count, until: Date.now() + LOGIN_LOCK_MS });
+      } else {
+        this.loginFails.set(failKey, { count, until: 0 });
+      }
+      return { ok: false, error: '用户名或密码错误' };
+    }
+    this.loginFails.delete(failKey);      // 登录成功：清空失败计数
     return this._issueSession(u);
   }
 
-  // 自助注册：用户表为空 → 首个注册者成为 owner；之后 → developer（受 allowSignup 约束）
+  // 自助注册：用户表为空 → 首个注册者成为 owner；之后 → developer（受 allowSignup 约束）。
+  // v2.6.33（加固 10）：首个账号（needSetup）永远允许注册；其余按 allowSignup（见 getter）判断。
   register({ username, password, displayName } = {}) {
     if (!this.enabled) return { ok: false, error: '当前为免登录模式，无需注册' };
     username = String(username || '').trim();
@@ -331,5 +367,6 @@ class Auth {
 
 module.exports = {
   Auth, ROLES, ROLE_LABEL, rank, atLeast, routePerm, ROUTE_PERMS,
-  hashPassword, asBool, USERNAME_RE, USERNAME_RULE_MSG
+  hashPassword, asBool, USERNAME_RE, USERNAME_RULE_MSG,
+  LOGIN_MAX_FAILS, LOGIN_LOCK_MS, LOGIN_LOCK_MSG
 };

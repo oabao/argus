@@ -10,6 +10,12 @@ const crypto = require('crypto');
 // 128 文件 × 每文件多行的长任务会把落盘内容无限放大（写放大 + jobs 表膨胀）。
 const PROGRESS_CAP = 200;
 
+// v2.6.33（加固 9）：终态任务记录保留时长。done/failed/canceled 的 job 永不清理，
+// jobs 表会随时间无限膨胀（webhook 自动评审每个 MR 至少留一条）；重启恢复时顺带剔除
+// 超过 7 天的终态记录 —— 只清 jobs 集合里的记录，不影响 reviews 产物与报告归档。
+const JOB_TTL_MS = 7 * 24 * 3600 * 1000;
+const TERMINAL_STATUSES = ['done', 'failed', 'canceled'];
+
 class InProcessQueue {
   constructor(metaRepo, { concurrency = 1 } = {}) {
     this.meta = metaRepo;           // MetadataRepo
@@ -119,12 +125,24 @@ class InProcessQueue {
     this._persist(job);
   }
 
-  // 重启恢复：把磁盘上未完成的任务重新入队（断点续跑）
+  // 重启恢复：把磁盘上未完成的任务重新入队（断点续跑）；
+  // 顺带清理超过 7 天的终态（done/failed/canceled）记录（加固 9，只清记录不清产物）
   async resume() {
     let resumed = 0;
+    let pruned = 0;
     let jobs = [];
     try { jobs = await this.meta.list('jobs'); } catch (e) { jobs = []; }
+    const now = Date.now();
     for (const job of jobs) {
+      if (TERMINAL_STATUSES.includes(job.status)) {
+        const at = Date.parse(job.updatedAt || job.createdAt || '');
+        // 时间缺失（at 为 NaN）时年龄未知，保守不动
+        if (Number.isFinite(at) && now - at > JOB_TTL_MS) {
+          try { await this.meta.delete('jobs', job.id); pruned++; }
+          catch (e) { /* 清理失败不影响恢复主流程 */ }
+        }
+        continue;
+      }
       if (job.status !== 'pending' && job.status !== 'running') continue;
       this._load(job);
       job.status = 'pending';
@@ -132,6 +150,7 @@ class InProcessQueue {
       this.waiting.push(job.id);
       resumed++;
     }
+    if (pruned) console.log(`[queue] 已清理 ${pruned} 条超过 7 天的终态任务记录（产物不受影响）`);
     this._pump();
     return resumed;
   }

@@ -53,8 +53,14 @@ class LocalFsArtifactStore {
   }
 
   // ---- 评审产物（store JSON，格式 = v1 + findings/comments 扩展字段） ----
+  // v2.6.33（加固 3）：MR 模式的 repo 是逻辑标识（gitlab-mr:<project>!<iid>），不是文件路径 ——
+  // 直接用原串参与哈希，不再经 path.resolve（此前会被拼上 process.cwd()，
+  // 换启动目录后同一 MR 的 key 变化、历史产物「消失」）。
+  // 注意：这是 key 口径变更，既有 MR 产物在新 key 下不可见；如需保留可把 data/reviews
+  // 下旧文件按新 key 改名（本地仓库的 key 不受影响）。
   storeKey(repo, base, target) {
-    return crypto.createHash('sha256').update(`${path.resolve(repo)}|${base}|${target}`, 'utf8').digest('hex').slice(0, 16);
+    const repoStr = /^gitlab-mr:/.test(String(repo)) ? String(repo) : path.resolve(repo);
+    return crypto.createHash('sha256').update(`${repoStr}|${base}|${target}`, 'utf8').digest('hex').slice(0, 16);
   }
   loadReview(key) {
     try { return JSON.parse(fs.readFileSync(contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json')), 'utf8')); }

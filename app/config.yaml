@@ -37,10 +37,20 @@ queue:
 # 首次打开页面时会引导「创建所有者账号」：第一个注册的账号即为 owner（可管理成员与权限）。
 # auth:
 #   enabled: true          # 默认 true；显式写 false 才回到免登录旧个人模式（评论作者记为 local）
-#   allowSignup: true      # 默认 true（自助注册）；写 false = 邀请制，新账号只能由管理员在「用户管理」里创建
+#   allowSignup: true      # v2.6.33 新默认：不写时「站点已有账号 → 自助注册默认关闭」（防止陌生人注册进站点），
+#                           # 站点还没有账号（首次引导）时永远允许注册。要长期开放自助注册必须显式写 true；
+#                           # 显式写 false = 强制邀请制，新账号只能由管理员在「用户管理」里创建
 #   owner:                 # 可选：脚本化预置所有者（配了它就跳过「创建所有者账号」引导）
 #     username: admin
 #     password: change-me-now
+
+# security:
+#   # 团队模式（auth 开启）下的仓库路径白名单：收 repo 绝对路径的接口（/api/repo、/api/files、/api/diff、
+#   # /api/estimate、/api/generate、/api/findings/generate、/api/code、/api/blob）只允许评审
+#   # 站点「代码克隆目录」（站点初始化时选择的 codeDir，缺省 <dataDir>/repos）之内的仓库，
+#   # 防止登录用户把 repo 指向服务器任意 git 仓库逐文件读取内容。
+#   # 个人模式（auth.enabled: false）完全不受影响。确实需要评审 codeDir 之外的仓库时，显式写：
+#   allowOutsideCodeDir: false   # 改成 true 即放宽（谨慎：团队模式下等于放开整盘 git 仓库可读）
 
 # GitLab 集成（M2b，可选）：配置后顶栏出现「GitLab MR」入口，可导入 MR 评审并回写评论。
 # webhook：把 http://<host>:<port>/api/webhook/gitlab 配到 GitLab 项目的 Webhook（Merge request events），
