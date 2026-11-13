@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { runGit, validateRepo, listBranches, verifyRef, fileLines } = require('../core/git');
+const { runGit, validateRepo, listBranches, isSafeRef, fileLines } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const {
@@ -48,6 +48,34 @@ function readBody(req) {
 function fullFilesFor(repo, base, target, paths) {
   const text = runGit(repo, ['diff', `${base}...${target}`, '--', ...paths]);
   return decorateHunks(parseUnifiedDiff(text));
+}
+
+// ---- 安全（v2.6.30）：设置回显脱敏 ----
+// agentEnv 是多行 KEY=VALUE 文本，回显时只给键名（值一律掩成 ***），防环境变量里的密钥经 /api/settings 泄漏。
+function maskEnvText(envText) {
+  return String(envText || '').split('\n').map(line => {
+    const t = line.trim();
+    if (!t || t.startsWith('#') || !t.includes('=')) return line;
+    return t.slice(0, t.indexOf('=') + 1) + '***';
+  }).join('\n');
+}
+// 保存时把「值仍是 ***」的行还原为服务端原值（与 apiKey 掩码「原样回传则保留原值」同一机制）；
+// 用户新加的行、改过值的行按提交内容生效，删掉的行不再保留。
+function restoreEnvText(submitted, original) {
+  const orig = {};
+  for (const line of String(original || '').split('\n')) {
+    const t = line.trim();
+    if (!t || t.startsWith('#') || !t.includes('=')) continue;
+    orig[t.slice(0, t.indexOf('=')).trim()] = t.slice(t.indexOf('=') + 1);
+  }
+  return String(submitted || '').split('\n').map(line => {
+    const t = line.trim();
+    if (!t || t.startsWith('#') || !t.includes('=')) return line;
+    const k = t.slice(0, t.indexOf('=')).trim();
+    const v = t.slice(t.indexOf('=') + 1).trim();
+    if (v === '***' && orig[k] !== undefined) return k + '=' + orig[k];
+    return line;
+  }).join('\n');
 }
 
 // 仓库文件清单缓存（v2.6.26：/api/code 按「只有文件名」的 loc 兜底定位时用）
@@ -164,6 +192,12 @@ function createApi(deps) {
     const q = new URL(req.url, 'http://x').searchParams;
     const me = user || currentUser(req);
 
+    // 安全（v2.6.30）：所有携带评审 key 的接口统一先做格式校验 —— key 直接拼成产物文件名
+    // （reviews/<key>.json、flowcharts/<key>/），必须是 storeKey 产出的 16 位小写十六进制。
+    // 非法值（如 '../users'、'..'）一律 400，杜绝路径穿越；artifactStore 内还有第二道 containment 断言。
+    const keyParam = q.get('key') !== null ? q.get('key') : (body && typeof body.key === 'string' ? body.key : '');
+    if (keyParam && !/^[0-9a-f]{16}$/.test(keyParam)) return json(res, 400, { error: 'key 不合法' });
+
     // ================= 站点工作目录（v2.5）：首次启动选一次，之后不再问 =================
     // 「站点工作目录」存产物/知识库/账号/报告，与「代码仓库路径」彻底分开。
     // 两个接口都在 PUBLIC_APIS：引导发生在创建账号之前（账号表就在 dataDir 里，必须先定 dataDir）。
@@ -191,6 +225,14 @@ function createApi(deps) {
       newDataDir = path.resolve(newDataDir || siteDefaultDataDir());
       let newCodeDir = String(body.codeDir || '').trim();
       newCodeDir = path.resolve(newCodeDir || path.join(newDataDir, 'repos'));
+
+      // 安全（v2.6.30）：站点目录绝不允许落在前端静态目录（app/public）之内 ——
+      // 否则产物 / 账号表 / 设置（含密钥）会被静态文件服务直接暴露给任何能访问页面的人。
+      const PUB_DIR = path.join(__dirname, '..', '..', 'public');
+      const insidePublic = (p) => { const r = path.resolve(p); return r === PUB_DIR || r.startsWith(PUB_DIR + path.sep); };
+      if (insidePublic(newDataDir) || insidePublic(newCodeDir)) {
+        return json(res, 400, { error: '站点工作目录/代码目录不能位于前端静态目录（public）之内' });
+      }
 
       // 迁移：新目录为空、且旧 DATA_DIR 里已有内容 → 拷贝过去再切换（拷贝而非移动，绝不删旧目录）
       if (newDataDir !== curDataDir) {
@@ -285,6 +327,10 @@ function createApi(deps) {
       for (const m of s.reviewModels || []) {
         if (m.apiKey) m.apiKey = m.apiKey.slice(0, 6) + '***';
       }
+      // 安全（v2.6.30）：桥接 token 同样脱敏；agentEnv 只回显键名（值掩成 ***），防密钥经设置接口泄漏
+      if (s.agentToken) s.agentToken = s.agentToken.slice(0, 6) + '***';
+      s.hasAgentToken = !!s.agentToken;
+      if (s.agentEnv) s.agentEnv = maskEnvText(s.agentEnv);
       return json(res, 200, s);
     }
     if (req.method === 'POST' && pathname === '/api/settings') {
@@ -293,6 +339,10 @@ function createApi(deps) {
       const next = Object.assign({}, cur, body);
       // 前端传回掩码 Key 时保留原值（不把 *** 写进设置）
       if (next.apiKey && /\*{3,}/.test(next.apiKey)) next.apiKey = cur.apiKey;
+      // 安全（v2.6.30）：agentToken 同一机制 —— 回显的是掩码值，原样回传则保留原 token
+      if (next.agentToken && /\*{3,}/.test(next.agentToken)) next.agentToken = cur.agentToken;
+      // 安全（v2.6.30）：agentEnv 回显只有键名，把仍是 *** 的行还原为原值（新增/改值/删除照常生效）
+      if (body.agentEnv !== undefined) next.agentEnv = restoreEnvText(body.agentEnv, cur.agentEnv || '');
       const curModels = cur.reviewModels || [];
       if (Array.isArray(body.reviewModels)) {
         next.reviewModels = body.reviewModels.map((m, i) => {
@@ -654,8 +704,9 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/diff') {
       const { repo, base, target } = body;
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      // 安全：isSafeRef 额外拒绝以 - 开头的 ref（防 git 选项注入，如 --output=/tmp/x）
       for (const ref of [base, target]) {
-        if (!verifyRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
+        if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
       }
       const diffText = runGit(repo, ['diff', `${base}...${target}`]);
       const files = decorateHunks(parseUnifiedDiff(diffText));
@@ -706,7 +757,7 @@ function createApi(deps) {
       const { repo, base, target, paths } = body;
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       for (const ref of [base, target]) {
-        if (!verifyRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
+        if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
       }
       if (!Array.isArray(paths) || !paths.length) return json(res, 400, { error: '缺少 paths' });
       if (paths.length > 40) return json(res, 400, { error: '一次最多加载 40 个文件' });
@@ -760,6 +811,10 @@ function createApi(deps) {
         } catch (e) { return json(res, 502, { error: e.message }); }
       } else {
         if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+        // 安全：估算也会跑 git diff，ref 必须先过校验（防选项注入；estimateGeneration 内部还有第二道）
+        for (const ref of [base, target]) {
+          if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
+        }
         est = await estimateGeneration(repo, base, target, {
           paths, hunkIds: hunkIds || null, useKb: !!useKb, kind: kind || 'explain', kb
         });
@@ -782,6 +837,14 @@ function createApi(deps) {
     // ================= AI 说明生成（队列化，断点续跑） =================
     if (req.method === 'POST' && pathname === '/api/generate') {
       const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart } = body;
+      // 安全（v2.6.30）：base/target 会拼进 git diff —— 必须是真实 ref 且不得以 - 开头（防选项注入）
+      for (const ref of [base, target]) {
+        if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
+      }
+      // 安全（v2.6.30）：key 必须与 (repo, base, target) 绑定 —— 服务端重算一次，
+      // 防止拿别的评审的合法 key 触发对任意仓库/分支的生成与写盘
+      const expectKey = storeKey(repo, base, target);
+      if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
       const store = await loadStore(key);
       const hasHunks = store && store.meta && Object.keys(store.hunks).length;
       if (!force && !paths && !(hunkIds && hunkIds.length) && hasHunks) {
@@ -829,8 +892,17 @@ function createApi(deps) {
           const r = await gitlab.getMRDiff(mrParam.projectId, mrParam.iid);
           diffText = r.diffText; mr = r.mr;
         } catch (e) { return json(res, 502, { error: e.message }); }
+        // 安全（v2.6.30）：MR 模式同样要求 key 与 (gitlab-mr:<project>!<iid>, source, target) 绑定
+        const expectMrKey = storeKey(mrRepoId(mr.projectId, mr.iid), mr.sourceBranch, mr.targetBranch);
+        if (key && key !== expectMrKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
         files = decorateHunks(parseUnifiedDiff(diffText));
       } else {
+        // 安全（v2.6.30）：ref 校验（防选项注入）+ key 与 (repo, base, target) 绑定
+        for (const ref of [base, target]) {
+          if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
+        }
+        const expectKey = storeKey(repo, base, target);
+        if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
         files = decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`])));
       }
       if (paths && paths.length) {
@@ -923,9 +995,10 @@ function createApi(deps) {
       const repo = q.get('repo'), p = q.get('path');
       const base = q.get('base'), target = q.get('target');
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      // v2.6.30：{fresh:true} 跳过 blob 缓存 —— 分支名指向的提交会前进，缓存会把「旧代码」当当前内容返回
       return json(res, 200, {
-        baseLines: fileLines(repo, base, p),
-        targetLines: fileLines(repo, target, p)
+        baseLines: fileLines(repo, base, p, { fresh: true }),
+        targetLines: fileLines(repo, target, p, { fresh: true })
       });
     }
     if (req.method === 'GET' && pathname === '/api/store') {
@@ -1130,9 +1203,22 @@ function createApi(deps) {
 
     // ================= 本地 agent 预检（v1 行为不变） =================
     if (req.method === 'POST' && pathname === '/api/agent/status') {
-      const override = body.agentOptions || body.bridgeUrl
-        ? { bridgeUrl: (body.bridgeUrl || '').replace(/\/+$/, '') || undefined, token: body.token, options: body.agentOptions }
-        : null;
+      // 安全（v2.6.30）：
+      //  - body.token 一律忽略，只用服务端已保存的桥接 token —— 否则「指定一个攻击者控制的
+      //    bridgeUrl + 让服务端带上真实 token 去请求」就把 token 外送了；
+      //  - body.bridgeUrl 只允许本机回环（127.0.0.1 / localhost / ::1），其余直接 400。
+      let override = null;
+      if (body.agentOptions || body.bridgeUrl) {
+        const bridgeUrl = String(body.bridgeUrl || '').replace(/\/+$/, '');
+        if (bridgeUrl) {
+          let host = '';
+          try { host = new URL(bridgeUrl).hostname; } catch (e) { host = ''; }
+          if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) {
+            return json(res, 400, { error: '桥接地址只允许本机回环（127.0.0.1 / localhost / ::1）' });
+          }
+        }
+        override = { bridgeUrl: bridgeUrl || undefined, options: body.agentOptions };
+      }
       return json(res, 200, await agent.agentStatus(body.repo || '', override));
     }
 

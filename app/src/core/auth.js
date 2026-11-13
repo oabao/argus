@@ -28,7 +28,11 @@ const ROUTE_PERMS = {
   'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
   'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
   'POST /api/generate': 'developer', 'POST /api/estimate': 'developer',
+  // v2.6.30 安全修复：/api/diff 会把评审上下文落盘（reviews/<key>.json），不是纯读操作，不能再按缺省 viewer 放行
+  'POST /api/diff': 'developer',
   'POST /api/findings/generate': 'reviewer',
+  // v2.6.30 安全修复：/api/agent/status 会触发桥接进程拉起（有副作用）且历史上可被用来外送桥接 token
+  'POST /api/agent/status': 'developer',
   // 评论：developer 可发（只读访客不能发，符合「Viewer = 只读」）；resolve 处置需要 reviewer
   'POST /api/comments/add': 'developer',
   'POST /api/comments/act': 'reviewer',
@@ -47,8 +51,8 @@ const ROUTE_PERMS = {
   'POST /api/job/cancel': 'developer',
   // 模型连通性测试：发起外部请求但只读、最小消耗 → developer
   'POST /api/llm/test': 'developer',
-  // 注：/api/repo（加载仓库分支）、/api/files（取文件内容）、/api/agent/status（探测 agent）
-  //     都是读操作，按设计留在 viewer；/api/gitlab/status|projects|mrs 同理。
+  // 注：/api/repo（加载仓库分支）、/api/files（取文件内容）、/api/code（读代码片段）
+  //     都是只读操作，按设计留在 viewer；/api/gitlab/status|projects|mrs 同理。
   // 规则库：保存与删除都归 admin（与 save 对齐，避免「要 admin 才能存、谁都能删」）
   'POST /api/rules/save': 'admin', 'POST /api/rules/delete': 'admin',
   'POST /api/settings': 'admin',

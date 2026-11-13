@@ -71,6 +71,15 @@ function verifyRef(repo, ref) {
   try { runGit(repo, ['rev-parse', '--verify', ref + '^{commit}']); return true; } catch (e) { return false; }
 }
 
+// 安全：ref 综合校验 —— 显式拒绝以 - 开头的值（git 会把它当成命令行选项，造成参数注入，
+// 例如 base='--output=/tmp/x' 拼进 `git diff ${base}...${target}` 就会把 diff 写到任意文件），
+// 再要求它确实指向一个已有 commit。凡是要把 ref 拼进 git 命令的地方都必须先过这一关。
+function isSafeRef(repo, ref) {
+  const r = String(ref == null ? '' : ref);
+  if (!r || r.startsWith('-')) return false;
+  return verifyRef(repo, r);
+}
+
 // 文件行内容（带内存缓存），供前端「展开上下文」使用
 // v2.6.27：ref 是分支名（不是 commit sha）时，同一个 key 对应的内容会随新提交变化。
 // 代码抽屉（/api/code）必须看「现在」的文件，所以它用 {fresh:true} 跳过读缓存，
@@ -86,4 +95,4 @@ function fileLines(repo, ref, p, opts) {
   return lines;
 }
 
-module.exports = { runGit, validateRepo, listBranches, verifyRef, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };
+module.exports = { runGit, validateRepo, listBranches, verifyRef, isSafeRef, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };

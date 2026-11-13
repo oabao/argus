@@ -3,7 +3,7 @@
 // handler 只处理 remaining 里的文件，已完成的说明不重跑（省时省钱）。
 'use strict';
 const path = require('path');
-const { runGit } = require('../core/git');
+const { runGit, isSafeRef } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, hunkIdsOf, fingerprintOf } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape } = require('../core/contract');
@@ -142,6 +142,10 @@ function createExplainer(deps) {
   const { artifacts, llm, kb, agent, queue } = deps;
 
   function deriveFiles(payload) {
+    // 安全：base/target 会拼进 git diff —— 队列 payload 虽由 api 层校验过，这里再兜一道（防选项注入）
+    for (const ref of [payload.base, payload.target]) {
+      if (!isSafeRef(payload.repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
+    }
     let files = decorateHunks(parseUnifiedDiff(runGit(payload.repo, ['diff', `${payload.base}...${payload.target}`])));
     if (payload.paths && payload.paths.length) files = files.filter(f => payload.paths.includes(f.path));
     if (payload.hunkIds && payload.hunkIds.length) {
@@ -451,6 +455,10 @@ function createExplainer(deps) {
     // 当前完整 diff 指纹：下次打开时判断「生成之后代码有没有变」
     let allIds = [];
     try {
+      // 安全：同样先过 ref 校验（防选项注入）；失败走 catch 里的兜底（不误删已生成的说明）
+      for (const ref of [base, target]) {
+        if (!isSafeRef(repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
+      }
       allIds = hunkIdsOf(decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`]))));
     } catch (e) {
       // 取不到 diff 时不能把已有说明误判为「锚点已消失」——本轮产出 + 最新已存的全算活着

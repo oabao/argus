@@ -7,6 +7,16 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// 安全：路径包含断言（path containment）—— resolve 之后必须仍落在目标目录之内，
+// 否则抛错。key 直接拼文件名，若上游校验被绕过（如内部调用、未来新增路由），
+// 这里是第二道保险：'../users' 之类的穿越值绝不会变成 reviews/ 之外的读写。
+function contained(dir, p) {
+  const base = path.resolve(dir);
+  const r = path.resolve(p);
+  if (r !== base && !r.startsWith(base + path.sep)) throw new Error('产物路径越界（拒绝访问）：' + p);
+  return r;
+}
+
 class LocalFsArtifactStore {
   constructor(dataDir) { this.setRoot(dataDir); }
 
@@ -20,7 +30,7 @@ class LocalFsArtifactStore {
   }
 
   // ---- 流程图 HTML（v2.6，按评审 key + hunkId 存取） ----
-  _flowPath(key, hunkId) { return path.join(this.flowDir, String(key), String(hunkId) + '.html'); }
+  _flowPath(key, hunkId) { return contained(this.flowDir, path.join(this.flowDir, String(key), String(hunkId) + '.html')); }
   saveFlowchartHtml(key, hunkId, html) {
     const p = this._flowPath(key, hunkId);
     fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -36,7 +46,9 @@ class LocalFsArtifactStore {
     if (fs.existsSync(p)) fs.unlinkSync(p);
   }
   deleteFlowcharts(key) {
-    const dir = path.join(this.flowDir, String(key));
+    const dir = contained(this.flowDir, path.join(this.flowDir, String(key)));
+    // 递归删除最危险：空 key 解析出来就是 flowDir 本身，绝不许把整棵流程图目录 rm -rf 掉
+    if (dir === path.resolve(this.flowDir)) return;
     if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
   }
 
@@ -45,17 +57,17 @@ class LocalFsArtifactStore {
     return crypto.createHash('sha256').update(`${path.resolve(repo)}|${base}|${target}`, 'utf8').digest('hex').slice(0, 16);
   }
   loadReview(key) {
-    try { return JSON.parse(fs.readFileSync(path.join(this.reviewsDir, key + '.json'), 'utf8')); }
+    try { return JSON.parse(fs.readFileSync(contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json')), 'utf8')); }
     catch (e) { return null; }
   }
   saveReview(key, store) {
     store.updatedAt = new Date().toISOString();
-    const tmp = path.join(this.reviewsDir, key + '.json.tmp');
+    const tmp = contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json.tmp'));
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
-    fs.renameSync(tmp, path.join(this.reviewsDir, key + '.json')); // 原子写：tmp + rename
+    fs.renameSync(tmp, contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json'))); // 原子写：tmp + rename
   }
   deleteReview(key) {
-    const p = path.join(this.reviewsDir, key + '.json');
+    const p = contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json'));
     if (fs.existsSync(p)) fs.unlinkSync(p);
   }
   listReviews() {

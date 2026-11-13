@@ -16,7 +16,7 @@
 //     仲裁输出同样过契约校验，失败则保留确定性合并结果（永不因仲裁失败丢结果）。
 'use strict';
 const path = require('path');
-const { runGit } = require('../core/git');
+const { runGit, isSafeRef } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape, validateFindings, findingsSummary } = require('../core/contract');
@@ -80,9 +80,14 @@ function createDetector(deps) {
 
   function deriveFiles(payload) {
     // M2b GitLab MR 模式：直接用 MR diff 文本，不依赖本地 git
-    const diffText = payload.diffText != null
-      ? payload.diffText
-      : runGit(payload.repo, ['diff', `${payload.base}...${payload.target}`]);
+    let diffText = payload.diffText;
+    if (diffText == null) {
+      // 安全：base/target 会拼进 git diff —— 队列 payload 虽由 api 层校验过，这里再兜一道（防选项注入）
+      for (const ref of [payload.base, payload.target]) {
+        if (!isSafeRef(payload.repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
+      }
+      diffText = runGit(payload.repo, ['diff', `${payload.base}...${payload.target}`]);
+    }
     let files = decorateHunks(parseUnifiedDiff(diffText));
     if (payload.paths && payload.paths.length) files = files.filter(f => payload.paths.includes(f.path));
     if (payload.remaining && payload.remaining.length) {

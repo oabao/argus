@@ -1,6 +1,6 @@
 // engine/cost.js —— 成本评估（自 v1 平移并扩展 findings 口径）：token 与费用粗估 + 高成本阈值
 'use strict';
-const { runGit } = require('../core/git');
+const { runGit, isSafeRef } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 
 // 粗略单价（人民币 / 每百万 token）：输入 2、输出 8，仅用于量级判断
@@ -11,6 +11,10 @@ const OUT_PER_HUNK = { explain: 450, findings: 300 };
 async function estimateGeneration(repo, base, target, opts) {
   const { paths, hunkIds, useKb, kind } = opts;
   const kb = opts.kb; // createKb 实例（检索需要；v2.2 起为 async）
+  // 安全：base/target 会拼进 git diff —— 必须是真实存在的 ref，且不得以 - 开头（防选项注入）
+  for (const ref of [base, target]) {
+    if (!isSafeRef(repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
+  }
   const diffText = runGit(repo, ['diff', `${base}...${target}`]);
   let files = decorateHunks(parseUnifiedDiff(diffText));
   if (paths && paths.length) files = files.filter(f => paths.includes(f.path));

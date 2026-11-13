@@ -151,7 +151,8 @@ function serveStatic(res, urlPath) {
 // ---------- 鉴权（M1 / v2.3）：无需登录的 API 白名单 ----------
 // 登录默认开启，因此「引导所需」的接口必须放行：config（是否要登录/是否要初始化）、
 // register（首个所有者靠它创建）、login、me（前端判断当前是否已登录）、webhook（GitLab 回调带签名）、
-// site/config + site/init（v2.5：站点引导发生在创建账号之前 —— 账号表就在 dataDir 里，必须先定 dataDir）
+// site/config + site/init（v2.5：站点引导发生在创建账号之前 —— 账号表就在 dataDir 里，必须先定 dataDir；
+//   安全：site/init 仅在「尚未配置」时按白名单放行，已配置后 authGate 会改走 routePerm，见下方注释）
 const PUBLIC_APIS = new Set([
   '/api/auth/login', '/api/auth/register', '/api/auth/config', '/api/auth/me', '/api/webhook/gitlab',
   '/api/site/config', '/api/site/init',
@@ -160,7 +161,12 @@ const PUBLIC_APIS = new Set([
 
 function authGate(req, pathname) {
   if (!auth.enabled) return { ok: true, user: { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' } };
-  if (PUBLIC_APIS.has(pathname) || !pathname.startsWith('/api/')) return { ok: true, user: null };
+  // 安全（v2.6.30）：/api/site/init 只在「站点尚未配置」时免登录放行（引导必须发生在建账号之前）；
+  // 已配置后继续留在白名单就等于绕过权限矩阵 —— 必须回到 routePerm（developer）校验。
+  const siteInitOpen = pathname === '/api/site/init' && !site.configured;
+  if ((PUBLIC_APIS.has(pathname) && (pathname !== '/api/site/init' || siteInitOpen)) || !pathname.startsWith('/api/')) {
+    return { ok: true, user: null };
+  }
   const user = auth.userOf(req);
   if (!user) return { ok: false, code: 401, error: '未登录', needLogin: true };
   const perm = routePerm(req.method, pathname);
