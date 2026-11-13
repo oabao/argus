@@ -131,5 +131,86 @@ ok('渲染：无业务链路与无影响时给空态', () => {
   assert.ok(h.includes('未识别到实质受影响的下游链路'));
 });
 
+// ---------- 4. v2.6.24：分层调用链 + 关联强弱配色 ----------
+ok('校验：callers/callees 的 depth 归一为 1|2', () => {
+  const { items } = validateFlowcharts([{
+    hunkId: 'aa11bb22', summary: 's',
+    codeFlow: {
+      callers: [{ name: 'a', depth: 2 }, { name: 'b', depth: 1 }, { name: 'c' }, { name: 'd', depth: 3 }],
+      self: 'x', callees: [{ name: 'e', depth: '2' }, { name: 'f', depth: 0 }]
+    },
+    bizChain: [], impacts: []
+  }], validIds);
+  assert.deepStrictEqual(items[0].codeFlow.callers.map(c => c.depth), [2, 1, 1, 2]);
+  assert.deepStrictEqual(items[0].codeFlow.callees.map(c => c.depth), [2, 1]);
+});
+
+ok('渲染：多层调用链分段齐全（入口/上游·间接/直接调用方/本改动/直接下游/下游·间接）', () => {
+  const layered = {
+    ...sample,
+    codeFlow: {
+      callers: [
+        { name: 'ApiController.query', loc: 'Api.java:20', depth: 2 },
+        { name: 'IndexService.build', loc: 'Index.java:120', depth: 1 }
+      ],
+      self: 'VectorSpatialSharding.generateInitialCenters()',
+      callees: [
+        { name: 'nextDouble', loc: 'V.java:62', depth: 1 },
+        { name: 'checkArgument', loc: 'V.java:99', depth: 2 }
+      ]
+    }
+  };
+  const h = renderFlowchartHtml(layered, meta);
+  for (const band of ['业务入口', '上游 · 间接', '直接调用方', '本改动', '直接下游', '下游 · 间接']) {
+    assert.ok(h.includes(band), '缺少分层带 ' + band);
+  }
+});
+
+ok('渲染：关联强弱三档都有（强实线/中虚线/弱点线）+ 图例', () => {
+  const h = renderFlowchartHtml({
+    ...sample,
+    codeFlow: {
+      callers: [{ name: 'outer', loc: 'a:1', depth: 2 }, { name: 'direct', loc: 'a:2', depth: 1 }],
+      self: 'self()',
+      callees: [{ name: 'd1', loc: 'b:1', depth: 1 }, { name: 'd2', loc: 'b:2', depth: 2 }]
+    }
+  }, meta);
+  assert.ok(h.includes('marker-end="url(#fc-strong)"'), '缺少强关联连线');
+  assert.ok(h.includes('marker-end="url(#fc-medium)"'), '缺少中关联连线');
+  assert.ok(h.includes('marker-end="url(#fc-weak)"'), '缺少弱关联连线');
+  assert.ok(h.includes('强 · 直接调用') && h.includes('中 · 隔层调用') && h.includes('弱 · 业务触发'));
+});
+
+ok('渲染：节点多也不越界、不重叠（6 上游 + 6 下游回归）', () => {
+  const big = {
+    ...sample,
+    codeFlow: {
+      callers: Array.from({ length: 6 }, (_, i) => ({ name: 'caller' + i + '_with_a_long_name', loc: 'pkg/File' + i + '.java:' + (i + 1), depth: i < 2 ? 2 : 1 })),
+      self: 'VectorSpatialSharding.generateInitialCenters(61)、findNearestCenter(98)',
+      callees: Array.from({ length: 6 }, (_, i) => ({ name: 'callee' + i + '_with_a_long_name', loc: 'pkg/Down' + i + '.java:' + (i + 10), depth: i < 2 ? 2 : 1 }))
+    }
+  };
+  const h = renderFlowchartHtml(big, meta);
+  const rects = [...h.matchAll(/<rect x="([\d.]+)" y="([\d.]+)" width="(\d+)" height="50"/g)]
+    .map(m => ({ x: +m[1], y: +m[2], w: +m[3] }));
+  assert.strictEqual(rects.length, 14, '应有 14 个节点矩形（1 入口 + 6 上游 + 1 自身 + 6 下游）');
+  for (const r of rects) {
+    assert.ok(r.x >= 0 && r.x + r.w <= 920, `节点越界：x=${r.x} w=${r.w}`);
+  }
+  for (let i = 0; i < rects.length; i++) {
+    for (let j = i + 1; j < rects.length; j++) {
+      const a = rects[i], b = rects[j];
+      const hit = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + 50 && b.y < a.y + 50;
+      assert.ok(!hit, `节点重叠：(${a.x},${a.y}) 与 (${b.x},${b.y})`);
+    }
+  }
+});
+
+ok('渲染：没有业务链路首步时不虚构「业务入口」层', () => {
+  const h = renderFlowchartHtml({ ...sample, bizChain: [] }, meta);
+  // 卡片标题里本来就有「业务入口」字样，这里只断言分层带标签没被渲染出来
+  assert.ok(!/>\s*业务入口\s*</.test(h), '不应出现业务入口分层带');
+});
+
 console.log(`\n结果：${passed} 通过，${failed} 失败`);
 process.exit(failed ? 1 : 0);
