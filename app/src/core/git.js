@@ -72,10 +72,13 @@ function verifyRef(repo, ref) {
 }
 
 // 文件行内容（带内存缓存），供前端「展开上下文」使用
+// v2.6.27：ref 是分支名（不是 commit sha）时，同一个 key 对应的内容会随新提交变化。
+// 代码抽屉（/api/code）必须看「现在」的文件，所以它用 {fresh:true} 跳过读缓存，
+// 否则分支上推了新提交后，抽屉里还是旧代码，搜索/高亮会对外声称错误的行。
 const blobCache = new Map();
-function fileLines(repo, ref, p) {
+function fileLines(repo, ref, p, opts) {
   const k = path.resolve(repo) + '|' + ref + '|' + p;
-  if (blobCache.has(k)) return blobCache.get(k);
+  if (!(opts && opts.fresh) && blobCache.has(k)) return blobCache.get(k);
   let lines = null;
   try { lines = runGit(repo, ['show', `${ref}:${p}`]).split('\n'); } catch (e) { lines = null; }
   if (blobCache.size > 300) blobCache.clear();

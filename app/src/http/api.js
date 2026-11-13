@@ -61,6 +61,66 @@ function repoFileIndex(repo, ref) {
   return list;
 }
 
+// v2.6.27：全文态一次加载的行数（以本改动为中心，上下各 1000 行），以及单次请求上限
+const CODE_FULL_SPAN = 1000;
+const CODE_FULL_MAX = 4000;
+
+// 取文件内容的统一入口：/api/code 的 snippet / full / find 三种模式共用同一套路径兜底
+// （精确路径 → 同名文件 → 工作区未提交的新文件）
+function readSource(repo, ref, rawPath, hint) {
+  let resolved = '';
+  let lines = fileLines(repo, ref, rawPath, { fresh: true });
+  if (lines && lines.length) resolved = rawPath;
+  let ambiguous = 0;
+  if (!resolved) {
+    const base = rawPath.split('/').pop();
+    if (base) {
+      const idx = repoFileIndex(repo, ref);
+      const hits = idx.filter(p => p === base || p.endsWith('/' + base));
+      if (hits.length) {
+        ambiguous = hits.length;
+        const hintDir = hint && hint.includes('/') ? hint.slice(0, hint.lastIndexOf('/')) : '';
+        const sameDir = hintDir ? hits.filter(p => p.startsWith(hintDir + '/')) : [];
+        resolved = sameDir[0] || hits[0];
+        lines = fileLines(repo, ref, resolved, { fresh: true });
+      }
+    }
+  }
+  if (!resolved || !lines || !lines.length) {
+    try {
+      const abs = path.resolve(repo, rawPath);
+      if (abs.startsWith(path.resolve(repo) + path.sep)) {
+        lines = fs.readFileSync(abs, 'utf8').split('\n');
+        resolved = rawPath;
+      }
+    } catch (_) { /* 忽略：文件确实不存在 */ }
+  }
+  return { path: resolved || '', lines: lines || [], ambiguous };
+}
+
+// 函数声明行识别（语言无关启发式，不引入语法解析）：搜索时「声明」排在「调用」前面，
+// 搜 centroid 想先看到 centroid 的定义，而不是 17 处调用。
+function isFuncLine(text, name) {
+  const t = String(text || '');
+  const trimmed = t.trim();
+  if (!trimmed || /^(\/\/|\/\*|\*|#|--)/.test(trimmed)) return false;
+  const nm = String(name || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!nm) return false;
+  if (!new RegExp('(^|[^\\w$])' + nm + '\\s*\\(').test(t)) return false;
+  // 显式声明关键字：js/ts/py/go/kotlin/scala
+  if (new RegExp('\\b(?:function|def|func|fn|sub|class|interface|struct|trait)\\s+' + nm + '\\b').test(t)) return true;
+  const indent = t.length - t.replace(/^\s+/, '').length;
+  if (indent > 4) return false;
+  // 行首是控制流关键字 → 是调用，不是声明
+  if (/^(?:return|if|for|while|switch|catch|new|throw|else|elif|case|await)\b/.test(trimmed)) return false;
+  // 修饰符 / 返回类型 + 名字(
+  if (new RegExp('\\b(?:public|private|protected|static|final|abstract|synchronized|override|async|export)\\b[^;{}=]*' +
+    nm + '\\s*\\(').test(t)) return true;
+  // 兜底：行首可选「类型 + 空格」+ 名字(…) 且以 { 或 => 收尾（典型方法声明）
+  if (new RegExp('^\\s*(?:[\\w<>\\[\\],.?\\s]+\\s+)?' + nm + '\\s*\\([^;]*\\)\\s*(?:\\{|=>|:)').test(t)) return true;
+  return false;
+}
+
 function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site } = deps;
 
@@ -888,56 +948,73 @@ function createApi(deps) {
       }
       const rawPath = rawIn.replace(/^(\.\/)+/, '').replace(/^\/+/, '').trim();
       if (!rawPath) return json(res, 400, { error: '路径不合法' });
+      const hint = String(q.get('hint') || '').replace(/\\/g, '/').trim();
+      const mode = String(q.get('mode') || 'snippet');
+
+      const src = readSource(repo, ref, rawPath, hint);
+      if (!src.path || !src.lines || !src.lines.length) {
+        return json(res, 404, { error: '文件不存在或不在当前分支：' + rawPath });
+      }
+      let lines = src.lines;
+      if (lines.length && lines[lines.length - 1] === '') lines = lines.slice(0, -1);
+      const total = lines.length;
+      const base = { path: src.path, requested: rawPath, ref, ambiguous: src.ambiguous, total };
+      const slice = (from, to) => {
+        const out = [];
+        for (let n = from; n <= to; n++) out.push({ n, text: lines[n - 1] });
+        return out;
+      };
+
+      // ---- 文件内搜索（v2.6.27）：全量扫描 + 函数声明行置顶 ----
+      if (mode === 'find') {
+        const query = String(q.get('q') || '').slice(0, 120).trim();
+        if (!query) return json(res, 400, { error: '搜索词不能为空' });
+        const needle = query.toLowerCase();
+        const hits = [];
+        for (let i = 0; i < total; i++) {
+          const text = lines[i] || '';
+          if (text.toLowerCase().indexOf(needle) < 0) continue;
+          hits.push({ n: i + 1, text: text.slice(0, 400), isFunc: isFuncLine(text, query) });
+        }
+        // 函数声明行优先，其余按行号升序：可解释、可复现，不引入模糊打分
+        hits.sort((a, b) => (a.isFunc === b.isFunc ? a.n - b.n : (a.isFunc ? -1 : 1)));
+        const truncated = hits.length > 200;
+        return json(res, 200, {
+          ...base, mode: 'find', count: hits.length, truncated, matches: hits.slice(0, 200)
+        });
+      }
+
+      // ---- 全文窗口（v2.6.27）：默认以 start 为中心上下各 1000 行；带 from/to 时按区间取（滚到边界再加载） ----
+      if (mode === 'full') {
+        const qf = parseInt(q.get('from'), 10);
+        const qt = parseInt(q.get('to'), 10);
+        let from, to;
+        if (qf && qt) {
+          from = Math.max(1, Math.min(qf, total));
+          to = Math.min(total, Math.max(qt, from));
+        } else {
+          const center = Math.max(1, Math.min(parseInt(q.get('start'), 10) || 1, total));
+          from = Math.max(1, center - CODE_FULL_SPAN);
+          to = Math.min(total, center + CODE_FULL_SPAN);
+        }
+        if (to - from + 1 > CODE_FULL_MAX) to = from + CODE_FULL_MAX - 1;
+        return json(res, 200, {
+          ...base, mode: 'full', from, to,
+          hasBefore: from > 1, hasAfter: to < total, lines: slice(from, to)
+        });
+      }
+
+      // ---- 片段（默认，v2.6.26 行为不变） ----
       const start = Math.max(1, parseInt(q.get('start'), 10) || 1);
       const end = Math.max(start, parseInt(q.get('end'), 10) || start);
       const ctx = Math.min(80, Math.max(0, parseInt(q.get('ctx'), 10) || 12));
-      const hint = String(q.get('hint') || '').replace(/\\/g, '/').trim();
-
-      let resolved = '';
-      let lines = fileLines(repo, ref, rawPath);
-      if (lines && lines.length) resolved = rawPath;
-      let ambiguous = 0;
-      if (!resolved) {
-        // 兜底：agent 常只给「文件名:行」，按文件名在仓库里找唯一同名文件
-        const base = rawPath.split('/').pop();
-        if (base) {
-          const idx = repoFileIndex(repo, ref);
-          const hits = idx.filter(p => p === base || p.endsWith('/' + base));
-          if (hits.length) {
-            ambiguous = hits.length;
-            const hintDir = hint.includes('/') ? hint.slice(0, hint.lastIndexOf('/')) : '';
-            const sameDir = hintDir ? hits.filter(p => p.startsWith(hintDir + '/')) : [];
-            resolved = (sameDir[0] || hits[0]);
-            lines = fileLines(repo, ref, resolved);
-          }
-        }
-      }
-      if (!resolved || !lines || !lines.length) {
-        // 工作区里可能有未提交的新文件
-        try {
-          const abs = path.resolve(repo, rawPath);
-          if (abs.startsWith(path.resolve(repo) + path.sep)) {
-            const txt = fs.readFileSync(abs, 'utf8');
-            lines = txt.split('\n');
-            resolved = rawPath;
-          }
-        } catch (_) { /* 忽略 */ }
-      }
-      if (!resolved || !lines || !lines.length) {
-        return json(res, 404, { error: '文件不存在或不在当前分支：' + rawPath });
-      }
-      if (lines.length && lines[lines.length - 1] === '') lines = lines.slice(0, -1);
-      const total = lines.length;
-      const s = Math.min(start, total);
-      const e = Math.min(Math.max(end, s), total);
-      let from = Math.max(1, s - ctx);
-      let to = Math.min(total, e + ctx);
+      const s0 = Math.min(start, total);
+      const e0 = Math.min(Math.max(end, s0), total);
+      let from = Math.max(1, s0 - ctx);
+      let to = Math.min(total, e0 + ctx);
       if (to - from > 400) to = from + 400; // 单次最多回 400 行，避免超大文件拖垮页面
-      const out = [];
-      for (let n = from; n <= to; n++) out.push({ n, text: lines[n - 1] });
       return json(res, 200, {
-        path: resolved, requested: rawPath, ref, ambiguous,
-        start: s, end: e, from, to, total, lines: out
+        ...base, mode: 'snippet', start: s0, end: e0, from, to, lines: slice(from, to)
       });
     }
 
@@ -1188,4 +1265,4 @@ function createApi(deps) {
   return { handleApi, readBody, json };
 }
 
-module.exports = { createApi };
+module.exports = { createApi, isFuncLine };

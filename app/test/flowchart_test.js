@@ -186,7 +186,10 @@ ok('渲染：节点超上限时在图上明确标注未画出数量', () => {
     bizChain: [], impacts: []
   }], validIds);
   const h = renderFlowchartHtml(items[0], meta);
-  assert.ok(h.includes('还有 2 个调用方、1 个下游未画出'));
+  // v2.6.27：文案改成「还有 N 个未画出（M 个调用方、K 个下游）」，并可展开成具体条目
+  assert.ok(h.includes('还有 3 个未画出'), '应给出未画出总数');
+  assert.ok(h.includes('2 个调用方、1 个下游'), '应给出分侧数量');
+  assert.ok(h.includes('fc-of-btn') && h.includes('展开查看'), '应可展开查看具体条目');
 });
 
 ok('渲染：多层调用链分段齐全（入口/上游第2层/直接调用方/本改动/直接下游/下游第2层）', () => {
@@ -300,14 +303,98 @@ ok('渲染：抽屉结构齐全且非模态（不阻断继续看图）', () => {
   }
   assert.ok(h.includes('data-fc-key="abcdef0123456789"'), 'body 要带上评审 key 供抽屉取代码');
   assert.ok(h.includes("'/api/code?key='"), '抽屉要请求 /api/code');
-  assert.ok(h.includes('class="fc-line'), '代码行要高亮渲染');
-  assert.ok(h.includes('scrollIntoView'), '打开后要滚到目标行');
+  assert.ok(h.includes("'fc-line'"), '代码行要高亮渲染');
+  assert.ok(h.includes('.fc-line.hit'), '目标行要有高亮样式');
+  assert.ok(h.includes('scrollTo('), '打开后要滚到目标行');
 });
 ok('渲染：导出件（无 key）不发请求，提示回平台看', () => {
   const h = renderFlowchartHtml(sample, meta); // meta 无 key
   assert.ok(h.includes('data-fc-key=""'));
   assert.ok(h.includes('导出件不支持打开代码'), '图例要说明导出件不支持');
   assert.ok(h.includes('这是流程图的导出件'), '抽屉要有降级文案');
+});
+
+// ---------- v2.6.27：未画出节点可查 + 抽屉全文/搜索/锚点 ----------
+ok('校验：被截断的节点保留具体条目（不只留一个数字）', () => {
+  const many = (p, n) => Array.from({ length: n }, (_, i) => ({ name: p + i, loc: 'a/F' + i + '.java:' + (i + 1), depth: 1 }));
+  const valid = new Set(['aa11bb22']);
+  const { items } = validateFlowcharts([{
+    hunkId: 'aa11bb22', summary: 's',
+    codeFlow: { callers: many('c', 15), self: 'x', callees: many('d', 13) },
+    bizChain: [], impacts: []
+  }], valid);
+  assert.strictEqual(items[0].codeFlow.callers.length, 12, '图上每侧最多 12 个');
+  assert.strictEqual(items[0].overflow.callers.length, 3, '被截掉的 3 个要保留条目');
+  assert.strictEqual(items[0].overflow.callees.length, 1);
+  assert.strictEqual(items[0].overflow.callers[0].name, 'c12', '保留的是第 13 个起（未画出的那批）');
+  assert.strictEqual(items[0].more.callers, 3, '数量仍要保留（文案用）');
+});
+ok('渲染：未画出列表每行可点（复用同一个代码抽屉）', () => {
+  const kept = Array.from({ length: 12 }, (_, i) => ({ name: 'k' + i, loc: 'a/K' + i + '.java:' + (i + 1), depth: 1 }));
+  const overflow = [{ name: 'noLoc', loc: 'JDK', depth: 1 }, { name: 'c13', loc: 'a/F13.java:14', depth: 2 }];
+  const { items } = validateFlowcharts([{
+    hunkId: 'aa11bb22', summary: 's',
+    codeFlow: { callers: kept.concat(overflow), self: 'x', callees: [] }, bizChain: [], impacts: []
+  }], new Set(['aa11bb22']));
+  const h = renderFlowchartHtml(items[0], meta);
+  assert.ok(h.includes('class="fc-of-row is-clickable"'), '能定位的行要可点');
+  assert.ok(h.includes('data-path="a/F13.java" data-start="14" data-end="14"'), '可点行要带定位信息');
+  // 定位不到的（JDK）只展示名字，不给「可点」的假承诺
+  assert.ok(h.includes('noLoc'), '定位不到的行也要列出名字');
+  assert.ok(!h.includes('data-loc="JDK"') && !/class="fc-of-row is-clickable"[^>]*>\s*<span class="fc-of-tag up">调用方<\/span><span class="fc-of-name">noLoc/.test(h));
+  assert.strictEqual((h.match(/class="fc-of-row is-clickable"/g) || []).length, 1, '只有能定位的那 1 行可点');
+});
+ok('渲染：抽屉有全文/搜索/锚点三件套，且装载状态写在副行', () => {
+  const h = renderFlowchartHtml(sample, { ...meta, key: 'abcdef0123456789' });
+  for (const s of ['id="fcSearch"', 'id="fcFull"', 'id="fcAnchor"', 'id="fcSearchCount"',
+    'id="fcPrev"', 'id="fcNext"', 'id="fcMoreCtx"', 'id="fcDrawerSub"']) {
+    assert.ok(h.includes(s), '缺少 ' + s);
+  }
+  assert.ok(h.includes('搜索函数或关键字'), '搜索框要有明确占位说明');
+  assert.ok(h.includes("st.mode === 'full' ? '全文' : '片段'"), '副行要显示片段/全文状态');
+  assert.ok(h.includes('data-dir="up"') && h.includes('data-dir="down"'), '边界要有「再加载 1000 行」入口');
+  assert.ok(h.includes('mode=full') && h.includes('mode=find'), '全文与搜索要走不同 mode');
+});
+ok('搜索：函数声明行排在调用前面（语言无关启发式）', () => {
+  const { isFuncLine } = require(path.join(APP, 'src/http/api'));
+  const yes = [
+    ['public int generateInitialCenters(int k) {', 'generateInitialCenters'],
+    ['    public float[] centroid(List<float[]> pts) {', 'centroid'],
+    ['function centroid(pts) {', 'centroid'],
+    ['def centroid(pts):', 'centroid'],
+    ['func Centroid(a []float64) float64 {', 'Centroid'],
+    ['  async findNearest(q) {', 'findNearest'],
+    ['export function buildIndex(list) {', 'buildIndex']
+  ];
+  const no = [
+    ['  float[] c = centroid(pts);', 'centroid'],
+    ['  return centroidOf(c, pts.size());', 'centroid'],
+    ['// centroid(pts) 的旧实现', 'centroid'],
+    ['    for (float[] p : pts) centroid(p);', 'centroid'],
+    ['    if (centroid(pts) == null) return;', 'centroid'],
+    ['  const x = buildIndex(list);', 'buildIndex']
+  ];
+  for (const [s, nm] of yes) assert.strictEqual(isFuncLine(s, nm), true, '应判为声明: ' + s);
+  for (const [s, nm] of no) assert.strictEqual(isFuncLine(s, nm), false, '应判为调用/注释: ' + s);
+});
+
+ok('渲染：截断 + 有深度时，深度口径要写明「只统计已画出的部分」', () => {
+  const many = (n) => Array.from({ length: n }, (_, i) => ({ name: 'c' + i, loc: 'a/F' + i + '.java:' + (i + 1), depth: i === 0 ? 3 : 1 }));
+  const { items } = validateFlowcharts([{
+    hunkId: 'aa11bb22', summary: 's',
+    codeFlow: { callers: many(15), self: 'x', callees: [] }, bizChain: [], impacts: []
+  }], new Set(['aa11bb22']));
+  const h = renderFlowchartHtml(items[0], meta);
+  assert.ok(h.includes('调用链深度：上游 3 层'), '应标注深度');
+  assert.ok(h.includes('已画出部分的深度'), '有截断时必须说明深度只覆盖已画出的部分');
+});
+
+ok('抽屉脚本引用的元素 id 都存在（防拼错 id 让整段 JS 空转）', () => {
+  const h = renderFlowchartHtml(sample, { ...meta, key: 'abcdef0123456789' });
+  const ids = new Set([...h.matchAll(/id="([^"]+)"/g)].map(m => m[1]));
+  const refs = [...h.matchAll(/getElementById\('([^']+)'\)/g)].map(m => m[1]);
+  assert.ok(refs.length >= 8, '应能抓到脚本里的 getElementById（否则用例失效）');
+  for (const r of refs) assert.ok(ids.has(r), '脚本引用了不存在的 id: ' + r);
 });
 
 console.log(`\n结果：${passed} 通过，${failed} 失败`);

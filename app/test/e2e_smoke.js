@@ -220,6 +220,40 @@ async function ensureSession() {
     assert.strictEqual(miss.status, 404);
   });
 
+  await step('代码全文：默认窗口 + 按区间补加载 + 边界标记', async () => {
+    const w = await api(`/api/code?key=${key}&path=a.js&mode=full&start=2`);
+    assert.strictEqual(w.status, 200, JSON.stringify(w.data));
+    assert.strictEqual(w.data.mode, 'full');
+    assert.strictEqual(w.data.from, 1, '小文件应从第 1 行开始');
+    assert.strictEqual(w.data.to, 4);
+    assert.strictEqual(w.data.hasBefore, false);
+    assert.strictEqual(w.data.hasAfter, false);
+    assert.strictEqual(w.data.lines.length, 4);
+
+    const seg = await api(`/api/code?key=${key}&path=a.js&mode=full&from=2&to=3`);
+    assert.strictEqual(seg.status, 200);
+    assert.deepStrictEqual(seg.data.lines.map(l => l.n), [2, 3]);
+    assert.strictEqual(seg.data.hasBefore, true, '上面还有 → 出现「加载上方」');
+    assert.strictEqual(seg.data.hasAfter, true, '下面还有 → 出现「加载下方」');
+
+    const clamp = await api(`/api/code?key=${key}&path=a.js&mode=full&from=3&to=99999`);
+    assert.strictEqual(clamp.data.to, 4, 'to 要夹到文件末尾');
+  });
+
+  await step('代码搜索：只搜当前文件，函数声明行排前', async () => {
+    const r = await api(`/api/code?key=${key}&path=a.js&mode=find&q=add`);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+    assert.strictEqual(r.data.mode, 'find');
+    assert.ok(r.data.count >= 1);
+    assert.strictEqual(r.data.matches[0].n, 1, '函数声明行应排第一');
+    assert.strictEqual(r.data.matches[0].isFunc, true, '函数声明行要打标');
+    const none = await api(`/api/code?key=${key}&path=a.js&mode=find&q=zzz-not-exist`);
+    assert.strictEqual(none.data.count, 0);
+    assert.deepStrictEqual(none.data.matches, []);
+    const bad = await api(`/api/code?key=${key}&path=a.js&mode=find&q=`);
+    assert.strictEqual(bad.status, 400);
+  });
+
   await step('历史记录：含评论统计', async () => {
     const h = await api('/api/history');
     const it = h.data.items.find(x => x.key === key);

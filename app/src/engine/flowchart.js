@@ -54,6 +54,9 @@ function arr(v, max) { return Array.isArray(v) ? v.slice(0, max) : []; }
 //   · 真正让人担心「丢信息」的是**静默截断**：所以每侧保留到 12 个，超出部分在图上明确标注「另有 N 个未画出」。
 const FC_MAX_DEPTH = 5;
 const FC_MAX_PER_SIDE = 12;
+// v2.6.27：被截掉的节点不再只留一个数字 —— 保留具体条目（各侧再限 50，防提示词注入超大数组），
+// 图上「还有 N 个未画出」可展开成列表，每行都能点开代码抽屉。截断不再等于信息消失。
+const FC_MAX_OVERFLOW = 50;
 const fcDepth = (v) => {
   const n = Math.round(Number(v));
   if (!Number.isFinite(n) || n < 1) return 1;
@@ -77,10 +80,14 @@ function validateFlowcharts(list, validIds) {
       hunkId: id,
       summary: cut(it.summary, 200),
       codeFlow: { callers, self: cut(cf.self, 120), callees },
-      // 被上限截掉的节点数：渲染时明确标注，不静默丢
+      // more 是「真实条数」，overflow 是「具体是哪几个」：数量用于文案，条目用于展开列表
       more: {
         callers: Math.max(0, rawCallers.length - callers.length),
         callees: Math.max(0, rawCallees.length - callees.length)
+      },
+      overflow: {
+        callers: arr(rawCallers.slice(FC_MAX_PER_SIDE), FC_MAX_OVERFLOW).map(fcNodeOf),
+        callees: arr(rawCallees.slice(FC_MAX_PER_SIDE), FC_MAX_OVERFLOW).map(fcNodeOf)
       },
       bizChain: arr(it.bizChain, 10).map(b => ({ step: cut(b && b.step, 60), desc: cut(b && b.desc, 200) })).filter(b => b.step),
       impacts: arr(it.impacts, 8).map(x => ({ target: cut(x && x.target, 100), why: cut(x && x.why, 200) })).filter(x => x.target)
@@ -154,6 +161,38 @@ function parseHeaderRange(header) {
   const start = parseInt(m[1], 10);
   const len = m[2] ? parseInt(m[2], 10) : 1;
   return start ? { start, end: start + Math.max(0, len - 1) } : null;
+}
+
+// v2.6.27：被截断的节点就地展开成列表（不弹窗）——它属于「图的一部分」，
+// 展开后仍在图里，读者能立刻把名字和图上分层对照起来；每行可点，复用同一个代码抽屉。
+function overflowHtml(more, ov) {
+  const c = (ov && ov.callers) || [];
+  const d = (ov && ov.callees) || [];
+  const nc = (more && more.callers) || 0;
+  const nd = (more && more.callees) || 0;
+  if (!nc && !nd) return '';
+  const rowOf = (n, kind) => {
+    const link = parseLoc(n.loc);
+    const tag = kind === 'up' ? '调用方' : '下游';
+    const attrs = link
+      ? ` class="fc-of-row is-clickable" tabindex="0" role="button" data-path="${esc(link.path)}" data-start="${link.start}" data-end="${link.end}"` +
+        ` aria-label="${esc(tag + '：' + n.name + '（点击查看代码）')}"`
+      : ` class="fc-of-row" aria-label="${esc(tag + '：' + n.name + '（位置未给出，不可点）')}"`;
+    return `<div${attrs}><span class="fc-of-tag ${kind === 'up' ? 'up' : 'dn'}">${tag}</span>` +
+      `<span class="fc-of-name">${esc(n.name)}</span>` +
+      `<span class="fc-of-loc">${esc(n.loc || '—')}</span>` +
+      `<span class="fc-of-go">${link ? '↗' : ''}</span></div>`;
+  };
+  const rows = c.map(n => rowOf(n, 'up')).concat(d.map(n => rowOf(n, 'dn')));
+  const label = [nc ? `${nc} 个调用方` : '', nd ? `${nd} 个下游` : ''].filter(Boolean).join('、');
+  const rest = nc + nd - rows.length;
+  return `<div class="fc-overflow">` +
+    `<button type="button" class="fc-of-btn" aria-expanded="false">还有 ${nc + nd} 个未画出` +
+    `<span class="fc-of-list-label">（${esc(label)}）</span><span class="fc-of-act">展开查看</span></button>` +
+    `<div class="fc-of-list" hidden>` +
+    (rows.join('') || '<div class="fc-of-empty">agent 只给了数量，没给出具体条目</div>') +
+    (rest > 0 ? `<div class="fc-of-empty">另有 ${rest} 个未列出（单侧上限 ${FC_MAX_OVERFLOW} 个）</div>` : '') +
+    `</div></div>`;
 }
 
 function svgCallChain(cf, opt) {
@@ -332,14 +371,16 @@ function svgCallChain(cf, opt) {
   const more = cfg.more || {};
   const maxUp = upLevels.length ? upLevels[upLevels.length - 1].depth : 0;
   const maxDown = downLevels.length ? downLevels[downLevels.length - 1].depth : 0;
+  // v2.6.27：两件事分开写。深度只统计「已画出」的节点，被截掉的可能是更深层，
+  // 以前用 · 把它们挤在一句里，读者会把「共 9 层」和「上限 12 个」串读。
+  const truncated = !!(more.callers || more.callees);
   const notes = [];
   if (maxUp >= 2 || maxDown >= 2) {
-    notes.push(`调用链深度：上游 ${maxUp} 层 / 下游 ${maxDown} 层（共 ${maxUp + maxDown + 1} 层，层数由 agent 在仓库里实际读到的调用深度决定）`);
+    notes.push(`调用链深度：上游 ${maxUp} 层 / 下游 ${maxDown} 层（共 ${maxUp + maxDown + 1} 层；` +
+      (truncated ? '这是已画出部分的深度，未画出的可能更深' : '层数由 agent 在仓库里实际读到的调用深度决定') + '）');
   }
-  if (more.callers || more.callees) {
-    notes.push(`还有 ${more.callers || 0} 个调用方、${more.callees || 0} 个下游未画出（单侧上限 ${FC_MAX_PER_SIDE} 个，避免图变得不可读）`);
-  }
-  const noteHtml = notes.length ? `<div class="fc-note">${notes.map(esc).join(' · ')}</div>` : '';
+  const noteHtml = notes.map(t => `<div class="fc-note">${esc(t)}</div>`).join('') +
+    overflowHtml(more, cfg.overflow);
 
   return `<svg viewBox="0 0 ${FC_W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="代码调用链分层图">` +
     '<defs>' +
@@ -377,21 +418,30 @@ const FcDrawer = {
 <div id="fcBackdrop" class="fc-backdrop" hidden></div>
 <aside id="fcDrawer" class="fc-drawer" role="dialog" aria-modal="false" aria-labelledby="fcDrawerTitle" hidden>
   <div class="fc-drawer-head">
-    <div>
+    <div class="fc-head-main">
       <div class="fc-drawer-path" id="fcDrawerTitle">代码</div>
       <div class="fc-drawer-sub" id="fcDrawerSub"></div>
     </div>
     <button id="fcDrawerClose" class="fc-drawer-close" aria-label="关闭代码面板" title="关闭（Esc）">×</button>
   </div>
-  <div class="fc-drawer-body" id="fcDrawerBody"></div>
+  <div class="fc-toolbar">
+    <input id="fcSearch" class="fc-search" type="search" placeholder="搜索函数或关键字…" autocomplete="off" spellcheck="false" aria-label="在当前文件中搜索">
+    <span id="fcSearchCount" class="fc-search-count" aria-live="polite"></span>
+    <button id="fcPrev" class="fc-btn-icon" title="上一处（↑）" aria-label="上一处" hidden>↑</button>
+    <button id="fcNext" class="fc-btn-icon" title="下一处（↓ / Enter）" aria-label="下一处" hidden>↓</button>
+    <button id="fcFull" class="fc-btn-ghost" title="展开该文件（以本改动为中心，上下各 1000 行）">全文</button>
+    <button id="fcMoreCtx" class="fc-btn-ghost" title="多加载一些上下文行">更多上下文</button>
+  </div>
+  <div class="fc-drawer-body" id="fcDrawerBody" tabindex="0"></div>
+  <button id="fcAnchor" class="fc-anchor" hidden><span aria-hidden="true">⌖</span><span id="fcAnchorLabel">返回改动行</span></button>
   <div class="fc-drawer-foot">
     <button id="fcCopyLoc" class="fc-btn-ghost" title="复制 文件:行 位置">复制位置</button>
-    <button id="fcMoreCtx" class="fc-btn-ghost" title="多加载一些上下文行">更多上下文</button>
-    <span class="fc-drawer-hint">Esc 关闭 · 图上其它节点可直接接着点</span>
+    <span class="fc-drawer-hint">Esc 关闭 · ↑↓ 跳命中</span>
   </div>
 </aside>
 <script>
 (function () {
+  var SPAN = 1000;                 // 全文态每次加载的行数（用户定的：初始上下各 1000，滚到边界再点）
   var key = document.body.getAttribute('data-fc-key') || '';
   var changedFile = document.body.getAttribute('data-fc-file') || '';
   var drawer = document.getElementById('fcDrawer');
@@ -399,28 +449,41 @@ const FcDrawer = {
   var bodyEl = document.getElementById('fcDrawerBody');
   var pathEl = document.getElementById('fcDrawerTitle');
   var subEl = document.getElementById('fcDrawerSub');
+  var searchEl = document.getElementById('fcSearch');
+  var countEl = document.getElementById('fcSearchCount');
+  var prevBtn = document.getElementById('fcPrev');
+  var nextBtn = document.getElementById('fcNext');
+  var fullBtn = document.getElementById('fcFull');
   var moreBtn = document.getElementById('fcMoreCtx');
   var copyBtn = document.getElementById('fcCopyLoc');
   var closeBtn = document.getElementById('fcDrawerClose');
-  var nodes = Array.prototype.slice.call(document.querySelectorAll('.fc-node.is-clickable'));
+  var anchorBtn = document.getElementById('fcAnchor');
+  var anchorLabel = document.getElementById('fcAnchorLabel');
+  var nodes = Array.prototype.slice.call(document.querySelectorAll('[data-path][data-start]'));
   var cur = null;
   var lastFocus = null;
-  var ctxSize = 12;
+  var timer = null;
+  var io = null;
+  var st = {
+    mode: 'snippet', ctx: 12, total: 0, from: 0, to: 0,
+    hasBefore: false, hasAfter: false, info: null,
+    lines: [], q: '', matches: [], mi: -1, mIndex: {},
+    findTrunc: false, dirty: false
+  };
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
     });
   }
+  function narrow() { return window.matchMedia && window.matchMedia('(max-width:720px)').matches; }
   function state(msg) {
     bodyEl.innerHTML = '<div class="fc-drawer-state">' + msg + '</div>';
-    moreBtn.disabled = true;
+    if (io) { io.disconnect(); io = null; }
+    anchorBtn.hidden = true;
   }
-  function narrow() { return window.matchMedia && window.matchMedia('(max-width:720px)').matches; }
   function open() {
     drawer.hidden = false;
-    // 宽屏不做模态：不加遮罩、不锁滚动 —— 抽屉只占右侧，图还能滚、别的节点还能点，
-    // 顺着一层层追调用链时不用反复开关抽屉
     if (narrow()) {
       backdrop.hidden = false;
       document.body.style.overflow = 'hidden';
@@ -437,53 +500,222 @@ const FcDrawer = {
     }, 200);
     if (lastFocus && lastFocus.focus) lastFocus.focus();
   }
-  function head(d) {
-    var p = d.path || '';
+
+  // ---- 头部副行：装载状态（片段/全文 + 行区间）是唯一真相源，不靠按钮选中态让人猜 ----
+  function setHead(d) {
+    if (d) st.info = d;
+    var p = (st.info && st.info.path) || (cur && cur.path) || '';
     var i = p.lastIndexOf('/');
-    pathEl.innerHTML = i >= 0 ? esc(p.slice(0, i + 1)) + '<b>' + esc(p.slice(i + 1)) + '</b>'
+    pathEl.innerHTML = i >= 0
+      ? esc(p.slice(0, i + 1)) + '<b>' + esc(p.slice(i + 1)) + '</b>'
       : '<b>' + esc(p) + '</b>';
-    var bits = ['第 ' + d.from + '–' + d.to + ' 行', '共 ' + d.total + ' 行'];
-    if (d.requested && d.requested !== d.path) bits.push('由「' + d.requested + '」定位');
-    if (d.ambiguous > 1) bits.push('仓库里有 ' + d.ambiguous + ' 个同名文件，已选最接近的一个');
+    var bits = [st.mode === 'full' ? '全文' : '片段'];
+    if (st.total) bits.push('第 ' + st.from + '–' + st.to + ' 行 / 共 ' + st.total + ' 行');
+    if (st.info && st.info.requested && st.info.path && st.info.requested !== st.info.path) {
+      bits.push('由「' + st.info.requested + '」定位');
+    }
+    if (st.info && st.info.ambiguous > 1) bits.push('仓库里有 ' + st.info.ambiguous + ' 个同名文件，已选最接近的一个');
     subEl.textContent = bits.join(' · ');
   }
-  function render(d) {
-    var out = '';
-    for (var i = 0; i < d.lines.length; i++) {
-      var ln = d.lines[i];
-      var hit = ln.n >= d.start && ln.n <= d.end;
-      out += '<div class="fc-line' + (hit ? ' hit' : '') + '">' +
-        '<span class="fc-ln">' + ln.n + '</span>' +
-        '<span class="fc-lc">' + esc(ln.text) + '</span></div>';
-    }
-    bodyEl.innerHTML = out;
-    var first = bodyEl.querySelector('.fc-line.hit');
-    if (first && first.scrollIntoView) first.scrollIntoView({ block: 'center' });
-    moreBtn.disabled = d.to >= d.total;
+
+  function lineHtml(ln) {
+    var cls = 'fc-line';
+    if (cur && ln.n >= cur.start && ln.n <= cur.end) cls += ' hit';
+    var mi = st.mIndex[ln.n];
+    if (mi !== undefined) cls += (mi === st.mi ? ' fc-hit-cur' : ' fc-hit-other');
+    return '<div class="' + cls + '" data-n="' + ln.n + '">' +
+      '<span class="fc-ln">' + ln.n + '</span>' +
+      '<span class="fc-lc">' + esc(ln.text) + '</span></div>';
   }
-  function load(path, start, end, ctx) {
-    if (!key) {
-      state('这是流程图的导出件：位置信息可以「复制位置」，代码请回平台内查看。');
+
+  function render() {
+    st.mIndex = {};
+    for (var i = 0; i < st.matches.length; i++) st.mIndex[st.matches[i].n] = i;
+    var html = '';
+    if (st.mode === 'full' && st.hasBefore) {
+      html += '<button class="fc-load" data-dir="up">↑ 加载上方 ' + Math.min(SPAN, st.from - 1) +
+        ' 行（上面还有 ' + (st.from - 1) + ' 行）</button>';
+    }
+    html += st.lines.map(lineHtml).join('');
+    if (st.mode === 'full' && st.hasAfter) {
+      html += '<button class="fc-load" data-dir="down">↓ 加载下方 ' + Math.min(SPAN, st.total - st.to) +
+        ' 行（下面还有 ' + (st.total - st.to) + ' 行）</button>';
+    }
+    bodyEl.innerHTML = html;
+    Array.prototype.forEach.call(bodyEl.querySelectorAll('.fc-load'), function (b) {
+      b.addEventListener('click', function () { loadMore(b.getAttribute('data-dir'), b); });
+    });
+    observeHit();
+  }
+
+  function lineEl(n) { return bodyEl.querySelector('.fc-line[data-n="' + n + '"]'); }
+  function lineOffset(n) {
+    var el = lineEl(n);
+    return el ? el.offsetTop - bodyEl.clientHeight / 2 + el.offsetHeight / 2 : -1;
+  }
+  function scrollToLine(n, smooth) {
+    var top = lineOffset(n);
+    if (top < 0) return false;
+    bodyEl.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
+    return true;
+  }
+  function topLine() {
+    var top = bodyEl.scrollTop, els = bodyEl.querySelectorAll('.fc-line');
+    for (var i = 0; i < els.length; i++) {
+      if (els[i].offsetTop + els[i].offsetHeight > top + 1) return Number(els[i].getAttribute('data-n'));
+    }
+    return 0;
+  }
+
+  // 锚点：只在高亮行滚出视口后浮出（用户还没滚动前不显示，避免刚打开闪一下）
+  function observeHit() {
+    if (io) { io.disconnect(); io = null; }
+    anchorBtn.hidden = true;
+    var hit = bodyEl.querySelector('.fc-line.hit');
+    if (!hit || !window.IntersectionObserver) return;
+    io = new IntersectionObserver(function (es) {
+      var vis = es[0] && es[0].isIntersecting;
+      anchorBtn.hidden = vis || !st.dirty;
+    }, { root: bodyEl, threshold: 0 });
+    io.observe(hit);
+  }
+
+  function req(qs) {
+    if (!key) return Promise.resolve({ error: 'no-key' });
+    return fetch('/api/code?key=' + encodeURIComponent(key) + '&' + qs, { credentials: 'same-origin' })
+      .then(function (r) {
+        if (r.status === 401) return { error: '未登录或登录已过期：请回平台重新打开本页。' };
+        return r.json().then(function (j) {
+          if (!r.ok) return { error: (j && j.error) || ('加载失败（HTTP ' + r.status + '）') };
+          return j;
+        }, function () { return { error: '加载失败（HTTP ' + r.status + '）' }; });
+      }, function () { return { error: '网络错误：无法加载代码。' }; });
+  }
+
+  function loadSnippet() {
+    st.mode = 'snippet';
+    st.hasBefore = false; st.hasAfter = false;
+    fullBtn.textContent = '全文';
+    fullBtn.disabled = !key;
+    moreBtn.hidden = !key;
+    setHead();
+    if (!key) { state('这是流程图的导出件：位置信息可以「复制位置」，代码请回平台内查看。'); return; }
+    state('正在加载代码…');
+    req('path=' + encodeURIComponent(cur.path) + '&start=' + cur.start + '&end=' + cur.end +
+      '&ctx=' + st.ctx + '&hint=' + encodeURIComponent(changedFile)).then(function (d) {
+      if (d.error) return state(esc(d.error));
+      st.lines = d.lines; st.from = d.from; st.to = d.to; st.total = d.total;
+      setHead(d);
+      render();
+      scrollToLine(cur.start, false);
+    });
+  }
+
+  // 全文态：以 center 为中心开一个 ±SPAN 的窗口；边界外还有内容时，滚到底才出现「再加载」按钮
+  function openWindow(center, cb) {
+    state('正在加载文件…');
+    req('mode=full&path=' + encodeURIComponent(cur.path) + '&start=' + center +
+      '&hint=' + encodeURIComponent(changedFile)).then(function (d) {
+      if (d.error) return state(esc(d.error));
+      st.mode = 'full';
+      st.lines = d.lines; st.from = d.from; st.to = d.to; st.total = d.total;
+      st.hasBefore = d.hasBefore; st.hasAfter = d.hasAfter;
+      fullBtn.textContent = '收起';
+      moreBtn.hidden = true;
+      setHead(d);
+      render();
+      if (cb) cb(); else scrollToLine(center, false);
+    });
+  }
+
+  function loadMore(dir, btn) {
+    if (btn) btn.disabled = true;
+    var from, to;
+    if (dir === 'up') { to = st.from - 1; from = Math.max(1, to - SPAN + 1); }
+    else { from = st.to + 1; to = Math.min(st.total, from + SPAN - 1); }
+    if (from > to) return;
+    var keepN = topLine();
+    var keepEl = keepN ? lineEl(keepN) : null;
+    var keepOff = keepEl ? bodyEl.scrollTop - keepEl.offsetTop : 0;
+    req('mode=full&path=' + encodeURIComponent(cur.path) + '&from=' + from + '&to=' + to +
+      '&hint=' + encodeURIComponent(changedFile)).then(function (d) {
+      if (d.error) { if (btn) btn.disabled = false; return state(esc(d.error)); }
+      if (dir === 'up') {
+        st.lines = d.lines.concat(st.lines);
+        st.from = d.from; st.hasBefore = d.from > 1;
+      } else {
+        st.lines = st.lines.concat(d.lines);
+        st.to = d.to; st.hasAfter = d.to < d.total;
+      }
+      st.total = d.total;
+      render();
+      setHead();
+      if (keepN) {
+        var e2 = lineEl(keepN);
+        if (e2) bodyEl.scrollTop = e2.offsetTop + keepOff;  // 向上补数据后把原来那行放回原位，不跳
+      }
+    });
+  }
+
+  function syncCount() {
+    if (!st.q) { countEl.textContent = ''; prevBtn.hidden = true; nextBtn.hidden = true; searchEl.classList.remove('fc-empty-hit'); return; }
+    if (!st.matches.length) {
+      countEl.textContent = '0'; prevBtn.hidden = true; nextBtn.hidden = true;
+      searchEl.classList.add('fc-empty-hit');
       return;
     }
-    state('正在加载代码…');
-    var url = '/api/code?key=' + encodeURIComponent(key) +
-      '&path=' + encodeURIComponent(path) +
-      '&start=' + start + '&end=' + end + '&ctx=' + ctx +
-      '&hint=' + encodeURIComponent(changedFile);
-    fetch(url, { credentials: 'same-origin' }).then(function (r) {
-      if (r.status === 401) return { error: '未登录或登录已过期：请回平台重新打开本页。' };
-      return r.json().then(function (j) {
-        if (!r.ok) return { error: (j && j.error) || ('加载失败（HTTP ' + r.status + '）') };
-        return j;
-      }, function () { return { error: '加载失败（HTTP ' + r.status + '）' }; });
-    }).then(function (d) {
-      if (!d || d.error) { state(esc((d && d.error) || '加载失败')); return; }
-      cur.data = d;
-      head(d);
-      render(d);
-    }).catch(function () { state('网络错误：无法加载代码。'); });
+    searchEl.classList.remove('fc-empty-hit');
+    countEl.textContent = (st.mi + 1) + '/' + st.matches.length + (st.findTrunc ? '+' : '');
+    prevBtn.hidden = false; nextBtn.hidden = false;
   }
+
+  function runFind(q) {
+    if (!key) { localFind(q); return; }
+    req('mode=find&path=' + encodeURIComponent(cur.path) + '&q=' + encodeURIComponent(q) +
+      '&hint=' + encodeURIComponent(changedFile)).then(function (d) {
+      if (d.error) return state(esc(d.error));
+      st.matches = d.matches || [];
+      st.findTrunc = !!d.truncated;
+      st.mi = st.matches.length ? 0 : -1;
+      syncCount();
+      render();
+      if (st.mi >= 0) gotoMatch(0);
+    });
+  }
+
+  // 导出件没有 key：只能在已渲染的片段里本地搜（够用，且不会静默无反应）
+  function localFind(q) {
+    var lc = q.toLowerCase();
+    st.matches = [];
+    for (var i = 0; i < st.lines.length; i++) {
+      var t = String(st.lines[i].text || '');
+      if (t.toLowerCase().indexOf(lc) >= 0) st.matches.push({ n: st.lines[i].n, text: t, isFunc: false });
+    }
+    st.findTrunc = false;
+    st.mi = st.matches.length ? 0 : -1;
+    syncCount();
+    render();
+    if (st.mi >= 0) scrollToLine(st.matches[0].n, true);
+  }
+
+  function ensureLine(n, done) {
+    if (n >= st.from && n <= st.to) return done();
+    // 命中行不在已加载窗口内（片段态或窗口外的全文）：以它为中心重开窗口
+    openWindow(n, function () { done(); });
+  }
+
+  function gotoMatch(i) {
+    var total = st.matches.length;
+    if (!total) return;
+    st.mi = ((i % total) + total) % total;
+    var n = st.matches[st.mi].n;
+    ensureLine(n, function () {
+      render();                 // 重新按当前命中标色（窗口变化后还要重新挂 observation）
+      scrollToLine(n, true);
+      syncCount();
+    });
+  }
+
   function pick(node) {
     lastFocus = node;
     for (var i = 0; i < nodes.length; i++) nodes[i].classList.remove('selected');
@@ -494,30 +726,87 @@ const FcDrawer = {
       start: Number(node.getAttribute('data-start')) || 1,
       end: Number(node.getAttribute('data-end')) || 1
     };
+    // 换位置就重置搜索与滚动状态（同一文件换了函数，旧的命中没有意义）
+    st.q = ''; st.matches = []; st.mi = -1; st.findTrunc = false; st.dirty = false;
+    searchEl.value = '';
+    syncCount();
+    anchorLabel.textContent = '第 ' + cur.start + (cur.end > cur.start ? '–' + cur.end : '') + ' 行';
     pathEl.textContent = cur.path;
     subEl.textContent = '';
     open();
-    load(cur.path, cur.start, cur.end, ctxSize);
+    loadSnippet();
   }
-  nodes.forEach(function (n) {
+
+  Array.prototype.forEach.call(nodes, function (n) {
+    if (!n.getAttribute('data-path')) return;
     n.addEventListener('click', function () { pick(n); });
     n.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
-        e.preventDefault();
-        pick(n);
+        e.preventDefault(); pick(n);
       }
     });
   });
+
+  // 未画出节点列表的开合
+  Array.prototype.forEach.call(document.querySelectorAll('.fc-of-btn'), function (b) {
+    b.addEventListener('click', function () {
+      var list = b.nextElementSibling;
+      var opened = b.getAttribute('aria-expanded') === 'true';
+      b.setAttribute('aria-expanded', String(!opened));
+      if (list) list.hidden = opened;
+      var act = b.querySelector('.fc-of-act');
+      if (act) act.textContent = opened ? '展开查看' : '收起';
+    });
+  });
+
   closeBtn.addEventListener('click', close);
   backdrop.addEventListener('click', close);
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && cur) close();
+  bodyEl.addEventListener('scroll', function () { if (!st.dirty) st.dirty = true; }, { passive: true });
+  anchorBtn.addEventListener('click', function () { scrollToLine(cur.start, true); });
+
+  fullBtn.addEventListener('click', function () {
+    if (!key) return;
+    if (st.mode === 'full') loadSnippet();
+    else openWindow(cur.start);
   });
   moreBtn.addEventListener('click', function () {
-    if (!cur || !cur.data) return;
-    ctxSize = Math.min(80, ctxSize * 3);
-    load(cur.path, cur.start, cur.end, ctxSize);
+    if (!cur) return;
+    st.ctx = Math.min(80, st.ctx * 3);
+    loadSnippet();
   });
+
+  searchEl.addEventListener('input', function () {
+    window.clearTimeout(timer);
+    var v = searchEl.value.trim();
+    timer = window.setTimeout(function () {
+      st.q = v;
+      if (v.length < 2) { st.matches = []; st.mi = -1; st.findTrunc = false; syncCount(); render(); return; }
+      runFind(v);
+    }, 250);
+  });
+  searchEl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.key === 'ArrowDown') {
+      if (st.matches.length) { e.preventDefault(); gotoMatch(st.mi + 1); }
+    } else if (e.key === 'ArrowUp') {
+      if (st.matches.length) { e.preventDefault(); gotoMatch(st.mi - 1); }
+    }
+  });
+  prevBtn.addEventListener('click', function () { gotoMatch(st.mi - 1); });
+  nextBtn.addEventListener('click', function () { gotoMatch(st.mi + 1); });
+
+  // Esc 层级退出：先清搜索，再关抽屉（通用预期）
+  document.addEventListener('keydown', function (e) {
+    if (!cur) return;
+    if (e.key === 'Escape') {
+      if (searchEl.value) {
+        searchEl.value = ''; st.q = ''; st.matches = []; st.mi = -1; st.findTrunc = false;
+        syncCount(); render();
+      } else close();
+      return;
+    }
+    if (e.key === '/' && drawer.contains(document.activeElement)) { e.preventDefault(); searchEl.focus(); }
+  });
+
   copyBtn.addEventListener('click', function () {
     if (!cur) return;
     var text = cur.path + ':' + cur.start + (cur.end > cur.start ? '-' + cur.end : '');
@@ -525,6 +814,12 @@ const FcDrawer = {
     copyBtn.textContent = '已复制';
     window.setTimeout(function () { copyBtn.textContent = '复制位置'; }, 1200);
   });
+
+  if (!key) {
+    fullBtn.disabled = true;
+    fullBtn.title = '导出件不含完整文件，请在平台内查看';
+    moreBtn.hidden = true;
+  }
 })();
 </script>`;
   }
@@ -584,6 +879,26 @@ svg{width:100%;height:auto;display:block}
 .legend .lg-weak i{border-top:1.4px dotted #9AA6B8}
 .legend .lg-hint{margin-left:auto;font-size:11.5px;color:#8a97a8}
 .fc-note{margin-top:10px;font-size:11.5px;color:#7b8a9e;line-height:1.7}
+/* —— v2.6.27：未画出节点就地展开 —— */
+.fc-overflow{margin-top:8px}
+.fc-of-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid #e2e8f1;background:#fff;border-radius:999px;
+  padding:3px 12px;font-size:11.5px;color:#5b6b82;cursor:pointer}
+.fc-of-btn:hover{background:#f6f8fb;border-color:#cdd8e6}
+.fc-of-list-label{color:#93a1b5}
+.fc-of-act{margin-left:auto;color:#C2410C}
+.fc-of-list{margin-top:8px;border:1px solid var(--line);border-radius:8px;background:#fff;overflow:hidden}
+.fc-of-row{display:flex;align-items:center;gap:9px;padding:6px 10px;font-size:12px;border-top:1px solid #eef2f7}
+.fc-of-row:first-child{border-top:none}
+.fc-of-row.is-clickable{cursor:pointer}
+.fc-of-row.is-clickable:hover{background:#f6f8fb}
+.fc-of-row.is-clickable:hover .fc-of-go{opacity:1}
+.fc-of-row.selected{background:#fff6ea}
+.fc-of-tag{flex:none;font-size:10.5px;border-radius:4px;padding:1px 6px;background:#eef4ff;color:#3b6fd4}
+.fc-of-tag.dn{background:#edfaf1;color:#2f7a4a}
+.fc-of-name{font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:#1a2332;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fc-of-loc{margin-left:auto;font:11px/1.5 ui-monospace,Menlo,monospace;color:#8a97a8;flex:none;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fc-of-go{flex:none;width:12px;color:#E8912D;opacity:.35;transition:opacity .12s}
+.fc-of-empty{padding:8px 10px;font-size:11.5px;color:#8a97a8;border-top:1px solid #eef2f7}
 /* —— v2.6.26：节点可点 → 右侧代码抽屉 —— */
 .fc-node.is-clickable{cursor:pointer}
 .fc-node.is-clickable .fc-go{opacity:0;transition:opacity .12s}
@@ -611,13 +926,40 @@ svg{width:100%;height:auto;display:block}
 .fc-drawer-close{margin-left:auto;flex:none;width:26px;height:26px;border:none;border-radius:6px;background:#f1f3f7;
   color:#4b5563;font-size:16px;line-height:1;cursor:pointer}
 .fc-drawer-close:hover{background:#e5e8ef}
-.fc-drawer-body{flex:1;overflow:auto;background:#0f1722;padding:10px 0}
+/* 工具条：搜索占剩余宽度，其余为 icon/小按钮；装载状态不在这里，在头部副行 */
+.fc-toolbar{display:flex;align-items:center;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);background:#fff}
+.fc-search{flex:1;min-width:0;border:1px solid #d6dfeb;border-radius:6px;padding:5px 9px;font-size:12.5px;color:var(--ink);outline:none;background:#fff}
+.fc-search::placeholder{color:#a3aebd}
+.fc-search:focus{border-color:#E8912D;box-shadow:0 0 0 2px rgba(232,145,45,.14)}
+.fc-search.fc-empty-hit{border-color:#c9d3e0}
+.fc-search-count{flex:none;font-size:11.5px;color:#6B7A90;min-width:34px;text-align:right;font-variant-numeric:tabular-nums}
+.fc-btn-icon{flex:none;width:24px;height:24px;border:1px solid var(--line);background:#fff;border-radius:5px;
+  color:#4b5563;font-size:12px;line-height:1;cursor:pointer;padding:0}
+.fc-btn-icon:hover{background:#f1f4f9}
+.fc-btn-icon[disabled]{opacity:.4;cursor:default}
+.fc-drawer-body{position:relative;flex:1;overflow:auto;background:#0f1722;padding:10px 0}
 .fc-line{display:flex;font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c8d3e0;white-space:pre}
 .fc-line .fc-ln{flex:none;width:54px;padding-right:12px;text-align:right;color:#5b6b82;user-select:none}
 .fc-line .fc-lc{padding-right:16px}
 .fc-line.hit{background:rgba(232,145,45,.14);box-shadow:inset 3px 0 0 #E8912D}
 .fc-line.hit .fc-ln{color:#f0b37e;font-weight:600}
+/* 搜索命中：其余淡黄，当前橙底（在代码里标色，不弹下拉——下拉会把代码挤走） */
+.fc-line.fc-hit-other{background:rgba(250,199,117,.13);box-shadow:inset 2px 0 0 rgba(250,199,117,.55)}
+.fc-line.fc-hit-cur{background:rgba(232,145,45,.26);box-shadow:inset 3px 0 0 #E8912D}
+.fc-line.fc-hit-cur .fc-ln{color:#ffd9ae}
+/* 边界加载：只有滚到头才出现，点了才多加载一段 */
+.fc-load{display:block;width:calc(100% - 24px);margin:6px 12px;padding:6px 8px;border:1px dashed #35455c;border-radius:6px;
+  background:#132030;color:#9fb0c4;font-size:11.5px;cursor:pointer;text-align:center}
+.fc-load:hover{background:#17293c;color:#c8d3e0}
+.fc-load[disabled]{opacity:.55;cursor:default}
+.fc-trunc{margin:6px 12px;padding:6px 9px;border-radius:6px;background:#3a2a12;color:#f0b37e;font-size:11.5px;line-height:1.6}
 .fc-drawer-foot{display:flex;gap:8px;align-items:center;padding:10px 16px;border-top:1px solid var(--line);background:#fff}
+/* 锚点：只在目标行滚出视口后浮出，带行号比「回到高亮」更好认 */
+.fc-anchor{position:absolute;right:18px;bottom:52px;z-index:5;display:inline-flex;align-items:center;gap:5px;
+  padding:5px 12px;border-radius:999px;border:1px solid #f0cba4;background:#fff;color:#C2410C;font-size:12px;
+  font-weight:600;cursor:pointer;box-shadow:0 2px 8px rgba(20,24,40,.12)}
+.fc-anchor:hover{background:#fff8ef;border-color:#E8912D}
+.fc-anchor[hidden]{display:none!important}
 .fc-btn-ghost{border:1px solid var(--line);background:#fff;color:#3b5bdb;border-radius:6px;padding:3px 10px;font-size:12px;cursor:pointer}
 .fc-btn-ghost:hover{background:#eef2ff}
 .fc-btn-ghost[disabled]{opacity:.45;cursor:default}
@@ -632,7 +974,7 @@ svg{width:100%;height:auto;display:block}
 
 <div class="card"><h2>改动概述</h2><div class="summary">${esc(item.summary || '（agent 未给出概述）')}</div></div>
 
-<div class="card"><h2>代码调用链（分层：业务入口 → 上游 → 本改动 → 下游）</h2>${strengthLegend(canOpen)}${svgCallChain(cf, { bizEntry: item.bizChain.length ? item.bizChain[0].step : '', more: item.more, changed })}</div>
+<div class="card"><h2>代码调用链（分层：业务入口 → 上游 → 本改动 → 下游）</h2>${strengthLegend(canOpen)}${svgCallChain(cf, { bizEntry: item.bizChain.length ? item.bizChain[0].step : '', more: item.more, overflow: item.overflow, changed })}</div>
 
 <div class="card"><h2>业务链路（从业务入口到本改动）</h2>${biz || '<div class="empty">未能还原业务入口链路</div>'}</div>
 
