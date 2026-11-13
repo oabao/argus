@@ -429,6 +429,7 @@ const FcDrawer = {
     <span id="fcSearchCount" class="fc-search-count" aria-live="polite"></span>
     <button id="fcPrev" class="fc-btn-icon" title="上一处（↑）" aria-label="上一处" hidden>↑</button>
     <button id="fcNext" class="fc-btn-icon" title="下一处（↓ / Enter）" aria-label="下一处" hidden>↓</button>
+    <button id="fcFuncOnly" class="fc-btn-ghost fc-toggle" title="只保留函数声明行（过滤掉调用与注释）" aria-pressed="false" hidden>只看声明</button>
     <button id="fcFull" class="fc-btn-ghost" title="展开该文件（以本改动为中心，上下各 1000 行）">全文</button>
     <button id="fcMoreCtx" class="fc-btn-ghost" title="多加载一些上下文行">更多上下文</button>
   </div>
@@ -453,6 +454,7 @@ const FcDrawer = {
   var countEl = document.getElementById('fcSearchCount');
   var prevBtn = document.getElementById('fcPrev');
   var nextBtn = document.getElementById('fcNext');
+  var funcBtn = document.getElementById('fcFuncOnly');
   var fullBtn = document.getElementById('fcFull');
   var moreBtn = document.getElementById('fcMoreCtx');
   var copyBtn = document.getElementById('fcCopyLoc');
@@ -467,8 +469,9 @@ const FcDrawer = {
   var st = {
     mode: 'snippet', ctx: 12, total: 0, from: 0, to: 0,
     hasBefore: false, hasAfter: false, info: null,
-    lines: [], q: '', matches: [], mi: -1, mIndex: {},
-    findTrunc: false, dirty: false
+    // all = 服务端全量命中；matches = 过滤后的命中（只看声明时只留 isFunc）
+    lines: [], q: '', all: [], matches: [], mi: -1, mIndex: {},
+    funcOnly: false, findTrunc: false, dirty: false
   };
 
   function esc(s) {
@@ -657,8 +660,24 @@ const FcDrawer = {
     });
   }
 
+  // 「只看声明」：命中已带 isFunc，过滤在本地做（不再发请求）。
+  // 没有声明命中时按钮隐藏 —— 不给出一个点了也没变化的开关。
+  function applyFilter() {
+    var hasFunc = false;
+    for (var i = 0; i < st.all.length; i++) if (st.all[i].isFunc) { hasFunc = true; break; }
+    if (!hasFunc) st.funcOnly = false;
+    funcBtn.hidden = !st.q || !hasFunc;
+    funcBtn.setAttribute('aria-pressed', String(st.funcOnly));
+    funcBtn.classList.toggle('on', st.funcOnly);
+    st.matches = st.funcOnly ? st.all.filter(function (m) { return m.isFunc; }) : st.all.slice();
+    if (st.mi >= st.matches.length) st.mi = st.matches.length ? 0 : -1;
+  }
+
   function syncCount() {
-    if (!st.q) { countEl.textContent = ''; prevBtn.hidden = true; nextBtn.hidden = true; searchEl.classList.remove('fc-empty-hit'); return; }
+    if (!st.q) {
+      countEl.textContent = ''; prevBtn.hidden = true; nextBtn.hidden = true;
+      funcBtn.hidden = true; searchEl.classList.remove('fc-empty-hit'); return;
+    }
     if (!st.matches.length) {
       countEl.textContent = '0'; prevBtn.hidden = true; nextBtn.hidden = true;
       searchEl.classList.add('fc-empty-hit');
@@ -674,8 +693,9 @@ const FcDrawer = {
     req('mode=find&path=' + encodeURIComponent(cur.path) + '&q=' + encodeURIComponent(q) +
       '&hint=' + encodeURIComponent(changedFile)).then(function (d) {
       if (d.error) return state(esc(d.error));
-      st.matches = d.matches || [];
+      st.all = d.matches || [];
       st.findTrunc = !!d.truncated;
+      applyFilter();
       st.mi = st.matches.length ? 0 : -1;
       syncCount();
       render();
@@ -686,12 +706,13 @@ const FcDrawer = {
   // 导出件没有 key：只能在已渲染的片段里本地搜（够用，且不会静默无反应）
   function localFind(q) {
     var lc = q.toLowerCase();
-    st.matches = [];
+    st.all = [];
     for (var i = 0; i < st.lines.length; i++) {
       var t = String(st.lines[i].text || '');
-      if (t.toLowerCase().indexOf(lc) >= 0) st.matches.push({ n: st.lines[i].n, text: t, isFunc: false });
+      if (t.toLowerCase().indexOf(lc) >= 0) st.all.push({ n: st.lines[i].n, text: t, isFunc: false });
     }
     st.findTrunc = false;
+    applyFilter();
     st.mi = st.matches.length ? 0 : -1;
     syncCount();
     render();
@@ -727,7 +748,7 @@ const FcDrawer = {
       end: Number(node.getAttribute('data-end')) || 1
     };
     // 换位置就重置搜索与滚动状态（同一文件换了函数，旧的命中没有意义）
-    st.q = ''; st.matches = []; st.mi = -1; st.findTrunc = false; st.dirty = false;
+    st.q = ''; st.all = []; st.matches = []; st.mi = -1; st.findTrunc = false; st.dirty = false;
     searchEl.value = '';
     syncCount();
     anchorLabel.textContent = '第 ' + cur.start + (cur.end > cur.start ? '–' + cur.end : '') + ' 行';
@@ -780,7 +801,7 @@ const FcDrawer = {
     var v = searchEl.value.trim();
     timer = window.setTimeout(function () {
       st.q = v;
-      if (v.length < 2) { st.matches = []; st.mi = -1; st.findTrunc = false; syncCount(); render(); return; }
+      if (v.length < 2) { st.all = []; st.matches = []; st.mi = -1; st.findTrunc = false; syncCount(); render(); return; }
       runFind(v);
     }, 250);
   });
@@ -793,13 +814,21 @@ const FcDrawer = {
   });
   prevBtn.addEventListener('click', function () { gotoMatch(st.mi - 1); });
   nextBtn.addEventListener('click', function () { gotoMatch(st.mi + 1); });
+  funcBtn.addEventListener('click', function () {
+    st.funcOnly = !st.funcOnly;
+    applyFilter();
+    st.mi = st.matches.length ? 0 : -1;
+    syncCount();
+    render();
+    if (st.mi >= 0) gotoMatch(0);
+  });
 
   // Esc 层级退出：先清搜索，再关抽屉（通用预期）
   document.addEventListener('keydown', function (e) {
     if (!cur) return;
     if (e.key === 'Escape') {
       if (searchEl.value) {
-        searchEl.value = ''; st.q = ''; st.matches = []; st.mi = -1; st.findTrunc = false;
+        searchEl.value = ''; st.q = ''; st.all = []; st.matches = []; st.mi = -1; st.findTrunc = false;
         syncCount(); render();
       } else close();
       return;
@@ -937,6 +966,9 @@ svg{width:100%;height:auto;display:block}
   color:#4b5563;font-size:12px;line-height:1;cursor:pointer;padding:0}
 .fc-btn-icon:hover{background:#f1f4f9}
 .fc-btn-icon[disabled]{opacity:.4;cursor:default}
+/* 过滤开关：选中态要能一眼看出（否则用户以为没生效） */
+.fc-toggle{flex:none;white-space:nowrap}
+.fc-toggle.on{background:#fff3e3;border-color:#f0cba4;color:#C2410C}
 .fc-drawer-body{position:relative;flex:1;overflow:auto;background:#0f1722;padding:10px 0}
 .fc-line{display:flex;font:12px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c8d3e0;white-space:pre}
 .fc-line .fc-ln{flex:none;width:54px;padding-right:12px;text-align:right;color:#5b6b82;user-select:none}

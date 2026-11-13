@@ -397,5 +397,14 @@ ok('抽屉脚本引用的元素 id 都存在（防拼错 id 让整段 JS 空转�
   for (const r of refs) assert.ok(ids.has(r), '脚本引用了不存在的 id: ' + r);
 });
 
+ok('搜索：「只看声明」开关只在有声明命中时出现，过滤走本地 isFunc', () => {
+  const h = renderFlowchartHtml(sample, { ...meta, key: 'abcdef0123456789' });
+  assert.ok(h.includes('id="fcFuncOnly"'), '缺少开关');
+  assert.ok(h.includes('只看声明'));
+  assert.ok(h.includes('aria-pressed="false"'), '开关要有可访问的按下态');
+  assert.ok(h.includes('st.all.filter'), '过滤应在本地按 isFunc 做（不再发请求）');
+  assert.ok(h.includes('funcBtn.hidden = !st.q || !hasFunc'), '没有声明命中时不该显示一个点了没反应的开关');
+});
+
 console.log(`\n结果：${passed} 通过，${failed} 失败`);
 process.exit(failed ? 1 : 0);
