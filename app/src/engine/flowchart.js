@@ -23,9 +23,10 @@ const FLOWCHART_PROMPT =
   '}]}\n' +
   '要求：\n' +
   '1. 每个我给的 [HUNK_ID] 都必须有一条，一个都不能漏；\n' +
-  '2. callers/callees 必须来自你实际读到的仓库代码（最多各 6 个），不确定就宁可少写也不要编造；\n' +
-  '   其中 depth 表示相隔几层调用：1 = 直接调用它/被它调用；2 = 还隔一层（例如 Controller → Service → 本方法，' +
-  'Controller 就是 depth:2）。如果确实存在更外一层/更里一层，请给出 depth:2 的节点（最多各 3 个），这样能画出多层调用链；不确定就写 1；\n' +
+  '2. callers/callees 必须来自你实际读到的仓库代码（每侧最多 12 个），不确定就宁可少写也不要编造；\n' +
+  '   其中 depth 表示相隔几层调用：1 = 直接调用它 / 直接被它调用；2 = 隔一层；3 = 隔两层……最多到 5。\n' +
+  '   复杂系统不要偷懒压成 1：请按真实链路标注层级（例如 Web 层 → Controller → Service → 本方法，Web 层就是 depth:3），' +
+  '   每层给 1~3 个最有代表性的节点即可；只标你确实读到的，没读到的层级不要编造。\n' +
   '3. bizChain 从业务入口（HTTP 接口/消息消费/定时任务/用户操作等）排到本改动，最多 10 步；\n' +
   '4. impacts 只写真实受影响的下游（最多 8 条），没有实质影响就给空数组；\n' +
   '5. 用中文，客观克制。';
@@ -48,6 +49,18 @@ function esc(s) {
 function cut(s, n) { s = String(s == null ? '' : s).trim(); return s.length > n ? s.slice(0, n) : s; }
 function arr(v, max) { return Array.isArray(v) ? v.slice(0, max) : []; }
 
+// 调用链深度/节点数上限（v2.6.25）
+//   · 层数不再是固定 2 层：depth 支持 1..5，渲染端按实际层级动态生成分层带，有几层画几层；
+//   · 真正让人担心「丢信息」的是**静默截断**：所以每侧保留到 12 个，超出部分在图上明确标注「另有 N 个未画出」。
+const FC_MAX_DEPTH = 5;
+const FC_MAX_PER_SIDE = 12;
+const fcDepth = (v) => {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(FC_MAX_DEPTH, n);
+};
+const fcNodeOf = (c) => ({ name: cut(c && c.name, 80), loc: cut(c && c.loc, 120), depth: fcDepth(c && c.depth) });
+
 // 契约校验：锚点必须在当前输入集合内（越界=幻觉，丢弃）；字段统一截断
 function validateFlowcharts(list, validIds) {
   const out = [];
@@ -56,19 +69,18 @@ function validateFlowcharts(list, validIds) {
     const id = String((it && it.hunkId) || '');
     if (!validIds.has(id)) { dropped.push(id || '(空)'); continue; }
     const cf = (it && it.codeFlow) || {};
+    const rawCallers = Array.isArray(cf.callers) ? cf.callers.filter(c => c && c.name) : [];
+    const rawCallees = Array.isArray(cf.callees) ? cf.callees.filter(c => c && c.name) : [];
+    const callers = arr(rawCallers, FC_MAX_PER_SIDE).map(fcNodeOf);
+    const callees = arr(rawCallees, FC_MAX_PER_SIDE).map(fcNodeOf);
     out.push({
       hunkId: id,
       summary: cut(it.summary, 200),
-      codeFlow: {
-        callers: arr(cf.callers, 6).map(c => ({
-          name: cut(c && c.name, 80), loc: cut(c && c.loc, 120),
-          depth: Number(c && c.depth) >= 2 ? 2 : 1
-        })).filter(c => c.name),
-        self: cut(cf.self, 120),
-        callees: arr(cf.callees, 6).map(c => ({
-          name: cut(c && c.name, 80), loc: cut(c && c.loc, 120),
-          depth: Number(c && c.depth) >= 2 ? 2 : 1
-        })).filter(c => c.name)
+      codeFlow: { callers, self: cut(cf.self, 120), callees },
+      // 被上限截掉的节点数：渲染时明确标注，不静默丢
+      more: {
+        callers: Math.max(0, rawCallers.length - callers.length),
+        callees: Math.max(0, rawCallees.length - callees.length)
       },
       bizChain: arr(it.bizChain, 10).map(b => ({ step: cut(b && b.step, 60), desc: cut(b && b.desc, 200) })).filter(b => b.step),
       impacts: arr(it.impacts, 8).map(x => ({ target: cut(x && x.target, 100), why: cut(x && x.why, 200) })).filter(x => x.target)
@@ -117,31 +129,53 @@ function fcNode(name, loc, role, extra) {
 
 function svgCallChain(cf, opt) {
   const cfg = opt || {};
-  const callers = (cf.callers || []).map(c => fcNode(c.name, c.loc, 'up', { depth: c.depth >= 2 ? 2 : 1 }));
-  const callees = (cf.callees || []).map(c => fcNode(c.name, c.loc, 'down', { depth: c.depth >= 2 ? 2 : 1 }));
+  const callers = (cf.callers || []).map(c => fcNode(c.name, c.loc, 'up', { depth: fcDepth(c.depth) }));
+  const callees = (cf.callees || []).map(c => fcNode(c.name, c.loc, 'down', { depth: fcDepth(c.depth) }));
   if (!callers.length && !callees.length) {
     return '<div class="empty">未在仓库中定位到明确的上下游调用（可能是新引入的独立逻辑）</div>';
   }
-
-  const up2 = callers.filter(c => c.depth === 2);
-  const up1 = callers.filter(c => c.depth === 1);
-  const dn1 = callees.filter(c => c.depth === 1);
-  const dn2 = callees.filter(c => c.depth === 2);
   const entryName = String(cfg.bizEntry || '').slice(0, 60);
 
-  // 分层带（空层自动省略；本改动永远居中单独一层）
+  // 按 depth 归层：有几层画几层（不再固定「直接/间接」两层）
+  const groupByDepth = (list) => {
+    const m = new Map();
+    for (const n of list) {
+      if (!m.has(n.depth)) m.set(n.depth, []);
+      m.get(n.depth).push(n);
+    }
+    return [...m.entries()].sort((a, b) => a[0] - b[0]).map(([depth, nodes]) => ({ depth, nodes }));
+  };
+  const upLevels = groupByDepth(callers);      // depth 1..5，1 最靠近本改动
+  const downLevels = groupByDepth(callees);
+
+  // 颜色随层数加深而变淡：越外层越"远"
+  const UP_TINT = ['#EEF4FF', '#F4F8FF', '#F8FAFF', '#FAFCFF', '#FCFDFF'];
+  const UP_ACCENT = ['#5B8DEF', '#7EA0E8', '#93AFEA', '#A8BEEC', '#BCCDEE'];
+  const DN_TINT = ['#EDFAF1', '#F3FBF6', '#F7FCF9', '#FAFDFB', '#FCFEFC'];
+  const DN_ACCENT = ['#3DA35D', '#79C08F', '#94CDA4', '#AFDABA', '#C7E6CF'];
+
   const bands = [];
   if (entryName && callers.length) {
-    bands.push({ key: 'entry', label: '业务入口', tint: '#F6F3FF', accent: '#7048E8',
-      nodes: [fcNode(entryName, '', 'entry')] });
+    bands.push({ key: 'entry', label: '业务入口', tint: '#F6F3FF', accent: '#7048E8', depth: 0,
+      nodes: [fcNode(entryName, '', 'entry', { depth: 0 })] });
   }
-  if (up2.length) bands.push({ key: 'up2', label: '上游 · 间接', tint: '#F5F8FF', accent: '#7EA0E8', nodes: up2 });
-  if (up1.length) bands.push({ key: 'up1', label: '直接调用方', tint: '#EEF4FF', accent: '#5B8DEF', nodes: up1 });
-  const selfBand = { key: 'self', label: '本改动', tint: '#FFF6EA', accent: '#E8912D',
-    nodes: [fcNode('★ 本改动', cf.self || '', 'self')] };
-  bands.push(selfBand);
-  if (dn1.length) bands.push({ key: 'dn1', label: '直接下游', tint: '#EDFAF1', accent: '#3DA35D', nodes: dn1 });
-  if (dn2.length) bands.push({ key: 'dn2', label: '下游 · 间接', tint: '#F3FBF5', accent: '#79C08F', nodes: dn2 });
+  // 上游：从最外层往里排（数组是 depth 升序，需要反过来）
+  const upBands = [...upLevels].reverse().map(lv => ({
+    key: 'up' + lv.depth,
+    label: lv.depth === 1 ? '直接调用方' : `上游 · 第 ${lv.depth} 层`,
+    tint: UP_TINT[lv.depth - 1], accent: UP_ACCENT[lv.depth - 1],
+    depth: lv.depth, nodes: lv.nodes
+  }));
+  bands.push(...upBands);
+  bands.push({ key: 'self', label: '本改动', tint: '#FFF6EA', accent: '#E8912D', depth: 0,
+    nodes: [fcNode('★ 本改动', cf.self || '', 'self', { depth: 0 })] });
+  const downBands = downLevels.map(lv => ({
+    key: 'dn' + lv.depth,
+    label: lv.depth === 1 ? '直接下游' : `下游 · 第 ${lv.depth} 层`,
+    tint: DN_TINT[lv.depth - 1], accent: DN_ACCENT[lv.depth - 1],
+    depth: lv.depth, nodes: lv.nodes
+  }));
+  bands.push(...downBands);
 
   // ---- 布局：按可用宽度算每行节点数，超出的换行；每层高度随行数增长 ----
   const innerLeft = FC_GUTTER + FC_PAD;
@@ -203,15 +237,28 @@ function svgCallChain(cf, opt) {
   };
   const byKey = {};
   bands.forEach(b => { byKey[b.key] = b; });
-  if (byKey.entry) nearestPair(byKey.entry, byKey.up2 || byKey.up1 || byKey.self, 'weak');
-  if (byKey.up2) nearestPair(byKey.up2, byKey.up1 || byKey.self, 'medium');
-  if (byKey.up1) fanIn(byKey.up1, byKey.self, 'strong');
-  if (byKey.dn1) branch(byKey.self, byKey.dn1, 'strong');
-  if (byKey.dn2) nearestPair(byKey.dn1 || byKey.self, byKey.dn2, 'medium');
+  const self = byKey.self;
+  // 业务入口 → 最外层上游（没有上游则直连本改动）：业务触发，弱关联
+  if (byKey.entry) nearestPair(byKey.entry, upBands[0] || self, 'weak');
+  // 上游逐层往里连；层与层之间是隔层关系 → 中关联
+  for (let i = 0; i < upBands.length - 1; i++) nearestPair(upBands[i], upBands[i + 1], 'medium');
+  if (upBands.length) {
+    const nearest = upBands[upBands.length - 1]; // 最靠近本改动的一层
+    if (nearest.depth === 1) fanIn(nearest, self, 'strong'); // 直接调用方 → 本改动，逐条
+    else nearestPair(nearest, self, 'medium');
+  }
+  // 下游逐层往外连
+  if (downBands.length) {
+    const nearest = downBands[0];
+    if (nearest.depth === 1) branch(self, nearest, 'strong');
+    else nearestPair(self, nearest, 'medium');
+    for (let i = 0; i < downBands.length - 1; i++) nearestPair(downBands[i], downBands[i + 1], 'medium');
+  }
 
   const textOf = (node) => {
     const roleText = node.role === 'entry' ? '业务入口' : node.role === 'self' ? '本改动'
-      : node.role === 'up' ? (node.depth === 2 ? '上游（隔层）' : '调用方') : (node.depth === 2 ? '下游（隔层）' : '被调用');
+      : node.role === 'up' ? (node.depth === 1 ? '调用方' : `上游第 ${node.depth} 层`)
+        : (node.depth === 1 ? '被调用' : `下游第 ${node.depth} 层`);
     return `${roleText}：${node.name}${node.loc ? ' — ' + node.loc : ''}`;
   };
   const nodeSvg = (node) => {
@@ -241,6 +288,18 @@ function svgCallChain(cf, opt) {
     `<rect x="10" y="${b.y + 10}" width="3" height="${Math.min(28, b.h - 20)}" rx="1.5" fill="${b.accent}"/>` +
     `<text x="19" y="${b.y + 22}" font-size="11" font-weight="600" fill="#5B6B82">${esc(b.label)}</text>`;
 
+  const more = cfg.more || {};
+  const maxUp = upLevels.length ? upLevels[upLevels.length - 1].depth : 0;
+  const maxDown = downLevels.length ? downLevels[downLevels.length - 1].depth : 0;
+  const notes = [];
+  if (maxUp >= 2 || maxDown >= 2) {
+    notes.push(`调用链深度：上游 ${maxUp} 层 / 下游 ${maxDown} 层（共 ${maxUp + maxDown + 1} 层，层数由 agent 在仓库里实际读到的调用深度决定）`);
+  }
+  if (more.callers || more.callees) {
+    notes.push(`还有 ${more.callers || 0} 个调用方、${more.callees || 0} 个下游未画出（单侧上限 ${FC_MAX_PER_SIDE} 个，避免图变得不可读）`);
+  }
+  const noteHtml = notes.length ? `<div class="fc-note">${notes.map(esc).join(' · ')}</div>` : '';
+
   return `<svg viewBox="0 0 ${FC_W} ${H}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="代码调用链分层图">` +
     '<defs>' +
     Object.keys(FC_STRENGTH).map(k => {
@@ -252,7 +311,7 @@ function svgCallChain(cf, opt) {
     `<g>${bands.map(bandSvg).join('')}</g>` +
     `<g>${edges.map(edgeSvg).join('')}</g>` +
     `<g>${bands.map(b => b.nodes.map(nodeSvg).join('')).join('')}</g>` +
-    '</svg>';
+    '</svg>' + noteHtml;
 }
 
 // 关联强弱图例：颜色 + 线型双编码（不只靠颜色区分，色弱也能读）
@@ -314,6 +373,7 @@ svg{width:100%;height:auto;display:block}
 .legend .lg-medium i{border-top:1.8px dashed #E8912D}
 .legend .lg-weak i{border-top:1.4px dotted #9AA6B8}
 .legend .lg-hint{margin-left:auto;font-size:11.5px;color:#8a97a8}
+.fc-note{margin-top:10px;font-size:11.5px;color:#7b8a9e;line-height:1.7}
 .foot{color:var(--muted);font-size:12px;margin-top:24px;text-align:center}
 </style></head><body><div class="wrap">
 <h1>改动流程图</h1>
@@ -322,7 +382,7 @@ svg{width:100%;height:auto;display:block}
 
 <div class="card"><h2>改动概述</h2><div class="summary">${esc(item.summary || '（agent 未给出概述）')}</div></div>
 
-<div class="card"><h2>代码调用链（分层：业务入口 → 上游 → 本改动 → 下游）</h2>${strengthLegend()}${svgCallChain(cf, { bizEntry: item.bizChain.length ? item.bizChain[0].step : '' })}</div>
+<div class="card"><h2>代码调用链（分层：业务入口 → 上游 → 本改动 → 下游）</h2>${strengthLegend()}${svgCallChain(cf, { bizEntry: item.bizChain.length ? item.bizChain[0].step : '', more: item.more })}</div>
 
 <div class="card"><h2>业务链路（从业务入口到本改动）</h2>${biz || '<div class="empty">未能还原业务入口链路</div>'}</div>
 

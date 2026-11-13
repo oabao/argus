@@ -81,7 +81,7 @@ ok('校验：数量与长度截断（防超长注入）', () => {
   }, bizChain: Array.from({ length: 30 }, (_, i) => ({ step: 's' + i })), impacts: [] };
   const { items } = validateFlowcharts([big], validIds);
   assert.strictEqual(items[0].summary.length, 200);
-  assert.strictEqual(items[0].codeFlow.callers.length, 6);
+  assert.strictEqual(items[0].codeFlow.callers.length, 12);
   assert.strictEqual(items[0].bizChain.length, 10);
 });
 ok('校验：坏输入不抛异常（空/非数组/缺字段）', () => {
@@ -132,20 +132,64 @@ ok('渲染：无业务链路与无影响时给空态', () => {
 });
 
 // ---------- 4. v2.6.24：分层调用链 + 关联强弱配色 ----------
-ok('校验：callers/callees 的 depth 归一为 1|2', () => {
+ok('校验：callers/callees 的 depth 归一为 1..5', () => {
   const { items } = validateFlowcharts([{
     hunkId: 'aa11bb22', summary: 's',
     codeFlow: {
-      callers: [{ name: 'a', depth: 2 }, { name: 'b', depth: 1 }, { name: 'c' }, { name: 'd', depth: 3 }],
-      self: 'x', callees: [{ name: 'e', depth: '2' }, { name: 'f', depth: 0 }]
+      callers: [{ name: 'a', depth: 2 }, { name: 'b', depth: 1 }, { name: 'c' }, { name: 'd', depth: 3 }, { name: 'e', depth: 99 }],
+      self: 'x', callees: [{ name: 'f', depth: '2' }, { name: 'g', depth: 0 }]
     },
     bizChain: [], impacts: []
   }], validIds);
-  assert.deepStrictEqual(items[0].codeFlow.callers.map(c => c.depth), [2, 1, 1, 2]);
+  assert.deepStrictEqual(items[0].codeFlow.callers.map(c => c.depth), [2, 1, 1, 3, 5]);
   assert.deepStrictEqual(items[0].codeFlow.callees.map(c => c.depth), [2, 1]);
 });
 
-ok('渲染：多层调用链分段齐全（入口/上游·间接/直接调用方/本改动/直接下游/下游·间接）', () => {
+ok('校验：单侧超过上限时记录未画出数量（不静默丢）', () => {
+  const many = (p, n) => Array.from({ length: n }, (_, i) => ({ name: p + i, depth: 1 }));
+  const { items } = validateFlowcharts([{
+    hunkId: 'aa11bb22', summary: 's',
+    codeFlow: { callers: many('c', 15), self: 'x', callees: many('d', 14) },
+    bizChain: [], impacts: []
+  }], validIds);
+  assert.strictEqual(items[0].codeFlow.callers.length, 12);
+  assert.strictEqual(items[0].codeFlow.callees.length, 12);
+  assert.deepStrictEqual(items[0].more, { callers: 3, callees: 2 });
+});
+
+ok('渲染：五层上游链路逐层画出来（不再固定 2 层）', () => {
+  const deep = {
+    ...sample,
+    codeFlow: {
+      callers: [
+        { name: 'WebHandler.route', loc: 'w:1', depth: 5 },
+        { name: 'Controller.create', loc: 'c:2', depth: 4 },
+        { name: 'Service.validate', loc: 's:3', depth: 3 },
+        { name: 'Manager.check', loc: 'm:4', depth: 2 },
+        { name: 'Dao.load', loc: 'd:5', depth: 1 }
+      ],
+      self: 'target()', callees: [{ name: 'util', loc: 'u:6', depth: 1 }]
+    }
+  };
+  const h = renderFlowchartHtml(deep, meta);
+  for (const band of ['上游 · 第 5 层', '上游 · 第 4 层', '上游 · 第 3 层', '上游 · 第 2 层', '直接调用方']) {
+    assert.ok(h.includes(band), '缺少分层带 ' + band);
+  }
+  assert.ok(h.includes('调用链深度：上游 5 层'), '应标注实际链路深度');
+});
+
+ok('渲染：节点超上限时在图上明确标注未画出数量', () => {
+  const many = (p, n) => Array.from({ length: n }, (_, i) => ({ name: p + i, loc: 'x:' + i, depth: 1 }));
+  const { items } = validateFlowcharts([{
+    hunkId: 'aa11bb22', summary: 's',
+    codeFlow: { callers: many('c', 14), self: 'x', callees: many('d', 13) },
+    bizChain: [], impacts: []
+  }], validIds);
+  const h = renderFlowchartHtml(items[0], meta);
+  assert.ok(h.includes('还有 2 个调用方、1 个下游未画出'));
+});
+
+ok('渲染：多层调用链分段齐全（入口/上游第2层/直接调用方/本改动/直接下游/下游第2层）', () => {
   const layered = {
     ...sample,
     codeFlow: {
@@ -161,7 +205,7 @@ ok('渲染：多层调用链分段齐全（入口/上游·间接/直接调用方
     }
   };
   const h = renderFlowchartHtml(layered, meta);
-  for (const band of ['业务入口', '上游 · 间接', '直接调用方', '本改动', '直接下游', '下游 · 间接']) {
+  for (const band of ['业务入口', '上游 · 第 2 层', '直接调用方', '本改动', '直接下游', '下游 · 第 2 层']) {
     assert.ok(h.includes(band), '缺少分层带 ' + band);
   }
 });
