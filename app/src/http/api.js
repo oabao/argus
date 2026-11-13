@@ -342,7 +342,13 @@ function createApi(deps) {
       // 安全（v2.6.30）：agentToken 同一机制 —— 回显的是掩码值，原样回传则保留原 token
       if (next.agentToken && /\*{3,}/.test(next.agentToken)) next.agentToken = cur.agentToken;
       // 安全（v2.6.30）：agentEnv 回显只有键名，把仍是 *** 的行还原为原值（新增/改值/删除照常生效）
-      if (body.agentEnv !== undefined) next.agentEnv = restoreEnvText(body.agentEnv, cur.agentEnv || '');
+      // 容错：有客户端会按 JSON 对象传（{KEY: 'value'}），先归一成 KEY=VALUE 多行文本，否则会被存成 "[object Object]"
+      if (body.agentEnv !== undefined) {
+        const envIn = (body.agentEnv && typeof body.agentEnv === 'object')
+          ? Object.entries(body.agentEnv).map(([k, v]) => `${k}=${v}`).join('\n')
+          : body.agentEnv;
+        next.agentEnv = restoreEnvText(envIn, cur.agentEnv || '');
+      }
       const curModels = cur.reviewModels || [];
       if (Array.isArray(body.reviewModels)) {
         next.reviewModels = body.reviewModels.map((m, i) => {
