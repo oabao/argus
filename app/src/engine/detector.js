@@ -32,9 +32,11 @@ const FINDINGS_SYSTEM =
   '1. 输出必须是严格 JSON（不要 markdown 代码围栏、不要任何多余文字）：{"findings":[{...}]}\n' +
   '2. 每条 finding 字段：hunkId（8 位十六进制，原样使用我给的 ID）、severity（blocker=必须修才能合并 / major=严重应修 / ' +
   'minor=一般可后补 / info=仅提示）、category（bug|security|performance|concurrency|style|design|test-missing）、' +
-  'confidence（high|medium|low）、title（≤40 字）、description（问题说明，必须引用相关代码作依据）、suggestion（建议修法，可给代码片段）\n' +
+  'confidence（high|medium|low）、title（≤40 字）、description（问题说明，必须引用相关代码作依据）、' +
+  'evidence（判断依据：引用相关代码或行为事实，≤200字）、suggestion（建议修法，可给代码片段）\n' +
   '3. 没有值得报告的问题就输出 {"findings":[]}，宁缺毋滥；拿不准的问题 severity 不升级、confidence 用 low\n' +
-  '4. 用中文，客观克制，禁止编造 diff 中不存在的代码';
+  '4. 用中文，客观克制，禁止编造 diff 中不存在的代码。evidence 只能来自我给你的 diff、参考资料与仓库事实：' +
+  '引用不到就留空串，禁止臆测函数行为、禁止虚构行号或调用关系 —— 依据造假比漏报更严重';
 
 // 从模型回复里抽 JSON（容忍代码围栏与前后杂话）
 function extractJson(content) {
@@ -63,6 +65,8 @@ function mergeFindings(lists) {
       if ((rankC[f.confidence] ?? 9) < (rankC[prev.confidence] ?? 9)) { prev.confidence = f.confidence; }
       if (!prev.suggestion && f.suggestion) prev.suggestion = f.suggestion;
       if (f.description && f.description.length > (prev.description || '').length) prev.description = f.description;
+      // v2.6.32：依据同样「取更充分者」（与 description 同口径），缺 evidence 的老输出不影响合并
+      if (f.evidence && f.evidence.length > (prev.evidence || '').length) prev.evidence = f.evidence;
     }
   }
   const out = [];
@@ -78,7 +82,7 @@ function mergeFindings(lists) {
 function createDetector(deps) {
   const { artifacts, llm, kb, queue, rules, agent } = deps;
 
-  function deriveFiles(payload) {
+  function deriveFiles(payload, ctx) {
     // M2b GitLab MR 模式：直接用 MR diff 文本，不依赖本地 git
     let diffText = payload.diffText;
     if (diffText == null) {
@@ -90,10 +94,18 @@ function createDetector(deps) {
     }
     let files = decorateHunks(parseUnifiedDiff(diffText));
     if (payload.paths && payload.paths.length) files = files.filter(f => payload.paths.includes(f.path));
+    // v2.6.32：解析层不再丢弃二进制/纯模式变更文件（前端要渲染「已跳过」徽章），
+    // 但评审引擎对它们没有任何可检查的内容 —— 这里过滤，并在进度里交代跳过了几个文件。
+    const skipped = files.filter(f => !(f.hunks || []).length);
+    if (skipped.length && ctx && typeof ctx.report === 'function') {
+      ctx.report(`跳过 ${skipped.length} 个二进制/纯模式变更文件（无可检查的代码改动）`);
+    }
+    files = files.filter(f => (f.hunks || []).length);
     if (payload.remaining && payload.remaining.length) {
       const rem = new Set(payload.remaining);
       files = files.filter(f => rem.has(f.path));
     }
+    files.skippedCount = skipped.length; // 供调用方区分「没有改动」与「全是二进制/纯模式」
     return files;
   }
 
@@ -112,7 +124,7 @@ function createDetector(deps) {
 
   const RETRY_NOTE = '\n注意：上一次输出不是合法 JSON 或缺少必要字段。请只输出一个 JSON 对象：' +
     '{"findings":[{"hunkId":"...","severity":"blocker|major|minor|info","category":"bug|security|performance|concurrency|style|design|test-missing",' +
-    '"confidence":"high|medium|low","title":"...","description":"...","suggestion":"..."}]}，' +
+    '"confidence":"high|medium|low","title":"...","description":"...","evidence":"判断依据（引用代码事实，可为空串）","suggestion":"..."}]}，' +
     '没有问题就 {"findings":[]}。不要输出任何其他文字。';
 
   // v2.6.1：大文件单次调用会被输出预算截断（实测 14 处改动的文件必截），后段改动完全没被评审到。
@@ -236,12 +248,14 @@ function createDetector(deps) {
     if (detectors.size < 1 && merged.length < 3) return { findings: merged, used: false };
     const payload = merged.map(x => ({
       hunkId: x.hunkId, severity: x.severity, category: x.category, confidence: x.confidence,
-      title: x.title, description: x.description, suggestion: x.suggestion, detectedBy: x.detectedBy
+      title: x.title, description: x.description, evidence: x.evidence,   // v2.6.32：依据一并交给仲裁员
+      suggestion: x.suggestion, detectedBy: x.detectedBy
     }));
     const sys = '你是代码评审仲裁员（Arbitrator）。多个评审器（模型/本地 agent）对同一文件的发现已经过确定性去重合并，' +
       '现在交给你终审：1) 合并语义重复但标题措辞不同的条目（合并后 detectedBy 用“+”连接双方来源）；2) 校准 severity 与 confidence' +
       '（评审器间分歧时取更合理的值，说明理由）；3) 剔除明显误报；4) 不新增任何发现。输出严格 JSON：{"findings":[{...}]}，' +
-      '字段与输入一致（hunkId/severity/category/confidence/title/description/suggestion/detectedBy），不要输出其他文字。';
+      '字段与输入一致（hunkId/severity/category/confidence/title/description/evidence/suggestion/detectedBy），不要输出其他文字。' +
+      'evidence 只能沿用或精简输入里已有的依据，不得编造新依据。';
     const usr = `文件：${f.path}\n候选发现（已按 hunkId 归组）：\n${JSON.stringify({ findings: payload }, null, 1)}\n\n请输出仲裁后的最终清单。`;
     try {
       const content = await llm.llmChat([{ role: 'system', content: sys }, { role: 'user', content: usr }]);
@@ -292,8 +306,14 @@ function createDetector(deps) {
     const arbitratorOn = mode === 'parallel' && !!settings.arbitratorEnabled;
     if (arbitratorOn) ctx.report('已启用 LLM 仲裁去重（近似重复将由主模型终审合并）');
 
-    const files = deriveFiles(payload);
-    if (!files.length) { ctx.report('这些改动已经不存在了（或已全部完成），无需检查'); return; }
+    const files = deriveFiles(payload, ctx);
+    if (!files.length) {
+      // v2.6.32：全是二进制/纯模式变更时，「已经不存在了」会误导用户
+      ctx.report(files.skippedCount
+        ? `这些改动只有二进制/纯模式变更（${files.skippedCount} 个文件），没有可检查的代码内容`
+        : '这些改动已经不存在了（或已全部完成），无需检查');
+      return;
+    }
     payload.remaining = files.map(f => f.path);
     ctx.touch();
 
@@ -348,7 +368,11 @@ function createDetector(deps) {
           contexts,
           ...(fileFindings ? { removeFindingIds: f.hunks.map(h => h.id), findings: fileFindings } : {})
         });
-      } catch (e) { ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续检查后面的文件`); }
+      } catch (e) {
+        // v2.6.32：落盘失败不能只在界面进度里留一行（进程无人看时等于不可观测）
+        console.error('[argus][save-failed]', key, f.path, e.message);
+        ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续检查后面的文件`);
+      }
       payload.remaining = files.slice(i + 1).map(x => x.path);
       ctx.touch();
     }

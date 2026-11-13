@@ -61,9 +61,14 @@ function parseHunkSections(content) {
   return out;
 }
 
-const hunkBlock = (hs) => hs.map(h =>
-  `\n[HUNK_ID] ${h.id}\n[HUNK_HEADER] ${normalizeHeader(h.header)}\n\`\`\`diff\n${h.diffText}\n\`\`\``
-).join('\n');
+// v2.6.32：hunk 超过 120 行时 diffText 是残片（core/diffparse 会打 truncated = 总行数）。
+// 必须显式告诉模型/agent「你看到的不是全文」—— 否则它会拿残片当完整改动下结论，
+// 也会让 agent 误以为仓库里就这么多代码。完整内容从仓库/临时检出里读。
+const hunkBlock = (hs) => hs.map(h => {
+  const block = `\n[HUNK_ID] ${h.id}\n[HUNK_HEADER] ${normalizeHeader(h.header)}\n\`\`\`diff\n${h.diffText}\n\`\`\``;
+  const total = Number(h.truncated) || 0;
+  return total > 0 ? `${block}\n…（此处改动共 ${total} 行，已截断，完整内容见仓库文件）` : block;
+}).join('\n');
 
 // v2.6.1：本地 agent 单次调用塞太多 hunk 会导致 CLI 输出被截断（实测 1 处改动就输出 2.8KB，
 // 多 hunk 必然后段丢失）。按「≤3 处 且 ≤6000 字符」切批，让每批输出都能完整返回。
@@ -141,13 +146,20 @@ async function mergeSave(artifacts, key, patch, metaPatch) {
 function createExplainer(deps) {
   const { artifacts, llm, kb, agent, queue } = deps;
 
-  function deriveFiles(payload) {
+  function deriveFiles(payload, ctx) {
     // 安全：base/target 会拼进 git diff —— 队列 payload 虽由 api 层校验过，这里再兜一道（防选项注入）
     for (const ref of [payload.base, payload.target]) {
       if (!isSafeRef(payload.repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
     }
     let files = decorateHunks(parseUnifiedDiff(runGit(payload.repo, ['diff', `${payload.base}...${payload.target}`])));
     if (payload.paths && payload.paths.length) files = files.filter(f => payload.paths.includes(f.path));
+    // v2.6.32：二进制/纯模式变更文件现在保留在解析结果里（前端渲染「已跳过」徽章），
+    // 但说明生成对它们无内容可做 —— 引擎侧过滤掉，并在进度里交代跳过了几个文件。
+    const skipped = files.filter(f => !(f.hunks || []).length);
+    if (skipped.length && ctx && typeof ctx.report === 'function') {
+      ctx.report(`跳过 ${skipped.length} 个二进制/纯模式变更文件（无可生成的代码改动）`);
+    }
+    files = files.filter(f => (f.hunks || []).length);
     if (payload.hunkIds && payload.hunkIds.length) {
       const want = new Set(payload.hunkIds);
       files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
@@ -157,6 +169,7 @@ function createExplainer(deps) {
       const rem = new Set(payload.remaining);
       files = files.filter(f => rem.has(f.path));
     }
+    files.skippedCount = skipped.length; // 供调用方区分「没有改动」与「全是二进制/纯模式」
     return files;
   }
 
@@ -247,8 +260,14 @@ function createExplainer(deps) {
     const fcDocsOn = wantFc ? llm.loadSettings().flowchartForDocs !== false : true; // v2.6.2：文档改动默认生成，可关
     if (wantFc) ctx.report('已勾选流程图：每处非测试改动将额外生成「代码调用链 + 业务链路」HTML');
 
-    const files = deriveFiles(payload);
-    if (!files.length) { ctx.report('这些改动已经不存在了（或已全部完成），无需处理'); return; }
+    const files = deriveFiles(payload, ctx);
+    if (!files.length) {
+      // v2.6.32：全是二进制/纯模式变更时，说「已经不存在了」会误导用户
+      ctx.report(files.skippedCount
+        ? `这些改动只有二进制/纯模式变更（${files.skippedCount} 个文件），没有可生成的代码内容`
+        : '这些改动已经不存在了（或已全部完成），无需处理');
+      return;
+    }
     payload.remaining = files.map(f => f.path);
     ctx.touch();
 
@@ -416,7 +435,11 @@ function createExplainer(deps) {
               await artifacts.saveFlowchartHtml(key, id, item.html);
               flowcharts[id] = { file: f.path, at: item.at, agent: item.agent };
               fcTotal++;
-            } catch (e) { ctx.report(`  ⚠ 流程图保存失败（${id}）：${String(e.message).slice(0, 80)}`); }
+            } catch (e) {
+              // v2.6.32：流程图 HTML 落盘失败此前只在进度里留一行 —— 部署方接日志告警时看不到
+              console.error('[argus][save-failed]', key, id, e.message);
+              ctx.report(`  ⚠ 流程图保存失败（${id}）：${String(e.message).slice(0, 80)}`);
+            }
           }
           // v2.6.2：说明本轮重建、但流程图按设置不生成（文档跳过）时，旧流程图一并清理，
           // 避免「新说明 + 旧流程图」错位回填（同 orphan 语义，只是原因是有意跳过）。
@@ -446,7 +469,11 @@ function createExplainer(deps) {
           removeFlowchartIds: docSkipRemove
         });
       }
-      catch (e) { ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续生成后面的文件`); }
+      catch (e) {
+        // v2.6.32：落盘失败不能只留在界面进度里 —— 补一条 stderr 结构化日志，方便接告警
+        console.error('[argus][save-failed]', key, f.path, e.message);
+        ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续生成后面的文件`);
+      }
       // 断点续跑：完成一个文件就更新剩余清单并落盘
       payload.remaining = files.slice(i + 1).map(x => x.path);
       ctx.touch();

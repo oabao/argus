@@ -1,4 +1,8 @@
 // engine/cost.js —— 成本评估（自 v1 平移并扩展 findings 口径）：token 与费用粗估 + 高成本阈值
+// v2.6.32：两个口径修正
+//   1. 有 hunk 被截断（diffparse.truncated）时，估价所用文本比实际内容短 —— priceNote 必须说明，
+//      否则用户会以为「按这个价就能跑完」；
+//   2. 二进制/纯模式变更文件（skipped）没有内容可送模型，不计费。
 'use strict';
 const { runGit, isSafeRef } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
@@ -7,6 +11,23 @@ const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const PRICE = { inPerM: 2, outPerM: 8 };
 // 输出 token 粗估：说明 450/hunk（v1 口径），发现 300/hunk
 const OUT_PER_HUNK = { explain: 450, findings: 300 };
+// 超长 hunk 被截断时的补充说明（追加在 priceNote 末尾）
+const TRUNC_NOTE = '；含超长改动，实际内容比估算所用文本更长';
+
+// 只有带 hunks 的文件才产生输入/输出 token（skipped 的二进制/纯模式文件不计费）
+function billableFiles(files) {
+  return (Array.isArray(files) ? files : []).filter(f => f && (f.hunks || []).length > 0);
+}
+
+// 是否存在被截断的 hunk（截断意味着估算文本 < 实际改动）
+function hasTruncatedHunk(files) {
+  return billableFiles(files).some(f => f.hunks.some(h => (Number(h.truncated) || 0) > 0));
+}
+
+function priceNoteOf(truncated) {
+  const base = `按约 ¥${PRICE.inPerM}/百万输入、¥${PRICE.outPerM}/百万输出 token 粗估（量级参考，实际以服务商账单为准）`;
+  return truncated ? base + TRUNC_NOTE : base;
+}
 
 async function estimateGeneration(repo, base, target, opts) {
   const { paths, hunkIds, useKb, kind } = opts;
@@ -23,10 +44,12 @@ async function estimateGeneration(repo, base, target, opts) {
     files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
       .filter(f => f.hunks.length);
   }
+  const truncated = hasTruncatedHunk(files);
+  const billed = billableFiles(files); // skipped 文件（二进制/纯模式）不计费
   const outPerHunk = OUT_PER_HUNK[kind || 'explain'];
   let inChars = 1200; // 系统提示词量级
   const perFile = [];
-  for (const f of files) {
+  for (const f of billed) {
     let c = f.path.length + 30;
     for (const h of f.hunks) c += h.diffText.length + 40;
     let kbChars = 0;
@@ -44,17 +67,20 @@ async function estimateGeneration(repo, base, target, opts) {
   return {
     files: perFile, fileCount: perFile.length, totalHunks,
     totalIn, totalOut, estCost,
+    truncated, // 是否含被截断的 hunk（前端可据此提示「估价偏保守」）
     confirmNeeded: estCost > 2 || totalIn > 120000,
-    priceNote: `按约 ¥${PRICE.inPerM}/百万输入、¥${PRICE.outPerM}/百万输出 token 粗估（量级参考，实际以服务商账单为准）`
+    priceNote: priceNoteOf(truncated)
   };
 }
 
 // 不依赖本地 git 的估算（GitLab MR 模式 / 已解析文件列表直接估算）
 function estimateFromFiles(files, kind) {
   const outPerHunk = OUT_PER_HUNK[kind || 'explain'];
+  const truncated = hasTruncatedHunk(files);
+  const billed = billableFiles(files); // skipped 文件（二进制/纯模式）不计费
   let inChars = 1200;
   const perFile = [];
-  for (const f of files) {
+  for (const f of billed) {
     let c = f.path.length + 30;
     for (const h of f.hunks) c += h.diffText.length + 40;
     inChars += c;
@@ -67,9 +93,10 @@ function estimateFromFiles(files, kind) {
   return {
     files: perFile, fileCount: perFile.length, totalHunks,
     totalIn, totalOut, estCost,
+    truncated,
     confirmNeeded: estCost > 2 || totalIn > 120000,
-    priceNote: `按约 ¥${PRICE.inPerM}/百万输入、¥${PRICE.outPerM}/百万输出 token 粗估（量级参考，实际以服务商账单为准）`
+    priceNote: priceNoteOf(truncated)
   };
 }
 
-module.exports = { estimateGeneration, estimateFromFiles, PRICE };
+module.exports = { estimateGeneration, estimateFromFiles, PRICE, TRUNC_NOTE, priceNoteOf, billableFiles, hasTruncatedHunk };

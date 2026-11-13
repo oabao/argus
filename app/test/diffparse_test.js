@@ -1,0 +1,287 @@
+// test/diffparse_test.js —— v2.6.32（审计第二波）diff 解析 / 契约 / 成本口径回归测试
+// 零依赖、零框架：node test/diffparse_test.js
+// 覆盖四件事：
+//   1. hunk 超长截断必须打标（truncated = 总行数，行数组不截），hunkBlock 要把「已截断」写进提示词；
+//   2. 二进制 / 纯模式变更文件不再被整条丢弃，改为打标 skipped，liteFile 透出，引擎侧过滤并记日志；
+//   3. Finding 契约补 evidence（判断依据）：透传、超长截断、老格式（无该字段）不拒收；
+//   4. 成本估算：有截断 hunk 时 priceNote 追加说明，skipped 文件不计费。
+'use strict';
+const assert = require('assert');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { execFileSync } = require('child_process');
+
+const APP = path.join(__dirname, '..');
+
+let passed = 0, failed = 0;
+function ok(name, fn) {
+  try { fn(); passed++; console.log('  ✓ ' + name); }
+  catch (e) { failed++; console.error('  ✗ ' + name + '\n    ' + (e.message || e)); }
+}
+async function okAsync(name, fn) {
+  try { await fn(); passed++; console.log('  ✓ ' + name); }
+  catch (e) { failed++; console.error('  ✗ ' + name + '\n    ' + (e.message || e)); }
+}
+
+// 造一个「单个 hunk、共 n 行」的 unified diff（整文件新增，最容易触发截断）
+function bigHunkDiff(n) {
+  const lines = Array.from({ length: n }, (_, i) => '+line ' + i);
+  return ['diff --git a/big.txt b/big.txt', 'new file mode 100644', '--- /dev/null', '+++ b/big.txt',
+    `@@ -0,0 +1,${n} @@`].concat(lines).join('\n');
+}
+
+(async () => {
+  console.log('== v2.6.32 diff 解析 / 契约 / 成本口径 ==');
+
+  const dp = require(path.join(APP, 'src/core/diffparse'));
+  const { parseUnifiedDiff, decorateHunks, liteFile, MAX_DIFF_LINES } = dp;
+  const { validateFinding, validateFindings } = require(path.join(APP, 'src/core/contract'));
+  const { hunkBlock } = require(path.join(APP, 'src/engine/explainer'));
+  const { estimateFromFiles, priceNoteOf, TRUNC_NOTE } = require(path.join(APP, 'src/engine/cost'));
+
+  // ---------- 1. hunk 静默截断 → 显式打标 ----------
+  ok('截断：200 行 hunk 打标 truncated=200，行数组完整、diffText 仍 120 行', () => {
+    const files = decorateHunks(parseUnifiedDiff(bigHunkDiff(200)));
+    assert.strictEqual(files.length, 1);
+    const h = files[0].hunks[0];
+    assert.strictEqual(h.truncated, 200, 'truncated 必须是该 hunk 的总行数');
+    assert.strictEqual(h.lines.length, 200, '行数组保留完整（指纹与增量检测口径不变）');
+    assert.strictEqual(h.diffText.split('\n').length, 120, 'diffText 仍只留前 ' + MAX_DIFF_LINES + ' 行');
+    assert.ok(!h.changed, 'changed 中间字段仍要清掉');
+  });
+
+  ok('截断：未超长的 hunk 不带 truncated（不误报）', () => {
+    const files = decorateHunks(parseUnifiedDiff(bigHunkDiff(120)));
+    assert.strictEqual(files[0].hunks[0].truncated, undefined, '正好 120 行不算截断');
+    const f2 = decorateHunks(parseUnifiedDiff(bigHunkDiff(121)))[0].hunks[0];
+    assert.strictEqual(f2.truncated, 121);
+  });
+
+  ok('截断：hunkBlock 在残片末尾明确告知总行数（模型/agent 必须知道）', () => {
+    const files = decorateHunks(parseUnifiedDiff(bigHunkDiff(200)));
+    const h = files[0].hunks[0];
+    const block = hunkBlock([h]);
+    assert.ok(block.includes(`…（此处改动共 200 行，已截断，完整内容见仓库文件）`), '应追加截断说明：' + block.slice(-120));
+    assert.ok(block.includes('[HUNK_ID] ' + h.id));
+    assert.ok(block.trimEnd().endsWith('）'), '截断说明应在该 hunk 块的最末');
+    // 未截断的 hunk 不带这行
+    const small = decorateHunks(parseUnifiedDiff(bigHunkDiff(10)))[0].hunks[0];
+    assert.ok(!hunkBlock([small]).includes('已截断'));
+  });
+
+  // ---------- 2. 二进制 / 纯 mode 文件保留 ----------
+  const MIXED = [
+    'diff --git a/logo.png b/logo.png',
+    'index 1111111..2222222 100644',
+    'Binary files a/logo.png and b/logo.png differ',
+    'diff --git a/run.sh b/run.sh',
+    'old mode 100644',
+    'new mode 100755',
+    'diff --git a/a.js b/a.js',
+    '--- a/a.js',
+    '+++ b/a.js',
+    '@@ -1 +1 @@',
+    '-const a = 1;',
+    '+const a = 2;'
+  ].join('\n');
+
+  ok('二进制/纯模式：不再被丢弃，分别打标 binary / mode-only', () => {
+    const files = decorateHunks(parseUnifiedDiff(MIXED));
+    assert.strictEqual(files.length, 3, '三个文件条目都要保留（此前只剩 a.js）');
+    const by = Object.fromEntries(files.map(f => [f.path, f]));
+    assert.strictEqual(by['logo.png'].skipped, 'binary');
+    assert.strictEqual(by['logo.png'].hunks.length, 0);
+    assert.strictEqual(by['run.sh'].skipped, 'mode-only');
+    assert.strictEqual(by['run.sh'].hunks.length, 0);
+    assert.strictEqual(by['a.js'].skipped, undefined, '有 hunk 的文件不带 skipped');
+    assert.strictEqual(by['a.js'].hunks.length, 1);
+    assert.ok(!('binary' in by['logo.png']), '内部标记不得泄漏到对外结构');
+  });
+
+  ok('二进制/纯模式：liteFile 透出 skipped 供前端渲染徽章', () => {
+    const files = decorateHunks(parseUnifiedDiff(MIXED));
+    const lite = Object.fromEntries(files.map(f => [f.path, liteFile(f)]));
+    assert.strictEqual(lite['logo.png'].skipped, 'binary');
+    assert.strictEqual(lite['run.sh'].skipped, 'mode-only');
+    assert.strictEqual(lite['a.js'].skipped, '', '普通文件给空串（前端 falsy 判断即可）');
+    assert.strictEqual(lite['a.js'].added, 1);
+    assert.strictEqual(lite['a.js'].removed, 1);
+    assert.strictEqual(lite['logo.png'].added, 0, '被跳过的文件没有增删行');
+    assert.deepStrictEqual(lite['logo.png'].hunks, []);
+  });
+
+  ok('二进制：只有扩展名线索（无 Binary files 行）也能识别', () => {
+    const t = ['diff --git a/photo.JPEG b/photo.JPEG', 'index aaa..bbb 100644'].join('\n');
+    const f = decorateHunks(parseUnifiedDiff(t))[0];
+    assert.strictEqual(f.skipped, 'binary', '上游只给路径时用扩展名兜底');
+  });
+
+  ok('二进制：GIT binary patch 的 base85 正文不得被当成 hunk 行', () => {
+    const t = [
+      'diff --git a/blob.bin b/blob.bin',
+      'index 111..222 100644',
+      'GIT binary patch',
+      'literal 8',
+      'PcmZ?wbhEHbRA@=o0000',
+      '',
+      'literal 0',
+      'HcmV?d00001'
+    ].join('\n');
+    const f = decorateHunks(parseUnifiedDiff(t))[0];
+    assert.strictEqual(f.hunks.length, 0, '二进制补丁正文不能进 hunks');
+    assert.strictEqual(f.skipped, 'binary');
+  });
+
+  // ---------- 3. 引擎侧：explainer 过滤零 hunk 文件 + 记日志 ----------
+  await okAsync('说明生成：deriveFiles 过滤零 hunk 文件，并在 ctx.report 说明跳过数量', async () => {
+    const { createExplainer } = require(path.join(APP, 'src/engine/explainer'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-skip-'));
+    const git = (...a) => execFileSync('git', a, { cwd: tmp, stdio: 'pipe' });
+    git('init', '-q', '.');
+    git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    git('config', 'core.fileMode', 'true');
+    fs.writeFileSync(path.join(tmp, 'a.js'), 'function add(a, b) {\n  return a + b;\n}\n');
+    fs.writeFileSync(path.join(tmp, 'run.sh'), 'echo hi\n');
+    git('add', '-A'); git('commit', '-qm', 'v1');
+    // 第二提交：文本改动 + 权限变化（纯模式）+ 新增二进制文件
+    fs.writeFileSync(path.join(tmp, 'a.js'), 'function add(a, b) {\n  if (typeof a !== "number") throw new Error("bad");\n  return a + b;\n}\n');
+    fs.chmodSync(path.join(tmp, 'run.sh'), 0o755);
+    fs.writeFileSync(path.join(tmp, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0xff, 0x00]));
+    git('add', '-A'); git('commit', '-qm', 'v2');
+
+    const logs = [];
+    let handler = null;
+    createExplainer({
+      artifacts: { loadReview: async () => null, saveReview: async () => {} },
+      llm: {
+        loadSettings: () => ({}), resolveLLM: () => ({ model: 'fake' }),
+        llmChat: async () => '**改动逻辑**：加类型校验\n**为什么这样改**：防止 NaN\n**影响面**：无\n**风险点**：无'
+      },
+      kb: { buildBlock: async () => ({ block: '', used: 0 }) }, agent: null,
+      queue: { on: (t, h) => { if (t === 'generate') handler = h; } }
+    });
+    const ctx = { report: l => logs.push(l), touch: () => {}, isCanceled: () => false };
+    await handler({ payload: { repo: tmp, base: 'HEAD~1', target: 'HEAD', key: 'k', useKb: false, viaAgent: false } }, ctx);
+
+    assert.ok(logs.some(l => l.includes('跳过 2 个二进制/纯模式变更文件')),
+      '应有「跳过 N 个二进制/纯模式变更文件」，日志：' + logs.join(' | '));
+    assert.ok(!logs.some(l => l.includes('这些改动已经不存在了')), '不该误报「改动已不存在」：' + logs.join(' | '));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  await okAsync('说明生成：全是二进制/纯模式变更时给出准确提示（不说「已不存在」）', async () => {
+    const { createExplainer } = require(path.join(APP, 'src/engine/explainer'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-skip2-'));
+    const git = (...a) => execFileSync('git', a, { cwd: tmp, stdio: 'pipe' });
+    git('init', '-q', '.');
+    git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+    git('config', 'core.fileMode', 'true');
+    fs.writeFileSync(path.join(tmp, 'run.sh'), 'echo hi\n');
+    git('add', '-A'); git('commit', '-qm', 'v1');
+    fs.chmodSync(path.join(tmp, 'run.sh'), 0o755);
+    fs.writeFileSync(path.join(tmp, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]));
+    git('add', '-A'); git('commit', '-qm', 'v2');
+
+    const logs = [];
+    let handler = null;
+    createExplainer({
+      artifacts: { loadReview: async () => null, saveReview: async () => {} },
+      llm: { loadSettings: () => ({}), resolveLLM: () => ({ model: 'fake' }), llmChat: async () => { throw new Error('不应调用模型'); } },
+      kb: { buildBlock: async () => ({ block: '', used: 0 }) }, agent: null,
+      queue: { on: (t, h) => { if (t === 'generate') handler = h; } }
+    });
+    await handler({ payload: { repo: tmp, base: 'HEAD~1', target: 'HEAD', key: 'k', useKb: false, viaAgent: false } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    assert.ok(logs.some(l => l.includes('只有二进制/纯模式变更')), '应给出准确原因：' + logs.join(' | '));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // ---------- 4. 引擎侧：detector 的 deriveFiles 同样过滤 ----------
+  ok('评审发现：detector.deriveFiles 过滤零 hunk（MR diffText 路径）并记日志', () => {
+    const { createDetector } = require(path.join(APP, 'src/engine/detector'));
+    const det = createDetector({
+      artifacts: { loadReview: async () => null, saveReview: async () => {} },
+      llm: { loadSettings: () => ({}), reviewModelsInUse: () => [], llmChat: async () => '{}' },
+      kb: { buildBlock: () => ({ block: '', used: 0 }) }, queue: { on: () => {} }, rules: null, agent: null
+    });
+    const logs = [];
+    const files = det.deriveFiles({ repo: 'gitlab-mr:1', diffText: MIXED }, { report: l => logs.push(l) });
+    assert.strictEqual(files.length, 1, '只保留有 hunk 的 a.js');
+    assert.strictEqual(files[0].path, 'a.js');
+    assert.strictEqual(files.skippedCount, 2);
+    // 不传 ctx 时不应抛错（收尾清理 alive 集合的调用就属于这种）
+    assert.strictEqual(det.deriveFiles({ repo: 'gitlab-mr:1', diffText: MIXED }).length, 1);
+  });
+
+  // ---------- 5. 契约：evidence ----------
+  const HID = decorateHunks(parseUnifiedDiff(MIXED)).find(f => f.path === 'a.js').hunks[0].id;
+  const base = { hunkId: HID, severity: 'major', category: 'bug', confidence: 'high', title: '空值未校验' };
+
+  ok('契约：evidence 原样透传（去首尾空白）', () => {
+    const f = validateFinding({ ...base, description: 'd', evidence: '  第 2 行 typeof 只挡了 a，b 仍可能为 undefined  ' });
+    assert.strictEqual(f.evidence, '第 2 行 typeof 只挡了 a，b 仍可能为 undefined');
+  });
+
+  ok('契约：evidence 超长截断到 200 字', () => {
+    const f = validateFinding({ ...base, evidence: '证'.repeat(500) });
+    assert.strictEqual(f.evidence.length, 200);
+  });
+
+  ok('契约：老格式（无 evidence 字段）不拒收，落为空串', () => {
+    const f = validateFinding({ ...base, description: 'only desc' });
+    assert.ok(f, '缺 evidence 不应被判为非法');
+    assert.strictEqual(f.evidence, '');
+    const r = validateFindings([{ ...base }], new Set([HID]));
+    assert.strictEqual(r.findings.length, 1);
+    assert.strictEqual(r.dropped.length, 0);
+    assert.strictEqual(r.findings[0].evidence, '');
+  });
+
+  ok('契约：evidence 非字符串输入不炸（归一化为字符串）', () => {
+    assert.strictEqual(validateFinding({ ...base, evidence: null }).evidence, '');
+    assert.strictEqual(validateFinding({ ...base, evidence: 123 }).evidence, '123');
+    assert.strictEqual(validateFinding({ ...base, evidence: { a: 1 } }).evidence, '[object Object]');
+  });
+
+  ok('Detector 提示词：要求 evidence 且禁止编造依据', () => {
+    const { FINDINGS_SYSTEM } = require(path.join(APP, 'src/engine/detector'));
+    assert.ok(FINDINGS_SYSTEM.includes('evidence（判断依据：引用相关代码或行为事实，≤200字）'),
+      '字段清单里要有 evidence 及其长度约束');
+    const tail = FINDINGS_SYSTEM.split('\n').pop();
+    assert.ok(tail.includes('evidence') && tail.includes('禁止'), '第 4 条要强调依据必须来自给定材料');
+  });
+
+  // ---------- 6. 成本估算口径 ----------
+  ok('成本：有截断 hunk 时 priceNote 追加说明', () => {
+    const files = decorateHunks(parseUnifiedDiff(bigHunkDiff(200)));
+    const est = estimateFromFiles(files, 'explain');
+    assert.ok(est.truncated, '应识别出截断');
+    assert.ok(est.priceNote.includes('含超长改动，实际内容比估算所用文本更长'), 'priceNote：' + est.priceNote);
+    assert.ok(est.priceNote.endsWith(TRUNC_NOTE));
+    // 无截断时不追加
+    const small = estimateFromFiles(decorateHunks(parseUnifiedDiff(bigHunkDiff(10))), 'explain');
+    assert.strictEqual(small.truncated, false);
+    assert.ok(!small.priceNote.includes('超长改动'));
+    assert.strictEqual(small.priceNote, priceNoteOf(false));
+  });
+
+  ok('成本：skipped 文件（二进制/纯模式）不计费', () => {
+    const files = decorateHunks(parseUnifiedDiff(MIXED));
+    const est = estimateFromFiles(files, 'explain');
+    assert.strictEqual(est.fileCount, 1, '只有 a.js 计费');
+    assert.strictEqual(est.files.length, 1);
+    assert.strictEqual(est.files[0].path, 'a.js');
+    assert.strictEqual(est.totalHunks, 1);
+    assert.ok(est.totalIn > 0);
+    // 只有 skipped 文件时几乎不花钱（只剩系统提示词量级）
+    const onlySkip = estimateFromFiles(decorateHunks(parseUnifiedDiff(
+      ['diff --git a/logo.png b/logo.png', 'Binary files a/logo.png and b/logo.png differ'].join('\n'))), 'explain');
+    assert.strictEqual(onlySkip.fileCount, 0);
+    assert.strictEqual(onlySkip.totalHunks, 0);
+    assert.strictEqual(onlySkip.estCost, 0);
+  });
+
+  console.log(`\n结果：${passed} 通过，${failed} 失败`);
+  process.exit(failed ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });

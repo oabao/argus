@@ -76,10 +76,34 @@ async function okAsync(name, fn) {
   const diffText = runGit(FIX, ['diff', 'main...feature']);
   const files = decorateHunks(parseUnifiedDiff(diffText));
   ok('diff：解析出改动文件与 hunk 锚点', () => {
-    assert.ok(files.length >= 2, '应有 a.js 与 c.js（删除的 b.txt 视实现可能不含 hunk）');
+    assert.ok(files.length >= 2, '应有 a.js 与 c.js');
     const ajs = files.find(f => f.path === 'a.js');
     assert.ok(ajs && ajs.hunks.length >= 1 && /^[0-9a-f]{8}$/.test(ajs.hunks[0].id));
+    // v2.6.32：无 hunk 的文件（二进制/纯模式）不再被解析层丢弃 —— 有 hunk 的文件一律不带 skipped
+    for (const f of files) if (f.hunks.length) assert.ok(!f.skipped, f.path + ' 有 hunk 就不该被标为已跳过');
   });
+  ok('diff：二进制/纯模式文件保留并打标 skipped（不再整条丢弃）', () => {
+    const mixed = [
+      'diff --git a/logo.png b/logo.png',
+      'index 1111111..2222222 100644',
+      'Binary files a/logo.png and b/logo.png differ',
+      'diff --git a/run.sh b/run.sh',
+      'old mode 100644',
+      'new mode 100755',
+      'diff --git a/a.js b/a.js',
+      '--- a/a.js', '+++ b/a.js',
+      '@@ -1 +1 @@', '-a', '+b'
+    ].join('\n');
+    const parsed = decorateHunks(parseUnifiedDiff(mixed));
+    assert.strictEqual(parsed.length, 3, '二进制与纯模式文件必须保留在解析结果里（此前被整条过滤）');
+    const byPath = Object.fromEntries(parsed.map(f => [f.path, f]));
+    assert.strictEqual(byPath['logo.png'].skipped, 'binary');
+    assert.strictEqual(byPath['logo.png'].hunks.length, 0);
+    assert.strictEqual(byPath['run.sh'].skipped, 'mode-only');
+    assert.strictEqual(liteFile(byPath['logo.png']).skipped, 'binary', 'liteFile 应透出 skipped（前端徽章）');
+    assert.strictEqual(liteFile(byPath['a.js']).skipped, '');
+  });
+
   ok('diff：lite 视图不带代码行（INV-8）', () => {
     const lite = files.map(liteFile);
     assert.ok(!JSON.stringify(lite).includes('return a + b'));

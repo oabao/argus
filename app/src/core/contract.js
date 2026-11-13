@@ -17,6 +17,8 @@ function cleanStr(v, maxLen) {
 }
 
 // 校验并规范化单条 Finding；返回 null 表示不可救药（拒收）
+// v2.6.32：新增可选字段 evidence（判断依据，≤200 字）。产品文档与面板文案一直承诺「依据」，
+// 但契约里没有承载字段 —— 现在补上。缺省空串、不因缺失而拒收（老模型不输出该字段，产物仍要能落库）。
 function validateFinding(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const hunkId = String(raw.hunkId || '').trim().toLowerCase();
@@ -32,6 +34,7 @@ function validateFinding(raw) {
     severity, category, confidence,
     title,
     description: cleanStr(raw.description, 3000),
+    evidence: cleanStr(raw.evidence, 200),
     suggestion: cleanStr(raw.suggestion, 3000),
     detectedBy: String(raw.detectedBy || 'model'),
     status: FINDING_STATUS.includes(raw.status) ? raw.status : 'draft',
@@ -40,6 +43,8 @@ function validateFinding(raw) {
 }
 
 // 批量校验：抽掉非法项，返回 {ok, findings, dropped}
+// v2.6.32：缺 evidence 不拒收（老模型/agent 可能只输出 description）—— evidence 只在 validateFinding
+// 里规范化（截断到 200 字、缺省空串），这里的拒收条件不变（锚点非法/枚举越界/标题为空）。
 function validateFindings(list, validHunkIds) {
   const okIds = validHunkIds instanceof Set ? validHunkIds : null;
   const findings = [], dropped = [];
