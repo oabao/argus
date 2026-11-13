@@ -21,6 +21,7 @@ const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape, validateFindings, findingsSummary } = require('../core/contract');
 const { hunkBlock } = require('./explainer');
+const worktree = require('../core/worktree');
 
 const FINDINGS_SYSTEM =
   '你是严格把关的资深代码评审员（Detector 角色）。给你同一文件内的若干处代码变更（带 [HUNK_ID]），' +
@@ -157,7 +158,8 @@ function createDetector(deps) {
   }
 
   // 评审器②：本地 code agent（深读仓库后输出同一 JSON 契约）
-  async function detectAgentOnce(f, repo, useKb, runner) {
+  // agentRepo：agent 实际去读的目录（可能就是 repo，也可能是为目标提交建的临时检出）
+  async function detectAgentOnce(f, repo, useKb, runner, agentRepo) {
     const validIds = new Set(f.hunks.map(h => h.id));
     const header = f.hunks.map(h => h.header).join(' / ').slice(0, 200);
     const diffAll = f.hunks.map(h => h.diffText).join('\n').slice(0, 24000);
@@ -166,7 +168,7 @@ function createDetector(deps) {
       const question = FINDINGS_SYSTEM + '\n\n【评审材料】\n' + text;
       const r = await agent.agentExplainWith(runner.cfg, {
         kind: 'findings',
-        repoPath: /^gitlab-mr:/.test(repo || '') ? null : repo,
+        repoPath: /^gitlab-mr:/.test(agentRepo || '') ? null : agentRepo,
         filePath: f.path, header, diffText: diffAll, question
       });
       return r.answer;
@@ -185,19 +187,19 @@ function createDetector(deps) {
   }
 
   const detectWithModel = (f, repo, useKb, cfg) => detectBatched(f, p => detectModelOnce(p, repo, useKb, cfg));
-  const detectWithAgent = (f, repo, useKb, runner) => detectBatched(f, p => detectAgentOnce(p, repo, useKb, runner));
+  const detectWithAgent = (f, repo, useKb, runner, agentRepo) => detectBatched(f, p => detectAgentOnce(p, repo, useKb, runner, agentRepo));
 
   // 统一入口：单文件 × N 个评审器并行（模型 + 本地 agent），合并去重；单评审器失败不阻断
-  async function detectFile(f, repo, useKb, runners) {
+  async function detectFile(f, repo, useKb, runners, agentRepo) {
     if (!runners || runners.length <= 1) {
       const r0 = runners && runners[0];
       const r = r0
-        ? (r0.kind === 'agent' ? await detectWithAgent(f, repo, useKb, r0) : await detectWithModel(f, repo, useKb, r0.cfg || null))
+        ? (r0.kind === 'agent' ? await detectWithAgent(f, repo, useKb, r0, agentRepo) : await detectWithModel(f, repo, useKb, r0.cfg || null))
         : await detectWithModel(f, repo, useKb, null);
       return { ...r, runnerCount: 1, failedRunners: [] };
     }
     const results = await Promise.allSettled(runners.map(rn =>
-      rn.kind === 'agent' ? detectWithAgent(f, repo, useKb, rn) : detectWithModel(f, repo, useKb, rn.cfg)));
+      rn.kind === 'agent' ? detectWithAgent(f, repo, useKb, rn, agentRepo) : detectWithModel(f, repo, useKb, rn.cfg)));
     const lists = [];
     const failedRunners = [];
     let dropped = 0, anyOk = false;
@@ -244,7 +246,7 @@ function createDetector(deps) {
     return { findings: merged, used: false };
   }
 
-  async function handler(job, ctx) {
+  async function runHandler(job, ctx, state) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, mode } = payload;
     const store = ensureStoreShape(await artifacts.loadReview(key) || {
@@ -260,6 +262,16 @@ function createDetector(deps) {
       ...agentRunners.map(r => ({ kind: 'agent', label: r.label, cfg: r.cfg }))
     ];
     if (!runners.length) { ctx.report('✗ 未配置任何可用模型或本地 agent（右上角「设置」）'); job.error = '未配置评审器'; return; }
+    // v2.6.29：本轮只要有本地 agent 参与，就先把它要读的目录对齐到目标提交
+    // （取 diff 用 target ref，agent 却读工作区 —— 两者不一致时评审结论会跑偏）
+    let agentRepo = repo;
+    if (agentRunners.length && repo && !/^gitlab-mr:/.test(repo)) {
+      const ws = await worktree.prepareAgentWorkspace({ repo, ref: target || base || 'HEAD', key });
+      state.ws = ws;
+      agentRepo = ws.dir;
+      if (ws.warning) ctx.report(`⚠ ${ws.warning}`);
+      else if (ws.mode === 'worktree') ctx.report(`✓ 已把 ${target || 'HEAD'} 检出到临时目录给 agent 读（不会动你的工作区）`);
+    }
     if (mode === 'parallel' && runners.length > 1) {
       const mNames = models.map(m => m.name).join('、') || '（无模型）';
       const aNames = agentRunners.map(r => r.label).join('、') || '（无 agent）';
@@ -282,7 +294,7 @@ function createDetector(deps) {
       const f = files[i];
       ctx.report(`(${i + 1}/${files.length}) 检查 ${f.path} …`);
       try {
-        const r = await detectFile(f, repo, useKb, runners);
+        const r = await detectFile(f, repo, useKb, runners, agentRepo);
         totalDropped += r.dropped;
         if (r.failedRunners.length) ctx.report(`  ⚠ 评审器失败（不影响其他评审器）：${r.failedRunners.join('、')}`);
         let final = r.findings;
@@ -341,6 +353,13 @@ function createDetector(deps) {
       (totalDropped ? `（拒收非法输出 ${totalDropped} 条）` : '') +
       `；当前待处理 blocker=${sum.bySeverity.blocker} major=${sum.bySeverity.major} ` +
       `minor=${sum.bySeverity.minor} info=${sum.bySeverity.info}（采纳/驳回在「评审发现」面板操作）`);
+  }
+
+  // 生命周期收口：runHandler 里有多个提前 return，临时检出必须在所有路径上都被清理
+  async function handler(job, ctx) {
+    const state = { ws: null };
+    try { return await runHandler(job, ctx, state); }
+    finally { if (state.ws) await worktree.releaseAgentWorkspace(state.ws); }
   }
 
   queue.on('findings', handler);

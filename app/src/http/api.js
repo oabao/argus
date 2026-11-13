@@ -21,6 +21,7 @@ const {
 const { estimateGeneration, estimateFromFiles } = require('../engine/cost');
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
 const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = require('../core/site');
+const worktree = require('../core/worktree');
 
 // 版本号：包根目录的 VERSION（app/ 的上一级）。前端据此分辨「页面是不是旧版」。
 const APP_VERSION = (() => {
@@ -96,6 +97,17 @@ function readSource(repo, ref, rawPath, hint) {
     } catch (_) { /* 忽略：文件确实不存在 */ }
   }
   return { path: resolved || '', lines: lines || [], ambiguous };
+}
+
+// v2.6.29：追问 / 实时解读 / 划词解读，必须和「生成」读同一份代码。
+// 生成走队列（explainer / detector 内已对齐 target），这几条是同步接口，在这里对齐一次：
+// 本地已在该提交 → 直接读工作区；不一致 → 建临时检出，用完立刻删（不常驻磁盘）。
+// 返回值就是原来那个 repoPath 语义：GitLab MR 模式没有本地仓库，给 null。
+async function withAgentRepo(repo, ref, fn) {
+  if (!repo || /^gitlab-mr:/.test(repo)) return fn(null);
+  const key = 'ask-' + crypto.createHash('sha1').update(path.resolve(repo) + '|' + (ref || '')).digest('hex').slice(0, 10);
+  const ws = await worktree.prepareAgentWorkspace({ repo, ref: ref || 'HEAD', key });
+  try { return await fn(ws.dir); } finally { await worktree.releaseAgentWorkspace(ws); }
 }
 
 // 函数声明行识别（语言无关启发式，不引入语法解析）：搜索时「声明」排在「调用」前面，
@@ -1136,9 +1148,9 @@ function createApi(deps) {
         .map(t => `${t.q ? '问：' + t.q : '（实时解读）'}\n答：${t.a}`).join('\n\n');
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, ctx.file + '\n' + ctx.diffText + '\n' + question, 2) : { block: '', used: 0 };
-      const r = await agent.aiAnswer({
+      const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
-          kind: 'hunk', repoPath: /^gitlab-mr:/.test(repo || '') ? null : repo, filePath: ctx.file, header: ctx.header,
+          kind: 'hunk', repoPath, filePath: ctx.file, header: ctx.header,
           diffText: ctx.diffText, question,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
@@ -1153,7 +1165,7 @@ function createApi(deps) {
               `【用户问题】${question}`
           }
         ]
-      });
+      }));
       threads[hunkId] = [...(threads[hunkId] || []), { q: question, a: r.answer, via: r.via, at: new Date().toISOString() }];
       store.threads = threads;
       await saveStore(key, store);
@@ -1166,16 +1178,16 @@ function createApi(deps) {
       if (!ctx) return json(res, 400, { error: '找不到该处改动的上下文' });
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, ctx.file + '\n' + ctx.diffText, 2) : { block: '', used: 0 };
-      const r = await agent.aiAnswer({
+      const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
-          kind: 'hunk', repoPath: /^gitlab-mr:/.test(repo || '') ? null : repo, filePath: ctx.file, header: ctx.header, diffText: ctx.diffText,
+          kind: 'hunk', repoPath, filePath: ctx.file, header: ctx.header, diffText: ctx.diffText,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
         messages: [
           { role: 'system', content: '你是资深代码评审助手。用中文输出四段：改动逻辑 / 为什么这样改 / 影响面 / 风险点。只基于给出的代码与参考资料判断，不确定就明说，不要编造。' },
           { role: 'user', content: `文件：${ctx.file}\n位置：${ctx.header}\n\n${kbRes.block || ''}${ctx.diffText}` }
         ]
-      });
+      }));
       const threads = store.threads || {};
       threads[hunkId] = [...(threads[hunkId] || []), { q: null, a: r.answer, via: r.via, at: new Date().toISOString() }];
       store.threads = threads;
@@ -1188,9 +1200,9 @@ function createApi(deps) {
       if (!code || !String(code).trim()) return json(res, 400, { error: '选区内容为空' });
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, `${file || ''}\n${code}`, 2) : { block: '', used: 0 };
-      const r = await agent.aiAnswer({
+      const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
-          kind: 'selection', repoPath: /^gitlab-mr:/.test(repo || '') ? null : repo, filePath: file, header: lines,
+          kind: 'selection', repoPath, filePath: file, header: lines,
           diffText: code, selectionText: code,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
@@ -1210,7 +1222,7 @@ function createApi(deps) {
             ].filter(x => x !== '').join('\n')
           }
         ]
-      });
+      }));
       const sels = store.sels || {};
       const prev = sels[selId] || { thread: [] };
       sels[selId] = {
@@ -1231,9 +1243,9 @@ function createApi(deps) {
       const history = (sel.thread || []).slice(-6)
         .map(t => `${t.q ? '问：' + t.q : '（首次解读）'}\n答：${t.a}`).join('\n\n');
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, `${sel.file || ''}\n${sel.code}\n${question}`, 2) : { block: '', used: 0 };
-      const r = await agent.aiAnswer({
+      const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
-          kind: 'selection', repoPath: /^gitlab-mr:/.test(repo || '') ? null : repo, filePath: sel.file, header: sel.lines,
+          kind: 'selection', repoPath, filePath: sel.file, header: sel.lines,
           diffText: sel.code, selectionText: sel.code, question,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
@@ -1249,7 +1261,7 @@ function createApi(deps) {
               `\n【用户问题】${question}`
           }
         ]
-      });
+      }));
       sel.thread = [...(sel.thread || []), { q: question, a: r.answer, via: r.via, at: new Date().toISOString() }];
       if (key) await saveStore(key, store);
       return json(res, 200, { answer: r.answer, via: r.via, agent: r.agent, warning: r.warning, kbUsed: kbRes.used });

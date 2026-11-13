@@ -9,6 +9,7 @@ const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape } = require('../core/contract');
 const { buildMarkdown } = require('../report/report');
 const { FLOWCHART_PROMPT, isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml } = require('./flowchart');
+const worktree = require('../core/worktree');
 // 注意：不能顶层 require('./detector') —— detector 也 require 本模块（hunkBlock），
 // 顶层互相 require 会形成循环依赖、拿到半成品导出。extractJson 改为调用时惰性获取。
 
@@ -115,7 +116,7 @@ function createExplainer(deps) {
   // v2.6：勾选流程图时，对本文件的非测试 hunk 调一次 agent（深读仓库），按 hunk 渲染独立 HTML。
   // 返回 {hunkId: {html, agent, at}}；失败返回 {} 且不影响说明本身。
   // v2.6.2：fcDocsOn 由 handler 传入（同一轮生成只读一次设置）；false 时文档文件跳过
-  async function genFlowchartsForFile(f, repo, ctx, fcDocsOn, key) {
+  async function genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key) {
     if (isTestPath(f.path)) { ctx.report(`  ↷ ${f.path} 是测试/规格文件，跳过流程图`); return {}; }
     // 纯文档文件的流程图（描述其指向的代码链路）默认生成，可在设置里关掉
     if (isDocPath(f.path) && fcDocsOn === false) {
@@ -134,7 +135,7 @@ function createExplainer(deps) {
       const header = batch.map(h => h.header).join(' / ').slice(0, 200);
       const diffAll = hunkBlock(batch).slice(0, 24000);
       const ask = (extra) => agent.agentExplain({
-        kind: 'flowchart', repoPath: repo, filePath: f.path, header, diffText: diffAll,
+        kind: 'flowchart', repoPath: agentRepo, filePath: f.path, header, diffText: diffAll,
         question: FLOWCHART_PROMPT + (extra || '')
       });
       let r = null, parsed = null;
@@ -177,7 +178,10 @@ function createExplainer(deps) {
     return out;
   }
 
-  async function handler(job, ctx) {
+  // agentRepo：本地 agent 实际去读代码的目录。可能等于 repo（工作区就是目标提交），
+  // 也可能是为目标提交建的临时检出（见 core/worktree.js）。与 repo 分开传，是为了让
+  // 知识库、取 diff、meta 仍然指向用户仓库本体。
+  async function runHandler(job, ctx, agentRepo) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, viaAgent } = payload;
     const store = ensureStoreShape(await artifacts.loadReview(key) || {
@@ -221,7 +225,7 @@ function createExplainer(deps) {
             if (ctx.isCanceled()) { ctx.report(`已取消：剩余 ${files.length - i} 个文件未处理，可重新发起续跑`); return; }
             const batch = batches[bi];
             const r = await agent.agentExplain({
-              kind: 'hunk', repoPath: repo, filePath: f.path, header: '',
+              kind: 'hunk', repoPath: agentRepo, filePath: f.path, header: '',
               diffText: hunkBlock(batch), multi: true, // 始终 multi：单 hunk 模式桥接会换提示词、不返回 HUNK_ID 标题
               mrTitle: [base, target].filter(Boolean).join(' → ')
             });
@@ -243,7 +247,7 @@ function createExplainer(deps) {
               if (gotIds.has(h.id)) continue;
               try {
                 const r1 = await agent.agentExplain({
-                  kind: 'hunk', repoPath: repo, filePath: f.path, header: normalizeHeader(h.header),
+                  kind: 'hunk', repoPath: agentRepo, filePath: f.path, header: normalizeHeader(h.header),
                   diffText: hunkBlock([h]), multi: true,
                   mrTitle: [base, target].filter(Boolean).join(' → ')
                 });
@@ -357,7 +361,7 @@ function createExplainer(deps) {
       // v2.6：流程图跟说明同生命周期 —— 本文件的说明本轮被（重新）生成，其流程图也（重新）生成
       if (wantFc) {
         try {
-          const fc = await genFlowchartsForFile(f, repo, ctx, fcDocsOn, key);
+          const fc = await genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key);
           for (const [id, item] of Object.entries(fc)) {
             try {
               await artifacts.saveFlowchartHtml(key, id, item.html);
@@ -436,6 +440,22 @@ function createExplainer(deps) {
     ctx.report(`完成：共 ${Object.keys(hunks).length} 处说明` +
       (wantFc ? `，本轮新产出 ${fcTotal} 份流程图（当前共 ${Object.keys(flowcharts).length} 份）` : '') +
       `，已保存，可在评审页复用`);
+  }
+
+  // v2.6.29：agent 读代码前先对齐「目标提交」。
+  // 取 diff 一直是 ref 语义（`git diff base...target`），但本地 agent 是用 cwd 读工作区的，
+  // 平台从不 checkout —— 于是评审别人的分支时，agent 很可能读的是本地检出那份代码。
+  // 这里不动用户工作区：一致就直接用；不一致就为 target 建临时检出，用完删掉。
+  async function handler(job, ctx) {
+    const payload = job.payload || {};
+    const { repo, base, target, key, viaAgent } = payload;
+    const isLocalRepo = !!(repo && !/^gitlab-mr:/.test(repo));
+    if (!viaAgent || !agent || !isLocalRepo) return runHandler(job, ctx, repo);
+    const ws = await worktree.prepareAgentWorkspace({ repo, ref: target || base || 'HEAD', key });
+    if (ws.warning) ctx.report(`⚠ ${ws.warning}`);
+    else if (ws.mode === 'worktree') ctx.report(`✓ 已把 ${target || 'HEAD'} 检出到临时目录给 agent 读（不会动你的工作区）`);
+    try { return await runHandler(job, ctx, ws.dir); }
+    finally { await worktree.releaseAgentWorkspace(ws); }
   }
 
   queue.on('generate', handler);
