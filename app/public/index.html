@@ -5,6 +5,36 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <link rel="stylesheet" href="/styles.css?v=2.6.31">
+<!-- v2.7.0（本波前端审计）：新增交互元素的最小样式兜底。
+     正式规则由下一波样式审计移入 styles.css，移入后删除本块即可（类名保持不变）。 -->
+<style id="uiPatch">
+  .more-sec{font-size:11px;color:var(--muted);padding:6px 10px 2px;letter-spacing:.04em}
+  .more-body .more-sec:not(:first-child){border-top:1px solid var(--border);margin-top:4px}
+  .more-desc{display:block;font-size:11px;color:var(--muted);line-height:1.35;margin-top:2px}
+  .more-body button b{display:block;font-size:13px}
+  .rb-repo-ctx{background:none;border:0;padding:0 4px 0 0;font:inherit;color:var(--text);cursor:pointer;
+    max-width:46vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rb-repo-ctx:hover{color:var(--primary);text-decoration:underline}
+  .cfg-datadir{font-size:11px;color:var(--muted);padding:4px 0 0;word-break:break-all}
+  .sec-title{font-size:12px;letter-spacing:.04em;color:var(--muted);margin:14px 0 6px;
+    padding-top:10px;border-top:1px solid var(--border)}
+  .sec-title:first-of-type{margin-top:6px}
+  .skipped-note{padding:10px 14px;color:var(--muted);font-size:12px;
+    background:var(--panel-2);box-shadow:inset 3px 0 0 var(--border-2)}
+  /* 懒加载失败的占位块：左侧警示条 + 明确「点这里重试」（没有 border，用 inset 阴影避免抖动） */
+  .file-ph.failed{background:var(--sev-major-soft);box-shadow:inset 3px 0 0 var(--sev-major);cursor:pointer}
+  .file-ph.failed .ph-hint{color:var(--sev-major);font-weight:500}
+  /* 上下文读取失败的那一行，按钮换成警示色，和「展开更多行」区分开 */
+  tr.err-row button.expander{color:var(--sev-major)}
+  /* 计数徽章为空时不要留一个彩色空胶囊（发现清单 / 评论区共用） */
+  .cnt-chip:empty{display:none}
+  /* 「报告」下拉带一行说明，默认 132px 太窄，会把说明挤成竖排 */
+  .report-menu .more-body{min-width:290px}
+  /* 评审条收起态与 #reviewMeta/#mrBadge/#viewSeg 同组隐藏，保持「只有一行摘要」的观感 */
+  #reviewBar.folded #rbRepoCtx{display:none}
+  /* 配置区收起时数据目录行收紧半行，避免收起后仍占两行高 */
+  #cfgSection.folded #cfgDataDir{padding-top:2px}
+</style>
 </head>
 <body>
 <header>
@@ -15,8 +45,8 @@
   </div>
   <span class="spacer"></span>
   <nav class="hdr-nav">
-    <button id="btnFindingsPanel" class="nav-btn nav-accent" title="查看 AI 评审发现（Findings）：按严重度排序，可采纳/驳回（人守门）">评审发现</button>
-    <button id="btnComments" class="nav-btn" title="在线评审评论：行级线程、回复、解决（resolve）；采纳的 AI 发现也会落在这里">评论<span id="commentCount" class="cnt-chip"></span></button>
+    <button id="btnFindingsPanel" class="nav-btn nav-accent" title="发现清单：AI 按严重度排序的结构化问题，可采纳 / 驳回（人守门）">发现清单<span id="findingsBadge" class="cnt-chip"></span></button>
+    <button id="btnComments" class="nav-btn" title="评论区：按改动处聚合的评论线程，可回复、@ 提及、解决（resolve）；采纳的 AI 发现也会落成线程">评论区<span id="commentCount" class="cnt-chip"></span></button>
     <button id="btnReports" class="nav-btn" title="报告中心：已归档的评审报告（查看/删除）">报告中心</button>
     <button id="btnHistory" class="nav-btn" title="最近打开过的走读，点一条即可恢复当时的仓库、分支与说明">历史记录</button>
     <button id="btnDocs" class="nav-btn" title="使用文档：产品说明、全局流程与各功能用法（新窗口打开，不丢当前比对现场）">📖 文档</button>
@@ -26,8 +56,23 @@
     <button id="btnKb" class="tool-btn" title="为本仓库导入设计文档，帮助 AI 结合上下文解读，避免瞎猜">知识库</button>
     <button id="btnRules" class="tool-btn" title="评审规则库：启用/停用检查维度，添加团队自定义规则（会注入 AI 评审提示词）">评审规则</button>
     <button id="btnGitlab" class="tool-btn hidden" title="从 GitLab 导入 Merge Request 并评审（需在 config.yaml 配置 gitlab）">GitLab MR</button>
-    <button id="btnReport" class="tool-btn" title="一键导出评审报告（自包含 HTML，浏览器打开后可打印成 PDF；含执行摘要/风险清单/讨论纪要/模型透明度）">导出报告</button>
-    <button id="btnExport" class="tool-btn" title="导出 AI_REVIEW.md（v1 兼容格式，可配合 GitLab Diff Explainer 浏览器扩展）">导出说明</button>
+    <!-- v2.7.0：原来分散在顶栏（导出报告 / 导出说明）与「更多」（归档报告）的出口收敛成一个「报告」分组 -->
+    <details class="more-menu report-menu" id="reportMenu">
+      <summary class="tool-btn" title="报告：导出即时报告 / 导出 AI_REVIEW.md / 归档快照到报告中心">报告</summary>
+      <div class="more-body">
+        <div class="more-sec">导出</div>
+        <button id="btnReport" class="ghost" title="导出当前评审报告：自包含 HTML，浏览器打开后可「打印 → 另存为 PDF」（即时下载，不落盘）">
+          <b>导出报告</b><span class="more-desc">自包含 HTML，浏览器打开即可打印成 PDF（即时下载）</span>
+        </button>
+        <button id="btnExport" class="ghost" title="导出 AI_REVIEW.md：v1 兼容格式，可配合 GitLab Diff Explainer 浏览器扩展（即时下载）">
+          <b>导出 AI_REVIEW.md</b><span class="more-desc">v1 兼容的 Markdown 说明（即时下载）</span>
+        </button>
+        <div class="more-sec">归档</div>
+        <button id="btnArchive" class="ghost" title="把当前评审结论归档为快照，存到「报告中心」，不随后续产物变化">
+          <b>归档报告</b><span class="more-desc">存快照到报告中心，供之后回看 / 删除</span>
+        </button>
+      </div>
+    </details>
   </div>
   <span class="hdr-divider"></span>
   <div class="hdr-account">
@@ -45,10 +90,12 @@
     <span class="spacer"></span>
     <button id="btnCfgFold" class="mini" title="收起/展开配置区（选择会被记住）">收起</button>
   </div>
+  <!-- v2.7.0：路径概念统一成「代码克隆目录」，数据目录固定只读展示（要改去「设置」） -->
+  <div id="cfgDataDir" class="cfg-datadir" title="产物 / 知识库 / 账号 / 报告都保存在这里；修改请到「设置 → 其他」">数据目录：读取中…</div>
   <div id="cfgBody">
-    <!-- v2.5：站点工作目录在首次启动时选一次；这一行只是「Git 来源」可选的代码存放目录，本地来源整行隐藏 -->
+    <!-- v2.5：站点工作目录在首次启动时选一次；这一行只是「Git 来源」可选的代码克隆目录，本地来源整行隐藏 -->
     <div class="row" id="wsRow">
-      <label>代码存放目录 <span class="opt-tag">可选</span></label>
+      <label>代码克隆目录 <span class="opt-tag">可选</span></label>
       <input id="workspacePath" type="text" placeholder="可选，留空则用站点目录">
       <button id="btnPickWorkspace" class="mini" title="从本机目录里选一个文件夹">浏览…</button>
       <span id="workspaceState" class="path-state"></span>
@@ -85,9 +132,10 @@
 <section id="reviewBar" class="review-bar hidden">
   <!-- 第一行：状态（只读信息 + 展示偏好），视觉最轻 -->
   <div class="rb-row rb-status">
-    <span id="reviewMeta" class="rb-meta"></span>
+    <button id="rbRepoCtx" class="rb-repo-ctx" title="当前评审对象：点击展开配置区，换仓库 / 换分支">—</button>
     <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request"></span>
-    <span id="riskBadges" class="risk-badges keep-on-fold" title="AI 评审发现按严重度统计（点击「评审发现」查看明细并处置）"></span>
+    <span id="reviewMeta" class="rb-meta"></span>
+    <span id="riskBadges" class="risk-badges keep-on-fold" title="AI 发现按严重度统计（点击「发现清单」查看明细并处置）"></span>
     <span id="agentBadge" class="agent-badge hidden keep-on-fold" title="解读由本地 code agent 完成（能读整个仓库）">本地 Agent</span>
     <span id="barSummary" class="bar-summary keep-on-fold hidden" title="当前评审策略要点"></span>
     <span class="spacer"></span>
@@ -99,7 +147,7 @@
   </div>
   <!-- 第二行：操作（策略选择 + 主操作 + 低频操作收纳） -->
   <div class="rb-row rb-actions">
-    <span class="seg seg-sm" id="findingsModeSeg" title="AI 评审发现的模型策略：单模型（主模型）或多模型并行（相同问题跨模型合并，标注共识来源）">
+    <span class="seg seg-sm" id="findingsModeSeg" title="AI 检查的模型策略：单模型（主模型）或多模型并行（相同问题跨模型合并，标注共识来源）">
       <button id="fmSingle" class="seg-btn active">单模型</button>
       <button id="fmParallel" class="seg-btn">并行评审</button>
     </span>
@@ -109,14 +157,18 @@
     <span class="spacer"></span>
     <span id="genEstimate" class="estimate"></span>
     <button id="btnGenerate" class="primary" title="为差异生成 AI 改动说明（可先查看成本评估）">生成 AI 说明</button>
-    <button id="btnFindings" class="secondary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是草稿（人守门）">AI 评审发现</button>
+    <button id="btnFindings" class="secondary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是待处置（草稿），人守门">运行 AI 检查</button>
     <details class="more-menu" id="moreMenu">
-      <summary class="mini" title="归档报告 / 全部重算 / 清除记录 / 回写 MR 评论">更多</summary>
+      <summary class="mini" title="回写 MR 评论 / 全部重算 / 清除记录">更多</summary>
       <div class="more-body">
-        <button id="btnGitlabPush" class="ghost hidden" title="把评审结论回写为 MR 评论（采纳的发现/待处理发现），不触碰合并状态">回写 MR 评论</button>
-        <button id="btnArchive" class="ghost" title="把当前评审结论归档到报告中心（快照，不随后续变化而变）">归档报告</button>
-        <button id="btnRegen" class="ghost" title="忽略已有产物，全部重新生成">全部重算</button>
-        <button id="btnClear" class="ghost danger" title="删除已保存的说明与问答记录">清除记录</button>
+        <div id="moreMrWrap" class="hidden">
+          <div class="more-sec">回写</div>
+          <button id="btnGitlabPush" class="ghost" title="把评审结论回写为 MR 评论（采纳的发现 / 待处置草稿），不触碰合并状态">回写 MR 评论</button>
+        </div>
+        <div class="more-sec">重算</div>
+        <button id="btnRegen" class="ghost" title="忽略已有产物，全部重新生成（会先弹成本确认）">全部重算</button>
+        <div class="more-sec">危险区</div>
+        <button id="btnClear" class="ghost danger" title="永久删除本评审的全部产物：说明、问答、评论线程、AI 发现、流程图（需输入「删除」确认）">清除记录</button>
       </div>
     </details>
   </div>
@@ -153,9 +205,9 @@
       <input id="siteDir" type="text" placeholder="站点工作目录（产物 / 知识库 / 账号 / 报告）">
       <button id="sitePickDir" class="mini" title="从本机目录里选一个文件夹">浏览…</button>
     </div>
-    <label>代码仓库默认存放目录 <span class="opt-tag">可选</span></label>
+    <label>代码克隆目录 <span class="opt-tag">可选</span></label>
     <input id="siteCodeDir" type="text" placeholder="留空则用默认目录">
-    <p class="hint">Git 来源不填「代码存放目录」时，代码会克隆到这里；本地目录来源不需要它。</p>
+    <p class="hint">Git 来源不填「代码克隆目录」时，代码会克隆到这里；本地目录来源不需要它。</p>
     <div id="siteHint" class="msg"></div>
     <div class="modal-actions">
       <button id="siteUseDefault" class="ghost">用默认目录</button>
@@ -210,8 +262,8 @@
   <div class="card-actions">
     <button id="btnExplain" class="primary">AI 实时解读</button>
     <button id="btnFlowchart" class="ghost hidden" title="查看本处改动的代码调用链 + 业务链路流程图（本地 agent 深读仓库生成）">🗺 查看详细流程图</button>
-    <button id="btnCardComment" class="ghost" title="对当前查看的这处改动发表评审评论（自动锚定）">💬 评论此改动</button>
-    <button id="btnKeepHunk" class="ghost hidden">保存为该处说明</button>
+    <button id="btnCardComment" class="ghost" title="对当前查看的这处改动发表评审评论（自动锚定成一则评论线程）">💬 评论此改动</button>
+    <button id="btnKeepHunk" class="ghost hidden" title="把这次实时解读保存为该处的正式说明（之后无需再解读）">保存为正式说明</button>
     <button id="btnGenFile" class="ghost" title="只给这个文件生成说明（成本最小）">仅生成此文件</button>
   </div>
   <div class="ask">
@@ -267,9 +319,10 @@
 
 <!-- 设置弹窗 -->
 <div id="settingsMask" class="mask hidden">
-  <div class="modal">
-    <h3>模型设置</h3>
+  <div class="modal" role="dialog" aria-modal="true" aria-label="设置">
+    <h3>设置</h3>
     <div id="siteInfo" class="site-info hidden"></div>
+    <h4 class="sec-title">模型</h4>
     <label>服务商</label>
     <select id="setProvider">
       <option value="glm">GLM（智谱开放平台）</option>
@@ -288,6 +341,7 @@
     </div>
     <div id="modelTestDiag" class="llm-test-diag hidden"></div>
 
+    <h4 class="sec-title">本地 Agent</h4>
     <div class="agent-sec">
       <label class="agent-switch">
         <input type="checkbox" id="setAgentOn">
@@ -326,6 +380,7 @@
       </div>
     </div>
 
+    <h4 class="sec-title">并行评审</h4>
     <div class="agent-sec">
       <label class="agent-switch">
         <input type="checkbox" id="setMultiModelOn" checked>
@@ -390,6 +445,10 @@
       <p class="hint">仅并行模式生效：确定性合并后，若同一文件存在多条来自不同评审器的发现，交主模型仲裁一次。仲裁失败自动回退确定性结果，不会丢发现。</p>
     </div>
 
+    <h4 class="sec-title">其他</h4>
+    <div id="setDataDir" class="cfg-datadir" title="产物 / 知识库 / 账号 / 报告都保存在这里">数据目录：读取中…</div>
+    <p class="hint">数据目录与代码克隆目录是两回事：前者存本平台的产物，后者存被评审的代码。数据目录只在首次启动时选一次，之后要改请手动改 config.yaml 并重启服务。</p>
+
     <div class="modal-actions">
       <button id="btnSettingsSave" class="primary">保存</button>
       <button id="btnSettingsCancel" class="ghost">取消</button>
@@ -453,11 +512,11 @@
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-<!-- v2：AI 评审发现（Findings）面板 -->
+<!-- v2：AI 发现的清单面板（原「AI 评审发现」） -->
 <div id="findingsMask" class="mask hidden">
   <div class="modal wide">
-    <h3>AI 评审发现</h3>
-    <p class="hint">AI 按评审规则找出的结构化问题（严重度 / 类别 / 置信度 / 依据 / 建议）。<b>这些只是草稿</b>：采纳后才会落为评审评论（在「评论」面板可见），驳回用于标记误报——你的处置会被记录，用于后续改进。点击条目可跳到对应代码位置。</p>
+    <h3>发现清单</h3>
+    <p class="hint">点评审栏「运行 AI 检查」后，AI 按评审规则找出的结构化问题（严重度 / 类别 / 置信度 / 依据 / 建议）。<b>这些只是待处置（草稿）</b>：采纳后才会落成一则评论线程（在「评论区」可见），驳回用于标记误报——你的处置会被记录，用于后续改进。点击条目可跳到对应代码位置。</p>
     <div id="findingsHead" class="findings-head"></div>
     <div id="findingsList" class="findings-list"></div>
     <div class="modal-actions">
@@ -515,8 +574,8 @@
   </div>
 </div>
 
-<!-- v2.2：行内评论浮层（在 diff 改动行上直接评论，免到评论面板找改动处） -->
-<div id="icBox" class="card ic-box hidden">
+<!-- v2.2：行内评论卡片（在 diff 改动行上直接发表评论线程，免到评论区面板找改动处） -->
+<div id="icBox" class="card ic-box hidden" role="dialog" aria-label="行内评论">
   <div class="card-head" title="按住可拖动">
     <span class="tag" style="background:var(--primary)">评</span>
     <span id="icFile" class="card-file"></span>
@@ -540,11 +599,11 @@
   </div>
 </div>
 
-<!-- v2.1：在线评论面板 -->
+<!-- v2.1：评论区面板 -->
 <div id="commentsMask" class="mask hidden">
   <div class="modal wide">
-    <h3>评审评论<span id="commentsStat"></span></h3>
-    <p class="hint">行级评论线程：锚定在具体改动处（hunk 锚点），支持回复、@提及与「解决」（resolve）。<b>推荐直接在 diff 里点改动行右侧的「💬 评论」按钮</b>——自动锚定当前改动，无需在此手动查找；下方的选择器仅作兜底。采纳的 AI 发现会自动落为带 <span class="ai-tag">AI 草稿</span> 标记的评论。点击话题跳到对应代码。</p>
+    <h3>评论区<span id="commentsStat"></span></h3>
+    <p class="hint">评论线程：锚定在具体改动处（hunk 锚点），支持回复、@提及与「解决」（resolve）。<b>推荐直接在 diff 里点改动行右侧的「💬 评论」按钮</b>——自动锚定当前改动，无需在此手动查找；下方的选择器仅作兜底。采纳的 AI 发现会自动落成一则带 <span class="ai-tag">待处置（草稿）</span> 标记的评论线程。点击线程标题跳到对应代码。</p>
     <div class="comment-add">
       <div class="row">
         <select id="cmHunk"><option value="">选择要评论的改动处…</option></select>
@@ -630,6 +689,7 @@
   <a class="doc-link-mini" href="/docs.html" target="_blank" rel="noopener">使用文档</a>
 </footer>
 
-<script src="/app.js?v=2.6.31"></script>
+<!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
+<script src="/app.js?v=2.6.31&b=fe2"></script>
 </body>
 </html>

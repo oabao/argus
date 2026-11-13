@@ -43,6 +43,7 @@
     blobLoading: new Set(),
     fileCache: new Map(),      // path -> 已加载的完整 hunks（懒加载）
     fileLoading: new Set(),    // 正在加载的文件 path
+    loadErrors: new Set(),     // v2.7.0：懒加载失败的文件 path（占位块显示「加载失败，点击重试」）
     gapCount: new Map(),       // `${fi}:${gi}` -> 已展开行数
     openFolders: new Set(),
     filter: '',
@@ -59,7 +60,8 @@
   const SEV_ORDER = ['blocker', 'major', 'minor', 'info'];
   const SEV_LABEL = { blocker: '阻塞', major: '严重', minor: '一般', info: '提示' };
   const CAT_LABEL = { bug: '缺陷', security: '安全', performance: '性能', concurrency: '并发', style: '风格', design: '设计', 'test-missing': '缺测试' };
-  const ST_LABEL = { draft: '待处理', adopted: '已采纳', dismissed: '已驳回' };
+  // v2.7.0：状态词统一 —— 原来的「待处理」「草稿」「AI 草稿」是同一件事的三种叫法，统一成「待处置（草稿）」
+  const ST_LABEL = { draft: '待处置（草稿）', adopted: '已采纳', dismissed: '已驳回' };
 
   // 全部发现（拍平），按严重度排序；附带 _hid/_li 便于处置时定位原条目
   function allFindings() {
@@ -79,15 +81,24 @@
   // v2.6.30：所有请求统一带 120s 超时（AbortController）。/api/job 轮询本身是 1.2s 一次的短请求，
   // 走同一超时不会被误伤；超时 / 断网错误翻译成用户可理解、可行动的中文文案。
   const API_TIMEOUT_MS = 120000;
+  // v2.7.0：401 后原动作重放 —— 团队模式下会话过期时，用户点「生成 / 归档 / 评论」会先被 401 打回，
+  // 登录成功后原来的动作要能自动再跑一次，否则用户得自己回忆刚才点了什么。
+  let pendingReplay = null;                     // { pathname, opts }
+  const AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/register', '/api/auth/logout', '/api/auth/me']);
+
   async function api(pathname, opts) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
     let res;
+    let data;
     try {
       res = await fetch(pathname, opts ? {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(opts), signal: ctrl.signal
       } : { signal: ctrl.signal });
+      // v2.7.0：超时必须覆盖「读响应体」阶段。原来 headers 一到 finally 就 clearTimeout，
+      // 服务端 res.json() 半挂时请求会永远悬着（按钮一直转、进度一直「思考中…」）。
+      data = await res.json().catch(() => ({}));
     } catch (e) {
       // 网络层错误统一翻译：浏览器原生的 "Failed to fetch" 对用户没有信息量
       if (e && e.name === 'AbortError') {
@@ -102,15 +113,39 @@
     } finally {
       clearTimeout(timer);
     }
-    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      if (res.status === 401 && data.needLogin) showLogin(); // 团队模式未登录 → 登录弹窗
+      if (res.status === 401 && data.needLogin) {
+        // 记下这次被拒的写请求，登录成功后可重放一次（读请求不重放，避免登录后忽然刷新一堆界面）
+        if (!AUTH_PATHS.has(pathname) && opts) {
+          try { pendingReplay = { pathname, opts: JSON.parse(JSON.stringify(opts)) }; }
+          catch (e2) { pendingReplay = null; }
+        }
+        showLogin(); // 团队模式未登录 → 登录弹窗
+      }
       // v2.4：保留服务端错误码与原始载荷（如 409 EXISTS / 400 NO_WORKSPACE），调用方据此分支处理
-      const err = new Error(data.error || ('HTTP ' + res.status));
+      let msg = data.error || ('HTTP ' + res.status);
+      // v2.7.0：403 统一补一句「怎么办」，否则用户只看到「需要 reviewer 权限」不知道找谁
+      if (res.status === 403 && !/管理员/.test(msg)) msg += '；请让管理员调整角色';
+      const err = new Error(msg);
       err.status = res.status; err.code = data.code || null; err.data = data;
       throw err;
     }
     return data;
+  }
+
+  // 登录成功后重放被 401 打回的那次动作（只重放一次，失败就算了，用户可手动再点）
+  // 返回 true = 确实重放了（调用方据此决定是否还要刷新页面）
+  async function replayPendingRequest() {
+    const p = pendingReplay;
+    pendingReplay = null;
+    if (!p) return false;
+    try {
+      await api(p.pathname, p.opts);
+      toast('已自动重放上次未登录时被拦下的操作');
+    } catch (e) {
+      toast('自动重放失败：' + e.message);
+    }
+    return true;
   }
 
   function toast(msg) {
@@ -208,25 +243,47 @@
     $('btnCfgFold').addEventListener('click', () => setFold('cfg', !fold.cfg, { manual: true }));
     $('btnBarFold').addEventListener('click', () => setFold('bar', !fold.bar, { manual: true }));
     $('btnSideFold').addEventListener('click', () => setFold('side', !fold.side));
+    // v2.7.0：评审栏最左的「repo · base → target」点一下直接展开配置区（换仓库 / 换分支）
+    const rbCtx = $('rbRepoCtx');
+    if (rbCtx) {
+      rbCtx.addEventListener('click', () => {
+        setFold('cfg', false, { manual: true });
+        const cfg = $('cfgSection');
+        if (cfg) cfg.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const sel = $('repoPath');
+        if (sel) sel.focus();
+      });
+    }
   }
 
   // ---------- v2.5：站点工作目录（首次启动选一次，之后不再问） ----------
   // 站点目录存产物 / 知识库 / 账号 / 报告；代码仓库路径是另一回事，二者互不干扰。
   // 引导发生在创建账号之前：账号表就在 dataDir 里，必须先确定 dataDir。
+  // v2.7.0：路径概念统一 —— 「数据目录」（产物，只在设置里改）与「代码克隆目录」（被评审的代码）分开叫。
+  function dataDirText() {
+    const cfg = state.site || {};
+    const dir = cfg.dataDir || cfg.defaultDataDir || '';
+    return dir ? `数据目录：${dir}（在设置里改）` : '数据目录：读取失败（不影响评审）';
+  }
   function applySiteConfig() {
     const cfg = state.site || {};
     const defaultCodeDir = cfg.defaultCodeDir || '';
     $('workspacePath').placeholder = defaultCodeDir
       ? `可选，留空则用 ${defaultCodeDir}`
       : '可选，留空则用站点默认目录';
-    $('wsDefaultHint').textContent = defaultCodeDir ? `留空则用站点目录：${defaultCodeDir}` : '';
+    $('wsDefaultHint').textContent = defaultCodeDir ? `留空则用代码克隆目录：${defaultCodeDir}` : '';
     $('siteCodeDir').placeholder = defaultCodeDir || '留空则用默认目录';
+    // 配置区固定一行只读的数据目录文案（要改请去「设置」）
+    const dd = $('cfgDataDir');
+    if (dd) { dd.textContent = dataDirText(); dd.title = dataDirText(); }
+    const sdd = $('setDataDir');
+    if (sdd) { sdd.textContent = dataDirText(); sdd.title = dataDirText(); }
     const info = $('siteInfo');
     if (info) {
       const showInfo = !!cfg.configured && !cfg.degraded;
       info.classList.toggle('hidden', !showInfo);
       info.textContent = showInfo
-        ? `站点工作目录：${cfg.dataDir || cfg.defaultDataDir || ''} · 代码目录：${defaultCodeDir}`
+        ? `站点工作目录：${cfg.dataDir || cfg.defaultDataDir || ''} · 代码克隆目录：${defaultCodeDir}`
         : '';
     }
   }
@@ -249,7 +306,7 @@
     $('siteDir').value = (state.site && state.site.defaultDataDir) || '';
     $('siteCodeDir').value = '';
     $('siteHint').textContent = '';
-    $('siteMask').classList.remove('hidden');
+    openModal($('siteMask'));
   }
 
   function triggerSiteReload() {
@@ -376,7 +433,7 @@
   const joinPath = (base, name) => (base.endsWith('/') || base.endsWith('\\') ? base : base + '/') + name;
 
   function closeFsPicker() {
-    $('fsMask').classList.add('hidden');
+    closeModal($('fsMask'));
     $('fsList').querySelectorAll('.fs-item.active').forEach(el => el.classList.remove('active'));
   }
   // 渲染目录列表：单击进入该目录，双击 = 选中并确认
@@ -425,10 +482,10 @@
   function openFsPicker(target) {
     fsTarget = target === 'repo' ? 'repo' : (target === 'site' ? 'site' : 'workspace');
     $('fsTitle').textContent = fsTarget === 'repo' ? '选择本地仓库目录'
-      : (fsTarget === 'site' ? '选择站点工作目录' : '选择代码存放目录');
+      : (fsTarget === 'site' ? '选择站点工作目录' : '选择代码克隆目录');
     $('fsNewName').value = '';
     fsHint('');
-    $('fsMask').classList.remove('hidden');
+    openModal($('fsMask'));
     fsBrowse(fsInput().value.trim());   // 空值 → 服务端返回盘符 / 根目录起点
   }
   $('btnPickWorkspace').addEventListener('click', () => openFsPicker('workspace'));
@@ -602,7 +659,7 @@
     state.base = base; state.target = target;
     state.key = r.key; state.files = r.files; state.mr = r.mr || null;
     state.blobs = {}; state.blobLoading.clear();
-    state.fileCache.clear(); state.fileLoading.clear();
+    state.fileCache.clear(); state.fileLoading.clear(); state.loadErrors.clear();
     pendingLoads.clear();
     state.gapCount.clear();
     state.openFolders.clear();
@@ -637,7 +694,7 @@
     state.key = r.key; state.files = r.files; state.mr = r.mr;
     state.branches = [];
     state.blobs = {}; state.blobLoading.clear();
-    state.fileCache.clear(); state.fileLoading.clear();
+    state.fileCache.clear(); state.fileLoading.clear(); state.loadErrors.clear();
     pendingLoads.clear();
     state.gapCount.clear();
     state.openFolders.clear();
@@ -720,12 +777,12 @@
       `<div>内容变过的改动会得到新的锚点，所以会被算作「需要重建」。</div>`;
     $('btnStaleRebuild').textContent = missing ? `重建这 ${missing} 处` : '没有需要重建的';
     $('btnStaleRebuild').disabled = !missing;
-    $('staleMask').classList.remove('hidden');
+    openModal($('staleMask'));
   }
 
-  $('btnStaleSkip').addEventListener('click', () => $('staleMask').classList.add('hidden'));
+  $('btnStaleSkip').addEventListener('click', () => closeModal($('staleMask')));
   $('btnStaleRebuild').addEventListener('click', () => {
-    $('staleMask').classList.add('hidden');
+    closeModal($('staleMask'));
     const ids = (state.stale && state.stale.missing) || [];
     if (!ids.length) return;
     // v2.6.31：与「仅生成此文件」同一口径 —— 跟随当前配置与既有产物，不再拿「有没有流程图」反推 agent
@@ -756,12 +813,12 @@
     const ok = await copyText(wx);
     toast(ok ? `微信号已复制：${wx}` : `微信号：${wx}（复制失败，请手动记录）`);
   });
-  $('btnHistClose').addEventListener('click', () => $('histMask').classList.add('hidden'));
+  $('btnHistClose').addEventListener('click', () => closeModal($('histMask')));
 
   async function openHistory() {
     const list = $('histList');
     list.innerHTML = '<div class="empty">读取中…</div>';
-    $('histMask').classList.remove('hidden');
+    openModal($('histMask'));
     let r;
     try { r = await api('/api/history'); }
     catch (e) { list.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`; return; }
@@ -803,7 +860,7 @@
         const src = (it && it.source && it.source.src === 'git') ? 'git' : 'local';
         const canRestore = it && (it.repoExists || (src === 'git' && !!(it.source.gitUrl)));
         if (!canRestore) return;
-        $('histMask').classList.add('hidden');
+        closeModal($('histMask'));
         restoreFromHistory(it);
       });
     });
@@ -977,7 +1034,10 @@
 
   function renderFileList() {
     const covered = coveredHunkIds();
-    const listEl = $('fileTree'); listEl.innerHTML = '';
+    const listEl = $('fileTree');
+    // v2.7.0：重建前记住滚动位置，下一帧恢复 —— 否则点文件、筛文件、展开目录后文件树会跳回顶部
+    const keepTop = listEl.scrollTop;
+    listEl.innerHTML = '';
     const q = state.filter.toLowerCase();
     const entries = state.files
       .map((f, i) => ({ path: f.path, i, hunks: f.hunks }))
@@ -989,6 +1049,7 @@
     }
     const tree = buildTree(entries);
     renderTreeNode(tree, 0, listEl, '', covered, !!q);
+    if (keepTop) requestAnimationFrame(() => { listEl.scrollTop = keepTop; });
   }
 
   const FST_LABEL = { A: '新增', M: '修改', D: '删除', R: '重命名' };
@@ -998,6 +1059,20 @@
     if (!FST_LABEL[st]) return '';
     const tip = st === 'R' && f.oldPath ? `${FST_LABEL[st]}（原路径：${f.oldPath}）` : FST_LABEL[st];
     return `<span class="fst st-${st}" title="${esc(tip)}">${st}</span>`;
+  }
+
+  // v2.7.0：后端标记了 skipped 的文件（二进制改动 / 仅权限变更）没有可评审的文本差异。
+  // 契约未就绪时 f.skipped 为空 → 不渲染任何东西（静默跳过）。
+  const SKIP_LABEL = { binary: '二进制改动', 'mode-only': '仅权限变更' };
+  function skipText(f) {
+    if (!f || !f.skipped) return '';
+    return SKIP_LABEL[f.skipped] || String(f.skipped);
+  }
+  function skipBadgeHTML(f) {
+    const why = skipText(f);
+    if (!why) return '';
+    return `<span class="skip-badge" style="background:var(--bg);color:var(--muted);border:1px solid var(--border)"` +
+      ` title="该文件没有可评审的文本差异（${esc(why)}），已跳过">已跳过（${esc(why)}）</span>`;
   }
 
   function renderTreeNode(node, depth, container, prefix, covered, forceOpen) {
@@ -1029,6 +1104,7 @@
       if (state.activePath === f.path) row.classList.add('active');
       row.innerHTML = `<span class="fname">${esc(f.path.split('/').pop())}</span>` +
         stBadgeHTML(f) +
+        skipBadgeHTML(f) +
         `<span class="cnt ${hit ? '' : 'none'}">${hit}/${f.hunks.length}</span>`;
       row.addEventListener('click', () => scrollToFile(ent.i, row));
       container.appendChild(row);
@@ -1106,7 +1182,8 @@
 
   function scheduleLoad(i) {
     const f = state.files[i];
-    if (!f || state.fileCache.has(f.path) || state.fileLoading.has(f.path)) return;
+    // v2.7.0：被跳过的文件（二进制 / 仅权限变更）没有文本差异可拉，别浪费一次请求
+    if (!f || f.skipped || state.fileCache.has(f.path) || state.fileLoading.has(f.path)) return;
     pendingLoads.add(i);
     const ph = document.querySelector('#fb-' + i + ' .file-ph');
     if (ph) {
@@ -1135,13 +1212,19 @@
         .then(r => {
           for (const [p, v] of Object.entries((r && r.files) || {})) state.fileCache.set(p, v.hunks);
         })
-        .catch(e => toast('加载差异失败：' + e.message))
+        .catch(e => {
+          // v2.7.0：失败要落到占位块上（可点重试），不能只闪一条 toast 就让它永远停在「加载中…」
+          toast('加载差异失败：' + e.message);
+          for (const p of paths) state.loadErrors.add(p);
+        })
         .finally(() => {
           inflight--;
           for (const p of paths) state.fileLoading.delete(p);
           for (const i of picked) {
             const f = state.files[i];
-            if (f && state.fileCache.has(f.path)) refreshFileBlock(i);
+            if (!f) continue;
+            if (state.fileCache.has(f.path)) { state.loadErrors.delete(f.path); refreshFileBlock(i); }
+            else if (state.loadErrors.has(f.path)) markLoadFailed(i);
           }
           // 从文件树点过来的：加载完把目标文件对齐到顶部，避免上方块变高把它顶走
           if (state.pendingScroll && state.fileCache.has(state.pendingScroll)) {
@@ -1193,28 +1276,50 @@
     block.className = 'file-block'; block.id = 'fb-' + i;
     block.dataset.path = f.path;      // 划词分析用它反查文件路径
     block.dataset.fi = i;
+    const skipWhy = skipText(f);
     const title = document.createElement('div');
     title.className = 'file-title';
     title.innerHTML = `<span class="ft-path">${esc(f.path)}</span>` +
       stBadgeHTML(f) +
-      `<span class="covered">${hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明'}</span>` +
+      skipBadgeHTML(f) +
+      (skipWhy ? '<span class="covered">无可评审的文本差异</span>'
+               : `<span class="covered">${hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明'}</span>`) +
       `<span class="spacer"></span>` +
-      `<button class="mini" data-gen-file="${esc(f.path)}" title="按当前模型/agent 配置重建这个文件的说明与流程图（覆盖旧产物，成本最小）">仅生成此文件</button>`;
+      (skipWhy ? '' :
+        `<button class="mini" data-gen-file="${esc(f.path)}" title="按当前模型/agent 配置重建这个文件的说明与流程图（覆盖旧产物，成本最小）">仅生成此文件</button>`);
     block.appendChild(title);
+
+    // v2.7.0：被跳过的文件（二进制改动 / 仅权限变更）不能留一片空白 —— 明确说明为什么没有代码可看
+    if (skipWhy) {
+      const note = document.createElement('div');
+      note.className = 'skipped-note';
+      note.textContent = `已跳过（${skipWhy}）：git 没有提供可逐行对照的文本差异，因此这里没有可评审的改动。`;
+      block.appendChild(note);
+      return block;
+    }
 
     const loaded = state.fileCache.get(f.path);
     if (!loaded) {
       // 占位块：不渲染任何代码行，滚动到附近或点按钮才拉取
+      const failed = state.loadErrors.has(f.path);
       const ph = document.createElement('div');
-      ph.className = 'file-ph';
+      ph.className = 'file-ph' + (failed ? ' failed' : '');
       const stat = [
         f.hunks.length ? `${f.hunks.length} 处改动` : '无改动',
         f.added ? `+${f.added}` : '', f.removed ? `−${f.removed}` : ''
       ].filter(Boolean).join(' · ');
+      // v2.7.0：失败不再只闪一条 toast 后停在这个「加载中…」上 —— 占位本身变成可点重试
       ph.innerHTML = `<span class="ph-stat">${stat}</span>` +
-        `<span class="ph-hint">滚动到这里会自动加载</span>` +
-        `<button class="mini" data-load-file="${i}">加载差异</button>`;
-      ph.querySelector('[data-load-file]').addEventListener('click', () => scheduleLoad(i));
+        `<span class="ph-hint">${failed ? '加载失败，点击重试' : '滚动到这里会自动加载'}</span>` +
+        `<button class="mini" data-load-file="${i}">${failed ? '重试加载' : '加载差异'}</button>`;
+      ph.querySelector('[data-load-file]').addEventListener('click', ev => {
+        ev.stopPropagation();
+        retryLoadFile(i);
+      });
+      if (failed) {
+        ph.style.cursor = 'pointer';
+        ph.addEventListener('click', () => retryLoadFile(i));
+      }
       block.appendChild(ph);
       if (fileObserver) fileObserver.observe(block);
       else scheduleLoad(i);
@@ -1233,19 +1338,81 @@
     return block;
   }
 
+  // 懒加载失败后的重试：清掉失败标记，重新排队拉取
+  function retryLoadFile(i) {
+    const f = state.files[i];
+    if (!f) return;
+    state.loadErrors.delete(f.path);
+    if (fileObserver) {
+      const block = document.getElementById('fb-' + i);
+      if (block) fileObserver.unobserve(block);
+    }
+    const ph = document.querySelector('#fb-' + i + ' .file-ph');
+    if (ph) {
+      ph.classList.remove('failed');
+      const hint = ph.querySelector('.ph-hint');
+      if (hint) hint.textContent = '加载中…';
+      const btn = ph.querySelector('[data-load-file]');
+      if (btn) btn.textContent = '加载差异';
+      ph.style.cursor = '';
+    }
+    scheduleLoad(i);
+  }
+
+  // 懒加载失败：就地改占位块（不重建整块 DOM，避免打断用户正在看的位置）
+  function markLoadFailed(i) {
+    const ph = document.querySelector('#fb-' + i + ' .file-ph');
+    if (!ph) return;
+    ph.classList.add('failed');
+    ph.classList.remove('loading');
+    ph.style.cursor = 'pointer';
+    const hint = ph.querySelector('.ph-hint');
+    if (hint) hint.textContent = '加载失败，点击重试';
+    const btn = ph.querySelector('[data-load-file]');
+    if (btn) btn.textContent = '重试加载';
+    if (!ph.dataset.retryBound) {
+      ph.dataset.retryBound = '1';
+      ph.addEventListener('click', () => retryLoadFile(i));
+    }
+  }
+
   // 展开行/折叠行的公共动作
   async function ensureBlob(fi) {
     const f = state.files[fi];
-    if (state.blobs[f.path] || state.blobLoading.has(f.path)) return state.blobs[f.path];
+    if (!f) return null;
+    const cached = state.blobs[f.path];
+    if (cached && !cached.error) return cached;                 // 已成功读过：直接复用
+    if (state.blobLoading.has(f.path)) return cached || null;   // 正在读：别重复请求
     state.blobLoading.add(f.path);
     try {
       state.blobs[f.path] = await api('/api/blob?repo=' + encodeURIComponent(state.repo) +
         '&base=' + encodeURIComponent(state.base) +
         '&target=' + encodeURIComponent(state.target) +
         '&path=' + encodeURIComponent(f.path));
-    } catch (e) { state.blobs[f.path] = { baseLines: null, targetLines: null }; }
+    } catch (e) {
+      // v2.7.0：失败留痕（error:true），不再把 null 行当成「空代码」插进 diff；
+      // drawGap 会据此渲染一行「读取文件内容失败，点击重试」
+      state.blobs[f.path] = { baseLines: null, targetLines: null, error: true };
+    }
     state.blobLoading.delete(f.path);
     return state.blobs[f.path];
+  }
+
+  // 上下文读取失败：只占一行，点一下就重试（绝不插入空代码行假装「文件是空的」）
+  function errorRow(fi) {
+    const colspan = state.viewMode === 'split' ? 4 : 2;
+    const tr = document.createElement('tr');
+    tr.className = 'expand-row err-row';
+    tr.innerHTML = `<td colspan="${colspan}"><button class="expander" title="重新读取该文件内容">读取文件内容失败，点击重试</button></td>`;
+    tr.querySelector('.expander').addEventListener('click', async () => {
+      const f = state.files[fi];
+      if (!f) return;
+      delete state.blobs[f.path];       // 清掉失败缓存 → ensureBlob 会重新请求
+      state.blobLoading.delete(f.path);
+      await ensureBlob(fi);
+      refreshFileBlock(fi);
+    });
+    return tr;
   }
 
   function refreshFileBlock(fi) {
@@ -1280,19 +1447,22 @@
       const nf = f.hunks.reduce((s, h) => s + findingsOf(h.id).filter(x => x.status !== 'dismissed').length, 0);
       const span = block.querySelector('.file-title .covered');
       if (span) span.textContent = (hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明') +
-        (nf ? ` · ${nf} 条待处理发现` : '');
+        (nf ? ` · ${nf} 条待处置（草稿）` : '');
+      // v2.7.0：hunk 头改由 dataset 驱动（主信息是「第 N 行附近 · 函数名」，锚点只在 title 里）
       block.querySelectorAll('tr.hunk-head').forEach(head => {
-        const span = head.querySelector('.hh-text');
-        if (!span) return;
-        const m = /^(.*?)\s·\s锚点 ([0-9a-f]{8})/.exec(span.textContent || '');
-        if (!m) return;
-        const isCov = covered.has(m[2]);
-        const fs = findingsOf(m[2]).filter(x => x.status !== 'dismissed');
-        span.textContent = `${m[1]} · 锚点 ${m[2]}` +
-          (isCov ? ' · 悬停查看说明' : '（未生成说明）') +
-          (fs.length ? ` · ${fs.length} 条发现` : '');
-        // v2.2：该处评论话题数（含 AI 草稿采纳的评论）
-        const nCmt = commentsOf(m[2]).length;
+        const hunkId = head.dataset.hunkId;
+        if (!hunkId) return;
+        const span2 = head.querySelector('.hh-text');
+        if (span2) {
+          const pos = span2.dataset.pos || '';
+          const isCov = covered.has(hunkId);
+          const fs = findingsOf(hunkId).filter(x => x.status !== 'dismissed');
+          span2.innerHTML = esc(pos) +
+            (isCov ? ' · 悬停查看说明' : '（未生成说明）') +
+            (fs.length ? ` · ${fs.length} 条发现` : '');
+        }
+        // v2.2：该处评论线程数（含 AI 草稿采纳的评论）
+        const nCmt = commentsOf(hunkId).length;
         const cnt = head.querySelector('.hh-cmt-n');
         if (cnt) cnt.textContent = nCmt ? ` ${nCmt}` : '';
         const btn = head.querySelector('.hh-cmt');
@@ -1358,8 +1528,22 @@
     }
   }
 
+  // v2.7.0：hunk 头不再把内部锚点 ID 当主信息 —— 显示「第 N 行附近 · 函数名」，
+  // 锚点 ID 降级到 title（需要时仍可看到 / 复制）。@@ 头第二段是 git 给的「所在函数」上下文。
+  function hunkFuncContext(header) {
+    const m = /^@@[^@]*@@\s*(.*)$/.exec(header || '');
+    const s = m ? String(m[1]).trim() : '';
+    return s.length > 60 ? s.slice(0, 60) + '…' : s;
+  }
+  function hunkPosText(h) {
+    const r = parseHeader((h && h.header) || '');
+    const fn = hunkFuncContext(h && h.header);
+    return fn ? `第 ${r.ns} 行附近 · ${fn}` : `第 ${r.ns} 行附近`;
+  }
+
   function renderFileUnified(fi, f, covered, table) {
     const blob = state.blobs[f.path];
+    const blobErr = !!(blob && blob.error);
     const ranges = f.hunks.map(h => parseHeader(h.header));
     let prevEnd = 0; // 已渲染到的新文件行号
 
@@ -1368,7 +1552,7 @@
         const tr = document.createElement('tr'); tr.className = 'ctx expanded-ctx';
         const w = document.createElement('td'); w.className = 'lnum'; w.textContent = n;
         const c = document.createElement('td'); c.className = 'code';
-        c.textContent = blob && blob.targetLines ? (blob.targetLines[n - 1] ?? '') : '';
+        c.textContent = (blob && blob.targetLines) ? (blob.targetLines[n - 1] ?? '') : '';
         tr.appendChild(w); tr.appendChild(c);
         table.appendChild(tr);
       }
@@ -1380,14 +1564,19 @@
       const gapEnd = r.ns - 1;
       if (gapEnd >= gapStart) {
         if (blob && blob.targetLines) drawGap(table, fi, hi, gapStart, gapEnd, appendCtx);
+        else if (blobErr) table.appendChild(errorRow(fi));
         else table.appendChild(collapseRow(fi, hi, `展开 ${gapEnd - gapStart + 1} 行上下文`));
       }
       // hunk 头（v2.2：结构化为 hh-text + 行内评论按钮，updateCoverage 只更新文本不重建按钮）
       const head = document.createElement('tr');
       head.className = 'hunk-head';
+      head.dataset.hunkId = h.id;
+      head.dataset.header = h.header;                 // 划词分析取上下文用（不再依赖文本切分）
+      const posText = hunkPosText(h);
       const isCovered = covered.has(h.id);
-      head.innerHTML = `<td colspan="2"><div class="hh-wrap"><span class="hh-text">${esc(h.header)} · ${isCovered ? '锚点 ' + h.id + ' · 悬停查看说明' : '锚点 ' + h.id + '（未生成说明）'}</span>` +
-        `<button class="mini hh-cmt" data-cmt-hunk="${h.id}" title="直接评论这处改动（自动锚定，无需去评论面板找）">💬 评论<span class="hh-cmt-n"></span></button></div></td>`;
+      head.innerHTML = `<td colspan="2"><div class="hh-wrap">` +
+        `<span class="hh-text" data-pos="${esc(posText)}" title="锚点 ${esc(h.id)}">${esc(posText)}</span>` +
+        `<button class="mini hh-cmt" data-cmt-hunk="${h.id}" title="直接评论这处改动（自动锚定成评论线程，无需去评论区找）">💬 评论<span class="hh-cmt-n"></span></button></div></td>`;
       table.appendChild(head);
       // hunk 内容（单行号列：删除行显示旧行号，新增/上下文显示新行号）
       let oldNo = r.os, newNo = r.ns;
@@ -1418,7 +1607,10 @@
     const gi = f.hunks.length;
     const total = blob && blob.targetLines ? blob.targetLines.length : null;
     if (total === null) {
-      if (prevEnd > 0) table.appendChild(collapseRow(fi, gi, '展开文件后续内容'));
+      if (prevEnd > 0) {
+        if (blobErr) table.appendChild(errorRow(fi));
+        else table.appendChild(collapseRow(fi, gi, '展开文件后续内容'));
+      }
     } else if (total > prevEnd) {
       drawGap(table, fi, gi, prevEnd + 1, total, appendCtx);
     }
@@ -1426,6 +1618,7 @@
 
   function renderFileSplit(fi, f, covered, table) {
     const blob = state.blobs[f.path];
+    const blobErr = !!(blob && blob.error);
     const ranges = f.hunks.map(h => parseHeader(h.header));
 
     // 表头：明确标注左右两侧分别是什么
@@ -1457,13 +1650,18 @@
       if (gapEnd >= gapStart) {
         if (blob && blob.targetLines) drawGap(table, fi, hi, gapStart, gapEnd, (from, to) =>
           appendCtxSplit(from, to, hi === 0 ? (r.os > 0 ? r.os - (gapEnd - gapStart + 1) : null) : (ranges[hi - 1].os + ranges[hi - 1].oc)));
+        else if (blobErr) table.appendChild(errorRow(fi));
         else table.appendChild(collapseRow(fi, hi, `展开 ${gapEnd - gapStart + 1} 行上下文`));
       }
       const head = document.createElement('tr');
       head.className = 'hunk-head';
+      head.dataset.hunkId = h.id;
+      head.dataset.header = h.header;
+      const posText = hunkPosText(h);
       const isCovered = covered.has(h.id);
-      head.innerHTML = `<td colspan="4"><div class="hh-wrap"><span class="hh-text">${esc(h.header)} · ${isCovered ? '锚点 ' + h.id + ' · 悬停查看说明' : '锚点 ' + h.id + '（未生成说明）'}</span>` +
-        `<button class="mini hh-cmt" data-cmt-hunk="${h.id}" title="直接评论这处改动（自动锚定，无需去评论面板找）">💬 评论<span class="hh-cmt-n"></span></button></div></td>`;
+      head.innerHTML = `<td colspan="4"><div class="hh-wrap">` +
+        `<span class="hh-text" data-pos="${esc(posText)}" title="锚点 ${esc(h.id)}">${esc(posText)}</span>` +
+        `<button class="mini hh-cmt" data-cmt-hunk="${h.id}" title="直接评论这处改动（自动锚定成评论线程，无需去评论区找）">💬 评论<span class="hh-cmt-n"></span></button></div></td>`;
       table.appendChild(head);
 
       // 先算每行的行号描述符
@@ -1497,7 +1695,10 @@
     const prevEnd = ranges.length ? ranges[ranges.length - 1].ns + ranges[ranges.length - 1].nc - 1 : 0;
     const total = blob && blob.targetLines ? blob.targetLines.length : null;
     if (total === null) {
-      if (prevEnd > 0) table.appendChild(collapseRow(fi, gi, '展开文件后续内容'));
+      if (prevEnd > 0) {
+        if (blobErr) table.appendChild(errorRow(fi));
+        else table.appendChild(collapseRow(fi, gi, '展开文件后续内容'));
+      }
     } else if (total > prevEnd) {
       const lastRange = ranges[ranges.length - 1];
       drawGap(table, fi, gi, prevEnd + 1, total, (from, to) =>
@@ -1531,6 +1732,8 @@
       tr.addEventListener('mouseenter', () => {
         if (state.selecting) return;      // 正在拖选：别让卡片盖住选区
         const id = tr.dataset.hunkId;
+        // v2.7.0：钉住 = 我正在看这一处。此时 hover 别的行不能把内容换掉（换位置也不行，位置只在非钉住时算）
+        if (state.pinned && state.currentHunkId !== id) return;
         const ctx = findHunk(id);
         if (ctx) showCard(ctx.file, ctx.hunk, id, tr);
       });
@@ -1539,6 +1742,7 @@
       tr.addEventListener('focus', () => {
         if (state.selecting) return;
         const id = tr.dataset.hunkId;
+        if (state.pinned && state.currentHunkId !== id) return;
         const ctx = findHunk(id);
         if (ctx) showCard(ctx.file, ctx.hunk, id, tr);
       });
@@ -1620,7 +1824,8 @@
     state.currentFile = file;
     syncFindNavWith(id);
     $('cardFile').textContent = file;
-    $('cardPos').textContent = hunk.header;
+    $('cardPos').textContent = hunkPosText(hunk);      // v2.7.0：位置优先，锚点 ID 不再挂在脸上
+    $('cardPos').title = hunk.header || '';
     $('cardErr').textContent = '';
     renderCardBody(id);
     renderThread(id);
@@ -1652,10 +1857,10 @@
     } else {
       html = '<div class="loading">该处暂无预生成说明，可点击下方按钮实时解读。</div>';
     }
-    // v2：本处 AI 评审发现（若有）
+    // v2：本处 AI 发现（若有）
     const fs = findingsOf(id);
     if (fs.length) {
-      html += '<div class="card-findings"><div class="cf-title">本处 AI 评审发现（' + fs.length + ' 条 · 处置在「评审发现」面板）</div>' +
+      html += '<div class="card-findings"><div class="cf-title">本处 AI 发现（' + fs.length + ' 条 · 处置在「发现清单」）</div>' +
         fs.map(f =>
           `<div class="card-sec"><span class="t" style="background:var(--sev-${f.severity}-soft);color:var(--sev-${f.severity})">${esc(SEV_LABEL[f.severity] || f.severity)} · ${esc(CAT_LABEL[f.category] || f.category)}</span>` +
           `${esc(f.title)}${f.status !== 'draft' ? '（' + esc(ST_LABEL[f.status] || f.status) + '）' : ''}</div>` +
@@ -1719,7 +1924,7 @@
   $('btnFindNext').addEventListener('click', () => gotoFindOffset(1));
   $('btnFindBackList').addEventListener('click', () => {
     renderFindingsPanel();
-    $('findingsMask').classList.remove('hidden');
+    openModal($('findingsMask'));
   });
 
   // 卡片里也能直接「仅生成此文件」：不用滚回文件头去找按钮
@@ -1750,7 +1955,7 @@
       updateCoverage(); renderFileList(); updateReviewBar({});
       refreshEstimate();
       $('btnKeepHunk').classList.add('hidden');
-      toast('已保存为该处的正式说明');
+      toast('已保存为正式说明');
     } catch (e) { toast(e.message); }
   });
 
@@ -1896,10 +2101,24 @@
     return tr && tr.closest('table.diff') ? tr : null;
   }
 
+  // v2.7.0：从已加载的完整 hunks 里拼出某一处的上下文（划词分析用）
+  function hunkContextOf(filePath, hunkId) {
+    if (!hunkId) return '';
+    const full = state.fileCache.get(filePath);
+    if (!Array.isArray(full)) return '';
+    const h = full.find(x => x && x.id === hunkId);
+    if (!h || !Array.isArray(h.lines) || !h.lines.length) return '';
+    const head = h.header ? h.header + '\n' : '';
+    return (head + h.lines.slice(0, 120).join('\n')).slice(0, 1600);
+  }
+
   function hunkHeadOf(tr) {
     let p = tr.previousElementSibling;
     while (p) {
-      if (p.classList.contains('hunk-head')) return (p.textContent || '').split(' · ')[0].trim();
+      // v2.7.0：hunk 头文本已改成「第 N 行附近 · 函数名」，原始 @@ 头放 dataset 里，避免文本切分失准
+      if (p.classList.contains('hunk-head')) {
+        return p.dataset.header || (p.textContent || '').split(' · ')[0].trim();
+      }
       p = p.previousElementSibling;
     }
     return '';
@@ -1960,8 +2179,9 @@
       : '';
 
     const hunkId = rows.map(tr => tr.dataset.hunkId).filter(Boolean)[0] || '';
-    const ctx = hunkId ? findHunk(hunkId) : null;
-    const hunkContext = ctx && ctx.hunk.diffText ? ctx.hunk.diffText.slice(0, 1600) : '';
+    // v2.7.0：state.files 是轻量视图（liteFile，不含 diffText），从它取上下文永远是空串。
+    // 改从已加载的完整 hunks（state.fileCache）里拼出这一处的代码，服务端才拿得到上下文。
+    const hunkContext = hunkContextOf(filePath, hunkId);
 
     const rect = range.getBoundingClientRect();
     const sc = scrollerXY();          // 页面绝对坐标的换算要基于真实滚动容器（main），window.scrollX/Y 恒为 0
@@ -2257,9 +2477,8 @@
       setTimeout(() => { if (wasRow || !window.getSelection().isCollapsed) maybeShowSelHint(); }, 10);
     }, true);
 
-    // 键盘扩选（Shift+方向键 / Cmd+A）与 Esc 收起
+    // 键盘扩选（Shift+方向键 / Cmd+A）；Esc 由集中式快捷键 handler 统一处理
     document.addEventListener('keyup', e => {
-      if (e.key === 'Escape') { hideSelHint(); closeSelCard(); return; }
       const extend = (e.shiftKey && /^Arrow/.test(e.key)) || (e.key === 'a' && (e.metaKey || e.ctrlKey));
       if (extend) setTimeout(maybeShowSelHint, 10);
     }, true);
@@ -2274,6 +2493,7 @@
     const bar = $('reviewBar');
     if (!state.files.length) { bar.classList.add('hidden'); return; }
     bar.classList.remove('hidden');
+    refreshRepoCtx();                 // v2.7.0：状态行首位是「repo 名 · base → target」，点一下展开配置区
     const metaEl = $('reviewMeta');
     const meta = state.store && state.store.meta;
     const n = state.store && state.store.hunks ? Object.keys(state.store.hunks).length : 0;
@@ -2294,12 +2514,6 @@
           (meta.findingsModel ? ` · 发现模型 ${meta.findingsModel}` : '')
         : `尚未生成说明（共 ${total} 处改动可解读）`;
     }
-    $('btnRegen').disabled = !state.key || !!state.mr;
-    $('btnClear').disabled = !state.key;
-    $('btnExport').disabled = !(state.store && state.store.md);
-    $('btnFindings').disabled = !state.key;
-    $('btnReport').disabled = !state.key;
-    $('btnArchive').disabled = !state.key;
     $('kbToggle').checked = state.useKb;
     updateKbCountLabel();
     // MR 模式：说明生成/知识库不可用（无本地 git），显示 MR 徽章与回写按钮
@@ -2308,23 +2522,51 @@
       mrB.classList.toggle('hidden', !state.mr);
       if (state.mr) mrB.textContent = `GitLab MR !${state.mr.iid} · ${state.mr.title || ''}`.slice(0, 80);
     }
-    const push = $('btnGitlabPush');
-    if (push) push.classList.toggle('hidden', !state.mr);
+    // 「更多」菜单里的「回写」小节只对 MR 评审显示（整段一起显隐，避免留下空标题）
+    const pushWrap = $('moreMrWrap');
+    if (pushWrap) pushWrap.classList.toggle('hidden', !state.mr);
     if (state.mr) {
-      $('btnGenerate').disabled = true;
-      $('btnGenerate').title = 'MR 模式：说明生成需本地仓库（可用「AI 评审发现」）';
       $('kbToggle').disabled = true;
     } else {
-      // v2.6.30：从 MR 切回本地仓库时必须显式恢复主按钮（含 title），
-      // 否则一旦在 MR 模式下禁用过，「生成 AI 说明」就永久不可用
-      $('btnGenerate').disabled = false;
-      $('btnGenerate').title = '为差异生成 AI 改动说明（可先查看成本评估）';
       $('kbToggle').disabled = !state.kbDocs;
     }
+    // 主按钮在 MR 模式下不可用（没有本地 git），title 要说明原因 —— 但别覆盖角色门控写下的 title
+    const genBtn = $('btnGenerate');
+    if (genBtn && !genBtn.dataset.origTitle) {
+      genBtn.title = state.mr
+        ? 'MR 模式：说明生成需本地仓库（可用「运行 AI 检查」）'
+        : '为差异生成 AI 改动说明（可先查看成本评估）';
+    }
+    // v2.7.0：动作按钮的可用性集中判断（有对象 + 角色够），避免「点了才吃 403」
+    syncActionAvailability();
     // 评审模式段：并行仅在配置了副模型时可用
     syncFindingsModeSeg();
     renderRiskBadges();
     refreshCommentCount();
+    refreshFindingsBadge();
+  }
+
+  // v2.7.0：评审栏最左「repo 名 · base → target」，点击展开配置区（路径信息回到它该在的位置）
+  function repoShortName() {
+    const p = state.repo || $('repoPath').value.trim() || '';
+    return p.split(/[/\\]/).filter(Boolean).pop() || '未选择仓库';
+  }
+  function refreshRepoCtx() {
+    const el = $('rbRepoCtx');
+    if (!el) return;
+    const base = state.base || $('baseBranch').value || '?';
+    const target = state.target || $('targetBranch').value || '?';
+    el.textContent = `${repoShortName()} · ${base} → ${target}`;
+    el.title = `当前评审对象：${state.repo || '（未加载仓库）'}\n${base} → ${target}\n点击展开配置区，换仓库 / 换分支`;
+  }
+
+  // v2.7.0：导航「发现清单」上的待处置徽章（0 条时不显示）
+  function refreshFindingsBadge() {
+    const el = $('findingsBadge');
+    if (!el) return;
+    const n = allFindings().filter(f => f.status === 'draft').length;
+    el.textContent = n ? ` ${n}` : '';
+    el.title = n ? `${n} 条待处置（草稿）` : '';
   }
 
   function syncFindingsModeSeg() {
@@ -2356,7 +2598,7 @@
       const on = counts[s] > 0;
       const active = state.sevFilter === s;
       return `<span class="risk-chip sev-chip ${s === 'blocker' ? '' : 'sev-' + s}${active ? ' active' : ''}${on ? '' : ' off'}"` +
-        ` data-sev="${s}" title="${on ? '点击只看「' + SEV_LABEL[s] + '」级发现（再点取消筛选）' : '当前没有该等级的待处理发现'}">${SEV_LABEL[s]} <b>${counts[s]}</b></span>`;
+        ` data-sev="${s}" title="${on ? '点击只看「' + SEV_LABEL[s] + '」级发现（再点取消筛选）' : '当前没有该等级的待处置项'}">${SEV_LABEL[s]} <b>${counts[s]}</b></span>`;
     }).join('') + (open.length < all.length
       ? `<span class="risk-chip none">已处置 ${all.length - open.length}</span>` : '');
     el.querySelectorAll('.sev-chip:not(.off)').forEach(chip => {
@@ -2369,7 +2611,7 @@
     state.sevFilter = (state.sevFilter === sev) ? null : sev;
     renderRiskBadges();
     renderFindingsPanel();
-    $('findingsMask').classList.remove('hidden');
+    openModal($('findingsMask'));
   }
 
   function updateKbCountLabel() {
@@ -2412,23 +2654,27 @@
 
   $('btnRegen').addEventListener('click', () => openCostModal('all'));
 
-  // 「更多」菜单：点任一项后自动收起；点面板外面 / 按 Esc 也收起（原生 details 不会自己关）
+  // 「更多」/「报告」菜单：点任一项后自动收起；点面板外面也收起（原生 details 不会自己关）；
+  // Esc 收起由集中式快捷键 handler 的 closeTopLayer() 统一处理
   (() => {
-    const menu = $('moreMenu');
-    if (!menu) return;
-    menu.querySelectorAll('.more-body button').forEach(b => {
-      b.addEventListener('click', () => { menu.open = false; });
-    });
+    const menus = [$('moreMenu'), $('reportMenu')].filter(Boolean);
+    for (const menu of menus) {
+      menu.querySelectorAll('.more-body button').forEach(b => {
+        b.addEventListener('click', () => { menu.open = false; });
+      });
+    }
     document.addEventListener('click', (e) => {
-      if (menu.open && !menu.contains(e.target)) menu.open = false;
-    });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && menu.open) menu.open = false;
+      for (const menu of menus) {
+        if (menu.open && !menu.contains(e.target)) menu.open = false;
+      }
     });
   })();
 
   $('btnExport').addEventListener('click', () => {
-    if (state.key) window.location.href = '/api/export?key=' + state.key;
+    if (!state.key) return;
+    // v2.7.0：导不出时给一句为什么（原来是无声无息什么都不发生）
+    if (!(state.store && state.store.md)) { toast('还没有生成说明，导不出 AI_REVIEW.md'); return; }
+    window.location.href = '/api/export?key=' + state.key;
   });
 
   // ---------- 生成流程（含成本确认） ----------
@@ -2457,7 +2703,7 @@
   function openCostModal(defaultScope, fixedPaths, fixedEst, fixedHunks, viaAgent) {
     if (!state.key) return;
     const scopeAll = defaultScope === 'all';
-    $('costMask').classList.remove('hidden');
+    openModal($('costMask'));
     $('costMask').dataset.fixedPaths = fixedPaths ? JSON.stringify(fixedPaths) : '';
     $('costMask').dataset.fixedHunks = fixedHunks && fixedHunks.length ? JSON.stringify(fixedHunks) : '';
     // 固定了文件/改动（「仅生成此文件」「重建这几处」）时范围没得选，只保留生成方式
@@ -2548,7 +2794,7 @@
     return state.files.filter(f => !f.hunks.every(h => covered.has(h.id))).map(f => f.path);
   }
 
-  $('btnCostCancel').addEventListener('click', () => $('costMask').classList.add('hidden'));
+  $('btnCostCancel').addEventListener('click', () => closeModal($('costMask')));
 
   const SCOPE_NOTES = {
     'missing|model': '仅对尚未有说明的文件调用模型，费用最低。',
@@ -2633,7 +2879,7 @@
     const wantFc = viaAgent && $('chkFlowchart').checked; // v2.6：仅 agent 模式可勾选
     const fixed = $('costMask').dataset.fixedPaths;
     const fixedHunks = $('costMask').dataset.fixedHunks;
-    $('costMask').classList.add('hidden');
+    closeModal($('costMask'));
     if (fixedHunks && fixedHunks !== 'undefined' && fixedHunks !== '') {
       doGenerate(fixed && fixed !== 'undefined' && fixed !== '' ? JSON.parse(fixed) : null,
         true, JSON.parse(fixedHunks), viaAgent, wantFc);
@@ -2680,11 +2926,30 @@
     return bar;
   }
 
+  // v2.7.0：进度框按 jobId 各建各的（progressBox-<jobId>）。原来所有任务共用一个 #progressBox，
+  // 后启动的任务会把前一个的进度条与「停止」按钮整块覆盖掉（生成 + 检查同时跑时必现）。
+  function jobBoxId(jobId) {
+    return 'progressBox-' + String(jobId).replace(/[^\w-]/g, '');
+  }
+
+  // 轮询断网 / 超时：进度框头部换成「连接中断」+「重新连接」，不再一声不响地把进度条删掉
+  function renderJobDisconnected(box, what, jobId, err) {
+    const head = box.querySelector('.progress-head');
+    if (!head) return;
+    head.innerHTML = '<span class="ph-what">连接中断，任务可能仍在服务端运行</span>' +
+      '<button class="mini" type="button" title="重新开始轮询这个任务">重新连接</button>';
+    const btn = head.querySelector('button');
+    if (btn) btn.addEventListener('click', () => pollJob(jobId, what));
+    if (err && err.message) box.title = err.message;
+  }
+
   function pollJob(jobId, label) {
-    let box = document.getElementById('progressBox');
+    const boxId = jobBoxId(jobId);
+    let box = document.getElementById(boxId);
     if (!box) {
-      box = document.createElement('div'); box.id = 'progressBox';
+      box = document.createElement('div'); box.id = boxId;
       box.className = 'progress';
+      box.dataset.jobId = String(jobId);
       box.setAttribute('role', 'status');        // v2.6.30：进度区对读屏可感知（礼貌级播报）
       box.setAttribute('aria-live', 'polite');
       jobBarHost().appendChild(box);
@@ -2692,11 +2957,12 @@
     const what = label || '生成';
     // v2.6.14：进度条头部加「停止」按钮（服务端在文件间检查取消标记，优雅停 + 已完成部分保留）
     box.innerHTML =
-      `<div class="progress-head"><span>${esc(what)}中…</span>` +
-      `<button class="mini danger" id="btnJobStop" title="当前文件跑完后停止，已生成的部分会保留">停止</button></div>` +
+      `<div class="progress-head"><span class="ph-what">${esc(what)}中…</span>` +
+      `<button class="mini danger" title="当前文件跑完后停止，已生成的部分会保留">停止</button></div>` +
       '<div class="progress-lines"></div>';
+    box.title = '';
     const linesEl = box.querySelector('.progress-lines');
-    const stopBtn = box.querySelector('#btnJobStop');
+    const stopBtn = box.querySelector('.progress-head button');
     let stopRequested = false;
     stopBtn.addEventListener('click', async () => {
       if (stopRequested) return;
@@ -2735,16 +3001,20 @@
           }
           setTimeout(() => box.remove(), isCanceled ? 10000 : 6000);
         }
-      } catch (e) { clearInterval(timer); toast(e.message); }
+      } catch (e) {
+        // v2.7.0：断网 / 超时不许静默：保留进度框，告诉用户任务可能还在跑，并给重连入口
+        clearInterval(timer);
+        renderJobDisconnected(box, what, jobId, e);
+      }
     }, 1200);
   }
 
   // ---------- 知识库 ----------
   $('btnKb').addEventListener('click', async () => {
     await renderKbList();
-    $('kbMask').classList.remove('hidden');
+    openModal($('kbMask'));
   });
-  $('btnKbClose').addEventListener('click', () => $('kbMask').classList.add('hidden'));
+  $('btnKbClose').addEventListener('click', () => closeModal($('kbMask')));
 
   async function refreshKbCount() {
     if (!state.repo) return;
@@ -2880,7 +3150,22 @@
   });
 
   $('btnSettings').addEventListener('click', async () => {
-    const s = await api('/api/settings');
+    // v2.7.0：读取失败必须有反馈（原来是裸 await，抛出去谁也看不见，按钮像是点了没反应），
+    // 且按钮要保持可用，让用户能再点一次。
+    const btn = $('btnSettings');
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '读取中…';
+    let s = null;
+    try {
+      s = await api('/api/settings');
+    } catch (e) {
+      toast('打开设置失败：' + (e.message || String(e)));
+      return;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
     settingsCache = s;
     $('setProvider').value = s.provider || 'glm';
     $('setApiKey').value = s.apiKey || '';
@@ -2904,9 +3189,9 @@
     $('setMsg').textContent = '';
     $('modelTestMsg').textContent = '';
     $('modelTestDiag').classList.add('hidden');
-    $('settingsMask').classList.remove('hidden');
+    openModal($('settingsMask'));
   });
-  $('btnSettingsCancel').addEventListener('click', () => $('settingsMask').classList.add('hidden'));
+  $('btnSettingsCancel').addEventListener('click', () => closeModal($('settingsMask')));
   $('btnSettingsSave').addEventListener('click', async () => {
     try {
       await api('/api/settings', {
@@ -2926,7 +3211,7 @@
         reviewAgents: collectReviewAgents(),
         arbitratorEnabled: $('setArbitrator').checked
       });
-      $('settingsMask').classList.add('hidden');
+      closeModal($('settingsMask'));
       toast($('setAgentOn').checked ? '已保存：解读将交给本地 agent' : '模型设置已保存');
       refreshAgentBadge();
       refreshModelCount();
@@ -3165,12 +3450,20 @@
   // ---------- AI 评审发现：面板 ----------
   $('btnFindingsPanel').addEventListener('click', () => {
     renderFindingsPanel();
-    $('findingsMask').classList.remove('hidden');
+    openModal($('findingsMask'));
   });
-  $('btnFindingsClose').addEventListener('click', () => $('findingsMask').classList.add('hidden'));
+  $('btnFindingsClose').addEventListener('click', () => closeModal($('findingsMask')));
 
   function renderFindingsPanelIfOpen() {
     if (!$('findingsMask').classList.contains('hidden')) renderFindingsPanel();
+  }
+
+  // v2.7.0：清单条目第二行不再暴露内部锚点 ID —— 显示「第 N 行附近」，裸锚点降到 title（排查时仍可见）
+  function findingPosText(hunkId) {
+    const ctx = findHunk(hunkId);
+    if (!ctx) return '位置未知（代码可能已变化）';
+    const r = parseHeader(ctx.hunk.header || '');
+    return `第 ${r.ns} 行附近`;
   }
 
   function renderFindingsPanel() {
@@ -3189,7 +3482,7 @@
     head.innerHTML = SEV_ORDER.map(s => {
       const on = counts[s] > 0;
       const active = state.sevFilter === s;
-      return `<span class="risk-chip sev-chip ${s === 'blocker' ? '' : 'sev-' + s}${active ? ' active' : ''}${on ? '' : ' off'}" data-sev="${s}" title="${on ? '点击只看该等级' : '当前没有该等级的待处理发现'}">${SEV_LABEL[s]} <b>${counts[s]}</b></span>`;
+      return `<span class="risk-chip sev-chip ${s === 'blocker' ? '' : 'sev-' + s}${active ? ' active' : ''}${on ? '' : ' off'}" data-sev="${s}" title="${on ? '点击只看该等级' : '当前没有该等级的待处置项'}">${SEV_LABEL[s]} <b>${counts[s]}</b></span>`;
     }).join('') +
       (state.sevFilter
         ? `<span class="risk-chip none sev-clear" title="清除筛选，显示全部等级">✕ 只看「${SEV_LABEL[state.sevFilter]}」· 清除筛选</span>`
@@ -3217,7 +3510,7 @@
           `<span class="st-tag ${f.status}">${esc(ST_LABEL[f.status] || f.status)}</span>` +
         '</div>' +
         `<div class="fi-title">${esc(f.title)}</div>` +
-        `<div class="fi-file">${esc(file)} · ${esc(f._hid)}${f.detectedBy ? ' · ' + esc(f.detectedBy) : ''}</div>` +
+        `<div class="fi-file" title="锚点 ${esc(f._hid)}">${esc(file)} · ${esc(findingPosText(f._hid))}${f.detectedBy ? ' · ' + esc(f.detectedBy) : ''}</div>` +
         (f.description ? `<div class="fi-desc">${esc(f.description)}</div>` : '') +
         (f.suggestion ? `<div class="fi-sug"><b>建议：</b>${esc(f.suggestion)}</div>` : '') +
         '<div class="fi-acts">' +
@@ -3239,7 +3532,7 @@
     const jumpFrom = (hunkId) => {
       const i = navIds.indexOf(hunkId);
       setFindNav(navIds, i < 0 ? 0 : i);
-      $('findingsMask').classList.add('hidden');
+      closeModal($('findingsMask'));
       jumpToHunk(hunkId);
     };
     list.querySelectorAll('button[data-jump]').forEach(btn => {
@@ -3263,7 +3556,7 @@
       if (list[index]) list[index] = r.finding;
       updateCoverage(); renderFindingsPanel(); updateReviewBar({});
       if (state.currentHunkId === hunkId) renderCardBody(hunkId);
-      toast(action === 'adopt' ? '已采纳并落为评审评论' : (action === 'dismiss' ? '已驳回（标记为误报）' : '已重新打开为待处理'));
+      toast(action === 'adopt' ? '已采纳并落成评论线程' : (action === 'dismiss' ? '已驳回（标记为误报）' : '已重新打开为待处置（草稿）'));
     } catch (e) { toast(e.message); }
   }
 
@@ -3278,7 +3571,7 @@
     const ctx = findHunk(hunkId);
     if (!ctx) { toast('该处改动不在当前差异里（代码可能已变化）'); return; }
     const idx = state.files.findIndex(f => f.path === ctx.file);
-    if (idx < 0) return;
+    if (idx < 0) { toast('该处所在文件不在当前文件列表里'); return; }
     scheduleLoad(idx);
     const tryScroll = (n) => {
       const rows = [...document.querySelectorAll(`tr[data-hunk-id="${hunkId}"]`)];
@@ -3290,9 +3583,29 @@
           state.pinned = true;
           setTimeout(() => showCard(ctx.file, ctx.hunk, hunkId, rows[0]), 80);
         }
-      } else if (n > 0) setTimeout(() => tryScroll(n - 1), 300);
+      } else if (n > 0) {
+        setTimeout(() => tryScroll(n - 1), 300);
+      } else {
+        // v2.7.0：跳不过去不许静默 —— 说清是文件加载超时，并把这个文件在树里高亮出来让人自己点
+        toast('该处所在文件加载超时，请从文件树手动打开');
+        highlightFileInTree(ctx.file);
+      }
     };
     setTimeout(() => tryScroll(12), 150);
+  }
+
+  // 在文件树里高亮某个文件（跳转失败的兜底指引）：必要时展开文件树并滚到它
+  function highlightFileInTree(path) {
+    if (!path) return;
+    if (fold.side) setFold('side', false);
+    const row = [...document.querySelectorAll('#fileTree .titem.file')].find(el => el.dataset.path === path);
+    if (!row) {
+      toast('文件树里找不到该文件（可能被筛选隐藏）：' + path);
+      return;
+    }
+    row.scrollIntoView({ block: 'nearest' });
+    row.style.outline = '2px solid var(--primary)';
+    setTimeout(() => { row.style.outline = ''; }, 2400);
   }
 
   // 卡片跟随交互同步导航：看的是序列内的块 → 更新「第 n/N 条」；
@@ -3338,6 +3651,84 @@
 
   // ================= v2.1 新增：认证 / 用户管理 / 在线评论 / 规则库 / 报告中心 / GitLab =================
 
+  // ---------- v2.7.0：角色门控（前端只做「别让你点了才吃 403」，真正的授权仍在服务端） ----------
+  // 权限映射与服务端 app/src/core/auth.js 的 ROUTE_PERMS 同源（该文件只读参考，前端不改它）。
+  const ROLE_RANK = { viewer: 0, developer: 1, reviewer: 2, admin: 3, owner: 4 };
+  const ROUTE_PERMS = {
+    'POST /api/diff': 'developer',
+    'POST /api/generate': 'developer',
+    'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
+    'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
+    'POST /api/comments/add': 'developer',
+    'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'developer',
+    'POST /api/job/cancel': 'developer', 'POST /api/llm/test': 'developer',
+    'POST /api/agent/status': 'developer',
+    'POST /api/findings/generate': 'reviewer', 'POST /api/findings/act': 'reviewer',
+    'POST /api/comments/act': 'reviewer', 'POST /api/hunk/keep': 'reviewer',
+    'POST /api/store/clear': 'reviewer', 'POST /api/report/archive': 'reviewer',
+    'POST /api/kb/add': 'reviewer', 'POST /api/kb/delete': 'reviewer',
+    'POST /api/gitlab/push': 'reviewer',
+    'POST /api/settings': 'admin', 'POST /api/rules/save': 'admin', 'POST /api/rules/delete': 'admin',
+    'POST /api/reports/delete': 'admin',
+    'POST /api/users/create': 'admin', 'POST /api/users/update': 'admin',
+    'POST /api/users/delete': 'owner'
+  };
+  const needRoleFor = route => ROUTE_PERMS[route] || 'viewer';
+  // 个人模式（auth.enabled=false）= 本机单用户，服务端按 owner 处理，这里保持一致
+  function currentRole() {
+    if (state.authEnabled === false) return 'owner';
+    return (state.user && state.user.role) || 'viewer';
+  }
+  function roleAllows(route) {
+    return (ROLE_RANK[currentRole()] || 0) >= (ROLE_RANK[needRoleFor(route)] || 0);
+  }
+  function roleDenyTitle(route) {
+    const need = needRoleFor(route);
+    const cur = currentRole();
+    return `需要${ROLE_LABELS[need] || need}权限（你当前是${ROLE_LABELS[cur] || cur}）`;
+  }
+
+  // 一个动作按钮的可用性 = 「现在有可操作对象」且「角色够」；角色不足永远赢（点下去只会吃 403）
+  function setActionAvail(id, allow, route) {
+    const el = $(id);
+    if (!el) return;
+    const okRole = route ? roleAllows(route) : true;
+    el.disabled = !allow || !okRole;
+    if (!okRole) {
+      el.setAttribute('aria-disabled', 'true');
+      if (el.dataset.origTitle === undefined) el.dataset.origTitle = el.title || '';
+      el.title = roleDenyTitle(route);
+    } else {
+      el.removeAttribute('aria-disabled');
+      if (el.dataset.origTitle !== undefined) {
+        el.title = el.dataset.origTitle;
+        delete el.dataset.origTitle;
+      }
+    }
+  }
+
+  // 汇总所有写操作按钮的可用性（幂等，可随处调用：登录后 / 打开弹窗时 / 刷新评审栏时）
+  function syncActionAvailability() {
+    const hasKey = !!state.key;
+    const hasMd = !!(state.store && state.store.md);
+    setActionAvail('btnGenerate', hasKey && !state.mr, 'POST /api/generate');
+    setActionAvail('btnFindings', hasKey, 'POST /api/findings/generate');
+    setActionAvail('btnRegen', hasKey && !state.mr, 'POST /api/generate');
+    setActionAvail('btnClear', hasKey, 'POST /api/store/clear');
+    setActionAvail('btnArchive', hasKey, 'POST /api/report/archive');
+    setActionAvail('btnReport', hasKey, null);
+    setActionAvail('btnExport', hasMd, null);
+    setActionAvail('btnKeepHunk', true, 'POST /api/hunk/keep');
+    setActionAvail('btnGitlabPush', !!state.mr, 'POST /api/gitlab/push');
+    setActionAvail('btnKbAdd', true, 'POST /api/kb/add');
+    setActionAvail('btnSettingsSave', true, 'POST /api/settings');
+    setActionAvail('btnRulesSave', true, 'POST /api/rules/save');
+    setActionAvail('btnRuleAdd', true, 'POST /api/rules/save');
+    setActionAvail('btnModelTest', true, 'POST /api/llm/test');
+    setActionAvail('btnAgentTest', true, 'POST /api/agent/status');
+    setActionAvail('btnUserCreate', true, 'POST /api/users/create');
+  }
+
   // ---------- 认证（本地/团队模式通用：v2.3 起默认登录） ----------
   const ROLE_LABELS = { viewer: '只读访客', developer: '开发者', reviewer: '评审员', admin: '管理员', owner: '所有者' };
 
@@ -3362,10 +3753,12 @@
     $('loginMsg').textContent = '';
   }
   function showLogin() {
-    if (!state.authEnabled) return;
+    // v2.7.0：判 «明确关掉了登录» 而不是 «还没探测完» —— state.authEnabled 初始值是 false，
+    // 用它做前置判断会把「探测完成前收到的 401」直接吞掉，用户看不到登录窗、也看不出为什么被拒。
+    if (state.authEnabled === false) return;
     $('loginMsg').textContent = '';
     setLoginMode(state.needSetup ? 'register' : loginMode);
-    $('loginMask').classList.remove('hidden');
+    openModal($('loginMask'));
     $('loginUser').focus();
   }
   $('btnLoginSwitch').addEventListener('click', () => setLoginMode(loginMode === 'register' ? 'login' : 'register'));
@@ -3380,10 +3773,13 @@
     if (!username || !password) { $('loginMsg').textContent = '请输入用户名和密码'; return; }
     try {
       const r = await api('/api/auth/login', { username, password });
-      $('loginMask').classList.add('hidden');
+      closeModal($('loginMask'));
       if (!r.enabled || !r.user || r.user.username === 'local') { applyAuthState(null); return; }
       applyAuthState(r.user);
-      location.reload();
+      // v2.7.0：登录成功后把因未登录被拦下的那次动作自动重放一次（否则用户要自己回忆刚才点了什么）。
+      // 重放过就留在当前页（页面状态刚恢复，刷新反而会打断），没重放才走原来的刷新。
+      const replayed = await replayPendingRequest();
+      if (!replayed) location.reload();
     } catch (e) { $('loginMsg').textContent = e.message; }
   }
   async function doRegister() {
@@ -3394,10 +3790,11 @@
     if (password.length < 6) { $('loginMsg').textContent = '密码至少 6 位'; return; }
     try {
       const r = await api('/api/auth/register', { username, password, displayName });
-      $('loginMask').classList.add('hidden');
+      closeModal($('loginMask'));
       state.needSetup = false;
       applyAuthState(r.user || null);
-      location.reload();
+      const replayed = await replayPendingRequest();
+      if (!replayed) location.reload();
     } catch (e) {
       if (e.code === 'USERNAME_TAKEN') {
         // 撞名 = 这个实例（或它指向的站点工作目录）里已经有这个账号：
@@ -3435,6 +3832,8 @@
       $('btnLogout').classList.add('hidden');
       $('btnUsers').classList.add('hidden');
     }
+    // v2.7.0：角色一变，所有写操作按钮的可用性都要跟着变（生成/检查/归档/知识库/设置…）
+    syncActionAvailability();
   }
 
   // 成员列表（评论 @ 提示用）：已登录即可读（viewer 起）
@@ -3512,11 +3911,11 @@
 
   // ---------- 用户管理（admin/owner） ----------
   $('btnUsers').addEventListener('click', openUsers);
-  $('btnUsersClose').addEventListener('click', () => $('usersMask').classList.add('hidden'));
+  $('btnUsersClose').addEventListener('click', () => closeModal($('usersMask')));
   async function openUsers() {
     $('usersMsg').textContent = '';
     await renderUsers();
-    $('usersMask').classList.remove('hidden');
+    openModal($('usersMask'));
   }
   async function renderUsers() {
     let r;
@@ -3591,26 +3990,32 @@
   // ---------- v2.2：行内评论浮层（diff 改动行直接评论，自动锚定 hunk） ----------
   const icBox = $('icBox');
   let icHunkId = null;
-  function openInlineComment(hunkId, anchorEl) {
+  // anchorRect：调用方已经量好的矩形（先量再隐藏的场景，如悬浮卡的「评论此改动」）
+  function openInlineComment(hunkId, anchorEl, anchorRect) {
     if (!state.key) { toast('先加载仓库差异或 MR'); return; }
     const ctx = findHunk(hunkId);
     if (!ctx) { toast('找不到该处改动'); return; }
     icHunkId = hunkId;
     $('icFile').textContent = ctx.file;
-    $('icPos').textContent = ctx.hunk.header;
+    $('icPos').textContent = hunkPosText(ctx.hunk);
+    $('icPos').title = ctx.hunk.header || '';
     $('icBody').value = '';
     $('icType').value = 'note';
     renderIcThread(hunkId);
     renderMentionBar('icMentionBar', 'icBody');   // 成员 @ 提示
     icBox.classList.remove('hidden');
-    if (anchorEl) {
-      const r = anchorEl.getBoundingClientRect();
+    const r = anchorRect || (anchorEl ? anchorEl.getBoundingClientRect() : null);
+    if (r && (r.width || r.height)) {
       const w = icBox.offsetWidth || 380;
       let left = Math.min(Math.max(8, r.right - w), Math.max(8, window.innerWidth - w - 16));
       let top = r.bottom + 8;
-      if (top + 260 > window.innerHeight - 12) top = Math.max(12, r.top - 270);
+      if (top + 260 > window.innerHeight - 12) top = Math.max(12, Math.min(r.top - 270, window.innerHeight - 272));
       icBox.style.left = Math.round(left) + 'px';
       icBox.style.top = Math.round(top) + 'px';
+    } else {
+      // 兜底：量不到锚点就贴右上角居中，至少不会跑到屏幕外
+      icBox.style.left = Math.round(Math.max(8, (window.innerWidth - (icBox.offsetWidth || 380)) / 2)) + 'px';
+      icBox.style.top = '80px';
     }
     setTimeout(() => $('icBody').focus(), 50);
   }
@@ -3650,9 +4055,18 @@
   $('btnCardComment').addEventListener('click', () => {
     const id = state.currentHunkId;
     if (!id) return;
+    // v2.7.0：先量位置再隐藏 —— 隐藏后 getBoundingClientRect() 全是 0，浮层会弹到左上角。
+    // 卡片量不到（还没布局 / 已被隐藏）就退回当前 hunk 的改动行做锚点。
+    let r = null;
+    const cr = card.getBoundingClientRect();
+    if (cr && (cr.width || cr.height)) r = cr;
+    if (!r) {
+      const row = document.querySelector(`tr[data-hunk-id="${id}"]`);
+      if (row) r = row.getBoundingClientRect();
+    }
     state.pinned = false;
     card.classList.add('hidden');
-    openInlineComment(id, card);
+    openInlineComment(id, null, r);
   });
   // 行内评论浮层拖拽（与说明卡一致的体验）
   (() => {
@@ -3683,8 +4097,82 @@
   function hideMask(m) {
     if (!m) return;
     if (m.id === 'loginMask' || m.id === 'siteMask') return;
-    m.classList.add('hidden');
+    closeModal(m);
   }
+
+  // ---------- v2.7.0：弹窗焦点管理（openModal / closeModal） ----------
+  // 问题：原来只要有新弹窗，焦点就留在触发它的按钮上（甚至被 body 吃掉），键盘用户开完弹窗要 Tab 十几次
+  // 才能进到弹窗里；关掉后又不知道焦点跑哪去了。这里统一：记住原焦点 → 打开后聚焦首个可交互元素 →
+  // Tab 在最上层弹窗内循环 → 关闭后还原焦点。
+  const modalStack = [];    // [{ mask, prevFocus }]
+  const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),summary,[tabindex]:not([tabindex="-1"])';
+
+  function focusablesIn(root) {
+    return [...root.querySelectorAll(FOCUSABLE)].filter(el => {
+      if (el.disabled) return false;
+      let p = el;
+      while (p && p !== root) {
+        if (p.classList && p.classList.contains('hidden')) return false;
+        p = p.parentElement;
+      }
+      return true;
+    });
+  }
+
+  function openModal(mask) {
+    if (!mask) return;
+    const already = modalStack.find(x => x.mask === mask);
+    const modal = mask.querySelector('.modal') || mask;
+    // 语义化：读屏把整块当成一个模态对话框
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    if (!modal.getAttribute('aria-label')) {
+      const h = modal.querySelector('h3');
+      if (h) modal.setAttribute('aria-label', (h.textContent || '').trim());
+    }
+    mask.classList.remove('hidden');
+    if (already) return;
+    modalStack.push({ mask, prevFocus: document.activeElement });
+    // 聚焦首个可交互元素：优先主操作按钮（= 用户最可能做的事），否则第一个输入框 / 链接
+    const list = focusablesIn(modal);
+    const target = list.find(el => el.classList.contains('primary')) || list[0] || modal;
+    try { target.focus(); } catch (e) { /* 某些元素不可聚焦，忽略 */ }
+  }
+
+  function closeModal(mask) {
+    const m = mask || (modalStack.length ? modalStack[modalStack.length - 1].mask : null);
+    if (!m) return;
+    m.classList.add('hidden');
+    const idx = modalStack.findIndex(x => x.mask === m);
+    const prevFocus = idx >= 0 ? modalStack[idx].prevFocus : null;
+    if (idx >= 0) modalStack.splice(idx, 1);
+    if (prevFocus && prevFocus !== document.body && document.contains(prevFocus) &&
+        typeof prevFocus.focus === 'function') {
+      try { prevFocus.focus(); return; } catch (e) { /* 忽略 */ }
+    }
+    // 原焦点已随 DOM 重建消失：退到上一个还开着的弹窗里，否则交回文档（别把焦点留在已隐藏的弹窗里）
+    const top = modalStack[modalStack.length - 1];
+    if (top) {
+      const l = focusablesIn(top.mask.querySelector('.modal') || top.mask);
+      if (l[0]) { try { l[0].focus(); } catch (e) { /* 忽略 */ } }
+    }
+  }
+
+  // Tab 循环限定在最上层弹窗内（不开弹窗时不拦截，页面里照常 Tab）
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Tab') return;
+    const top = modalStack[modalStack.length - 1];
+    if (!top) return;
+    const modal = top.mask.querySelector('.modal') || top.mask;
+    const list = focusablesIn(modal);
+    if (!list.length) return;
+    const first = list[0], last = list[list.length - 1];
+    const active = document.activeElement;
+    if (!modal.contains(active)) { e.preventDefault(); first.focus(); return; }
+    if (e.shiftKey && (active === first || active === modal)) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
+  });
+
   document.querySelectorAll('.mask').forEach(mask => {
     if (mask.id !== 'siteMask' && !mask.querySelector('.mask-x')) {
       // v2.4：目录选择弹窗在 HTML 里已有 #fsClose，别再注入一个重复的 ✕
@@ -3699,11 +4187,85 @@
       if (e.target === mask) hideMask(mask);   // 只有点在遮罩空白处才关（modal 内部点击不误关）
     });
   });
+
+  // ---------- v2.7.0：浮层关闭顺序（Esc 用；也用于「一次只留一层」） ----------
+  function closeTopLayer() {
+    if (!icBox.classList.contains('hidden')) { closeInlineComment(); return true; }
+    if (!selCardEl.classList.contains('hidden')) { closeSelCard(); return true; }
+    if (hintOn) { hideSelHint(); return true; }
+    if (!card.classList.contains('hidden')) {
+      state.pinned = false;
+      card.classList.add('hidden');
+      $('btnKeepHunk').classList.add('hidden');
+      state.findNav = null; renderFindNav();
+      return true;
+    }
+    const m = topVisibleMask();
+    if (m && m.id !== 'siteMask') { hideMask(m); return true; }
+    const mm = $('moreMenu'), rm = $('reportMenu');
+    if (mm && mm.open) { mm.open = false; return true; }
+    if (rm && rm.open) { rm.open = false; return true; }
+    return false;
+  }
+
+  // ---------- v2.7.0：键盘快捷键（集中到一个 handler，避免多处 keydown 互相打架） ----------
+  // j / k：下一处 / 上一处改动（与 vim 一致）；n / p：下一条 / 上一条发现；/：聚焦文件搜索；Esc：关最上层浮层
+  function isTypingTarget(el) {
+    if (!el) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+    return !!el.isContentEditable;
+  }
+  function visibleHunkIds() {
+    const out = [];
+    const seen = new Set();
+    document.querySelectorAll('#diffView tr[data-hunk-id]').forEach(tr => {
+      const id = tr.dataset.hunkId;
+      if (!id || seen.has(id)) return;
+      seen.add(id); out.push(id);
+    });
+    return out;
+  }
+  function gotoAdjacentHunk(delta) {
+    const ids = visibleHunkIds();
+    if (!ids.length) { toast('当前没有可跳转的改动'); return; }
+    let i = ids.indexOf(state.currentHunkId);
+    if (i < 0) i = delta > 0 ? -1 : ids.length;
+    const next = ids[Math.min(ids.length - 1, Math.max(0, i + delta))];
+    if (!next || next === state.currentHunkId) { toast(delta > 0 ? '已经是最后一处改动' : '已经是第一处改动'); return; }
+    jumpToHunk(next);
+  }
+  function gotoAdjacentFinding(delta) {
+    const list = allFindings().filter(f => !state.sevFilter || f.severity === state.sevFilter);
+    const ids = [...new Set(list.map(f => f._hid).filter(Boolean))];
+    if (!ids.length) { toast('还没有可跳转的发现'); return; }
+    let i = ids.indexOf(state.currentHunkId);
+    if (i < 0) i = delta > 0 ? -1 : ids.length;
+    const idx = Math.min(ids.length - 1, Math.max(0, i + delta));
+    const next = ids[idx];
+    if (!next) return;
+    setFindNav(ids, idx);
+    jumpToHunk(next);
+  }
   document.addEventListener('keydown', e => {
+    // Esc 优先：任何场景下都要能关掉最上层浮层（输入框里也一样，但不吞掉用户的输入内容）
     if (e.key === 'Escape') {
-      if (!icBox.classList.contains('hidden')) return closeInlineComment();
-      const m = topVisibleMask();
-      if (m && m.id !== 'siteMask') hideMask(m);
+      if (closeTopLayer()) e.preventDefault();
+      return;
+    }
+    if (isTypingTarget(e.target)) return;     // 正在打字：快捷键一律让路
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (!e.key) return;
+    const k = e.key;
+    if (k === 'j' || k === 'J') { e.preventDefault(); gotoAdjacentHunk(1); return; }
+    if (k === 'k' || k === 'K') { e.preventDefault(); gotoAdjacentHunk(-1); return; }
+    if (k === 'n' || k === 'N') { e.preventDefault(); gotoAdjacentFinding(1); return; }
+    if (k === 'p' || k === 'P') { e.preventDefault(); gotoAdjacentFinding(-1); return; }
+    if (k === '/') {
+      e.preventDefault();
+      if (fold.side) setFold('side', false);
+      const f = $('fileFilter');
+      if (f) { f.focus(); f.select(); }
     }
   });
 
@@ -3743,20 +4305,20 @@
     el.textContent = threads.length ? ` ${threads.length}` : '';
   }
   $('btnComments').addEventListener('click', openComments);
-  $('btnCommentsClose').addEventListener('click', () => $('commentsMask').classList.add('hidden'));
+  $('btnCommentsClose').addEventListener('click', () => closeModal($('commentsMask')));
 
   async function openComments() {
     if (!state.key) { toast('先加载仓库差异或 MR'); return; }
     await refreshStore();
     renderComments();
-    $('commentsMask').classList.remove('hidden');
+    openModal($('commentsMask'));
   }
 
   function renderComments() {
     const list = $('commentsList');
     const threads = allCommentThreads();
     const open = threads.filter(t => !t.resolved).length;
-    $('commentsStat').textContent = threads.length ? `（${threads.length} 个话题 · 讨论中 ${open}）` : '';
+    $('commentsStat').textContent = threads.length ? `（${threads.length} 个线程 · 讨论中 ${open}）` : '';
     if (!threads.length) {
       list.innerHTML = '<div class="empty">还没有评论。在上方选择一处改动发布第一条评审意见；采纳的 AI 发现也会出现在这里。</div>';
     } else {
@@ -3797,7 +4359,7 @@
       });
       list.querySelectorAll('.cmt-file[data-jump]').forEach(el => {
         el.style.cursor = 'pointer';
-        el.addEventListener('click', () => { $('commentsMask').classList.add('hidden'); jumpToHunk(el.dataset.jump); });
+        el.addEventListener('click', () => { closeModal($('commentsMask')); jumpToHunk(el.dataset.jump); });
       });
     }
     // 新增评论的改动处选择器
@@ -3813,7 +4375,7 @@
     const ai = String(c.author || '').startsWith('ai:') || c.via === 'ai';
     const who = authorLabel(c.author);
     return `<div class="cm-msg${ai ? ' cm-ai' : ''}">` +
-      `<b>${esc(who)}</b>${ai ? ' <span class="ai-tag">AI 草稿</span>' : ''}` +
+      `<b>${esc(who)}</b>${ai ? ' <span class="ai-tag">' + ST_LABEL.draft + '</span>' : ''}` +
       `<span class="cm-meta">${CM_TYPE_LABEL[c.type] || c.type} · ${fmtTime(c.createdAt)}${c.mentions && c.mentions.length ? ' · @' + esc(c.mentions.join(' @')) : ''}</span>` +
       `<div class="cm-body">${esc(c.body)}</div></div>`;
   }
@@ -3842,7 +4404,7 @@
   async function actComment(hunkId, commentId, action) {
     try {
       await api('/api/comments/act', { key: state.key, hunkId, commentId, action });
-      toast(action === 'resolve' ? '话题已标记解决' : '话题已重新打开');
+      toast(action === 'resolve' ? '线程已标记解决' : '线程已重新打开');
       await refreshStore();
       renderComments(); refreshCommentCount();
       updateCoverage();
@@ -3852,7 +4414,7 @@
   // ---------- 评审规则库（M4） ----------
   let rulesDraft = null;
   $('btnRules').addEventListener('click', openRules);
-  $('btnRulesClose').addEventListener('click', () => $('rulesMask').classList.add('hidden'));
+  $('btnRulesClose').addEventListener('click', () => closeModal($('rulesMask')));
   const RULE_CAT_LABEL = {
     bug: '缺陷（逻辑/边界/空值）', security: '安全（注入/越权/密钥）', concurrency: '并发（竞态/锁）',
     performance: '性能（N+1/重活/内存）', design: '设计（职责/抽象）',
@@ -3863,7 +4425,7 @@
     catch (e) { toast(e.message); return; }
     renderRules();
     $('rulesMsg').textContent = '';
-    $('rulesMask').classList.remove('hidden');
+    openModal($('rulesMask'));
   }
   function renderRules() {
     $('rulesCats').innerHTML = rulesDraft.categories.map((c, i) =>
@@ -3914,17 +4476,17 @@
       const r = await api('/api/rules/save', { categories: rulesDraft.categories, custom: rulesDraft.custom });
       rulesDraft = r.rules;
       toast('规则库已保存，下次「AI 评审发现」即生效');
-      $('rulesMask').classList.add('hidden');
+      closeModal($('rulesMask'));
     } catch (e) { $('rulesMsg').textContent = e.message; }
   });
 
   // ---------- 报告中心（M5b） ----------
   $('btnReports').addEventListener('click', openReports);
-  $('btnReportsClose').addEventListener('click', () => $('reportsMask').classList.add('hidden'));
+  $('btnReportsClose').addEventListener('click', () => closeModal($('reportsMask')));
   async function openReports() {
     const el = $('reportsList');
     el.innerHTML = '<div class="empty">读取中…</div>';
-    $('reportsMask').classList.remove('hidden');
+    openModal($('reportsMask'));
     let r;
     try { r = await api('/api/reports'); }
     catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
@@ -3976,13 +4538,13 @@
     } catch (e) { glConfigured = false; }
   }
   $('btnGitlab').addEventListener('click', openGitlab);
-  $('btnGitlabClose').addEventListener('click', () => $('gitlabMask').classList.add('hidden'));
+  $('btnGitlabClose').addEventListener('click', () => closeModal($('gitlabMask')));
   async function openGitlab() {
     $('gitlabStatus').textContent = glConfigured ? '' : 'GitLab 未配置：在 config.yaml 里填写 gitlab.baseUrl 与 gitlab.token 后重启。';
     $('glProjects').innerHTML = '';
     $('glMrsWrap').classList.add('hidden');
     $('gitlabMsg').textContent = '';
-    $('gitlabMask').classList.remove('hidden');
+    openModal($('gitlabMask'));
     if (glConfigured) await searchProjects('');
   }
   async function searchProjects(text) {
@@ -4021,7 +4583,7 @@
           btn.disabled = true;
           try {
             const r = await api('/api/gitlab/import', { projectId: btn.dataset.glImport, iid: btn.dataset.iid });
-            $('gitlabMask').classList.add('hidden');
+            closeModal($('gitlabMask'));
             await loadMr(r.key);
           } catch (e) { $('gitlabMsg').textContent = e.message; btn.disabled = false; }
         });
@@ -4032,7 +4594,7 @@
   // 回写 MR 评论
   $('btnGitlabPush').addEventListener('click', async () => {
     if (!state.mr || !state.key) return;
-    const scope = prompt('回写范围：\n1 = 只回写已采纳的发现\n2 = 回写全部待处理发现\n3 = 回写全部发现\n（AI 发现仅辅助判断，回写后由人在 MR 上继续讨论）', '1');
+    const scope = prompt('回写范围：\n1 = 只回写已采纳的发现\n2 = 回写全部待处置（草稿）发现\n3 = 回写全部发现\n（AI 发现仅辅助判断，回写后由人在 MR 上继续讨论）', '1');
     if (!scope) return;
     const scopeVal = scope === '2' ? 'open' : (scope === '3' ? 'all' : 'adopted');
     try {
