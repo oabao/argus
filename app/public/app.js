@@ -1286,7 +1286,10 @@
                : `<span class="covered">${hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明'}</span>`) +
       `<span class="spacer"></span>` +
       (skipWhy ? '' :
-        `<button class="mini" data-gen-file="${esc(f.path)}" title="按当前模型/agent 配置重建这个文件的说明与流程图（覆盖旧产物，成本最小）">仅生成此文件</button>`);
+        // v2.7.0（5.7）：MR 模式无本地仓库，单文件生成禁用并说明原因
+        (state.mr
+          ? `<button class="mini" data-gen-file="${esc(f.path)}" disabled title="MR 模式：说明生成需本地仓库（可用「运行 AI 检查」）">仅生成此文件</button>`
+          : `<button class="mini" data-gen-file="${esc(f.path)}" title="按当前模型/agent 配置重建这个文件的说明与流程图（覆盖旧产物，成本最小）">仅生成此文件</button>`));
     block.appendChild(title);
 
     // v2.7.0：被跳过的文件（二进制改动 / 仅权限变更）不能留一片空白 —— 明确说明为什么没有代码可看
@@ -2531,11 +2534,24 @@
       $('kbToggle').disabled = !state.kbDocs;
     }
     // 主按钮在 MR 模式下不可用（没有本地 git），title 要说明原因 —— 但别覆盖角色门控写下的 title
+    const mrWhy = 'MR 模式：说明生成需本地仓库（可用「运行 AI 检查」）';
     const genBtn = $('btnGenerate');
     if (genBtn && !genBtn.dataset.origTitle) {
       genBtn.title = state.mr
-        ? 'MR 模式：说明生成需本地仓库（可用「运行 AI 检查」）'
+        ? mrWhy
         : '为差异生成 AI 改动说明（可先查看成本评估）';
+    }
+    // v2.7.0（5.7）：「全部重算」与说明卡上的「仅生成此文件」同样在 MR 模式禁用并说明原因
+    const regenBtn = $('btnRegen');
+    if (regenBtn && !regenBtn.dataset.origTitle) {
+      regenBtn.title = state.mr
+        ? mrWhy
+        : '忽略已有产物，全部重新生成（会先弹成本确认）';
+    }
+    const genFileBtn = $('btnGenFile');
+    if (genFileBtn) {
+      genFileBtn.disabled = !!state.mr;
+      genFileBtn.title = state.mr ? mrWhy : '只给这个文件生成说明（成本最小）';
     }
     // v2.7.0：动作按钮的可用性集中判断（有对象 + 角色够），避免「点了才吃 403」
     syncActionAvailability();
@@ -3512,6 +3528,8 @@
         `<div class="fi-title">${esc(f.title)}</div>` +
         `<div class="fi-file" title="锚点 ${esc(f._hid)}">${esc(file)} · ${esc(findingPosText(f._hid))}${f.detectedBy ? ' · ' + esc(f.detectedBy) : ''}</div>` +
         (f.description ? `<div class="fi-desc">${esc(f.description)}</div>` : '') +
+        // v2.7.0（5.3）：「依据」（evidence）与描述/建议同级展示，只读
+        (f.evidence ? `<div class="fi-desc"><b>依据：</b>${esc(f.evidence)}</div>` : '') +
         (f.suggestion ? `<div class="fi-sug"><b>建议：</b>${esc(f.suggestion)}</div>` : '') +
         '<div class="fi-acts">' +
           (f.status === 'draft'
@@ -3946,11 +3964,14 @@
     });
     el.querySelectorAll('button[data-ureset]').forEach(btn => {
       btn.addEventListener('click', async () => {
-        const pw = prompt('输入新密码（≥6 位）：');
-        if (!pw) return;
+        // v2.7.0（5.6）：重置密码改为前端生成随机密码，不再让管理员手输明文
+        const u = r.users.find(x => x.id === btn.dataset.ureset);
+        if (!confirm(`将为「${u ? (u.displayName || u.username) : ''}」生成随机新密码，旧密码立即失效。继续？`)) return;
+        const pw = genRandomPassword();
         try {
           await api('/api/users/update', { id: btn.dataset.ureset, password: pw });
-          toast('密码已重置');
+          // 只显示这一次：复制后线下告知用户
+          prompt('密码已重置，请复制新密码并线下告知用户（只显示这一次）：', pw);
         } catch (e) { $('usersMsg').textContent = e.message; }
       });
     });
@@ -3973,14 +3994,22 @@
       });
     });
   }
+  // 重置密码用：加密安全随机口令（剔除易混淆字符，12 位）
+  function genRandomPassword() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+    const buf = new Uint32Array(12);
+    crypto.getRandomValues(buf);
+    return Array.from(buf, n => chars[n % chars.length]).join('');
+  }
   $('btnUserCreate').addEventListener('click', async () => {
     try {
       await api('/api/users/create', {
         username: $('newUserName').value.trim(),
+        displayName: $('newUserDisplayName').value.trim(),
         password: $('newUserPass').value,
         role: $('newUserRole').value
       });
-      $('newUserName').value = ''; $('newUserPass').value = '';
+      $('newUserName').value = ''; $('newUserDisplayName').value = ''; $('newUserPass').value = '';
       $('usersMsg').textContent = '';
       toast('用户已创建');
       renderUsers();

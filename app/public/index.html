@@ -4,37 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
-<link rel="stylesheet" href="/styles.css?v=2.6.31">
-<!-- v2.7.0（本波前端审计）：新增交互元素的最小样式兜底。
-     正式规则由下一波样式审计移入 styles.css，移入后删除本块即可（类名保持不变）。 -->
-<style id="uiPatch">
-  .more-sec{font-size:11px;color:var(--muted);padding:6px 10px 2px;letter-spacing:.04em}
-  .more-body .more-sec:not(:first-child){border-top:1px solid var(--border);margin-top:4px}
-  .more-desc{display:block;font-size:11px;color:var(--muted);line-height:1.35;margin-top:2px}
-  .more-body button b{display:block;font-size:13px}
-  .rb-repo-ctx{background:none;border:0;padding:0 4px 0 0;font:inherit;color:var(--text);cursor:pointer;
-    max-width:46vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .rb-repo-ctx:hover{color:var(--primary);text-decoration:underline}
-  .cfg-datadir{font-size:11px;color:var(--muted);padding:4px 0 0;word-break:break-all}
-  .sec-title{font-size:12px;letter-spacing:.04em;color:var(--muted);margin:14px 0 6px;
-    padding-top:10px;border-top:1px solid var(--border)}
-  .sec-title:first-of-type{margin-top:6px}
-  .skipped-note{padding:10px 14px;color:var(--muted);font-size:12px;
-    background:var(--panel-2);box-shadow:inset 3px 0 0 var(--border-2)}
-  /* 懒加载失败的占位块：左侧警示条 + 明确「点这里重试」（没有 border，用 inset 阴影避免抖动） */
-  .file-ph.failed{background:var(--sev-major-soft);box-shadow:inset 3px 0 0 var(--sev-major);cursor:pointer}
-  .file-ph.failed .ph-hint{color:var(--sev-major);font-weight:500}
-  /* 上下文读取失败的那一行，按钮换成警示色，和「展开更多行」区分开 */
-  tr.err-row button.expander{color:var(--sev-major)}
-  /* 计数徽章为空时不要留一个彩色空胶囊（发现清单 / 评论区共用） */
-  .cnt-chip:empty{display:none}
-  /* 「报告」下拉带一行说明，默认 132px 太窄，会把说明挤成竖排 */
-  .report-menu .more-body{min-width:290px}
-  /* 评审条收起态与 #reviewMeta/#mrBadge/#viewSeg 同组隐藏，保持「只有一行摘要」的观感 */
-  #reviewBar.folded #rbRepoCtx{display:none}
-  /* 配置区收起时数据目录行收紧半行，避免收起后仍占两行高 */
-  #cfgSection.folded #cfgDataDir{padding-top:2px}
-</style>
+<!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
+<link rel="stylesheet" href="/styles.css?v=2.7.0">
 </head>
 <body>
 <header>
@@ -557,6 +528,8 @@
     <div class="user-add">
       <div class="row">
         <input id="newUserName" type="text" placeholder="用户名">
+        <!-- v2.7.0（5.5）：创建账号补显示名输入（后端 /api/users/create 已收 displayName，可选） -->
+        <input id="newUserDisplayName" type="text" placeholder="显示名（可选，默认同用户名）">
         <input id="newUserPass" type="password" placeholder="初始密码（≥6 位）">
         <select id="newUserRole">
           <option value="viewer">只读访客</option>
