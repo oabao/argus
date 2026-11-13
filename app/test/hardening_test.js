@@ -8,7 +8,7 @@
 //   5.  readBody：坏 JSON → 400「请求体不是合法 JSON」；超上限 → 413「请求体过大」
 //   6.  登录限流：同 IP+用户名连错 5 次后第 6 次即锁 10 分钟
 //   7.  allowSignup 新默认：已有账号 → 默认关闭；显式 true 开放；空表（首个账号）永远允许
-//   8.  repo 白名单：团队模式（auth 开启）拒绝 codeDir 之外；个人模式放行；allowOutsideCodeDir 放宽
+//   8.  repo 白名单：团队模式 viewer 拒绝 codeDir 之外；developer+ 不受限；个人模式放行；allowOutsideCodeDir 放宽
 //   9.  sha 锚定：/api/diff 把 baseSha/targetSha 写进 store.meta；/api/code 优先按 sha 读
 //   10. /api/job 透出 job.partial（无则省略）
 //   11. inqueue 启动清理：done/error/canceled 超 7 天剔除（只清记录）
@@ -384,25 +384,29 @@ function callOf(api) {
     assert.ok(!('partial' in JSON.parse(r2.body)), '响应体不应含 partial 键');
   });
 
-  // ---------- 8. repo 白名单（团队模式 / 个人模式） ----------
-  await ok('repo 白名单：团队模式（auth 开启）拒绝 codeDir 之外的仓库', async () => {
+  // ---------- 8. repo 白名单（团队模式 viewer 受限 / developer+ 不受限 / 个人模式放行） ----------
+  await ok('repo 白名单：团队模式 viewer 拒绝 codeDir 之外的仓库，developer 不受限', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-hdn-wl-'));
     const codeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-hdn-code-'));
     const outside = makeRepo('argus-hdn-out-');          // codeDir 之外的仓库
     const inside = path.join(codeDir, 'inner-repo');     // codeDir 之内的仓库（复制过去）
     fs.cpSync(outside, inside, { recursive: true });
-    const { api } = buildApi({
-      auth: { enabled: true, userOf: () => null },
-      site: { get: () => ({ dataDir, codeDir }), configured: true, getDataDir: () => dataDir }
-    });
-    const call = callOf(api);
-    const r1 = await call('POST', '/api/repo', { repo: outside });
-    assert.strictEqual(r1.status, 400, 'codeDir 之外应 400，实际 ' + r1.status);
-    assert.strictEqual(r1.json().error, '团队模式下只能评审代码克隆目录之内的仓库');
-    const r2 = await call('POST', '/api/repo', { repo: inside });
-    assert.strictEqual(r2.status, 200, 'codeDir 之内应放行，实际 ' + r2.status + ' ' + r2.body);
-    const r3 = await call('GET', '/api/blob?repo=' + encodeURIComponent(outside) + '&path=a.js&base=main&target=feature');
+    const viewer = { id: 'v1', username: 'v1', role: 'viewer' };
+    const dev = { id: 'd1', username: 'd1', role: 'developer' };
+    const siteCfg = { get: () => ({ dataDir, codeDir }), configured: true, getDataDir: () => dataDir };
+    const { api: apiViewer } = buildApi({ auth: { enabled: true, userOf: () => viewer }, site: siteCfg });
+    const { api: apiDev } = buildApi({ auth: { enabled: true, userOf: () => dev }, site: siteCfg });
+    const callV = callOf(apiViewer);
+    const callD = callOf(apiDev);
+    const r1 = await callV('POST', '/api/repo', { repo: outside });
+    assert.strictEqual(r1.status, 400, 'viewer 访问 codeDir 之外应 400，实际 ' + r1.status);
+    assert.strictEqual(r1.json().error, '当前角色（viewer）只能评审代码克隆目录之内的仓库');
+    const r2 = await callV('POST', '/api/repo', { repo: inside });
+    assert.strictEqual(r2.status, 200, 'viewer 访问 codeDir 之内应放行，实际 ' + r2.status + ' ' + r2.body);
+    const r3 = await callV('GET', '/api/blob?repo=' + encodeURIComponent(outside) + '&path=a.js&base=main&target=feature');
     assert.strictEqual(r3.status, 400, '/api/blob 同样受白名单约束');
+    const r4 = await callD('POST', '/api/repo', { repo: outside });
+    assert.strictEqual(r4.status, 200, 'developer 不受白名单约束，实际 ' + r4.status + ' ' + r4.body);
     fs.rmSync(outside, { recursive: true, force: true });
     fs.rmSync(codeDir, { recursive: true, force: true });
   });
@@ -422,36 +426,36 @@ function callOf(api) {
     fs.rmSync(outside, { recursive: true, force: true });
     fs.rmSync(codeDir, { recursive: true, force: true });
   });
-  await ok('repo 白名单：security.allowOutsideCodeDir: true 显式放宽（团队模式也放行）', async () => {
+  await ok('repo 白名单：security.allowOutsideCodeDir: true 显式放宽（viewer 也放行）', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-hdn-wl3-'));
     const codeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-hdn-code3-'));
     const outside = makeRepo('argus-hdn-out3-');
     const { api } = buildApi({
-      auth: { enabled: true, userOf: () => null },
+      auth: { enabled: true, userOf: () => ({ id: 'v1', username: 'v1', role: 'viewer' }) },
       config: { security: { allowOutsideCodeDir: 'true' } }, // 模拟 config.yaml 的字符串标量
       site: { get: () => ({ dataDir, codeDir }), configured: true, getDataDir: () => dataDir }
     });
     const call = callOf(api);
     const r = await call('POST', '/api/repo', { repo: outside });
-    assert.strictEqual(r.status, 200, '显式放宽后应放行，实际 ' + r.status + ' ' + r.body);
+    assert.strictEqual(r.status, 200, '显式放宽后 viewer 也应放行，实际 ' + r.status + ' ' + r.body);
     fs.rmSync(outside, { recursive: true, force: true });
     fs.rmSync(codeDir, { recursive: true, force: true });
   });
 
-  await ok('repo 白名单：codeDir 内的符号链接指向外部仓库 → 仍拒绝（防软链逃逸）', async () => {
+  await ok('repo 白名单：codeDir 内的符号链接指向外部仓库 → viewer 仍被拒绝（防软链逃逸）', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-hdn-wl4-'));
     const codeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-hdn-code4-'));
     const outside = makeRepo('argus-hdn-out4-');
     // 软链在 codeDir 之内，但指向 codeDir 之外的仓库
     fs.symlinkSync(outside, path.join(codeDir, 'escape-link'));
     const { api } = buildApi({
-      auth: { enabled: true, userOf: () => null },
+      auth: { enabled: true, userOf: () => ({ id: 'v1', username: 'v1', role: 'viewer' }) },
       site: { get: () => ({ dataDir, codeDir }), configured: true, getDataDir: () => dataDir }
     });
     const call = callOf(api);
     const r = await call('POST', '/api/repo', { repo: path.join(codeDir, 'escape-link') });
     assert.strictEqual(r.status, 400, '软链逃逸应被拒绝，实际 ' + r.status);
-    assert.strictEqual(r.json().error, '团队模式下只能评审代码克隆目录之内的仓库');
+    assert.strictEqual(r.json().error, '当前角色（viewer）只能评审代码克隆目录之内的仓库');
     fs.rmSync(outside, { recursive: true, force: true });
     fs.rmSync(codeDir, { recursive: true, force: true });
   });

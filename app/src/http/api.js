@@ -14,7 +14,7 @@ const crypto = require('crypto');
 const { runGit, validateRepo, listBranches, isSafeRef, fileLines } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
-const { asBool } = require('../core/auth');
+const { asBool, rank } = require('../core/auth');
 const {
   ensureStoreShape, findingsSummary, commentsSummary, threadComments,
   validateComment, validateFindings
@@ -287,8 +287,10 @@ function createApi(deps) {
 
   // ---- v2.6.33（加固 · 团队模式 repo 路径白名单） ----
   // 审计发现：团队模式（auth 开启）下 viewer 可把 repo 指向服务器任意 git 仓库逐文件读内容。
-  // 修法：auth 开启时，收 repo 绝对路径的接口要求 repo 落在站点 codeDir 之下；
-  // 个人模式（auth 关闭）不限制；可用 config 的 security.allowOutsideCodeDir: true 显式放宽。
+  // 修法：白名单只约束 viewer——developer 及以上在本机/团队服务器上本来就有权选仓库
+  // （否则「登录默认开启的个人单用户」会连自己机器上的仓库都选不了，这是不可接受的回归）；
+  // viewer 访问时 repo 必须落在站点 codeDir 之下；个人模式（auth 关闭）不限制；
+  // 可用 config 的 security.allowOutsideCodeDir: true 显式放宽（团队也放开）。
   // 比较优先按真实路径（fs.realpathSync）：符号链接会造成词法口径失真（macOS 的 /tmp →
   // /private/tmp 误拒合法仓库），词法在 codeDir 之内的软链也可能指向外部（逃逸）；
   // 任一路径解析不了（目录尚未创建等）才退回词法比较。
@@ -301,17 +303,19 @@ function createApi(deps) {
     if (rReal && cReal) return rReal === cReal || rReal.startsWith(cReal + path.sep);
     return r === c || r.startsWith(c + path.sep);
   };
-  const repoWhitelisted = (repo) => {
+  const repoWhitelisted = (repo, req) => {
     if (!(auth && auth.enabled)) return true;                       // 个人模式：行为完全不变
     const sec = (config && config.security) || {};
     if (asBool(sec.allowOutsideCodeDir, false)) return true;        // 显式放宽
+    const u = currentUser(req);
+    if (rank(u && u.role) >= rank('developer')) return true;        // developer 及以上不受限
     const siteCfg = (site && site.get && site.get()) || null;
     const codeDir = (siteCfg && siteCfg.codeDir) ||
       path.join(site && site.getDataDir ? site.getDataDir() : siteDefaultDataDir(), 'repos');
     return pathUnderDir(repo, codeDir);
   };
   const rejectOutsideRepo = (res) =>
-    json(res, 400, { error: '团队模式下只能评审代码克隆目录之内的仓库' });
+    json(res, 400, { error: '当前角色（viewer）只能评审代码克隆目录之内的仓库' });
 
   // ---- v2.6.33（加固 2）：webhook 幂等并发安全 ----
   // 此前是「先查后写且写不 await」，两个并发 webhook 会重复自动评审同一 MR（双倍花费）。
@@ -877,14 +881,14 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/repo') {
       const repo = path.resolve(body.repo || '');
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
-      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       const { current, branches } = listBranches(repo);
       return json(res, 200, { repo, current, branches });
     }
     if (req.method === 'POST' && pathname === '/api/diff') {
       const { repo, base, target } = body;
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // 安全：isSafeRef 额外拒绝以 - 开头的 ref（防 git 选项注入，如 --output=/tmp/x）
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
@@ -962,7 +966,7 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/files') {
       const { repo, base, target, paths } = body;
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
       }
@@ -1018,7 +1022,7 @@ function createApi(deps) {
         } catch (e) { return json(res, 502, { error: e.message }); }
       } else {
         if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-        if (!repoWhitelisted(repo)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
+        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
         // 安全：估算也会跑 git diff，ref 必须先过校验（防选项注入；estimateCached 内同样有）
         for (const ref of [base, target]) {
           if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
@@ -1046,7 +1050,7 @@ function createApi(deps) {
     // ================= AI 说明生成（队列化，断点续跑） =================
     if (req.method === 'POST' && pathname === '/api/generate') {
       const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart } = body;
-      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // 安全（v2.6.30）：base/target 会拼进 git diff —— 必须是真实 ref 且不得以 - 开头（防选项注入）
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
@@ -1119,7 +1123,7 @@ function createApi(deps) {
         files = decorateHunks(parseUnifiedDiff(diffText));
       } else {
         // 安全（v2.6.30）：ref 校验（防选项注入）+ key 与 (repo, base, target) 绑定
-        if (!repoWhitelisted(repo)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
+        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
         for (const ref of [base, target]) {
           if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
         }
@@ -1222,7 +1226,7 @@ function createApi(deps) {
       const repo = q.get('repo'), p = q.get('path');
       const base = q.get('base'), target = q.get('target');
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // v2.6.30：{fresh:true} 跳过 blob 缓存 —— 分支名指向的提交会前进，缓存会把「旧代码」当当前内容返回
       return json(res, 200, {
         baseLines: fileLines(repo, base, p, { fresh: true }),
@@ -1251,7 +1255,7 @@ function createApi(deps) {
       if (!store) return json(res, 404, { error: '评审记录不存在' });
       const repo = store.repo || (store.meta && store.meta.repo) || '';
       if (!repo || !validateRepo(repo)) return json(res, 404, { error: '仓库不可用（可能已被移动或删除）' });
-      if (!repoWhitelisted(repo)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       const ref = String(store.target || 'HEAD');
       // 先按原样判危险形态（绝对路径 / 盘符 / .. 段 / NUL），再归一化：否则 "/etc/x" 会被
       // 前缀清洗成 "etc/x"，看起来像仓库内相对路径，安全性就靠运气了

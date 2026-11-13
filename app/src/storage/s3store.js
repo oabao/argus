@@ -128,7 +128,10 @@ class S3ArtifactStore {
 
   // ---- 评审产物（store JSON，格式与本地实现完全同构） ----
   storeKey(repo, base, target) {
-    return crypto.createHash('sha256').update(`${path.resolve(repo)}|${base}|${target}`, 'utf8').digest('hex').slice(0, 16);
+    // 与 artifactStore 同口径：gitlab-mr: 伪路径不能 path.resolve（会拼上 process.cwd()，
+    // 换启动目录后同 MR 的 key 就变了，历史产物「消失」）
+    const repoStr = /^gitlab-mr:/.test(String(repo)) ? String(repo) : path.resolve(repo);
+    return crypto.createHash('sha256').update(`${repoStr}|${base}|${target}`, 'utf8').digest('hex').slice(0, 16);
   }
   async loadReview(key) {
     try {

@@ -46,11 +46,13 @@ queue:
 
 # security:
 #   # 团队模式（auth 开启）下的仓库路径白名单：收 repo 绝对路径的接口（/api/repo、/api/files、/api/diff、
-#   # /api/estimate、/api/generate、/api/findings/generate、/api/code、/api/blob）只允许评审
-#   # 站点「代码克隆目录」（站点初始化时选择的 codeDir，缺省 <dataDir>/repos）之内的仓库，
-#   # 防止登录用户把 repo 指向服务器任意 git 仓库逐文件读取内容。
-#   # 个人模式（auth.enabled: false）完全不受影响。确实需要评审 codeDir 之外的仓库时，显式写：
-#   allowOutsideCodeDir: false   # 改成 true 即放宽（谨慎：团队模式下等于放开整盘 git 仓库可读）
+#   # /api/estimate、/api/generate、/api/findings/generate、/api/code、/api/blob）对「viewer 角色」
+#   # 只允许评审站点「代码克隆目录」（站点初始化时选择的 codeDir，缺省 <dataDir>/repos）之内的仓库，
+#   # 防止只读成员把 repo 指向服务器任意 git 仓库逐文件读取内容。
+#   # developer 及以上不受此限（本机/团队服务器上的开发者本来就有权选仓库，避免个人单用户
+#   # 连自己机器上的仓库都选不了）；个人模式（auth.enabled: false）完全不受影响。
+#   # 确实需要让 viewer 也能评审 codeDir 之外的仓库时，显式写：
+#   allowOutsideCodeDir: false   # 改成 true 即对全员放宽（谨慎：等于放开整盘 git 仓库可读）
 
 # GitLab 集成（M2b，可选）：配置后顶栏出现「GitLab MR」入口，可导入 MR 评审并回写评论。
 # webhook：把 http://<host>:<port>/api/webhook/gitlab 配到 GitLab 项目的 Webhook（Merge request events），
