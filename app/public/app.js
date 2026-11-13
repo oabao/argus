@@ -728,10 +728,9 @@
     $('staleMask').classList.add('hidden');
     const ids = (state.stale && state.stale.missing) || [];
     if (!ids.length) return;
-    // v2.6：已有流程图产物时，说明重建后流程图同步重建（保持「说明重生成 = 流程图重生成」语义）
-    const keepFc = !!(state.agentEnabled && state.store && state.store.flowcharts &&
-      Object.keys(state.store.flowcharts).length);
-    doGenerate(null, false, ids, keepFc || undefined, keepFc || undefined);
+    // v2.6.31：与「仅生成此文件」同一口径 —— 跟随当前配置与既有产物，不再拿「有没有流程图」反推 agent
+    const prefs = genPrefs();
+    doGenerate(null, false, ids, prefs.viaAgent, prefs.flowchart);
   });
 
   // ---------- 历史记录 ----------
@@ -1200,7 +1199,7 @@
       stBadgeHTML(f) +
       `<span class="covered">${hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明'}</span>` +
       `<span class="spacer"></span>` +
-      `<button class="mini" data-gen-file="${esc(f.path)}" title="只为这个文件生成说明（成本最小）">仅生成此文件</button>`;
+      `<button class="mini" data-gen-file="${esc(f.path)}" title="按当前模型/agent 配置重建这个文件的说明与流程图（覆盖旧产物，成本最小）">仅生成此文件</button>`;
     block.appendChild(title);
 
     const loaded = state.fileCache.get(f.path);
@@ -2435,17 +2434,32 @@
   // ---------- 生成流程（含成本确认） ----------
   $('btnGenerate').addEventListener('click', () => openCostModal('missing'));
 
+  // v2.6.31：局部重建（仅生成此文件 / 重建这几处）必须跟随「当前配置 + 既有产物」——
+  // 此前快速通道漏传 viaAgent/flowchart，导致用模型直连覆盖了 agent 写的说明、流程图留在旧版本。
+  // 规则：设置里开了本地 agent 就默认 agent 深读；流程图默认跟上次勾选，本评审已有流程图产物时默认重建。
+  function fcDefaultOn() {
+    const hasFc = !!(state.store && state.store.flowcharts && Object.keys(state.store.flowcharts).length);
+    let on = hasFc;
+    try { const saved = localStorage.getItem('dw_fc'); if (saved !== null) on = saved === '1'; } catch (e) { /* 隐私模式忽略 */ }
+    return on;
+  }
+  function genPrefs() {
+    const viaAgent = !!state.agentEnabled;
+    return { viaAgent, flowchart: viaAgent && fcDefaultOn() };
+  }
+
   async function generateForPaths(paths) {
-    // 单文件生成：先估成本，贵才弹确认
+    // 单文件生成：先估成本，贵才弹确认；便宜就直接按当前配置覆盖重建（含流程图）
     let est = null;
     try {
       est = await api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, paths, useKb: state.useKb });
     } catch (e) { /* 忽略，直接生成 */ }
+    const prefs = genPrefs();
     if (est && est.confirmNeeded) {
-      openCostModal('paths', paths, est);
+      openCostModal('paths', paths, est, null, prefs.viaAgent);
       return;
     }
-    doGenerate(paths, true);
+    doGenerate(paths, true, null, prefs.viaAgent, prefs.flowchart);
   }
 
   function openCostModal(defaultScope, fixedPaths, fixedEst, fixedHunks, viaAgent) {
@@ -2466,9 +2480,13 @@
     agentRadio.disabled = agentOff;
     $('lblGenAgent').classList.toggle('disabled', agentOff);
     $('lblGenAgent').title = agentOff ? '先在右上角「设置」里开启本地 agent' : '';
-    document.querySelector('input[name="genMode"][value="' + (viaAgent && !agentOff ? 'agent' : 'model') + '"]').checked = true;
+    // v2.6.31：方式默认跟随配置（设置里开了本地 agent 就默认 agent），调用方显式传入时优先
+    const defAgent = (viaAgent === undefined ? state.agentEnabled : !!viaAgent) && !agentOff;
+    document.querySelector('input[name="genMode"][value="' + (defAgent ? 'agent' : 'model') + '"]').checked = true;
     lastPriceNote = '';
     syncFcRow(); // v2.6：流程图勾选项只在 agent 模式下出现
+    // v2.6.31：流程图勾选记忆上次选择；本评审已有流程图产物时默认重建（保持覆盖语义）
+    if (currentMode() === 'agent') { $('chkFlowchart').checked = fcDefaultOn(); updateFcNote(); }
     syncScopeNote();
     // 估算
     const render = est => {
@@ -2612,7 +2630,10 @@
       ? `流程图额度预估：${files.length} 个非测试文件${docTag} / ${hunks} 处改动，约 ${files.length} 次 agent 深读调用，额外耗时约 ${files.length * 30}~${files.length * 60} 秒；按你本机 agent CLI 计费（额度取决于本地订阅，上方模型费用估算不含此项）。`
       : `当前范围内没有需要生成流程图的非测试改动。${docTag}`;
   }
-  $('chkFlowchart').addEventListener('change', updateFcNote);
+  $('chkFlowchart').addEventListener('change', () => {
+    try { localStorage.setItem('dw_fc', $('chkFlowchart').checked ? '1' : '0'); } catch (e) { /* 隐私模式忽略 */ }
+    updateFcNote();
+  });
 
   $('btnCostGo').addEventListener('click', () => {
     const scope = document.querySelector('input[name="genScope"]:checked').value;
