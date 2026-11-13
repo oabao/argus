@@ -5,11 +5,22 @@
   'use strict';
 
   const $ = id => document.getElementById(id);
+  // v2.6.30：真实滚动容器是 <main>（页脚布局改造后 body 定高 flex，只有 main 滚动）。
+  // 滚动位置的读 / 写统一走 getScroller()，直接用 window.scrollY / window.scrollTo 会拿到恒为 0 的假位置
+  function getScroller() {
+    return document.querySelector('main') || document.scrollingElement || document.documentElement;
+  }
+  // 把「页面绝对坐标」换算用的滚动偏移也收敛到这里（划词小按钮的锚点换算）
+  function scrollerXY() {
+    const sc = getScroller();
+    return { x: sc ? sc.scrollLeft : 0, y: sc ? sc.scrollTop : 0 };
+  }
   const EXPAND_N = 20; // 每次展开的上下文行数
 
   const state = {
     repo: null, branches: [], base: null, target: null,
     key: null, files: [], store: null,
+    storeError: null,          // v2.6.30：产物读取失败留痕（reviewMeta 显示「点击重试」），不再伪装成空数据
     mr: null,                    // 当前评审对象是 GitLab MR 时保存 {projectId, iid, title, webUrl…}
     authEnabled: false, user: null,
     needSetup: false,          // 用户表为空 → 引导「创建所有者账号」
@@ -36,6 +47,7 @@
     openFolders: new Set(),
     filter: '',
     estimate: null,
+    estimateError: null,      // v2.6.30：预估读取失败留痕（genEstimate 显示「点击重试」），不再静默当成无预估
     stale: null,           // 当前 diff 与已生成说明的差异（变更提示 + 增量重建）
     switching: false,      // 重渲染中（抑制卡片自动隐藏）
     selecting: false,      // 正在拖选代码：期间不弹说明卡片
@@ -64,10 +76,32 @@
   }
 
   // ---------- 基础 ----------
+  // v2.6.30：所有请求统一带 120s 超时（AbortController）。/api/job 轮询本身是 1.2s 一次的短请求，
+  // 走同一超时不会被误伤；超时 / 断网错误翻译成用户可理解、可行动的中文文案。
+  const API_TIMEOUT_MS = 120000;
   async function api(pathname, opts) {
-    const res = await fetch(pathname, opts ? {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(opts)
-    } : undefined);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(pathname, opts ? {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts), signal: ctrl.signal
+      } : { signal: ctrl.signal });
+    } catch (e) {
+      // 网络层错误统一翻译：浏览器原生的 "Failed to fetch" 对用户没有信息量
+      if (e && e.name === 'AbortError') {
+        const err = new Error('请求超时（120 秒）未响应');
+        err.code = 'TIMEOUT';
+        throw err;
+      }
+      const err = new Error('无法连接本地服务（127.0.0.1:' + (location.port || '80') +
+        '），请确认终端里的进程还在运行后重试');
+      err.code = 'OFFLINE';
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       if (res.status === 401 && data.needLogin) showLogin(); // 团队模式未登录 → 登录弹窗
@@ -424,6 +458,8 @@
     if (!box) {
       box = document.createElement('div');
       box.id = 'cloneProgress'; box.className = 'progress';
+      box.setAttribute('role', 'status');       // v2.6.30：克隆 / 拉取进度同样对读屏可感知
+      box.setAttribute('aria-live', 'polite');
       const msg = $('cfgMsg');
       msg.parentNode.insertBefore(box, msg.nextSibling);
     }
@@ -545,7 +581,16 @@
   }
 
   // ---------- 差异加载 ----------
-  $('btnDiff').addEventListener('click', () => loadDiff().catch(e => { cfgError(e.message); }));
+  // v2.6.30：比对期间禁用按钮并给出「比对中…」反馈；失败如实进 cfgMsg（并自动展开被收起的配置区）
+  $('btnDiff').addEventListener('click', async () => {
+    const btn = $('btnDiff');
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '比对中…';
+    try { await loadDiff(); }
+    catch (e) { cfgError(e.message || String(e)); }
+    finally { btn.disabled = false; btn.textContent = origText; }
+  });
 
   async function loadDiff() {
     const base = $('baseBranch').value, target = $('targetBranch').value;
@@ -573,7 +618,7 @@
       }
       for (const k of keys) state.openFolders.add(k);
     }
-    if (!r.files.length) toast('两个分支没有代码差异');
+    // v2.6.30：没有差异不再只闪一条 toast —— renderDiff 会在差异区渲染完整空状态与「换个 base/target」入口
     await refreshStore();
     renderAll();
     updateReviewBar(r);
@@ -832,10 +877,26 @@
   }
 
   async function refreshStore() {
-    try { state.store = await api('/api/store?key=' + state.key); }
-    catch (e) { state.store = null; }
+    try {
+      state.store = await api('/api/store?key=' + state.key);
+      state.storeError = null;             // 读取成功：清掉上次的失败标记
+    } catch (e) {
+      // v2.6.30：失败要留痕（reviewMeta 显示「产物读取失败，点击重试」），不能伪装成「没有产物」
+      state.store = null;
+      state.storeError = e;
+    }
     state.threads = (state.store && state.store.threads) || {};
     loadSelThreads();
+  }
+
+  // 产物读取失败后的重试：重新拉取并全量刷新依赖产物的 UI
+  async function retryStore() {
+    if (!state.key) return;
+    state.storeError = null;
+    $('reviewMeta').textContent = '正在读取产物…';
+    await refreshStore();
+    updateCoverage(); renderFileList(); updateReviewBar({});
+    renderFindingsPanelIfOpen();
   }
 
   function coveredHunkIds() {
@@ -844,22 +905,45 @@
 
   // ---------- 成本评估 ----------
   async function refreshEstimate(paths) {
-    if (!state.key) { state.estimate = null; return; }
+    if (!state.key) { state.estimate = null; state.estimateError = null; return; }
     try {
       state.estimate = await api('/api/estimate', {
         repo: state.repo, base: state.base, target: state.target,
         paths: paths || null, useKb: state.useKb
       });
-    } catch (e) { state.estimate = null; }
+      state.estimateError = null;
+    } catch (e) {
+      // v2.6.30：预估读取失败同样如实展示（genEstimate 位置给重试入口），不再静默当成无预估
+      state.estimate = null;
+      state.estimateError = e;
+    }
     updateEstimateLabel();
   }
 
   function updateEstimateLabel() {
     const el = $('genEstimate');
+    el.textContent = '';
+    el.title = '';
+    if (state.estimateError) {
+      const chip = document.createElement('span');
+      chip.className = 'retry-hint';
+      chip.textContent = '预估读取失败，点击重试';
+      chip.title = (state.estimateError && state.estimateError.message) || String(state.estimateError);
+      chip.addEventListener('click', retryEstimate);
+      el.appendChild(chip);
+      return;
+    }
     const e = state.estimate;
-    if (!e || !e.fileCount) { el.textContent = ''; return; }
+    if (!e || !e.fileCount) return;
     el.textContent = `≈输入 ${fmtTok(e.totalIn)} / 输出 ${fmtTok(e.totalOut)} token · 约 ¥${e.estCost}`;
     el.title = e.priceNote;
+  }
+
+  // 预估读取失败后的重试：重新拉一次全量预估
+  async function retryEstimate() {
+    if (!state.key) return;
+    state.estimateError = null;
+    await refreshEstimate();
   }
 
   // ---------- 文件树 ----------
@@ -899,7 +983,11 @@
     const entries = state.files
       .map((f, i) => ({ path: f.path, i, hunks: f.hunks }))
       .filter(e => !q || e.path.toLowerCase().includes(q));
-    if (!entries.length) { listEl.innerHTML = '<div class="empty">无匹配文件</div>'; return; }
+    if (!entries.length) {
+      // v2.6.30：区分两种「空」——筛选把文件筛没了 vs 本次比对本来就没有差异（后者 diff 区有完整空状态）
+      listEl.innerHTML = '<div class="empty">' + (state.files.length ? '无匹配文件' : '本次比对没有差异') + '</div>';
+      return;
+    }
     const tree = buildTree(entries);
     renderTreeNode(tree, 0, listEl, '', covered, !!q);
   }
@@ -989,11 +1077,12 @@
     if (!state.files.length) { renderDiff(); return; }
 
     // 无损切换：保住滚动位置、展开状态、当前文件高亮与已打开的说明卡片
-    const y = window.scrollY;
+    const sc = getScroller();          // 读写都用真实滚动容器（main），否则视图切换会莫名回到顶部
+    const y = sc.scrollTop;
     const cardOpen = !card.classList.contains('hidden') && state.currentHunkId;
     state.switching = true;
     renderDiff();
-    window.scrollTo(0, y);
+    sc.scrollTop = y;
     if (cardOpen) reanchorCard();
     setTimeout(() => { state.switching = false; }, 350);
   }
@@ -1070,6 +1159,28 @@
   function renderDiff() {
     const view = $('diffView'); view.innerHTML = '';
     hideSelHint();                    // 旧 DOM 被清掉，选区锚点失效
+    // v2.6.30：空 diff 的空状态 —— 区分「本次比对没有差异」（这里）与「筛选无结果」（文件树）。
+    // 后者在差异区给完整说明 + 换分支入口，不再只 toast 一条就留下一片空白。
+    if (!state.files.length) {
+      const box = document.createElement('div');
+      box.className = 'diff-empty';
+      box.innerHTML =
+        '<div class="de-icon">✓</div>' +
+        '<div class="de-title">这两个分支没有差异</div>' +
+        '<div class="hint">base 与 target 的内容完全一致，没有可评审的改动。</div>' +
+        '<button class="ghost" id="btnEmptySwitch">换个 base / target</button>';
+      box.querySelector('#btnEmptySwitch').addEventListener('click', () => {
+        // 展开配置区并聚焦 base 下拉，让用户直接换一对分支重新比对
+        setFold('cfg', false);
+        const sel = $('baseBranch');
+        if (sel) sel.focus();
+        const cfg = $('cfgSection');
+        if (cfg) cfg.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      view.appendChild(box);
+      updateLoadStat();
+      return;
+    }
     state.files.forEach((f, i) => view.appendChild(renderFileBlock(i)));
     bindHover();
     updateLoadStat();
@@ -1148,8 +1259,12 @@
     old.replaceWith(nu);
     // 占位块换成真实代码行后高度会暴涨：如果这块已经整体滚到视口上方，
     // 它变高会把正在看的内容整体往下推，必须补偿滚动量，否则页面会突然跳走
+    // v2.6.30：补偿要作用在真实滚动容器（main）上，不是 window
     const delta = nu.getBoundingClientRect().height - prevRect.height;
-    if (delta && prevRect.bottom <= 0) window.scrollBy(0, delta);
+    if (delta && prevRect.bottom <= 0) {
+      const sc = getScroller();
+      sc.scrollTop = sc.scrollTop + delta;
+    }
     bindHover(nu);
     updateLoadStat();
     if (!card.classList.contains('hidden')) reanchorCard();
@@ -1412,6 +1527,8 @@
   function bindHover(root) {
     const scope = root || document;
     scope.querySelectorAll('tr[data-hunk-id]').forEach(tr => {
+      // v2.6.30：键盘 / 触屏可达 —— 改动行可聚焦（Tab 逐行浏览），focus 打开说明卡
+      tr.setAttribute('tabindex', '0');
       tr.addEventListener('mouseenter', () => {
         if (state.selecting) return;      // 正在拖选：别让卡片盖住选区
         const id = tr.dataset.hunkId;
@@ -1419,6 +1536,31 @@
         if (ctx) showCard(ctx.file, ctx.hunk, id, tr);
       });
       tr.addEventListener('mouseleave', scheduleHide);
+      // 焦点进出与鼠标移入移出同语义：无鼠标（键盘 / 读屏）用户也能看说明
+      tr.addEventListener('focus', () => {
+        if (state.selecting) return;
+        const id = tr.dataset.hunkId;
+        const ctx = findHunk(id);
+        if (ctx) showCard(ctx.file, ctx.hunk, id, tr);
+      });
+      tr.addEventListener('blur', scheduleHide);
+      // 点击 / 触屏 tap：同一处 = 切换钉住；另一处 = 打开并钉住（触屏没有 hover，tap 即钉住）
+      tr.addEventListener('click', () => {
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed) return;   // 刚拖选过代码：不当作用户想钉卡片
+        const id = tr.dataset.hunkId;
+        const ctx = findHunk(id);
+        if (!ctx) return;
+        if (state.currentHunkId === id && !card.classList.contains('hidden')) {
+          state.pinned = !state.pinned;        // 复用现有 pinned 机制：再点一次取消钉住
+          if (state.pinned) { clearTimeout(hideTimer); }
+          else { scheduleHide(); }
+        } else {
+          state.pinned = true;
+          clearTimeout(hideTimer);
+          showCard(ctx.file, ctx.hunk, id, tr);
+        }
+      });
     });
     // 每文件生成按钮
     scope.querySelectorAll('button[data-gen-file]').forEach(btn => {
@@ -1524,6 +1666,23 @@
     body.innerHTML = html;
   }
 
+  // v2.6.30：答案区三种态 —— pending（思考中）/ failed（超时或断网，给「点击重试」重发同一请求）/ 正常
+  function answerHTML(h) {
+    if (h.pending) return '<span class="loading">思考中…</span>';
+    if (h.failed) return `${esc(h.a)}，<button class="mini retry-btn" title="重新发送同一条请求">点击重试</button>`;
+    return esc(h.a);
+  }
+  // 失败条目的重试按钮：通用绑定（从 .m 的序号找回所属条目，渲染顺序与数组一一对应）
+  function bindRetryButtons(container, getEntry) {
+    container.querySelectorAll('.retry-btn').forEach(btn => {
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        const entry = getEntry(btn);
+        if (entry && typeof entry.retry === 'function') entry.retry();
+      });
+    });
+  }
+
   function renderThread(id) {
     const th = $('cardThread');
     const hist = state.threads[id] || [];
@@ -1531,9 +1690,14 @@
     th.innerHTML = hist.map(h => {
       const via = h.via === 'agent' ? '<span class="tagx">本地 Agent</span>' : '';
       return h.q
-        ? `<div class="m"><div class="q">问：${esc(h.q)}</div>${via}<div class="a">${h.pending ? '<span class="loading">思考中…</span>' : esc(h.a)}</div></div>`
-        : `<div class="m"><span class="tagx">${h.via === 'agent' ? '本地 Agent 解读' : 'AI 实时解读'}</span><div class="a">${h.pending ? '<span class="loading">解读中…</span>' : esc(h.a)}</div></div>`;
+        ? `<div class="m"><div class="q">问：${esc(h.q)}</div>${via}<div class="a">${answerHTML(h)}</div></div>`
+        : `<div class="m"><span class="tagx">${h.via === 'agent' ? '本地 Agent 解读' : 'AI 实时解读'}</span><div class="a">${answerHTML(h)}</div></div>`;
     }).join('');
+    bindRetryButtons(th, btn => {
+      const m = btn.closest('.m');
+      const idx = [...th.querySelectorAll('.m')].indexOf(m);
+      return (state.threads[id] || [])[idx] || null;
+    });
     th.scrollTop = th.scrollHeight;
   }
 
@@ -1618,14 +1782,23 @@
     window.open('/api/flowchart?key=' + encodeURIComponent(state.key) + '&hunkId=' + encodeURIComponent(id), '_blank');
   });
 
-  $('btnExplain').addEventListener('click', async () => {
-    const id = state.currentHunkId;
+  // 注意：click 事件会把 Event 当第一个参数传进来，必须包一层箭头函数
+  $('btnExplain').addEventListener('click', () => runExplain());
+  // v2.6.30：实时解读抽成具名函数，便于「超时重试」用同一请求重发
+  // presetId：重试时解读原来失败的那一处（不读当前卡片 —— 用户可能已经换到别处了）
+  async function runExplain(presetId) {
+    const id = arguments.length ? String(presetId) : state.currentHunkId;
     if (!id) return;
     state.pinned = true;
     $('cardErr').textContent = '';
     if (!state.threads[id]) state.threads[id] = [];
     const entry = { q: null, a: '', pending: true };
     state.threads[id].push(entry);
+    // 失败后原地显示「点击重试」：重试 = 移除本条并针对同一处改动重发
+    entry.retry = () => {
+      state.threads[id] = state.threads[id].filter(x => x !== entry);
+      runExplain(id);
+    };
     renderThread(id);
     try {
       const r = await api('/api/explain', { key: state.key, hunkId: id, useKb: state.useKb, repo: state.repo });
@@ -1638,19 +1811,28 @@
         updateKeepBtn();
       }
     } catch (e) {
-      state.threads[id] = state.threads[id].filter(x => x !== entry);
-      renderThread(id);
-      $('cardErr').textContent = e.message;
+      if (e.code === 'TIMEOUT' || e.code === 'OFFLINE') {
+        // 超时 / 断网：不整条删掉，原地标失败并给重试按钮（「思考中…」变为「请求超时，点击重试」）
+        delete entry.pending;
+        entry.failed = true;
+        entry.a = e.code === 'TIMEOUT' ? '请求超时' : '无法连接本地服务';
+        renderThread(id);
+      } else {
+        state.threads[id] = state.threads[id].filter(x => x !== entry);
+        renderThread(id);
+        $('cardErr').textContent = e.message;
+      }
     }
-  });
+  }
 
-  async function doAsk() {
+  // presetQ：重试时用同一问题重发（不读输入框、不清空输入框）
+  async function doAsk(presetQ) {
     const id = state.currentHunkId;
-    const q = $('askInput').value.trim();
+    const q = arguments.length ? String(presetQ) : $('askInput').value.trim();
     if (!id || !q) return;
     state.pinned = true;
     $('cardErr').textContent = '';
-    $('askInput').value = '';
+    if (!arguments.length) $('askInput').value = '';
     if (!state.threads[id]) state.threads[id] = [];
     const entry = { q, a: '', pending: true };
     state.threads[id].push(entry);
@@ -1662,11 +1844,23 @@
       if (r.warning) toast(r.warning);
       setPending(id, entry, false);
     } catch (e) {
-      entry.a = '（提问失败：' + e.message + '）';
-      setPending(id, entry, false);
+      if (e.code === 'TIMEOUT' || e.code === 'OFFLINE') {
+        // 超时 / 断网：原地标失败 + 重试按钮（用同一问题重发）
+        delete entry.pending;
+        entry.failed = true;
+        entry.a = e.code === 'TIMEOUT' ? '请求超时' : '无法连接本地服务';
+        entry.retry = () => {
+          state.threads[id] = state.threads[id].filter(x => x !== entry);
+          doAsk(q);
+        };
+      } else {
+        entry.a = '（提问失败：' + e.message + '）';
+      }
+      renderThread(id);
     }
   }
-  $('btnAsk').addEventListener('click', doAsk);
+  // 注意：click 事件会把 Event 当第一个参数传进来，必须包一层箭头函数
+  $('btnAsk').addEventListener('click', () => doAsk());
   $('askInput').addEventListener('keydown', e => { if (e.key === 'Enter') doAsk(); });
 
   // ---------- 划词分析：选中几行代码 → 右上角小按钮 → 对话卡 ----------
@@ -1771,6 +1965,7 @@
     const hunkContext = ctx && ctx.hunk.diffText ? ctx.hunk.diffText.slice(0, 1600) : '';
 
     const rect = range.getBoundingClientRect();
+    const sc = scrollerXY();          // 页面绝对坐标的换算要基于真实滚动容器（main），window.scrollX/Y 恒为 0
     return {
       id: 'sel:' + fnv([filePath, lines, code].join('|')),
       file: filePath,
@@ -1783,8 +1978,8 @@
       rect,
       range: range.cloneRange(),
       anchor: {
-        left: rect.left + window.scrollX, right: rect.right + window.scrollX,
-        top: rect.top + window.scrollY, bottom: rect.bottom + window.scrollY
+        left: rect.left + sc.x, right: rect.right + sc.x,
+        top: rect.top + sc.y, bottom: rect.bottom + sc.y
       }
     };
   }
@@ -1801,9 +1996,10 @@
     }
     const a = lastSel.anchor;
     if (!a) return lastSel.rect || null;
+    const sc = scrollerXY();   // 绝对坐标 → 视口坐标：同样按真实滚动容器换算
     return {
-      left: a.left - window.scrollX, right: a.right - window.scrollX,
-      top: a.top - window.scrollY, bottom: a.bottom - window.scrollY
+      left: a.left - sc.x, right: a.right - sc.x,
+      top: a.top - sc.y, bottom: a.bottom - sc.y
     };
   }
 
@@ -1914,9 +2110,14 @@
     if (!hist.length) { th.innerHTML = ''; th.classList.add('hidden'); return; }
     th.classList.remove('hidden');
     th.innerHTML = hist.map(h => h.q
-      ? `<div class="m"><div class="q">问：${esc(h.q)}</div>${h.via === 'agent' ? '<span class="tagx">本地 Agent</span>' : ''}<div class="a">${h.pending ? '<span class="loading">思考中…</span>' : esc(h.a)}</div></div>`
-      : `<div class="m"><span class="tagx">${h.via === 'agent' ? '本地 Agent · 选中代码' : 'AI 解读选中代码'}</span><div class="a">${h.pending ? '<span class="loading">正在读这段代码…</span>' : esc(h.a)}</div></div>`
+      ? `<div class="m"><div class="q">问：${esc(h.q)}</div>${h.via === 'agent' ? '<span class="tagx">本地 Agent</span>' : ''}<div class="a">${answerHTML(h)}</div></div>`
+      : `<div class="m"><span class="tagx">${h.via === 'agent' ? '本地 Agent · 选中代码' : 'AI 解读选中代码'}</span><div class="a">${answerHTML(h)}</div></div>`
     ).join('');
+    bindRetryButtons(th, btn => {
+      const m = btn.closest('.m');
+      const idx = [...th.querySelectorAll('.m')].indexOf(m);
+      return (selThreads[selId] || [])[idx] || null;
+    });
     th.scrollTop = th.scrollHeight;
   }
 
@@ -1935,19 +2136,32 @@
       if (r.warning) toast(r.warning);
       delete entry.pending;
     } catch (e) {
-      selThreads[ctx.id] = (selThreads[ctx.id] || []).filter(x => x !== entry);
-      if (selId === ctx.id) $('selErr').textContent = e.message;
+      if (e.code === 'TIMEOUT' || e.code === 'OFFLINE') {
+        // v2.6.30：超时 / 断网：原地标失败 + 重试（重发同一段选中代码），不静默删条目
+        delete entry.pending;
+        entry.failed = true;
+        entry.a = e.code === 'TIMEOUT' ? '请求超时' : '无法连接本地服务';
+        entry.retry = () => {
+          selThreads[ctx.id] = (selThreads[ctx.id] || []).filter(x => x !== entry);
+          runSelAnalysis(ctx);
+        };
+        if (selId === ctx.id) renderSelThread();
+      } else {
+        selThreads[ctx.id] = (selThreads[ctx.id] || []).filter(x => x !== entry);
+        if (selId === ctx.id) $('selErr').textContent = e.message;
+      }
     }
     if (selId === ctx.id) renderSelThread();
   }
 
-  async function askSel() {
-    const q = $('selAskInput').value.trim();
+  // presetQ：重试时用同一问题重发（不读输入框、不清空输入框）
+  async function askSel(presetQ) {
+    const q = arguments.length ? String(presetQ) : $('selAskInput').value.trim();
     if (!selId || !q) return;
     const id = selId;
     selPinned = true;
     $('selErr').textContent = '';
-    $('selAskInput').value = '';
+    if (!arguments.length) $('selAskInput').value = '';
     const entry = { q, a: '', pending: true };
     (selThreads[id] = selThreads[id] || []).push(entry);
     renderSelThread();
@@ -1960,13 +2174,24 @@
       if (r.warning) toast(r.warning);
       delete entry.pending;
     } catch (e) {
-      entry.a = '（提问失败：' + e.message + '）';
-      delete entry.pending;
+      if (e.code === 'TIMEOUT' || e.code === 'OFFLINE') {
+        // v2.6.30：超时 / 断网：原地标失败 + 重试按钮（用同一问题重发）
+        delete entry.pending;
+        entry.failed = true;
+        entry.a = e.code === 'TIMEOUT' ? '请求超时' : '无法连接本地服务';
+        entry.retry = () => {
+          selThreads[id] = (selThreads[id] || []).filter(x => x !== entry);
+          askSel(q);
+        };
+      } else {
+        entry.a = '（提问失败：' + e.message + '）';
+      }
     }
     if (selId === id) renderSelThread();
   }
 
-  $('selAskBtn').addEventListener('click', askSel);
+  // 注意：click 事件会把 Event 当第一个参数传进来，必须包一层箭头函数
+  $('selAskBtn').addEventListener('click', () => askSel());
   $('selAskInput').addEventListener('input', () => { selPinned = true; });
   $('selAskInput').addEventListener('keydown', e => { if (e.key === 'Enter') askSel(); });
   $('selClose').addEventListener('click', () => { selPinned = false; closeSelCard(); });
@@ -2050,14 +2275,26 @@
     const bar = $('reviewBar');
     if (!state.files.length) { bar.classList.add('hidden'); return; }
     bar.classList.remove('hidden');
+    const metaEl = $('reviewMeta');
     const meta = state.store && state.store.meta;
     const n = state.store && state.store.hunks ? Object.keys(state.store.hunks).length : 0;
     const total = state.files.reduce((s, f) => s + f.hunks.length, 0);
-    $('reviewMeta').textContent = meta
-      ? `产物：${meta.model} · ${meta.generatedAt.slice(0, 16).replace('T', ' ')} · 已覆盖 ${n}/${total} 处` +
-        (meta.kbUsed ? ` · 知识库命中 ${meta.kbUsed} 段` : '') +
-        (meta.findingsModel ? ` · 发现模型 ${meta.findingsModel}` : '')
-      : `尚未生成说明（共 ${total} 处改动可解读）`;
+    if (state.storeError) {
+      // v2.6.30：产物读取失败不再伪装成「没有产物」，如实展示并给重试入口
+      metaEl.textContent = '';
+      const chip = document.createElement('span');
+      chip.className = 'retry-hint';
+      chip.textContent = '产物读取失败，点击重试';
+      chip.title = (state.storeError && state.storeError.message) || String(state.storeError);
+      chip.addEventListener('click', retryStore);
+      metaEl.appendChild(chip);
+    } else {
+      metaEl.textContent = meta
+        ? `产物：${meta.model} · ${meta.generatedAt.slice(0, 16).replace('T', ' ')} · 已覆盖 ${n}/${total} 处` +
+          (meta.kbUsed ? ` · 知识库命中 ${meta.kbUsed} 段` : '') +
+          (meta.findingsModel ? ` · 发现模型 ${meta.findingsModel}` : '')
+        : `尚未生成说明（共 ${total} 处改动可解读）`;
+    }
     $('btnRegen').disabled = !state.key || !!state.mr;
     $('btnClear').disabled = !state.key;
     $('btnExport').disabled = !(state.store && state.store.md);
@@ -2079,6 +2316,10 @@
       $('btnGenerate').title = 'MR 模式：说明生成需本地仓库（可用「AI 评审发现」）';
       $('kbToggle').disabled = true;
     } else {
+      // v2.6.30：从 MR 切回本地仓库时必须显式恢复主按钮（含 title），
+      // 否则一旦在 MR 模式下禁用过，「生成 AI 说明」就永久不可用
+      $('btnGenerate').disabled = false;
+      $('btnGenerate').title = '为差异生成 AI 改动说明（可先查看成本评估）';
       $('kbToggle').disabled = !state.kbDocs;
     }
     // 评审模式段：并行仅在配置了副模型时可用
@@ -2147,9 +2388,23 @@
 
   $('btnClear').addEventListener('click', async () => {
     if (!state.key) return;
-    if (!confirm('确定清除已保存的说明与问答记录？此操作不可恢复。')) return;
-    await api('/api/store/clear', { key: state.key });
-    state.store = null; state.threads = {};
+    // v2.6.30：实际删除范围远不止「说明与问答」——评论、AI 发现、选区对话、流程图都会一起删。
+    // 确认文案必须如实列出全部，并要求输入「删除」二字防误触（沿用原生确认对话框风格）
+    const words =
+      '将永久删除且不可恢复：\n' +
+      '· 已生成的 AI 说明（全部改动处）\n' +
+      '· 实时解读与追问的问答记录\n' +
+      '· 划词分析的对话记录\n' +
+      '· 行级评审评论与回复（含已采纳的 AI 发现落成的评论）\n' +
+      '· AI 评审发现及其处置状态\n' +
+      '· 已生成的代码流程图\n' +
+      '（知识库文档与已归档报告不受影响）\n\n' +
+      '确认请输入「删除」二字：';
+    if (prompt(words) !== '删除') { toast('未输入「删除」，已取消清除'); return; }
+    try {
+      await api('/api/store/clear', { key: state.key });
+    } catch (e) { cfgError('清除失败：' + (e.message || String(e))); return; }
+    state.store = null; state.threads = {}; state.storeError = null;
     card.classList.add('hidden'); state.pinned = false;
     updateCoverage(); renderFileList(); updateReviewBar({});
     refreshEstimate();
@@ -2397,12 +2652,29 @@
     } catch (e) { toast(e.message); }
   }
 
+  // v2.6.30：进度框宿主 —— 评审工具条下方的独立容器（#jobBar）。
+  // 原来把 #progressBox 插进 #diffView，而 renderDiff 会 innerHTML='' 清空 diffView，
+  // 切「行内/左右对比」视图时进行中的任务面板和「停止」按钮会被整个删掉；挂在工具条下方则与 diff 渲染解耦。
+  function jobBarHost() {
+    let bar = $('jobBar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'jobBar';
+      bar.className = 'job-bar';
+      const rb = $('reviewBar');
+      rb.parentNode.insertBefore(bar, rb.nextSibling);
+    }
+    return bar;
+  }
+
   function pollJob(jobId, label) {
     let box = document.getElementById('progressBox');
     if (!box) {
       box = document.createElement('div'); box.id = 'progressBox';
       box.className = 'progress';
-      $('diffView').prepend(box);
+      box.setAttribute('role', 'status');        // v2.6.30：进度区对读屏可感知（礼貌级播报）
+      box.setAttribute('aria-live', 'polite');
+      jobBarHost().appendChild(box);
     }
     const what = label || '生成';
     // v2.6.14：进度条头部加「停止」按钮（服务端在文件间检查取消标记，优雅停 + 已完成部分保留）

@@ -257,10 +257,12 @@ header .user-chip::before {
 .seg-btn.active { background: var(--primary); color: var(--on-primary); }
 .seg-btn:hover { background: var(--primary-soft); }
 
-main { display: flex; align-items: flex-start; min-height: calc(100vh - 130px); }
+/* 高度与滚动统一由文末「站点页脚 / 纵向 flex 布局」块接管（main 是唯一的滚动容器） */
+main { display: flex; align-items: flex-start; }
 #sidebar {
   width: 300px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border);
-  height: calc(100vh - 130px); position: sticky; top: 0;
+  /* 高度不再用 100vh-130 硬算（配置区/工具栏换行时会算错），见文末 #sidebar { height:100% } */
+  position: sticky; top: 0;
   display: flex; flex-direction: column;
 }
 #fileFilter { margin: 8px; width: calc(100% - 16px); }
@@ -857,7 +859,12 @@ html { height: 100%; }
 body { height: 100%; display: flex; flex-direction: column; }
 body > header, #cfgSection, #reviewBar { flex: 0 0 auto; }
 main { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
-#sidebar { height: auto; align-self: stretch; }
+/* v2.6.30 文件树独立滚动修复：#sidebar 不能 align-self:stretch（会被拉成与 diff 内容等高，
+   sticky 失效、文件树跟着主区一起滚走）。改为占满 main 的可视高度：height:100% + align-self:flex-start。
+   高度链条：html/body 定高 → main(flex:1, 唯一滚动容器, 高度确定) → #sidebar(height:100%, sticky top:0)
+   → #sideBody(flex:1, min-height:0) → #fileTree(flex:1, overflow:auto)，#fileTree 在自己盒子里滚。 */
+#sidebar { height: 100%; align-self: flex-start; }
+#sideBody { min-height: 0; }
 .site-footer {
   flex: 0 0 auto;
   position: sticky; bottom: 0; z-index: 900;
@@ -877,3 +884,33 @@ main { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 @media (max-width: 720px) {
   .site-footer { height: auto; flex-wrap: wrap; padding: 8px 12px; gap: 6px 10px; font-size: 11.5px; }
 }
+
+/* ================= v2.6.30：空 diff 状态 / 失败重试 / 任务进度宿主 / 键盘可达 ================= */
+
+/* 空 diff 的空状态：本次比对没有差异（与文件树「筛选无结果」是两种不同的空） */
+.diff-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  margin: 48px auto 0; max-width: 420px; padding: 28px 32px; text-align: center;
+  background: var(--panel); border: 1px dashed var(--border-2); border-radius: 12px;
+}
+.diff-empty .de-icon {
+  width: 40px; height: 40px; line-height: 40px; border-radius: 50%;
+  background: var(--ok-soft); color: var(--ok-text); font-size: 20px; font-weight: 600;
+}
+.diff-empty .de-title { font-size: 15px; font-weight: 600; }
+.diff-empty button { margin-top: 8px; }
+
+/* 读取失败的重试提示（评审栏 reviewMeta / 成本预估 genEstimate 位置） */
+.retry-hint {
+  color: var(--sev-major); cursor: pointer; user-select: none;
+  font-size: 12px; border-bottom: 1px dashed var(--sev-major);
+}
+.retry-hint:hover { color: var(--sev-blocker); border-bottom-color: var(--sev-blocker); }
+
+/* 生成 / 评审任务的进度条宿主：挂在评审工具条下方，与 diff 渲染（innerHTML=''）解耦 */
+.job-bar { flex: 0 0 auto; padding: 0 20px; }
+.job-bar .progress { margin: 10px 0 12px; }
+
+/* 键盘可达：改动行可聚焦（Tab 顺序打开说明卡），焦点行给品牌色虚线描边 */
+tr[data-hunk-id]:focus { outline: none; }
+tr[data-hunk-id]:focus-visible { outline: 2px dashed var(--primary); outline-offset: -2px; }

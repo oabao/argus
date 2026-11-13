@@ -190,8 +190,8 @@
   </div>
 </div>
 
-<!-- 悬浮说明卡片 -->
-<div id="card" class="card hidden">
+<!-- 悬浮说明卡片（v2.6.30：role=dialog，改动行可 Tab 聚焦 / 点击钉住，不再只认 hover） -->
+<div id="card" class="card hidden" role="dialog" aria-label="AI 改动说明卡片">
   <div class="card-head" title="按住可拖动">
     <span class="tag">AI</span>
     <span id="cardFile" class="card-file"></span>
@@ -224,7 +224,7 @@
 <!-- 划词：选中代码后浮出的小按钮 + 对话卡 -->
 <button id="selHint" type="button" class="sel-hint hidden"><span class="sel-hint-logo">AI</span>分析选中代码</button>
 
-<div id="selCard" class="card card-sel hidden">
+<div id="selCard" class="card card-sel hidden" role="dialog" aria-label="选中代码分析卡片">
   <div class="card-head" title="按住可拖动">
     <span class="tag">AI</span>
     <span id="selFile" class="card-file"></span>
@@ -451,7 +451,7 @@
   </div>
 </div>
 
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <!-- v2：AI 评审发现（Findings）面板 -->
 <div id="findingsMask" class="mask hidden">
