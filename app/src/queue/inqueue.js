@@ -6,6 +6,10 @@
 'use strict';
 const crypto = require('crypto');
 
+// v2.6.30（P1-6）：progress 环形缓冲上限。此前每次 ctx.report 都重写整个 job（含 progress 全数组），
+// 128 文件 × 每文件多行的长任务会把落盘内容无限放大（写放大 + jobs 表膨胀）。
+const PROGRESS_CAP = 200;
+
 class InProcessQueue {
   constructor(metaRepo, { concurrency = 1 } = {}) {
     this.meta = metaRepo;           // MetadataRepo
@@ -52,7 +56,13 @@ class InProcessQueue {
   }
 
   report(job, line) {
-    job.progress.push(line);
+    const p = Array.isArray(job.progress) ? job.progress : (job.progress = []);
+    p.push(line);
+    // 环形缓冲：超过上限时只留「首条 + 最近 199 条」——首条通常是任务开始的关键信息（S-5 续跑提示等），
+    // 落盘内容随 job.progress 一起瘦身（_persist 写的就是这个数组）
+    if (p.length > PROGRESS_CAP) {
+      job.progress = [p[0]].concat(p.slice(-(PROGRESS_CAP - 1)));
+    }
     job.updatedAt = new Date().toISOString();
     this._persist(job);
   }

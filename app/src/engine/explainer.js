@@ -95,6 +95,49 @@ function splitHunkBatches(hunks, maxHunks) {
   return out;
 }
 
+// v2.6.30（P1-2）：合并式保存 —— 修复「读-改-写整份 store」的竞态。
+// 此前 explainer/detector 在任务开始一次性 loadReview，结束时把整份（陈旧的）store 覆盖写回：
+// 生成期间用户新增的评论、findings 的采纳/驳回处置、另一任务写入的发现全部被回滚。
+// mergeSave 每次内部重新 load「最新」store，只把本次产出按 hunkId 逐条覆盖进去，
+// 不动最新 store 里的 threads / comments / sels 以及本次没处理过的 hunks / findings。
+// 放在本模块导出、detector 复用（不能放 core/contract.js —— 那是纯校验模块，不该依赖 artifacts）。
+// patch 字段（全部可选）：
+//   repo/base/target     新 store 的兜底字段（key 由它们派生，重复写同值无害）
+//   hunks/contexts/flowcharts   本次产出，按 hunkId 逐条覆盖（contexts/hunks 同 id 联动删除见 removeHunkIds）
+//   findings             {hunkId: Finding[]}，该 hunk 的清单整体替换（重查语义）
+//   removeHunkIds        有意删除的锚点（已消失的改动）——同时删 hunks 与 contexts 里的该 id
+//   removeFindingIds     有意删除的发现（该文件本轮整体替换时先清旧清单）
+//   removeFlowchartIds   有意删除的流程图登记（含 HTML 已另行删除的）
+//   md                   字符串，或 (hunks, meta) => string（基于合并后的视图生成 Markdown）
+//   metaDefaults         仅在最新 store 没有 meta 时使用的兜底字段
+// metaPatch：浅合并进 latest.meta 的字段（只覆盖显式给出的键，其他任务的元信息原样保留）。
+async function mergeSave(artifacts, key, patch, metaPatch) {
+  const p = patch || {};
+  const latest = ensureStoreShape(await artifacts.loadReview(key) || {
+    repo: p.repo || '', base: p.base || null, target: p.target || null,
+    hunks: {}, contexts: {}, threads: {}, md: '', meta: null
+  });
+  if (p.repo != null) latest.repo = p.repo;
+  if (p.base != null) latest.base = p.base;
+  if (p.target != null) latest.target = p.target;
+  if (!latest.flowcharts) latest.flowcharts = {}; // ensureStoreShape 只兜底 v2 契约字段，flowcharts 在此补
+  // 有意删除（如「清理已消失锚点」的删除语义）：先删，再叠加本次产出
+  for (const id of p.removeHunkIds || []) { delete latest.hunks[id]; delete latest.contexts[id]; }
+  for (const id of p.removeFindingIds || []) delete latest.findings[id];
+  for (const id of p.removeFlowchartIds || []) delete latest.flowcharts[id];
+  // 本次产出按 hunkId 逐条覆盖；本次没处理的条目原样保留（其他任务可能正在写它们）
+  Object.assign(latest.hunks, p.hunks || {});
+  Object.assign(latest.contexts, p.contexts || {});
+  Object.assign(latest.flowcharts, p.flowcharts || {});
+  if (p.findings) for (const [id, list] of Object.entries(p.findings)) latest.findings[id] = list;
+  // meta：浅合并（meta 不存在时先铺 metaDefaults，等价于原「store.meta = store.meta || 默认」）
+  latest.meta = Object.assign(latest.meta || p.metaDefaults || {}, metaPatch || {});
+  if (typeof p.md === 'function') latest.md = p.md(latest.hunks, latest.meta);
+  else if (typeof p.md === 'string') latest.md = p.md;
+  await artifacts.saveReview(key, latest);
+  return latest;
+}
+
 function createExplainer(deps) {
   const { artifacts, llm, kb, agent, queue } = deps;
 
@@ -184,18 +227,17 @@ function createExplainer(deps) {
   async function runHandler(job, ctx, agentRepo) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, viaAgent } = payload;
-    const store = ensureStoreShape(await artifacts.loadReview(key) || {
-      repo: path.resolve(repo), base, target,
-      hunks: {}, contexts: {}, threads: {}, md: '', meta: null
-    });
-
-    const hunks = { ...(store.hunks || {}) };
-    const contexts = { ...(store.contexts || {}) };
-    const flowcharts = { ...(store.flowcharts || {}) }; // v2.6：hunkId -> {file, at, agent}（HTML 存独立文件）
+    // v2.6.30（P1-2）：不再持有整份 store 做读-改-写。本地视图只收集「本轮产出」，
+    // 落盘一律走 mergeSave（读最新 store 合并写入），生成期间用户/其他任务写入的
+    // threads/comments/findings 不会被回滚；store 的兜底创建由 mergeSave 负责。
+    const hunks = {};       // 本轮产出的说明（按 hunkId；不种子 → 天然不会碰旧条目）
+    const contexts = {};    // 本轮刷新的 contexts（处理过的文件）
+    const flowcharts = {}; // 本轮产出的流程图登记（v2.6：hunkId -> {file, at, agent}，HTML 存独立文件）
     let kbUsedTotal = 0;
     let agentNameUsed = '';
     let agentFiles = 0; // 实际由 agent 成功产出的文件数（退回直连的不算）
     let fcTotal = 0;    // 本轮新产出的流程图数
+    let failCount = 0;  // P1-5：真实失败的文件数（异常或整文件零产出）
     // 流程图仅本地 agent 深读仓库才有意义（直连模型看不到仓库全貌）；存储不支持时静默跳过
     const wantFc = !!(payload.flowchart && viaAgent && agent && typeof artifacts.saveFlowchartHtml === 'function');
     const fcDocsOn = wantFc ? llm.loadSettings().flowchartForDocs !== false : true; // v2.6.2：文档改动默认生成，可关
@@ -288,6 +330,7 @@ function createExplainer(deps) {
         }
       }
 
+      let fileErr = null; // P1-5：本文件的失败原因（null = 未抛异常）
       if (!done) {
         const prompt = [`文件路径：${f.path}`];
         if (kbRes.block) prompt.push(kbRes.block);
@@ -354,11 +397,13 @@ function createExplainer(deps) {
           // 直连模式补一行结果+耗时：单文件耗时可见，便于判断是「慢」还是「卡住」
           ctx.report(`  ✓ ${gotIds.size}/${f.hunks.length} 处说明（${((Date.now() - tFile) / 1000).toFixed(0)}s）`);
         } catch (e) {
+          fileErr = e.message; // P1-5：记入失败统计（不再只写进度假装成功）
           ctx.report(`  ✗ ${f.path} 生成失败：${e.message}`);
         }
       }
       for (const h of f.hunks) contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
       // v2.6：流程图跟说明同生命周期 —— 本文件的说明本轮被（重新）生成，其流程图也（重新）生成
+      const docSkipRemove = []; // 文档文件按设置跳过流程图 → 旧流程图（含最新 store 里的）一并声明删除
       if (wantFc) {
         try {
           const fc = await genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key);
@@ -370,23 +415,33 @@ function createExplainer(deps) {
             } catch (e) { ctx.report(`  ⚠ 流程图保存失败（${id}）：${String(e.message).slice(0, 80)}`); }
           }
           // v2.6.2：说明本轮重建、但流程图按设置不生成（文档跳过）时，旧流程图一并清理，
-          // 避免「新说明 + 旧流程图」错位回填（同 orphan 语义，只是原因是有意跳过）
+          // 避免「新说明 + 旧流程图」错位回填（同 orphan 语义，只是原因是有意跳过）。
+          // v2.6.30：合并式落盘下，旧流程图可能只在最新 store 里（本轮视图不种子）→ 统一以
+          // removeFlowchartIds 表达删除语义，本地视图的登记同时清掉
           if (fcDocsOn === false && isDocPath(f.path)) {
             for (const h of f.hunks) {
-              if (flowcharts[h.id]) {
-                delete flowcharts[h.id];
-                try { await artifacts.deleteFlowchartHtml(key, h.id); } catch (e) { /* 忽略 */ }
-              }
+              docSkipRemove.push(h.id);
+              delete flowcharts[h.id];
+              try { await artifacts.deleteFlowchartHtml(key, h.id); } catch (e) { /* 忽略 */ }
             }
           }
         } catch (e) { ctx.report(`  ⚠ 流程图生成异常（不影响说明）：${String(e.message).slice(0, 120)}`); }
       }
+      // P1-5：该文件一处说明都没产出（含抛异常路径）→ 计入真实失败，供收尾的「全失败/部分失败」判定
+      const produced = f.hunks.filter(h => hunks[h.id]).length;
+      if (fileErr || !produced) failCount++;
+      if (!fileErr && !produced) ctx.report(`  ✗ ${f.path} 未产出任何说明（可重试该文件）`);
       // v2.6.19：逐文件落盘 —— 界面按文件实时看到结果（不必等 128 个文件全跑完），
       // 进程中断/重启也不会丢掉已完成的部分（此前只在整轮结束才写一次，崩在最后等于全白跑）
-      store.hunks = hunks;
-      store.contexts = contexts;
-      store.flowcharts = flowcharts;
-      try { await artifacts.saveReview(key, store); }
+      // v2.6.30（P1-2）：改走 mergeSave —— 读「最新」store 合并写入，只覆盖本轮产出的 hunkId，
+      // 不回滚生成期间用户/其他任务写入的 threads/comments/findings 处置
+      try {
+        await mergeSave(artifacts, key, {
+          repo: path.resolve(repo), base, target,
+          hunks, contexts, flowcharts,
+          removeFlowchartIds: docSkipRemove
+        });
+      }
       catch (e) { ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续生成后面的文件`); }
       // 断点续跑：完成一个文件就更新剩余清单并落盘
       payload.remaining = files.slice(i + 1).map(x => x.path);
@@ -398,18 +453,23 @@ function createExplainer(deps) {
     try {
       allIds = hunkIdsOf(decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`]))));
     } catch (e) {
-      allIds = Object.keys(hunks);
+      // 取不到 diff 时不能把已有说明误判为「锚点已消失」——本轮产出 + 最新已存的全算活着
+      const latestIds = Object.keys(((await artifacts.loadReview(key)) || {}).hunks || {});
+      allIds = [...new Set([...latestIds, ...Object.keys(hunks), ...Object.keys(contexts)])];
     }
     const alive = new Set(allIds);
-    for (const id of Object.keys(hunks)) {
-      if (!alive.has(id)) { delete hunks[id]; delete contexts[id]; }
-    }
+    // 清理已消失锚点：以「最新 store ∪ 本轮产出」为准（合并式落盘下 latest 可能含本轮之外的写入）。
+    // 这是有意删除（v2.6 起的既有语义，予以保留），以 removeHunkIds 传给 mergeSave 表达。
+    const latestNow = ensureStoreShape((await artifacts.loadReview(key)) || {});
+    const knownHunkIds = new Set([...Object.keys(latestNow.hunks), ...Object.keys(hunks), ...Object.keys(contexts)]);
+    const deadHunkIds = [...knownHunkIds].filter(id => !alive.has(id));
+    for (const id of deadHunkIds) { delete hunks[id]; delete contexts[id]; }
     // v2.6：已消失改动的流程图同步清理（产物随改动消失，防止陈旧流程图错位）
-    for (const id of Object.keys(flowcharts)) {
-      if (!alive.has(id)) {
-        delete flowcharts[id];
-        try { await artifacts.deleteFlowchartHtml(key, id); } catch (e) { /* 忽略 */ }
-      }
+    const knownFcIds = new Set([...Object.keys(latestNow.flowcharts || {}), ...Object.keys(flowcharts)]);
+    const deadFcIds = [...knownFcIds].filter(id => !alive.has(id));
+    for (const id of deadFcIds) {
+      delete flowcharts[id];
+      try { await artifacts.deleteFlowchartHtml(key, id); } catch (e) { /* 忽略 */ }
     }
 
     let modelLabel = '';
@@ -419,26 +479,38 @@ function createExplainer(deps) {
     const mixed = viaAgent && agentFiles > 0 && agentFiles < files.length;
     const agentTag = agentNameUsed ? `本地 agent（${agentNameUsed}）` : '本地 agent';
 
-    const prevMeta = store.meta || null;
-    store.hunks = hunks;
-    store.contexts = contexts;
-    store.flowcharts = flowcharts;
-    store.md = buildMarkdown(store.meta, hunks);
-    store.meta = {
+    // 合并后的统计口径：本轮产出 ∪ 最新已存 − 已消失锚点
+    const totalHunks = [...knownHunkIds].filter(id => alive.has(id)).length;
+    const totalFc = [...knownFcIds].filter(id => alive.has(id)).length;
+
+    // v2.6.30（P1-2）：结尾落盘同样走 mergeSave —— meta 浅合并进「最新」store 的 meta，
+    // findingsModel / findingsAt 等发现任务的元信息不会被覆盖回滚（此前整份覆盖会冲掉它们）
+    const finalStore = await mergeSave(artifacts, key, {
+      repo: path.resolve(repo), base, target,
+      hunks, contexts, flowcharts,
+      removeHunkIds: deadHunkIds,
+      removeFlowchartIds: deadFcIds,
+      md: (h, meta) => buildMarkdown(meta, h)
+    }, {
       repo: path.resolve(repo), base, target,
       model: allAgent ? agentTag : (mixed ? `${agentTag} + ${modelLabel}（部分文件 agent 失败退回直连）` : modelLabel),
       generator: allAgent ? 'local-agent' : (mixed ? 'mixed' : 'model'),
       kbUsed: kbUsedTotal,
-      files: files.length, totalHunks: Object.keys(hunks).length,
-      flowcharts: Object.keys(flowcharts).length, // v2.6
+      files: files.length, totalHunks, flowcharts: totalFc,
       diffIds: allIds,
       diffFingerprint: fingerprintOf(allIds),
-      generatedAt: new Date().toISOString(),
-      findingsModel: prevMeta && prevMeta.findingsModel // 说明重算不冲掉 findings 元信息
-    };
-    await artifacts.saveReview(key, store);
-    ctx.report(`完成：共 ${Object.keys(hunks).length} 处说明` +
-      (wantFc ? `，本轮新产出 ${fcTotal} 份流程图（当前共 ${Object.keys(flowcharts).length} 份）` : '') +
+      generatedAt: new Date().toISOString()
+    });
+
+    // P1-5：「完成但实际全失败」的假成功修正：全部失败 → job.error；部分失败 → 完成播报 + job.partial
+    if (files.length && failCount === files.length) {
+      job.error = '所有文件生成失败';
+    } else if (failCount > 0) {
+      job.partial = { failed: failCount, total: files.length };
+    }
+    ctx.report(`完成：共 ${Object.keys(finalStore.hunks).length} 处说明` +
+      (wantFc ? `，本轮新产出 ${fcTotal} 份流程图（当前共 ${Object.keys(finalStore.flowcharts || {}).length} 份）` : '') +
+      (failCount ? `；${failCount}/${files.length} 个文件失败，可重试` : '') +
       `，已保存，可在评审页复用`);
   }
 
@@ -462,4 +534,4 @@ function createExplainer(deps) {
   return { handler, SYSTEM_PROMPT, parseHunkSections, hunkBlock, deriveFiles, splitHunkBatches };
 }
 
-module.exports = { createExplainer, parseHunkSections, hunkBlock, SYSTEM_PROMPT, splitHunkBatches };
+module.exports = { createExplainer, mergeSave, parseHunkSections, hunkBlock, SYSTEM_PROMPT, splitHunkBatches };

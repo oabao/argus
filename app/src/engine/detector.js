@@ -20,7 +20,7 @@ const { runGit } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape, validateFindings, findingsSummary } = require('../core/contract');
-const { hunkBlock } = require('./explainer');
+const { hunkBlock, mergeSave } = require('./explainer');
 const worktree = require('../core/worktree');
 
 const FINDINGS_SYSTEM =
@@ -122,15 +122,16 @@ function createDetector(deps) {
   }
   async function detectBatched(f, runOnce) {
     const parts = splitFileHunks(f);
-    if (parts.length === 1) return runOnce(parts[0]);
-    const findings = []; let dropped = 0, ok = false;
+    if (parts.length === 1) return runOnce(parts[0]); // 单批：异常向上抛，由 runHandler 按文件失败计
+    const findings = []; let dropped = 0, ok = false, batchFails = 0;
     for (const p of parts) {
       try {
         const r = await runOnce(p);
         findings.push(...r.findings); dropped += r.dropped; ok = ok || r.ok;
-      } catch (e) { /* 单批失败不阻断 */ }
+      } catch (e) { batchFails++; /* 单批失败不阻断 */ }
     }
-    return { ok, findings, dropped };
+    // batchFails/batches（P1-5）：全部批次都失败且零产出 ≠ 「没问题」，是文件级失败信号
+    return { ok, findings, dropped, batchFails, batches: parts.length };
   }
 
   // 评审器①：模型直连
@@ -216,7 +217,10 @@ function createDetector(deps) {
       }
     });
     const merged = mergeFindings(lists);
-    return { ok: anyOk || merged.length > 0 || lists.length > 0, findings: merged, dropped, runnerCount: runners.length, failedRunners };
+    return {
+      ok: anyOk || merged.length > 0 || lists.length > 0, findings: merged, dropped, runnerCount: runners.length, failedRunners,
+      allRunnersFailed: failedRunners.length === runners.length // P1-5：全体评审器都抛异常 = 文件级失败
+    };
   }
 
   // ---- M6 Arbitrator：LLM 仲裁去重（仅并行模式 + 开关开启时）----
@@ -249,10 +253,12 @@ function createDetector(deps) {
   async function runHandler(job, ctx, state) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, mode } = payload;
-    const store = ensureStoreShape(await artifacts.loadReview(key) || {
-      repo: repo ? path.resolve(repo) : '', base, target,
-      hunks: {}, contexts: {}, threads: {}, md: '', meta: null
-    });
+    // v2.6.30（P1-1/P1-2）：不再整份读-改-写 store。本地视图只保留「本轮产出」+
+    // 旧发现的副本（用于收尾清理与汇总）；落盘一律走 explainer.mergeSave（读最新 store 合并），
+    // 逐文件保存 + 结尾保存都不会回滚生成期间用户/其他任务写入的 threads/comments/findings 处置。
+    const findings = { ...(ensureStoreShape((await artifacts.loadReview(key)) || {}).findings || {}) };
+    const newFindings = {}; // 本轮产出（只含处理过的 hunkId）
+    const contexts = {};    // 本轮刷新的 contexts（追问/说明兜底可用）
 
     // 参与本轮评审的评审器（模型 + 本地 agent，多评审器并行）
     const models = llm.reviewModelsInUse(mode === 'parallel' ? 'parallel' : 'single');
@@ -286,13 +292,13 @@ function createDetector(deps) {
     payload.remaining = files.map(f => f.path);
     ctx.touch();
 
-    const findings = { ...(store.findings || {}) };
-    let totalNew = 0, totalDropped = 0, arbitratedFiles = 0;
+    let totalNew = 0, totalDropped = 0, arbitratedFiles = 0, failCount = 0;
 
     for (let i = 0; i < files.length; i++) {
       if (ctx.isCanceled()) { ctx.report(`已取消：剩余 ${files.length - i} 个文件未检查，可重新发起续跑`); return; }
       const f = files[i];
       ctx.report(`(${i + 1}/${files.length}) 检查 ${f.path} …`);
+      let fileFindings = null; // 该文件本轮最终发现；null = 检查抛异常（旧发现不动）
       try {
         const r = await detectFile(f, repo, useKb, runners, agentRepo);
         totalDropped += r.dropped;
@@ -308,49 +314,90 @@ function createDetector(deps) {
         } else {
           ctx.report('  ✓ 未发现问题');
         }
+        // P1-5：全部批次/全部评审器都失败且零产出 ≠ 「没问题」——计文件级失败
+        const allBatchesFailed = r.batchFails > 0 && r.batchFails >= (r.batches || 1);
+        if (allBatchesFailed || r.allRunnersFailed) failCount++;
         // 该文件本轮结果整体替换（重查该文件 = 覆盖旧发现；未处理的文件保持原状）
         for (const h of f.hunks) delete findings[h.id];
+        fileFindings = {};
         for (const x of final) {
           findings[x.hunkId] = [...(findings[x.hunkId] || []), x];
+          newFindings[x.hunkId] = [...(newFindings[x.hunkId] || []), x];
+          fileFindings[x.hunkId] = [...(fileFindings[x.hunkId] || []), x];
           totalNew++;
         }
       } catch (e) {
+        failCount++; // P1-5：真实失败计入统计（此前只写进度，全失败仍报「完成」）
         ctx.report(`  ✗ ${f.path} 检查失败：${e.message}`);
       }
       // 同步 contexts（追问/说明兜底可用）
       for (const h of f.hunks) {
-        store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
+        contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
       }
+      // v2.6.30（P1-1）：逐文件落盘 —— 此前只在结尾 saveReview 一次，中途重启后已完成文件的
+      // 发现永久丢失；现在每个文件处理完就（合并式）保存一次，与 explainer 的逐文件节奏对齐。
+      // 检查抛异常时不动该文件的旧发现（fileFindings 仍为 null → 不传 findings 段）。
+      try {
+        await mergeSave(artifacts, key, {
+          repo: repo ? path.resolve(repo) : '', base, target,
+          contexts,
+          ...(fileFindings ? { removeFindingIds: f.hunks.map(h => h.id), findings: fileFindings } : {})
+        });
+      } catch (e) { ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续检查后面的文件`); }
       payload.remaining = files.slice(i + 1).map(x => x.path);
       ctx.touch();
     }
 
-    // 清理已消失 hunk 的发现（GitLab MR 模式以本轮解析到的 hunk 为准）
+    // 清理已消失 hunk 的发现（GitLab MR 模式以本轮解析到的 hunk 为准）。
+    // 以「最新 store ∪ 本地视图」为准：合并式落盘下 latest 可能含本轮之外的写入。
     let alive = new Set();
     try {
       alive = new Set(deriveFiles({ ...payload, remaining: null, paths: payload.paths }).flatMap(f => f.hunks.map(h => h.id)));
-    } catch (e) { alive = new Set(Object.keys(findings)); }
-    for (const id of Object.keys(findings)) if (!alive.has(id)) delete findings[id];
+    } catch (e) {
+      // 取不到 diff 时不能把已有发现误判为「锚点已消失」
+      const latestIds = Object.keys(((await artifacts.loadReview(key)) || {}).findings || {});
+      alive = new Set([...latestIds, ...Object.keys(findings)]);
+    }
+    const latestNow = ensureStoreShape((await artifacts.loadReview(key)) || {});
+    const deadFindingIds = [...new Set([...Object.keys(latestNow.findings || {}), ...Object.keys(findings)])]
+      .filter(id => !alive.has(id));
+    for (const id of deadFindingIds) delete findings[id];
 
-    store.findings = findings;
-    store.meta = store.meta || {
-      repo: repo ? path.resolve(repo) : '', base, target, model: '', generator: 'model',
-      kbUsed: 0, files: 0, totalHunks: 0, diffIds: [], diffFingerprint: '', generatedAt: new Date().toISOString()
-    };
     const detectorNames = [
       ...models.map(m => m.name),
       ...agentRunners.map(r => 'agent:' + r.label)
     ];
-    store.meta.findingsModel = detectorNames.join(' + ');
-    store.meta.findingsModels = detectorNames;
-    store.meta.findingsMode = mode === 'parallel' ? 'parallel' : 'single';
-    store.meta.findingsAt = new Date().toISOString();
-    if (arbitratorOn) store.meta.arbitrator = 'enabled（' + arbitratedFiles + ' 个文件经仲裁合并）';
-    await artifacts.saveReview(key, store);
+    // v2.6.30（P1-2）：结尾落盘走 mergeSave —— findings 只覆盖本轮处理过的 hunkId，
+    // 未处理文件/其他任务的发现与处置原样保留；meta 浅合并（不冲掉说明任务的元信息）
+    const finalStore = await mergeSave(artifacts, key, {
+      repo: repo ? path.resolve(repo) : '', base, target,
+      contexts,
+      findings: newFindings,
+      removeFindingIds: deadFindingIds,
+      metaDefaults: {
+        repo: repo ? path.resolve(repo) : '', base, target, model: '', generator: 'model',
+        kbUsed: 0, files: 0, totalHunks: 0, diffIds: [], diffFingerprint: '',
+        generatedAt: new Date().toISOString()
+      }
+    }, {
+      findingsModel: detectorNames.join(' + '),
+      findingsModels: detectorNames,
+      findingsMode: mode === 'parallel' ? 'parallel' : 'single',
+      findingsAt: new Date().toISOString(),
+      ...(arbitratorOn ? { arbitrator: 'enabled（' + arbitratedFiles + ' 个文件经仲裁合并）' } : {})
+    });
 
-    const sum = findingsSummary(store);
+    // P1-5：「完成但实际全失败」的假成功修正：全部失败 → job.error；部分失败 → 完成播报 + job.partial
+    if (files.length && failCount === files.length) {
+      job.error = '所有文件检查失败';
+    } else if (failCount > 0) {
+      job.partial = { failed: failCount, total: files.length };
+    }
+
+    const sum = findingsSummary(finalStore);
     ctx.report(`完成：新增 ${totalNew} 条发现` +
       (totalDropped ? `（拒收非法输出 ${totalDropped} 条）` : '') +
+      (failCount ? `；${failCount}/${files.length} 个文件失败，可重试` : '') +
       `；当前待处理 blocker=${sum.bySeverity.blocker} major=${sum.bySeverity.major} ` +
       `minor=${sum.bySeverity.minor} info=${sum.bySeverity.info}（采纳/驳回在「评审发现」面板操作）`);
   }

@@ -6,6 +6,14 @@
 // 未配置 GitLab（config 无 gitlab 段）时全平台功能不受影响（个人模式不变）。
 'use strict';
 
+// v2.6.30（P1-4）：GitLab API 调用加 AbortController 超时，默认 60s（模块级可注入，测试可调小）。
+let gitlabTimeoutMs = 60000;
+function setGitlabTimeoutMs(ms) {
+  const n = Number(ms);
+  if (Number.isFinite(n) && n > 0) gitlabTimeoutMs = n;
+}
+function getGitlabTimeoutMs() { return gitlabTimeoutMs; }
+
 function createGitlab(cfg) {
   const conf = cfg && cfg.gitlab;
   const baseUrl = (conf && conf.baseUrl || '').replace(/\/+$/, '');
@@ -19,14 +27,26 @@ function createGitlab(cfg) {
 
   async function call(apiPath, opts = {}) {
     assertConfigured();
-    const res = await fetch(baseUrl + apiPath, {
-      method: opts.method || 'GET',
-      headers: {
-        'PRIVATE-TOKEN': token,
-        'Content-Type': 'application/json'
-      },
-      body: opts.body ? JSON.stringify(opts.body) : undefined
-    });
+    // 超时中断：AbortController（P1-4），错误文案可操作
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), gitlabTimeoutMs);
+    let res;
+    try {
+      res = await fetch(baseUrl + apiPath, {
+        method: opts.method || 'GET',
+        headers: {
+          'PRIVATE-TOKEN': token,
+          'Content-Type': 'application/json'
+        },
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        signal: ac.signal
+      });
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        throw new Error(`GitLab 请求超时（${Math.round(gitlabTimeoutMs / 1000)}s）：${apiPath}，请检查 GitLab 端点连通性或稍后重试`);
+      }
+      throw e;
+    } finally { clearTimeout(timer); }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       throw new Error(`GitLab HTTP ${res.status}：${text.slice(0, 200)}`);
@@ -107,4 +127,4 @@ function createGitlab(cfg) {
   return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, postMRNote, verifyWebhook, idempotencyKey };
 }
 
-module.exports = { createGitlab };
+module.exports = { createGitlab, setGitlabTimeoutMs, getGitlabTimeoutMs };
