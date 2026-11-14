@@ -101,11 +101,11 @@ queue.on('fetch', async (job, ctx) => {
 
 const explainer = createExplainer({ artifacts, llm, kb, agent, queue });
 const detector = createDetector({ artifacts, llm, kb, queue, rules, agent });
-// v2.8.0：评测台（bench）—— 同一 diff 多模式全量生成 + AI 评委打分 + 可归档对比报告。
-// 复用 explainer/detector 的 handler 执行各版本（产物 key 加 '#bench:' 命名空间隔离），
+// v2.8.1：评测台（bench）—— 「比较器」语义：不做生成，勾选已有报告（含组合信息）→
+// 发起时快照 → AI 评委（模型或本地 agent）逐处打分 → 可归档对比报告。
 // getDataDir 延迟取值以兼容站点工作目录热切换。
 const { createBench } = require('./src/engine/bench');
-const bench = createBench({ artifacts, llm, queue, explainer, detector, getDataDir: () => currentDataDir });
+const bench = createBench({ artifacts, llm, agent, queue, getDataDir: () => currentDataDir });
 
 // ---------- 站点热切换（v2.5）：改完目录不用重启 ----------
 // 依次通知所有持有目录的对象重算内部路径；最后写 site.json（指针 + 新目录自标识两处）。

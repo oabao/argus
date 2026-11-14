@@ -272,6 +272,7 @@ function createDetector(deps) {
   async function runHandler(job, ctx, state) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, mode } = payload;
+    const t0 = Date.now(); // v2.8.1：检查耗时/成本估算记入 meta（评测台对比报告展示用）
     // v2.6.30（P1-1/P1-2）：不再整份读-改-写 store。本地视图只保留「本轮产出」+
     // 旧发现的副本（用于收尾清理与汇总）；落盘一律走 explainer.mergeSave（读最新 store 合并），
     // 逐文件保存 + 结尾保存都不会回滚生成期间用户/其他任务写入的 threads/comments/findings 处置。
@@ -413,6 +414,15 @@ function createDetector(deps) {
       findingsModels: detectorNames,
       findingsMode: mode === 'parallel' ? 'parallel' : 'single',
       findingsAt: new Date().toISOString(),
+      // v2.8.1：供评测台对比报告展示（并行按评审器数量折算估算成本）
+      findingsDurationMs: Date.now() - t0,
+      estFindingsCost: (() => {
+        try {
+          const e = require('./cost').estimateFromFiles(files, 'findings');
+          const n = mode === 'parallel' ? Math.max(1, models.length) : 1;
+          return +(e.estCost * n).toFixed(2);
+        } catch (e) { return null; }
+      })(),
       ...(arbitratorOn ? { arbitrator: 'enabled（' + arbitratedFiles + ' 个文件经仲裁合并）' } : {})
     });
 

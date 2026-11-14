@@ -1,33 +1,18 @@
-// engine/bench.js —— 评测台（v2.8.0）：同一 diff 按「模式矩阵」全量生成多版产物，
-// AI 评委逐处打分，输出可归档的模式对比报告。
-// 设计要点：
-//  - 产物隔离：每个版本一个独立评审 key（storeKey(repo, base, target + '#bench:runId:vid')），
-//    与正常评审产物互不污染；删除评测运行时连同版本产物一起清。
-//  - 执行复用：直接 await explainer / detector 的 handler（同进程、同队列语义），
-//    进度行加 [版本] 前缀汇入 bench 任务；取消经 ctx.isCanceled 透传到引擎文件间检查点。
-//  - 评委：rubric 六维 1-5 分 + 幻觉举证；产物匿名成 A/B/C 并逐 hunk 乱序（防先验偏好）；
-//    评委模型由用户在已配置的模型里任选（reviewModelsInUse('parallel') 候选）。
-//  - 归档：dataDir/bench/<runId>/{run.json, judge.json}，报告接口随时可渲染。
+// engine/bench.js —— 评测台（v2.8.1）：「比较器」语义。
+// 日常评审用什么组合（单模型 / 任意多模型组合 / 模型+本地 agent 混合）全量生成，产物里就
+// 带着组合信息（meta.model / findingsModels / arbitrator / generatedAt…）；用户给报告起名。
+// 评测台不做生成：勾选 2~4 份已有报告（同仓库同 base...target）+ 选评委（模型或本地 agent）
+// → 发起时把各报告的说明/发现/组合信息**快照**进 bench/<runId>/（之后重跑报告不影响历史对比）
+// → AI 评委对每一处改动逐条打分（匿名乱序防偏、举证+幻觉）→ 可归档对比报告。
 'use strict';
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
-const { runGit } = require('../core/git');
-const { estimateFromFiles } = require('./cost');
 const { extractJson } = require('./detector');
-const { hunkBlock } = require('./explainer');
 
 const DIMS = ['factual', 'insight', 'completeness', 'actionable', 'clarity', 'grounding'];
 const DIM_LABEL = { factual: '事实准确', insight: '业务洞察', completeness: '完整性', actionable: '可操作性', clarity: '表达质量', grounding: '锚定质量' };
 const DEFAULT_WEIGHTS = { factual: 30, insight: 20, completeness: 15, actionable: 15, clarity: 10, grounding: 10 };
-
-// 版本预设：三种模式形态。label 可被用户覆盖；explainVia/flowchart/findingsMode 是执行语义。
-const VERSION_PRESETS = {
-  single:   { label: '单模型直连',   explainVia: 'model', flowchart: false, findingsMode: 'single' },
-  agent:    { label: '本地 agent 深读', explainVia: 'agent', flowchart: true,  findingsMode: 'single' },
-  parallel: { label: '多模型交叉',   explainVia: 'model', flowchart: false, findingsMode: 'parallel' }
-};
 
 function normalizeWeights(w) {
   const out = {};
@@ -38,7 +23,6 @@ function normalizeWeights(w) {
     sum += out[d];
   }
   if (sum <= 0) return Object.assign({}, DEFAULT_WEIGHTS);
-  // 归一到 100（按比例缩放后修尾差，保证合计恰好 100）
   const scaled = {};
   let acc = 0;
   for (let i = 0; i < DIMS.length; i++) {
@@ -82,13 +66,29 @@ const JUDGE_SYSTEM = [
   '不要输出 JSON 以外的任何文字。'
 ].join('\n');
 
+// 报告的自动名称：组合信息 + 时间，用户可改名覆盖
+function autoLabel(store) {
+  const meta = (store && store.meta) || {};
+  const parts = [];
+  const gen = meta.generator === 'local-agent' ? (meta.model || '本地 agent') : (meta.model || meta.generator || '（未记录模型）');
+  if (gen) parts.push(gen);
+  const fm = Array.isArray(meta.findingsModels) && meta.findingsModels.length
+    ? meta.findingsModels.join(' + ') : (meta.findingsModel || '');
+  if (fm) parts.push('检查:' + fm + (meta.arbitrator ? '（仲裁）' : ''));
+  const t = String(meta.generatedAt || store.updatedAt || '').replace('T', ' ').slice(5, 16);
+  if (t) parts.push(t);
+  return parts.join(' · ') || '未命名报告';
+}
+
 function createBench(deps) {
-  const { artifacts, llm, queue, explainer, detector, getDataDir } = deps;
+  const { artifacts, llm, agent, queue, getDataDir } = deps;
 
   const benchRoot = () => path.join(getDataDir(), 'bench');
   const runDir = (id) => path.join(benchRoot(), String(id));
   const runPath = (id) => path.join(runDir(id), 'run.json');
   const judgePath = (id) => path.join(runDir(id), 'judge.json');
+  const snapPath = (id, vid) => path.join(runDir(id), `snap-${vid}.json`);
+  const labelsPath = () => path.join(benchRoot(), 'labels.json');
 
   function saveRun(run) {
     run.updatedAt = new Date().toISOString();
@@ -108,6 +108,9 @@ function createBench(deps) {
     fs.writeFileSync(tmp, JSON.stringify(j, null, 2), 'utf8');
     fs.renameSync(tmp, judgePath(id));
   }
+  function loadSnap(id, vid) {
+    try { return JSON.parse(fs.readFileSync(snapPath(id, vid), 'utf8')); } catch (e) { return null; }
+  }
   function listRuns() {
     const out = [];
     let ids = [];
@@ -119,130 +122,202 @@ function createBench(deps) {
     return out.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
 
-  // 版本产物 key：在正常 storeKey 的 target 上加命名空间后缀（16 位 hex，过 key 格式校验）
-  function versionKey(run, vid) {
-    return artifacts.storeKey(run.repo, run.base, run.target + '#bench:' + run.id + ':' + vid);
+  // ---- 报告命名（labels.json：storeKey → 用户起的名）----
+  function loadLabels() {
+    try { return JSON.parse(fs.readFileSync(labelsPath(), 'utf8')); } catch (e) { return {}; }
+  }
+  function setLabel(storeKey, label) {
+    const all = loadLabels();
+    if (label && String(label).trim()) all[storeKey] = String(label).trim().slice(0, 60);
+    else delete all[storeKey];
+    fs.mkdirSync(benchRoot(), { recursive: true });
+    fs.writeFileSync(labelsPath(), JSON.stringify(all, null, 2), 'utf8');
   }
 
-  function diffFiles(repo, base, target) {
-    return decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`])));
+  // ---- 可选报告清单（同一份比对的多次生成产物）----
+  // curRepo/curBase/curTarget：当前评审现场，命中的报告排最前（用户决策 3）。
+  async function listReviews(curRepo, curBase, curTarget) {
+    const labels = loadLabels();
+    const out = [];
+    for (const { key, store } of await artifacts.listReviews()) {
+      if (!store || !store.meta || !store.hunks) continue;
+      const explained = Object.keys(store.hunks).length;
+      if (!explained) continue; // 没有说明的报告没有可比内容
+      const sev = { blocker: 0, major: 0, minor: 0, info: 0 };
+      let fTotal = 0;
+      for (const list of Object.values(store.findings || {})) {
+        for (const f of list || []) { if (sev[f.severity] !== undefined) sev[f.severity]++; fTotal++; }
+      }
+      const meta = store.meta;
+      const same = !!(curRepo && curBase && curTarget &&
+        path.resolve(store.repo || '') === path.resolve(curRepo) &&
+        store.base === curBase && store.target === curTarget);
+      out.push({
+        key, repo: store.repo || '', base: store.base || '', target: store.target || '',
+        label: labels[key] || autoLabel(store),
+        customNamed: !!labels[key],
+        sameAsCurrent: same,
+        explainModel: meta.model || '', generator: meta.generator || '',
+        findingsModels: Array.isArray(meta.findingsModels) ? meta.findingsModels : (meta.findingsModel ? [meta.findingsModel] : []),
+        findingsMode: meta.findingsMode || '', arbitrator: meta.arbitrator || '',
+        generatedAt: meta.generatedAt || store.updatedAt || '',
+        explainDurationMs: meta.explainDurationMs != null ? meta.explainDurationMs : null,
+        findingsDurationMs: meta.findingsDurationMs != null ? meta.findingsDurationMs : null,
+        estCost: (meta.estExplainCost != null || meta.estFindingsCost != null) ? +(((meta.estExplainCost || 0) + (meta.estFindingsCost || 0)).toFixed(2)) : null,
+        files: meta.files || 0, totalHunks: meta.totalHunks || Object.keys(store.contexts || {}).length || explained,
+        explained, findings: Object.assign({ total: fTotal }, sev)
+      });
+    }
+    out.sort((a, b) => (b.sameAsCurrent - a.sameAsCurrent) ||
+      String(b.generatedAt).localeCompare(String(a.generatedAt)));
+    return out;
   }
 
-  // ---- 创建一次评测运行 ----
-  function createRun(opts) {
-    const { repo, base, target, label, kinds, weights, judgeName, createdBy } = opts;
+  // ---- 报告副本：同一 (repo, base, target) 的评审产物只有一份，重跑会互相覆盖。
+  // 用户想保留多个组合的报告用于对比时，在评测台把当前评审现场「存为副本」：
+  // 新随机 key 深拷贝一份（repo/base/target 保持原值，同比对校验不受影响），副本可独立改名。
+  async function copyReview(sourceKey) {
+    const store = await artifacts.loadReview(sourceKey);
+    if (!store || !store.meta || !Object.keys(store.hunks || {}).length) {
+      throw new Error('当前评审还没有可保存的说明产物（先跑一遍「生成 AI 说明」）');
+    }
+    let key = '';
+    do { key = crypto.randomBytes(8).toString('hex'); } while (await artifacts.loadReview(key));
+    const copy = JSON.parse(JSON.stringify(store));
+    await artifacts.saveReview(key, copy);
+    return { key, label: autoLabel(copy) };
+  }
+
+  // ---- 创建对比：校验同仓库同比对，逐版本快照（发起时刻冻结，之后重跑报告不影响本对比）----
+  async function createRun(opts) {
+    const { keys, label, weights, judge, createdBy } = opts;
+    const labels = loadLabels();
+    const versions = [];
+    let repo = '', base = '', target = '';
+    for (let i = 0; i < keys.length; i++) {
+      const store = await artifacts.loadReview(keys[i]);
+      if (!store || !store.meta || !Object.keys(store.hunks || {}).length) {
+        throw new Error('报告不存在或没有说明内容：' + keys[i]);
+      }
+      if (!i) { repo = store.repo; base = store.base; target = store.target; }
+      else if (store.repo !== repo || store.base !== base || store.target !== target) {
+        throw new Error('只能对比同一仓库、同一 base...target 的报告');
+      }
+      versions.push({ id: String.fromCharCode(65 + i), sourceKey: keys[i], store });
+    }
     const id = crypto.randomBytes(5).toString('hex');
     const run = {
-      id, label: label || `对比 ${base}...${target}`,
+      id, label: (label || '').slice(0, 80) || `${versions.length} 份报告对比`,
       repo, base, target, createdBy: createdBy || '',
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
       status: 'pending', error: null, judgedAt: null, judgeError: null,
       weights: normalizeWeights(weights),
-      judge: { name: judgeName || '' },
-      versions: (kinds || []).map((k, i) => {
-        const preset = VERSION_PRESETS[k.kind] || VERSION_PRESETS.single;
-        const vid = String.fromCharCode(65 + i); // A/B/C…
-        return {
-          id: vid, kind: k.kind in VERSION_PRESETS ? k.kind : 'single',
-          label: (k.label || preset.label).slice(0, 40),
-          explainVia: preset.explainVia, flowchart: preset.flowchart, findingsMode: preset.findingsMode,
-          status: 'pending', error: null, metrics: null
-        };
-      })
+      judge: { type: judge && judge.type === 'agent' ? 'agent' : 'model', name: (judge && judge.name) || '' },
+      versions: versions.map(v => ({
+        id: v.id, sourceKey: v.sourceKey,
+        label: (labels[v.sourceKey] || autoLabel(v.store)).slice(0, 60),
+        status: 'done', metrics: null
+      }))
     };
-    for (const v of run.versions) v.key = versionKey(run, v.id);
+    fs.mkdirSync(runDir(id), { recursive: true });
+    for (const v of versions) {
+      const s = v.store;
+      const snap = {
+        sourceKey: v.sourceKey,
+        meta: s.meta || {},
+        hunks: s.hunks || {},
+        contexts: s.contexts || {},
+        findings: s.findings || {},
+        flowchartCount: Object.keys(s.flowcharts || {}).length
+      };
+      fs.writeFileSync(snapPath(id, v.id), JSON.stringify(snap), 'utf8');
+      const meta = snap.meta;
+      const sev = { blocker: 0, major: 0, minor: 0, info: 0 };
+      let fTotal = 0;
+      for (const list of Object.values(snap.findings)) {
+        for (const f of list || []) { if (sev[f.severity] !== undefined) sev[f.severity]++; fTotal++; }
+      }
+      const explained = Object.keys(snap.hunks).length;
+      const totalHunks = meta.totalHunks || Object.keys(snap.contexts).length || explained;
+      const run2 = run.versions.find(x => x.id === v.id);
+      run2.metrics = {
+        explainModel: meta.model || '', generator: meta.generator || '',
+        findingsModels: Array.isArray(meta.findingsModels) ? meta.findingsModels : (meta.findingsModel ? [meta.findingsModel] : []),
+        arbitrator: meta.arbitrator || '',
+        generatedAt: meta.generatedAt || '',
+        explainDurationMs: meta.explainDurationMs != null ? meta.explainDurationMs : null,
+        findingsDurationMs: meta.findingsDurationMs != null ? meta.findingsDurationMs : null,
+        estCost: (meta.estExplainCost != null || meta.estFindingsCost != null) ? +(((meta.estExplainCost || 0) + (meta.estFindingsCost || 0)).toFixed(2)) : null,
+        files: meta.files || 0, totalHunks, explained,
+        coverage: totalHunks ? Math.round(explained / totalHunks * 100) : 100,
+        findings: Object.assign({ total: fTotal }, sev),
+        flowcharts: snap.flowchartCount
+      };
+    }
     saveRun(run);
     return run;
   }
 
-  // ---- 执行一个版本：全量说明 + AI 检查（直接复用引擎 handler，产物进版本 key）----
-  async function execVersion(run, v, files, ctx) {
-    const t0 = Date.now();
-    const subCtx = {
-      report: (line) => ctx.report(`[${v.id}] ${line}`),
-      touch: () => ctx.touch(),
-      isCanceled: () => ctx.isCanceled()
-    };
-    const common = { repo: run.repo, base: run.base, target: run.target, key: v.key, paths: null, useKb: true, remaining: null };
-    // 说明（模型直连 / agent 深读±流程图）
-    const j1 = { payload: Object.assign({}, common, { hunkIds: null, viaAgent: v.explainVia === 'agent', flowchart: !!(v.flowchart && v.explainVia === 'agent') }) };
-    await explainer.handler(j1, subCtx);
-    if (j1.error) throw new Error('说明生成失败：' + j1.error);
-    if (ctx.isCanceled()) return false;
-    // 评审发现（single / parallel）
-    const j2 = { payload: Object.assign({}, common, { mode: v.findingsMode, diffText: null, mr: null }) };
-    await detector.handler(j2, subCtx);
-    if (j2.error) throw new Error('AI 检查失败：' + j2.error);
-    // 指标
-    const store = await artifacts.loadReview(v.key);
-    const hunks = (store && store.hunks) || {};
-    const findings = (store && store.findings) || {};
-    const sev = { blocker: 0, major: 0, minor: 0, info: 0 };
-    let fTotal = 0;
-    for (const list of Object.values(findings)) {
-      for (const f of list || []) { if (sev[f.severity] !== undefined) sev[f.severity]++; fTotal++; }
+  // ---- 评委调用：模型走 llmChatWith；本地 agent 走桥接（question 带评分指令与匿名说明）----
+  async function judgeAsk(run, file, hunkDiffText, order, labels, bodies) {
+    const parts = [`文件路径：${file}`, '', '【代码改动】', String(hunkDiffText).slice(0, 9000), ''];
+    for (let i = 0; i < order.length; i++) parts.push(`【说明 ${labels[i]}】`, String(bodies[i]).slice(0, 4000), '');
+    parts.push(`请对说明 ${labels.join('、')} 逐份打分，只输出 JSON。`);
+    if (run.judge.type === 'agent') {
+      if (!agent || !agent.agentExplain) throw new Error('本地 agent 不可用（设置里先配置 agent）');
+      const r = await agent.agentExplain({
+        kind: 'judge', repoPath: run.repo, filePath: file,
+        header: '', diffText: String(hunkDiffText).slice(0, 9000),
+        question: JUDGE_SYSTEM + '\n\n' + parts.slice(4).join('\n')
+      });
+      return r.answer;
     }
-    const totalHunks = files.reduce((s, f) => s + f.hunks.length, 0);
-    const explained = Object.keys(hunks).length;
-    const estE = estimateFromFiles(files, 'explain');
-    let estF = estimateFromFiles(files, 'findings');
-    if (v.findingsMode === 'parallel') {
-      const n = Math.max(1, llm.reviewModelsInUse('parallel').length);
-      estF = Object.assign({}, estF, { totalIn: estF.totalIn * n, totalOut: estF.totalOut * n, estCost: +(estF.estCost * n).toFixed(2) });
-    }
-    v.metrics = {
-      durationMs: Date.now() - t0,
-      files: files.length, totalHunks, explained,
-      coverage: totalHunks ? Math.round(explained / totalHunks * 100) : 100,
-      findings: Object.assign({ total: fTotal }, sev),
-      estCost: v.explainVia === 'agent' ? null : +(estE.estCost + estF.estCost).toFixed(2),
-      estTokens: v.explainVia === 'agent' ? null : estE.totalIn + estE.totalOut + estF.totalIn + estF.totalOut,
-      costNote: v.explainVia === 'agent' ? '本机 agent 额度（按本机 CLI 计费）' : ''
-    };
-    return true;
-  }
-
-  // ---- AI 评委：逐 hunk 对所有版本的说明匿名打分 ----
-  async function judgeRun(run, ctx) {
     const candidates = llm.reviewModelsInUse('parallel');
     const cfg = candidates.find(m => m.name === run.judge.name) || candidates[0];
-    if (!cfg) throw new Error('没有可用的评委模型（请先在设置里配置模型，并在评测台选择评委）');
+    if (!cfg) throw new Error('没有可用的评委模型（请先在设置里配置模型）');
     run.judge.name = cfg.name;
-    const files = diffFiles(run.repo, run.base, run.target);
+    return llm.llmChatWith(cfg, [
+      { role: 'system', content: JUDGE_SYSTEM }, { role: 'user', content: parts.join('\n') }
+    ]);
+  }
+
+  // ---- AI 评委：逐 hunk 对各版本说明匿名打分（断点续跑）----
+  async function judgeRun(run, ctx) {
     const j = loadJudge(run.id);
-    const vids = run.versions.filter(v => v.status === 'done').map(v => v.id);
-    if (vids.length < 2) throw new Error('至少两个版本成功产出才能评分对比');
-    const stores = {};
-    for (const v of run.versions) stores[v.id] = await artifacts.loadReview(v.key);
+    const vids = run.versions.map(v => v.id);
+    if (vids.length < 2) throw new Error('至少两份报告才能对比');
+    const snaps = {};
+    for (const v of run.versions) snaps[v.id] = loadSnap(run.id, v.id) || { hunks: {}, contexts: {} };
+    // hunk 全集：各快照 contexts 的并集（保持文件分组顺序）
     const all = [];
-    for (const f of files) for (const h of f.hunks) all.push({ file: f.path, h });
-    let done = 0, failed = 0;
-    for (const { file, h } of all) {
-      if (ctx.isCanceled()) { ctx.report('评委已取消（已完成部分已保存，可重新发起评分续跑）'); break; }
-      if (j.hunks[h.id] && j.hunks[h.id].results && !j.hunks[h.id].error) { done++; continue; } // 断点续跑
-      // 收集各版本说明（没有的标记缺失）
-      const present = vids.filter(vid => stores[vid] && stores[vid].hunks && stores[vid].hunks[h.id]);
-      if (!present.length) { j.hunks[h.id] = { error: '所有版本均无此说明', order: [] }; failed++; continue; }
-      const order = shuffledVersionIds(run.id, h.id, present);
-      const labels = order.map((_, i) => String.fromCharCode(65 + i));
-      const parts = [`文件路径：${file}`, '', '【代码改动】', hunkBlock([h]).slice(0, 9000), ''];
-      for (let i = 0; i < order.length; i++) {
-        const body = stores[order[i]].hunks[h.id].body || '';
-        parts.push(`【说明 ${labels[i]}】`, String(body).slice(0, 4000), '');
+    const seen = new Set();
+    for (const vid of vids) {
+      for (const [id, c] of Object.entries(snaps[vid].contexts || {})) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        all.push({ id, file: c.file || '', diffText: c.diffText || '' });
       }
-      parts.push(`请对说明 ${labels.join('、')} 逐份打分，只输出 JSON。`);
+    }
+    let done = 0, failed = 0;
+    for (const { id, file, diffText } of all) {
+      if (ctx.isCanceled()) { ctx.report('评委已取消（已完成部分已保存，可重新发起评分续跑）'); break; }
+      if (j.hunks[id] && j.hunks[id].results && !j.hunks[id].error) { done++; continue; }
+      const present = vids.filter(vid => snaps[vid].hunks && snaps[vid].hunks[id]);
+      if (present.length < 1) { j.hunks[id] = { error: '所有版本均无此说明', order: [] }; failed++; continue; }
+      const order = shuffledVersionIds(run.id, id, present);
+      const labels = order.map((_, i) => String.fromCharCode(65 + i));
+      const bodies = order.map(vid => snaps[vid].hunks[id].body || '');
       let parsed = null, lastErr = null;
       for (let attempt = 0; attempt < 2 && !parsed; attempt++) {
         try {
-          const msgs = [{ role: 'system', content: JUDGE_SYSTEM }, { role: 'user', content: parts.join('\n') }];
-          if (attempt) msgs.push({ role: 'user', content: '上次输出不是合法 JSON。只输出一个 JSON 对象，键为 ' + labels.join('、') + '，不要输出其他文字。' });
-          const text = await llm.llmChatWith(cfg, msgs);
+          let text = await judgeAsk(run, file, diffText, order, labels, bodies);
+          if (attempt) text = String(text) + ''; // 重试同一输出再次解析无意义，直接走解析
           const p = extractJson(text);
           if (p && labels.every(lb => p[lb] && p[lb].scores)) parsed = p;
           else lastErr = new Error('评委输出缺少必需字段');
         } catch (e) { lastErr = e; }
       }
-      if (!parsed) { j.hunks[h.id] = { error: String(lastErr && lastErr.message || '评委解析失败').slice(0, 200), order: [] }; failed++; }
+      if (!parsed) { j.hunks[id] = { error: String(lastErr && lastErr.message || '评委解析失败').slice(0, 200), order: [] }; failed++; }
       else {
         const results = {};
         for (let i = 0; i < order.length; i++) {
@@ -260,7 +335,7 @@ function createBench(deps) {
             comment: String(r.comment || '').slice(0, 500)
           };
         }
-        j.hunks[h.id] = { order, results, judgedAt: new Date().toISOString() };
+        j.hunks[id] = { order, results, judgedAt: new Date().toISOString() };
         done++;
       }
       if ((done + failed) % 5 === 0) { saveJudge(run.id, j); ctx.touch(); ctx.report(`评委进度 ${done + failed}/${all.length}（成功 ${done}）`); }
@@ -268,57 +343,29 @@ function createBench(deps) {
     saveJudge(run.id, j);
     run.judgedAt = new Date().toISOString();
     run.judgeError = failed ? `${failed}/${all.length} 处评分失败（详见报告）` : null;
-    ctx.report(`评委完成：${done} 处已评分${failed ? `，${failed} 处失败` : ''}（评委：${cfg.name}）`);
+    ctx.report(`评委完成：${done} 处已评分${failed ? `，${failed} 处失败` : ''}（评委：${run.judge.type === 'agent' ? '本地 agent' : run.judge.name}）`);
   }
 
-  // ---- bench 任务主流程 ----
+  // ---- bench 任务主流程：只评分（生成在日常评审已完成）----
   async function handler(job, ctx) {
     const run = loadRun(job.payload && job.payload.runId);
     if (!run) { ctx.report('运行记录不存在'); job.error = '运行记录不存在'; return; }
-    // 只重评分（换评委/换权重后）：跳过版本执行，直接进评委环节
-    if (job.payload && job.payload.judgeOnly) {
-      if (job.payload.clearJudge) saveJudge(run.id, { hunks: {} });
-      run.status = 'judging'; saveRun(run);
-      ctx.report('—— AI 评委重新打分 ——');
-      try { await judgeRun(run, ctx); run.status = 'done'; }
-      catch (e) { run.judgeError = String(e.message || e).slice(0, 300); run.status = 'done'; ctx.report('⚠ 评委失败：' + run.judgeError); }
-      saveRun(run);
-      return;
+    if (job.payload && job.payload.clearJudge) saveJudge(run.id, { hunks: {} });
+    if (run.status === 'done' && run.judgedAt && !(job.payload && job.payload.judgeOnly)) {
+      ctx.report('该运行已完成'); return;
     }
-    if (run.status === 'done') { ctx.report('该运行已完成'); return; }
-    run.status = 'running'; run.error = null; saveRun(run);
-    let files = [];
+    run.status = 'judging'; saveRun(run);
+    ctx.report(`—— AI 评委打分开始（${run.versions.length} 份报告）——`);
     try {
-      files = diffFiles(run.repo, run.base, run.target).filter(f => (f.hunks || []).length);
-      if (!files.length) throw new Error('两个分支没有代码差异');
-    } catch (e) { run.status = 'error'; run.error = e.message; saveRun(run); throw e; }
-    const totalHunks = files.reduce((s, f) => s + f.hunks.length, 0);
-    ctx.report(`开始评测：${files.length} 个文件 / ${totalHunks} 处改动 × ${run.versions.length} 个版本`);
-    for (const v of run.versions) {
-      if (ctx.isCanceled()) break;
-      if (v.status === 'done') continue; // 断点续跑
-      v.status = 'running'; saveRun(run);
-      ctx.report(`—— 版本 ${v.id} · ${v.label} 开始 ——`);
-      try {
-        const ok = await execVersion(run, v, files, ctx);
-        v.status = ok ? 'done' : 'canceled';
-      } catch (e) {
-        v.status = 'error'; v.error = String(e.message || e).slice(0, 300);
-        ctx.report(`[${v.id}] ✗ 失败：${v.error}（继续下一版本）`);
-      }
-      saveRun(run);
+      await judgeRun(run, ctx);
+      run.status = ctx.isCanceled() ? 'canceled' : 'done';
+    } catch (e) {
+      run.judgeError = String(e.message || e).slice(0, 300);
+      run.status = 'error';
+      ctx.report('⚠ 评委失败：' + run.judgeError);
     }
-    const doneV = run.versions.filter(v => v.status === 'done');
-    if (!doneV.length) { run.status = 'error'; run.error = '所有版本均失败'; saveRun(run); job.error = run.error; return; }
-    if (!ctx.isCanceled() && doneV.length >= 2) {
-      run.status = 'judging'; saveRun(run);
-      ctx.report('—— AI 评委打分开始 ——');
-      try { await judgeRun(run, ctx); }
-      catch (e) { run.judgeError = String(e.message || e).slice(0, 300); ctx.report('⚠ 评委失败：' + run.judgeError); }
-    }
-    run.status = ctx.isCanceled() ? 'canceled' : 'done';
     saveRun(run);
-    ctx.report(`评测结束：${doneV.length}/${run.versions.length} 个版本成功${run.judgedAt ? '，评分完成' : ''}。报告随时可在评测台打开。`);
+    if (run.status === 'done') ctx.report('对比完成，报告随时可在评测台打开。');
   }
 
   queue.on('bench', handler);
@@ -328,37 +375,42 @@ function createBench(deps) {
     const run = loadRun(runId);
     if (!run) return null;
     const j = loadJudge(runId);
-    const files = diffFiles(run.repo, run.base, run.target);
-    const stores = {};
-    for (const v of run.versions) stores[v.id] = await artifacts.loadReview(v.key);
-    const hunks = [];
-    for (const f of files) {
-      for (const h of f.hunks) {
-        const rec = { id: h.id, file: f.path, header: h.header || '', vers: {} };
-        for (const v of run.versions) {
-          const body = stores[v.id] && stores[v.id].hunks && stores[v.id].hunks[h.id];
-          const jr = j.hunks[h.id] && j.hunks[h.id].results && j.hunks[h.id].results[v.id];
-          rec.vers[v.id] = {
-            expl: body ? String(body.body || '').slice(0, 6000) : null,
-            scores: jr ? jr.scores : null,
-            agg: jr ? jr.agg : null,
-            hallucinations: jr ? jr.hallucinations : [],
-            evidence: jr ? jr.evidence : '',
-            comment: jr ? jr.comment : '',
-            judgeError: (j.hunks[h.id] && j.hunks[h.id].error) || null
-          };
-        }
-        hunks.push(rec);
+    const snaps = {};
+    for (const v of run.versions) snaps[v.id] = loadSnap(runId, v.id) || { hunks: {}, contexts: {} };
+    // hunk 全集（并集，按首见顺序）
+    const all = [];
+    const seen = new Set();
+    for (const v of run.versions) {
+      for (const [id, c] of Object.entries(snaps[v.id].contexts || {})) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        all.push({ id, file: c.file || '', header: c.header || '' });
       }
     }
+    const hunks = all.map(({ id, file, header }) => {
+      const rec = { id, file, header, vers: {} };
+      for (const v of run.versions) {
+        const body = snaps[v.id].hunks && snaps[v.id].hunks[id];
+        const jr = j.hunks[id] && j.hunks[id].results && j.hunks[id].results[v.id];
+        rec.vers[v.id] = {
+          expl: body ? String(body.body || '').slice(0, 6000) : null,
+          scores: jr ? jr.scores : null,
+          agg: jr ? jr.agg : null,
+          hallucinations: jr ? jr.hallucinations : [],
+          evidence: jr ? jr.evidence : '',
+          comment: jr ? jr.comment : '',
+          judgeError: (j.hunks[id] && j.hunks[id].error) || null
+        };
+      }
+      return rec;
+    });
     return {
       run: {
         id: run.id, label: run.label, repo: run.repo, base: run.base, target: run.target,
         createdAt: run.createdAt, createdBy: run.createdBy, status: run.status,
-        weights: run.weights, judgeName: run.judge.name, judgedAt: run.judgedAt, judgeError: run.judgeError,
-        versions: run.versions.map(v => ({
-          id: v.id, label: v.label, kind: v.kind, status: v.status, error: v.error, metrics: v.metrics
-        }))
+        weights: run.weights, judgeType: run.judge.type, judgeName: run.judge.name,
+        judgedAt: run.judgedAt, judgeError: run.judgeError,
+        versions: run.versions.map(v => ({ id: v.id, label: v.label, status: v.status, error: v.error, metrics: v.metrics }))
       },
       dimLabels: DIM_LABEL,
       hunks
@@ -368,20 +420,17 @@ function createBench(deps) {
   async function deleteRun(id) {
     const run = loadRun(id);
     if (!run) return false;
-    for (const v of run.versions) {
-      if (!v.key) continue;
-      try { await artifacts.deleteReview(v.key); } catch (e) { /* 忽略 */ }
-      try { await artifacts.deleteFlowcharts(v.key); } catch (e) { /* 忽略 */ }
-    }
+    // 只删 bench 归档（run/judge/snap），源报告产物不动（它们是用户日常评审的数据）
     fs.rmSync(runDir(id), { recursive: true, force: true });
     return true;
   }
 
   return {
-    createRun, loadRun, listRuns, deleteRun, buildReportData, loadJudge,
-    versionKey, normalizeWeights, weightedAvg, shuffledVersionIds, saveRun,
-    DIMS, DIM_LABEL, DEFAULT_WEIGHTS, VERSION_PRESETS
+    createRun, loadRun, listRuns, deleteRun, buildReportData, loadJudge, saveRun,
+    listReviews, setLabel, autoLabel, copyReview,
+    normalizeWeights, weightedAvg, shuffledVersionIds,
+    DIMS, DIM_LABEL, DEFAULT_WEIGHTS
   };
 }
 
-module.exports = { createBench, normalizeWeights, weightedAvg, DIMS, DIM_LABEL, DEFAULT_WEIGHTS, VERSION_PRESETS };
+module.exports = { createBench, normalizeWeights, weightedAvg, DIMS, DIM_LABEL, DEFAULT_WEIGHTS };

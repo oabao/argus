@@ -202,7 +202,7 @@ function renderHero() {
     '<span>仓库 <b>' + esc(r.repo.split(/[\\/]/).pop()) + '</b></span>' +
     '<span>比对 <span class="mono">' + esc(r.base) + '...' + esc(r.target) + '</span></span>' +
     '<span>改动 <b>' + hunksN + ' 处</b></span>' +
-    '<span>评委 <b>' + esc(r.judgeName || '（未评分）') + '</b></span>' +
+    '<span>评委 <b>' + esc(r.judgeType === 'agent' ? '本地 agent' : (r.judgeName || '（未评分）')) + '</b></span>' +
     (r.judgeError ? '<span class="err-note" style="color:#F6C177">' + esc(r.judgeError) + '</span>' : '') +
     '<span>发起 <b>' + esc(r.createdBy || '') + '</b> · ' + esc(String(r.createdAt || '').replace('T', ' ').slice(0, 16)) + '</span>' +
     '<span>运行 <span class="mono">' + esc(r.id) + '</span></span>';
@@ -262,21 +262,35 @@ const vDim = (vid, d) => {
   return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
 };
 
+function comboText(m) {
+  if (!m) return '';
+  const parts = [];
+  if (m.explainModel) parts.push('说明 ' + m.explainModel);
+  if ((m.findingsModels || []).length) parts.push('检查 ' + m.findingsModels.join(' + '));
+  return parts.join(' · ') || '（组合信息未记录）';
+}
+function totalDur(m) {
+  if (!m) return null;
+  const a = m.explainDurationMs, b = m.findingsDurationMs;
+  if (a == null && b == null) return null;
+  return (a || 0) + (b || 0);
+}
+
 function renderCards() {
   const aggs = VERS.map(v => [v.id, vAgg(v.id)]).filter(x => x[1] != null).sort((a, b) => b[1] - a[1]);
   const win = aggs.length ? aggs[0][0] : null;
   $('cards').innerHTML = VERS.map(v => {
     const a = vAgg(v.id), m = v.metrics || {}, halN = DATA.hunks.filter(h => (h.vers[v.id].hallucinations || []).length).length;
-    const fnd = m.findings || {};
+    const fnd = m.findings || {}, dur = totalDur(m);
     return '<div class="vcard' + (v.id === win ? ' winner' : '') + '">' +
       (v.id === win ? '<span class="vtag">本次推荐</span>' : '') +
       '<h3><span class="dot" style="width:10px;height:10px;border-radius:50%;background:' + v.color + ';display:inline-block"></span>' + esc(v.id + ' · ' + v.label) + '</h3>' +
-      '<div class="model">' + esc(v.kind) + (v.status !== 'done' ? ' · ' + esc(v.status) : '') + '</div>' +
+      '<div class="model">' + esc(comboText(m)) + '</div>' +
       '<div class="big" style="color:' + v.color + '">' + (a == null ? '—' : a.toFixed(2)) + '<small>/ 5.0</small></div>' +
       '<div class="sub">' +
       '<span>覆盖率 <b>' + (m.coverage != null ? m.coverage + '%' : '—') + '</b></span>' +
-      '<span>耗时 <b>' + (m.durationMs != null ? fmtDur(m.durationMs) : '—') + '</b></span>' +
-      '<span>成本 <b>' + (m.estCost != null ? '¥' + m.estCost : (m.costNote ? '本机额度' : '—')) + '</b></span>' +
+      '<span>耗时 <b>' + (dur != null ? fmtDur(dur) : '—') + '</b></span>' +
+      '<span>成本 <b>' + (m.estCost != null ? '¥' + m.estCost : '—') + '</b></span>' +
       '<span>发现 <b>' + (fnd.total != null ? fnd.total + ' 条' : '—') + '</b></span>' +
       '<span>幻觉 <b style="color:' + (halN ? 'var(--red)' : 'var(--teal)') + '">' + halN + ' 处</b></span></div></div>';
   }).join('');
@@ -297,17 +311,18 @@ function renderDims() {
 function renderObj() {
   const vis = visVers();
   const rows = [
-    ['说明覆盖率', v => v.metrics && v.metrics.coverage != null ? v.metrics.coverage + '%' : '—'],
-    ['总耗时', v => v.metrics && v.metrics.durationMs != null ? fmtDur(v.metrics.durationMs) : '—'],
-    ['总成本（估算）', v => v.metrics ? (v.metrics.estCost != null ? '¥' + v.metrics.estCost : (v.metrics.costNote || '—')) : '—'],
-    ['token 消耗（估算）', v => v.metrics ? fmtTok(v.metrics.estTokens) : '—'],
+    ['说明模型', v => esc((v.metrics && v.metrics.explainModel) || '—')],
+    ['检查评审器', v => esc(((v.metrics && v.metrics.findingsModels) || []).join(' + ') || '—') + (v.metrics && v.metrics.arbitrator ? '（仲裁）' : '')],
+    ['生成时间', v => esc(String((v.metrics && v.metrics.generatedAt) || '—').replace('T', ' ').slice(0, 16))],
+    ['说明覆盖', v => v.metrics ? v.metrics.explained + ' / ' + v.metrics.totalHunks + ' 处（' + v.metrics.coverage + '%）' : '—'],
+    ['生成耗时', v => { const d = v.metrics && totalDur(v.metrics); return d != null ? fmtDur(d) : '—（历史报告未记录）'; }],
+    ['成本（估算）', v => v.metrics && v.metrics.estCost != null ? '¥' + v.metrics.estCost : '—'],
     ['AI 发现（B/M/m/i）', v => { const f = v.metrics && v.metrics.findings; return f ? f.blocker + ' / ' + f.major + ' / ' + f.minor + ' / ' + f.info : '—'; }],
     ['幻觉记录', v => DATA.hunks.filter(h => (h.vers[v.id].hallucinations || []).length).length + ' 处'],
     ['综合分', v => { const a = vAgg(v.id); return a == null ? '—' : '<b>' + a.toFixed(2) + '</b>'; }],
     ['性价比（综合/成本）', v => {
       const a = vAgg(v.id), c = v.metrics && v.metrics.estCost;
-      if (a == null) return '—';
-      if (c == null || !c) return '—' + (v.metrics && v.metrics.costNote ? '（本机额度）' : '');
+      if (a == null || c == null || !c) return '—';
       return (a / c).toFixed(2);
     }]
   ];

@@ -244,6 +244,7 @@ function createExplainer(deps) {
   async function runHandler(job, ctx, agentRepo) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, viaAgent } = payload;
+    const t0 = Date.now(); // v2.8.1：生成耗时/成本估算记入 meta（评测台对比报告展示用）
     // v2.6.30（P1-2）：不再持有整份 store 做读-改-写。本地视图只收集「本轮产出」，
     // 落盘一律走 mergeSave（读最新 store 合并写入），生成期间用户/其他任务写入的
     // threads/comments/findings 不会被回滚；store 的兜底创建由 mergeSave 负责。
@@ -534,7 +535,10 @@ function createExplainer(deps) {
       files: files.length, totalHunks, flowcharts: totalFc,
       diffIds: allIds,
       diffFingerprint: fingerprintOf(allIds),
-      generatedAt: new Date().toISOString()
+      generatedAt: new Date().toISOString(),
+      // v2.8.1：供评测台对比报告展示（历史报告没有这两个字段，显示「—」）
+      explainDurationMs: Date.now() - t0,
+      estExplainCost: (() => { try { return require('./cost').estimateFromFiles(files, 'explain').estCost; } catch (e) { return null; } })()
     });
 
     // P1-5：「完成但实际全失败」的假成功修正：全部失败 → job.error；部分失败 → 完成播报 + job.partial

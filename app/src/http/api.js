@@ -530,8 +530,9 @@ function createApi(deps) {
       llm.saveSettings(next); return json(res, 200, { ok: true });
     }
 
-    // ================= v2.8.0：评测台（owner 专属 + 需在设置里显式开启） =================
-    // 同一 diff 按模式矩阵全量生成多版产物 → AI 评委逐处打分 → 可归档的对比报告。
+    // ================= v2.8.1：评测台（owner 专属 + 需在设置里显式开启） =================
+    // 「比较器」语义：日常评审已按任意自配组合生成多份报告（产物里带组合信息），
+    // 评测台不做生成——勾选 2~4 份报告 + 选评委（模型或本地 agent）→ 快照 + 逐处打分 → 可归档对比。
     // 双门禁：① 仅 owner；② settings.benchEnabled 为真（未开启时连接口都不存在）。
     const benchGuard = () => {
       if (!bench) return '评测台模块不可用';
@@ -544,40 +545,70 @@ function createApi(deps) {
       if (deny) return json(res, 403, { error: deny });
 
       if (req.method === 'GET' && pathname === '/api/bench/options') {
-        // 评委候选 = 当前可用的全部评审模型（主模型 + 启用的副模型）
+        // 评委候选 = 已配置的全部模型（主+副）+ 本地 agent（主 agent 开启时）
         const models = llm.reviewModelsInUse('parallel').map(m => m.name);
         const s = llm.loadSettings();
-        const agents = llm.reviewAgentsInUse ? llm.reviewAgentsInUse() : [];
+        const agents = (s.agentEnabled && agent) ? [{ name: '本地 agent（' + (s.agentName || 'auto') + '）' }] : [];
         return json(res, 200, {
-          models,
+          models, agents,
           judgeDefault: s.benchJudgeName || models[0] || '',
-          weights: s.benchWeights || bench.DEFAULT_WEIGHTS,
-          presets: bench.VERSION_PRESETS,
-          availability: {
-            single: models.length >= 1,
-            agent: !!agent, // 具体桥接可用性在运行时降级提示
-            parallel: models.length + agents.length >= 2
-          }
+          judgeTypeDefault: s.benchJudgeType === 'agent' && agents.length ? 'agent' : 'model',
+          weights: s.benchWeights || bench.DEFAULT_WEIGHTS
         });
       }
 
+      if (req.method === 'GET' && pathname === '/api/bench/reviews') {
+        // 可选报告清单：当前评审现场（repo/base/target 查询参数）命中的排最前，其余按生成时间倒序
+        const reviews = await bench.listReviews(q.get('repo') || '', q.get('base') || '', q.get('target') || '');
+        return json(res, 200, { reviews });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/bench/label') {
+        // 报告命名：空串 = 恢复自动名（组合信息 + 时间）
+        bench.setLabel(String(body.key || ''), String(body.label || ''));
+        return json(res, 200, { ok: true });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/bench/copy') {
+        // 报告副本：同一 (repo, base, target) 的产物只有一份、重跑会覆盖；
+        // 想在评测台对比多个组合，就把当前评审现场存为副本（新随机 key，内容冻结在该时刻）。
+        let key = String(body.key || '');
+        if (!key) {
+          const { repo, base, target } = body;
+          if (!repo || !base || !target) return json(res, 400, { error: '缺少当前评审的 repo/base/target' });
+          key = storeKey(repo, base, target);
+        }
+        if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: '报告 key 不合法' });
+        try {
+          const r = await bench.copyReview(key);
+          return json(res, 200, { ok: true, key: r.key, label: r.label });
+        } catch (e) { return json(res, 400, { error: e.message }); }
+      }
+
       if (req.method === 'POST' && pathname === '/api/bench/run') {
-        const { repo, base, target, label, kinds, weights, judgeName } = body;
-        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
-        for (const ref of [base, target]) {
-          if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
+        const { keys, label, weights, judgeType, judgeName } = body;
+        if (!Array.isArray(keys) || keys.length < 2 || keys.length > 4) {
+          return json(res, 400, { error: '请勾选 2~4 份报告进行对比' });
         }
-        if (!Array.isArray(kinds) || kinds.length < 2 || kinds.length > 4) {
-          return json(res, 400, { error: '版本矩阵至少选 2 个、至多 4 个模式' });
+        for (const k of keys) {
+          if (!/^[0-9a-f]{16}$/.test(String(k))) return json(res, 400, { error: '报告 key 不合法' });
         }
-        if (!judgeName || !llm.reviewModelsInUse('parallel').some(m => m.name === judgeName)) {
-          return json(res, 400, { error: '请选择一个可用的评委模型（设置里已配置的模型）' });
+        if (judgeType === 'agent') {
+          const s = llm.loadSettings();
+          if (!s.agentEnabled || !agent) return json(res, 400, { error: '本地 agent 未开启（设置里配置后可作为评委）' });
+        } else {
+          if (!judgeName || !llm.reviewModelsInUse('parallel').some(m => m.name === judgeName)) {
+            return json(res, 400, { error: '请选择一个可用的评委模型（设置里已配置的模型）' });
+          }
         }
-        const run = bench.createRun({
-          repo: path.resolve(repo), base, target, label,
-          kinds, weights, judgeName, createdBy: (me && me.username) || ''
-        });
-        const job = queue.enqueue('bench', { runId: run.id }, `评测台：${run.versions.length} 个模式对比`);
+        let run;
+        try {
+          run = await bench.createRun({
+            keys, label, weights, judge: { type: judgeType, name: judgeName },
+            createdBy: (me && me.username) || ''
+          });
+        } catch (e) { return json(res, 400, { error: e.message }); }
+        const job = queue.enqueue('bench', { runId: run.id }, `评测台：${run.versions.length} 份报告对比评分`);
         return json(res, 200, { runId: run.id, jobId: job.id });
       }
 
@@ -586,8 +617,8 @@ function createApi(deps) {
           runs: bench.listRuns().map(r => ({
             id: r.id, label: r.label, repo: r.repo, base: r.base, target: r.target,
             createdAt: r.createdAt, createdBy: r.createdBy, status: r.status,
-            judgeName: r.judge && r.judge.name, judgedAt: r.judgedAt,
-            versions: (r.versions || []).map(v => ({ id: v.id, label: v.label, kind: v.kind, status: v.status }))
+            judgeType: r.judge && r.judge.type, judgeName: r.judge && r.judge.name, judgedAt: r.judgedAt,
+            versions: (r.versions || []).map(v => ({ id: v.id, label: v.label, status: v.status }))
           }))
         });
       }
@@ -601,11 +632,15 @@ function createApi(deps) {
       if (req.method === 'POST' && pathname === '/api/bench/judge') {
         const r = bench.loadRun(body.id || '');
         if (!r) return json(res, 404, { error: '运行不存在' });
-        if (body.judgeName) {
+        if (body.judgeType === 'agent') {
+          const s = llm.loadSettings();
+          if (!s.agentEnabled || !agent) return json(res, 400, { error: '本地 agent 未开启' });
+          r.judge = { type: 'agent', name: '' };
+        } else if (body.judgeName) {
           if (!llm.reviewModelsInUse('parallel').some(m => m.name === body.judgeName)) {
             return json(res, 400, { error: '评委模型不可用' });
           }
-          r.judge.name = body.judgeName;
+          r.judge = { type: 'model', name: body.judgeName };
         }
         if (body.weights) r.weights = bench.normalizeWeights(body.weights);
         r.judgedAt = null; r.judgeError = null; r.status = 'judging';

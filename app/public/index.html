@@ -643,29 +643,27 @@
   </div>
 </div>
 
-<!-- v2.8.0：评测台（owner 专属运营设施） -->
+<!-- v2.8.1：评测台（owner 专属运营设施 · 比较器：不做生成，只比已有报告） -->
 <div id="benchMask" class="mask hidden">
   <div class="modal wide">
-    <h3>评测台 <span class="hint" style="font-weight:400">同一比对 × 多模式全量生成 × AI 评委打分</span></h3>
+    <h3>评测台 <span class="hint" style="font-weight:400">勾选已有报告 × AI 评委逐处打分</span></h3>
 
-    <h4 class="sec-title">新建对比</h4>
+    <h4 class="sec-title">选择报告（2~4 份，须同一仓库同一比对）</h4>
+    <p class="hint">同一比对的评审产物只有一份、重跑会互相覆盖：每用一种组合（单模型 / 多模型组合 / 本地 agent）跑完「生成 AI 说明」，先点下方「把当前评审存为副本」冻结一份，再切换组合重跑。点名称可改名。发起对比时对所选报告做快照，之后重新生成不影响本次对比。</p>
+    <div class="row" style="margin:4px 0 8px">
+      <button id="btnBenchCopy" class="mini" title="把当前评审现场（说明+检查+组合信息）冻结为一份可对比的报告副本">把当前评审存为副本</button>
+      <span id="benchCopyHint" class="hint"></span>
+    </div>
+    <div id="benchReviews" class="reports-list" style="max-height:320px;overflow:auto"></div>
+
     <div class="row">
-      <label>仓库</label>
-      <input id="benchRepo" type="text" placeholder="仓库绝对路径（默认取当前评审）">
+      <label>对比名称</label>
+      <input id="benchLabel" type="text" placeholder="如：v2.7.0 三种组合对比（可空）">
     </div>
     <div class="row">
-      <label>比对</label>
-      <input id="benchBase" type="text" placeholder="base" style="max-width:180px">
-      <span class="hint">…</span>
-      <input id="benchTarget" type="text" placeholder="target" style="max-width:180px">
-      <label style="margin-left:12px">名称</label>
-      <input id="benchLabel" type="text" placeholder="如：v2.7.0 三模式对比（可空）">
-    </div>
-    <div class="row" id="benchKinds"></div>
-    <div class="row">
-      <label>评委模型</label>
-      <select id="benchJudge" style="min-width:220px"></select>
-      <span class="hint">建议选不参赛的模型，避免自评偏好</span>
+      <label>评委</label>
+      <select id="benchJudge" style="min-width:240px"></select>
+      <span class="hint">已配置的模型或本地 agent；建议选不参赛的，避免自评偏好</span>
     </div>
     <div class="row" style="align-items:flex-end;flex-wrap:wrap;gap:8px 12px">
       <label>评分权重</label>
@@ -678,8 +676,8 @@
       <span id="benchMsg" class="msg"></span>
     </div>
 
-    <h4 class="sec-title">运行记录（归档）</h4>
-    <p class="hint">每次运行的产物与评分都归档在数据目录 bench/ 下，随时可打开报告（自包含 HTML，可下载归档/打印 PDF）。</p>
+    <h4 class="sec-title">对比记录（归档）</h4>
+    <p class="hint">每次对比的快照与评分都归档在数据目录 bench/ 下，随时可打开报告（自包含 HTML，可下载归档/打印 PDF）。</p>
     <div id="benchList" class="reports-list"></div>
     <div class="modal-actions">
       <button id="btnBenchClose" class="ghost">关闭</button>
@@ -715,6 +713,6 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/app.js?v=2.6.31&b=fe2"></script>
+<script src="/app.js?v=2.8.1"></script>
 </body>
 </html>
