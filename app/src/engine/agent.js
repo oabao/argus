@@ -99,6 +99,14 @@ function createAgent(deps) {
     bridgeChild = null;
   }
 
+  // v2.9.1：agent 单次执行超时 —— options.timeoutMs > 0 时**覆盖**默认 240s
+  // （此前是 240s + 增量的累加语义，既不直观也没法往小调；设置界面可配后统一为覆盖语义）
+  const AGENT_TIMEOUT_DEFAULT = 240000;
+  function resolveAgentTimeoutMs(cfg) {
+    const n = Number(cfg && cfg.options && cfg.options.timeoutMs);
+    return Number.isFinite(n) && n > 0 ? n : AGENT_TIMEOUT_DEFAULT;
+  }
+
   async function bridgeFetch(cfg, pathname, payload, timeoutMs) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), Math.max(15000, timeoutMs || 30000));
@@ -139,7 +147,7 @@ function createAgent(deps) {
     const res = await bridgeFetch(cfg, '/explain', Object.assign({}, payload, {
       projectPath: payload.repoPath || payload.repo,
       agentOptions: cfg.options
-    }), 240000 + (Number(cfg.options.timeoutMs) || 0));
+    }), resolveAgentTimeoutMs(cfg));
     if (!res.ok) {
       const t = await res.text().catch(() => '');
       let msg = t;
@@ -233,7 +241,7 @@ function createAgent(deps) {
     return { answer: await llm.llmChat(messages), via: 'model' };
   }
 
-  return { agentConfig, agentStatus, agentExplain, agentExplainWith, agentRunnerOf, reviewAgentsInUse, aiAnswer, stopBridgeChild, setRoot };
+  return { agentConfig, agentStatus, agentExplain, agentExplainWith, agentRunnerOf, reviewAgentsInUse, aiAnswer, stopBridgeChild, setRoot, resolveAgentTimeoutMs };
 }
 
 module.exports = { createAgent };

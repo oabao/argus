@@ -3210,6 +3210,8 @@
     $('setApiKey').value = s.apiKey || '';
     $('setModel').value = s.model || '';
     $('setBaseUrl').value = s.baseUrl || '';
+    $('setLlmTimeout').value = Math.round((Number(s.llmTimeoutMs) || 120000) / 1000); // v2.9.1：模型超时（秒）
+    $('setAgentTimeout').value = Math.round((Number(s.agentTimeoutMs) || 240000) / 1000); // v2.9.1：agent 超时（秒）
     $('setAgentOn').checked = !!s.agentEnabled;
     $('setAgentUrl').value = s.agentBridgeUrl || 'http://127.0.0.1:8790';
     $('setAgentName').value = s.agentName || 'auto';
@@ -3243,6 +3245,9 @@
         apiKey: $('setApiKey').value.trim(),
         model: $('setModel').value.trim(),
         baseUrl: $('setBaseUrl').value.trim(),
+        // v2.9.1：超时（秒 → 毫秒；越界/非法回落默认）
+        llmTimeoutMs: Math.min(600, Math.max(5, Number($('setLlmTimeout').value) || 120)) * 1000,
+        agentTimeoutMs: Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || 240)) * 1000,
         agentEnabled: $('setAgentOn').checked,
         agentBridgeUrl: $('setAgentUrl').value.trim() || 'http://127.0.0.1:8790',
         agentName: $('setAgentName').value,
@@ -3261,6 +3266,8 @@
       if (settingsCache) {
         settingsCache.genSkipNonCode = $('setSkipNonCode').checked;
         settingsCache.genSkipDirs = $('setSkipDirs').value.trim();
+        settingsCache.llmTimeoutMs = Math.min(600, Math.max(5, Number($('setLlmTimeout').value) || 120)) * 1000;
+        settingsCache.agentTimeoutMs = Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || 240)) * 1000;
       }
       state.benchEnabled = $('setBenchOn').checked;
       syncBenchEntry();

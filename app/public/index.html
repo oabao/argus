@@ -307,6 +307,8 @@
     <input id="setModel" type="text" placeholder="glm-4.6 / deepseek-chat">
     <label>Base URL 覆盖（自定义 / 内网网关）</label>
     <input id="setBaseUrl" type="text" placeholder="https://llm-gateway.internal/v1">
+    <label>模型请求超时（秒，5~600，默认 120）</label>
+    <input id="setLlmTimeout" type="number" min="5" max="600" step="5" placeholder="120">
     <div class="agent-row" style="margin-top:8px">
       <button id="btnModelTest" type="button" class="ghost">测试模型</button>
       <span id="modelTestMsg" class="hint"></span>
@@ -340,6 +342,8 @@
         <input id="setAgentModel" type="text" placeholder="deepseek-flash / glm-4.6">
         <label>环境变量（每行 KEY=VALUE，直接传给 agent 进程）</label>
         <textarea id="setAgentEnv" rows="5" placeholder="ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic&#10;ANTHROPIC_AUTH_TOKEN=sk-...&#10;ANTHROPIC_MODEL=deepseek-flash[1m]&#10;CLAUDE_CODE_EFFORT_LEVEL=max"></textarea>
+        <label>agent 单次执行超时（秒，30~3600，默认 240；深读大仓库可调大）</label>
+        <input id="setAgentTimeout" type="number" min="30" max="3600" step="30" placeholder="240">
         <label class="agent-switch">
           <input type="checkbox" id="setFcDocs" checked>
           <span><b>文档改动也生成流程图</b>（.md/.mdx 等纯文档改动的流程图画的是「该文档指向的代码链路」，可核对文档更新但代码未改的错位；关闭则跳过文档文件，节省 agent 调用）</span>
@@ -751,6 +755,6 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/app.js?v=2.9.0"></script>
+<script src="/app.js?v=2.9.1"></script>
 </body>
 </html>

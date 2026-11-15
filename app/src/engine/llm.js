@@ -171,4 +171,4 @@ function createLlm(dataDir) {
   return { loadSettings, saveSettings, resolveLLM, llmChat, llmChatWith, reviewModelsInUse, reviewAgentsInUse, setRoot, PROVIDERS };
 }
 
-module.exports = { createLlm, setLlmTimeoutMs, getLlmTimeoutMs };
+module.exports = { createLlm, setLlmTimeoutMs, getLlmTimeoutMs, resolveTimeoutMs };
