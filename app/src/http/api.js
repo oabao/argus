@@ -20,6 +20,7 @@ const {
   validateComment, validateFindings
 } = require('../core/contract');
 const { estimateFromFiles, PRICE } = require('../engine/cost');
+const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
 const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = require('../core/site');
 const worktree = require('../core/worktree');
@@ -284,6 +285,18 @@ function createApi(deps) {
 
   // MR 评审产物 key：与本地仓库 key 同一命名空间（repo 字符串带 gitlab-mr: 前缀）
   const mrRepoId = (projectId, iid) => `gitlab-mr:${projectId}!${iid}`;
+
+  // v2.9.0：生成/检查的文件过滤（跳过目录 / 跳过非代码文档）。
+  // body 显式携带（含空数组/ false = 本次不过滤）优先；未携带回落设置默认（genSkipDirs/genSkipNonCode）。
+  function resolveSkip(body) {
+    const s = llm.loadSettings();
+    const hasDirs = Object.prototype.hasOwnProperty.call(body, 'skipDirs');
+    const hasNc = Object.prototype.hasOwnProperty.call(body, 'skipNonCode');
+    const skipDirs = hasDirs ? parseSkipDirs(body.skipDirs) : parseSkipDirs(s.genSkipDirs || '');
+    const skipNonCode = hasNc ? !!body.skipNonCode : !!s.genSkipNonCode;
+    return { skipDirs, skipNonCode };
+  }
+  function skipActive(skip) { return !!(skip.skipNonCode || skip.skipDirs.length); }
 
   // ---- v2.6.33（加固 · 团队模式 repo 路径白名单） ----
   // 审计发现：团队模式（auth 开启）下 viewer 可把 repo 指向服务器任意 git 仓库逐文件读内容。
@@ -1154,13 +1167,15 @@ function createApi(deps) {
     // ================= 成本评估（kind: explain | findings；mode 乘以并行模型数） =================
     if (req.method === 'POST' && pathname === '/api/estimate') {
       const { repo, base, target, paths, useKb, hunkIds, kind, mode, mr: mrParam } = body;
+      const skip = resolveSkip(body); // v2.9.0：估算与最终执行同口径过滤
       let est;
       if (mrParam) {
         // MR 模式：diff 从 GitLab 拉（无本地 git）
         try {
           const { diffText } = await gitlab.getMRDiff(mrParam.projectId, mrParam.iid);
-          const files = decorateHunks(parseUnifiedDiff(diffText));
-          est = estimateFromFiles(files, kind || 'findings');
+          const fr = filterFiles(decorateHunks(parseUnifiedDiff(diffText)), skip);
+          est = estimateFromFiles(fr.files, kind || 'findings');
+          if (fr.skipped.length) est.skipNote = skipNote(fr.skipped);
         } catch (e) { return json(res, 502, { error: e.message }); }
       } else {
         if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
@@ -1169,10 +1184,22 @@ function createApi(deps) {
         for (const ref of [base, target]) {
           if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
         }
-        // 加固 4：估算的 diff 也走缓存（estimateCached 口径 = estimateGeneration，见函数注释）
-        est = await estimateCached(repo, base, target, {
-          paths, hunkIds: hunkIds || null, useKb: !!useKb, kind: kind || 'explain', kb
-        });
+        if (skipActive(skip)) {
+          // 过滤生效：把过滤后的文件集换算成 paths 传给 estimateCached（保持 KB 口径不变）
+          let files = diffFilesCached(repo, base, target);
+          if (paths && paths.length) files = files.filter(f => paths.includes(f.path));
+          const fr = filterFiles(files, skip);
+          const fpaths = fr.files.map(f => f.path);
+          est = fpaths.length
+            ? await estimateCached(repo, base, target, { paths: fpaths, hunkIds: hunkIds || null, useKb: !!useKb, kind: kind || 'explain', kb })
+            : estimateFromFiles([], kind || 'explain');
+          if (fr.skipped.length) est.skipNote = skipNote(fr.skipped);
+        } else {
+          // 加固 4：估算的 diff 也走缓存（estimateCached 口径 = estimateGeneration，见函数注释）
+          est = await estimateCached(repo, base, target, {
+            paths, hunkIds: hunkIds || null, useKb: !!useKb, kind: kind || 'explain', kb
+          });
+        }
       }
       if (mode === 'parallel') {
         const n = Math.max(1, llm.reviewModelsInUse('parallel').length);
@@ -1228,11 +1255,16 @@ function createApi(deps) {
           .filter(f => f.hunks.length);
         if (!files.length) return json(res, 400, { error: '这些改动已经不存在了，请刷新差异' });
       }
+      // v2.9.0：目录/非代码文档过滤（引擎 deriveFiles 用同一份 payload 参数再过滤一次，口径一致）
+      const skip = resolveSkip(body);
+      const fr = filterFiles(files, skip);
+      files = fr.files;
+      if (!files.length && fr.skipped.length) return json(res, 400, { error: skipNote(fr.skipped) + '，没有需要生成的文件' });
       if (!files.length) return json(res, 400, { error: '两个分支没有代码差异' });
 
-      // 高成本二次确认（服务端复核，防绕过前端，INV-5）；估算同样走缓存 diff
+      // 高成本二次确认（服务端复核，防绕过前端，INV-5）；估算与执行同口径（过滤后的文件集）
       const est = await estimateCached(repo, base, target, {
-        paths: paths && paths.length ? paths : null, hunkIds: hunkIds || null, useKb: !!useKb, kind: 'explain', kb
+        paths: files.map(f => f.path), hunkIds: hunkIds || null, useKb: !!useKb, kind: 'explain', kb
       });
       if (est.confirmNeeded && !confirmCost) {
         return json(res, 200, { needConfirm: true, estimate: est });
@@ -1240,8 +1272,9 @@ function createApi(deps) {
 
       const job = queue.enqueue('generate', {
         repo, base, target, key, paths: paths || null, hunkIds: hunkIds || null,
-        useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent), remaining: null
-      }, `AI 说明：${files.length} 个文件${flowchart && viaAgent ? '（含流程图）' : ''}`);
+        useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, remaining: null
+      }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}${flowchart && viaAgent ? '（含流程图）' : ''}`);
       return json(res, 200, { jobId: job.id, key });
     }
 
@@ -1278,6 +1311,11 @@ function createApi(deps) {
         files = files.filter(f => paths.includes(f.path));
         if (!files.length) return json(res, 400, { error: '所选文件没有代码差异' });
       }
+      // v2.9.0：目录/非代码文档过滤（MR 与本地仓库同口径）
+      const skip = resolveSkip(body);
+      const fr = filterFiles(files, skip);
+      files = fr.files;
+      if (!files.length && fr.skipped.length) return json(res, 400, { error: skipNote(fr.skipped) + '，没有需要检查的文件' });
       if (!files.length) return json(res, 400, { error: '两个分支没有代码差异' });
 
       let est = estimateFromFiles(files, 'findings');
@@ -1296,8 +1334,9 @@ function createApi(deps) {
       }
       const job = queue.enqueue('findings', {
         repo: repo || null, base, target, key, paths: paths || null, useKb: !!useKb,
-        mode: parallel ? 'parallel' : 'single', diffText, mr, remaining: null
-      }, `AI 评审发现：${files.length} 个文件${parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : ''}`);
+        mode: parallel ? 'parallel' : 'single', diffText, mr,
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, remaining: null
+      }, `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}${parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : ''}`);
       return json(res, 200, { jobId: job.id, key });
     }
 

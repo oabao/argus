@@ -2725,6 +2725,11 @@
     // 固定了文件/改动（「仅生成此文件」「重建这几处」）时范围没得选，只保留生成方式
     const fixedOnly = !!($('costMask').dataset.fixedPaths || $('costMask').dataset.fixedHunks);
     $('scopeGroup').classList.toggle('hidden', fixedOnly);
+    // v2.9.0：过滤对「用户已显式圈定文件」无意义，隐藏；否则预填设置默认值
+    $('skipGroup').classList.toggle('hidden', fixedOnly);
+    $('chkSkipNonCode').checked = !!(settingsCache && settingsCache.genSkipNonCode);
+    $('txtSkipDirs').value = (settingsCache && settingsCache.genSkipDirs) || '';
+    $('skipNote').textContent = '';
     if (!fixedOnly) {
       document.querySelector('input[name="genScope"][value="' + (scopeAll ? 'all' : 'missing') + '"]').checked = true;
     }
@@ -2757,6 +2762,14 @@
     refreshCostEstimate(render);
   }
 
+  // v2.9.0：本次生成的文件过滤（从确认窗控件收集；skipGroup 隐藏时不过滤）
+  function costSkipParams() {
+    if ($('skipGroup').classList.contains('hidden')) return { skipDirs: [], skipNonCode: false };
+    return { skipDirs: $('txtSkipDirs').value.trim(), skipNonCode: $('chkSkipNonCode').checked };
+  }
+  $('chkSkipNonCode').addEventListener('change', () => { refreshCostEstimate(); updateFcNote(); });
+  $('txtSkipDirs').addEventListener('change', () => { refreshCostEstimate(); updateFcNote(); });
+
   // 按当前「范围 + 方式」拉一次估算（切换范围时也用它重算）
   function refreshCostEstimate(render) {
     const rawP = $('costMask').dataset.fixedPaths;
@@ -2765,6 +2778,7 @@
     const fixedHunks = rawH && rawH !== 'undefined' && rawH !== '' ? JSON.parse(rawH) : null;
     const scopeEl = document.querySelector('input[name="genScope"]:checked');
     const scope = scopeEl ? scopeEl.value : 'missing';
+    const skip = costSkipParams();
     const draw = render || (est => {
       const e = est;
       $('costBody').innerHTML = e && e.fileCount ? (
@@ -2772,6 +2786,7 @@
         `<div>预估输入：<b>${fmtTok(e.totalIn)}</b> token · 预估输出：<b>${fmtTok(e.totalOut)}</b> token</div>` +
         `<div>预估费用：<b>≈ ¥${e.estCost}</b>${state.useKb ? '（已含知识库检索片段）' : ''}</div>`
       ) : '<div>暂无差异，无法估算。</div>';
+      $('skipNote').textContent = (e && e.skipNote) || '';
       lastPriceNote = e ? e.priceNote : '';
       $('costNote').textContent = costNoteText();
     });
@@ -2790,7 +2805,7 @@
       return;
     }
     if (scope === 'all') {
-      api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, useKb: state.useKb })
+      api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, ...skip })
         .then(draw).catch(() => draw(null));
       return;
     }
@@ -2801,7 +2816,7 @@
       return;
     }
     api('/api/estimate', {
-      repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: missing
+      repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: missing, ...skip
     }).then(draw).catch(() => draw(null));
   }
 
@@ -2873,7 +2888,12 @@
       paths = scope === 'all' ? state.files.map(f => f.path) : filesMissingCoverage();
     }
     const want = new Set(paths);
-    return state.files.filter(f => want.has(f.path) && !FC_TEST_RE.test(f.path) && (fcDocsOn() || !FC_DOC_RE.test(f.path)));
+    const skip = costSkipParams(); // v2.9.0：流程图预估与生成过滤同口径
+    const dirs = String(skip.skipDirs || '').split(/[,;\s\n]+/).map(d => d.replace(/^\/+|\/+$/g, '')).filter(Boolean);
+    const NC_RE = /\.(md|mdx|markdown|mkd|rst|adoc|asciidoc|txt|text|pdf|docx?|pptx?|xlsx?|csv|tsv|png|jpe?g|gif|svg|webp|ico|bmp|tiff?|mp[34]|mov|avi|mkv|webm|wav|flac|ogg|zip|tar|gz|tgz|rar|7z|bz2|xz|jar|war|apk|ipa|exe|dll|so|dylib|woff2?|ttf|otf|eot)$/i;
+    return state.files.filter(f => want.has(f.path) && !FC_TEST_RE.test(f.path) && (fcDocsOn() || !FC_DOC_RE.test(f.path)) &&
+      !dirs.some(d => f.path === d || f.path.startsWith(d + '/')) &&
+      !(skip.skipNonCode && NC_RE.test(f.path)));
   }
   function updateFcNote() {
     if (currentMode() !== 'agent') { $('fcNote').textContent = ''; return; }
@@ -2895,6 +2915,7 @@
     const wantFc = viaAgent && $('chkFlowchart').checked; // v2.6：仅 agent 模式可勾选
     const fixed = $('costMask').dataset.fixedPaths;
     const fixedHunks = $('costMask').dataset.fixedHunks;
+    const skip = costSkipParams(); // v2.9.0：本次过滤（只影响本次，不回写设置）
     closeModal($('costMask'));
     if (fixedHunks && fixedHunks !== 'undefined' && fixedHunks !== '') {
       doGenerate(fixed && fixed !== 'undefined' && fixed !== '' ? JSON.parse(fixed) : null,
@@ -2905,21 +2926,23 @@
       doGenerate(JSON.parse(fixed), true, null, viaAgent, wantFc);
       return;
     }
-    if (scope === 'all') { doGenerate(null, true, null, viaAgent, wantFc); return; }
+    if (scope === 'all') { doGenerate(null, true, null, viaAgent, wantFc, skip); return; }
     const missing = filesMissingCoverage();
     if (!missing.length) { toast('所有改动都已有 AI 说明，想重做请选「全部重新生成」'); return; }
-    doGenerate(missing, true, null, viaAgent, wantFc);
+    doGenerate(missing, true, null, viaAgent, wantFc, skip);
   });
 
   // hunkIds：增量重建，只处理这批改动（内容变过 = 新锚点）
   // viaAgent：true = 用本地 agent 逐文件深读生成（方案 2 全量 agent）
   // flowchart：true = 同时生成流程图（仅 agent 模式生效，v2.6）
-  async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart) {
+  // skip：v2.9.0 本次文件过滤 {skipDirs, skipNonCode}（缺省 = 服务端用设置默认）
+  async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart, skip) {
     try {
       const r = await api('/api/generate', {
         repo: state.repo, base: state.base, target: state.target, key: state.key,
         force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
-        viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent)
+        viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+        ...(skip ? { skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode } : {})
       });
       if (r.reused) { await loadDiff(); toast('已有产物可直接复用'); return; }
       if (r.needConfirm) { openCostModal(paths ? 'missing' : 'all', paths, r.estimate, hunkIds, viaAgent); return; }
@@ -3195,6 +3218,8 @@
     fillAgentPresets(null);
     $('setAgentPreset').value = s.agentPreset || '';
     $('setFcDocs').checked = s.flowchartForDocs !== false; // v2.6.2：文档改动是否生成流程图（默认开）
+    $('setSkipNonCode').checked = !!s.genSkipNonCode; // v2.9.0：生成/检查过滤默认值
+    $('setSkipDirs').value = s.genSkipDirs || '';
     syncAgentBox();
     renderReviewModels(s.reviewModels || []);
     renderReviewAgents(s.reviewAgents || []);
@@ -3229,8 +3254,14 @@
         reviewModels: collectReviewModels(),
         reviewAgents: collectReviewAgents(),
         arbitratorEnabled: $('setArbitrator').checked,
-        benchEnabled: $('setBenchOn').checked // v2.8.0：评测台开关
+        benchEnabled: $('setBenchOn').checked, // v2.8.0：评测台开关
+        genSkipNonCode: $('setSkipNonCode').checked, // v2.9.0：生成/检查过滤默认值
+        genSkipDirs: $('setSkipDirs').value.trim()
       });
+      if (settingsCache) {
+        settingsCache.genSkipNonCode = $('setSkipNonCode').checked;
+        settingsCache.genSkipDirs = $('setSkipDirs').value.trim();
+      }
       state.benchEnabled = $('setBenchOn').checked;
       syncBenchEntry();
       closeModal($('settingsMask'));
@@ -3440,35 +3471,57 @@
   // ---------- AI 评审发现：生成 ----------
   $('btnFindings').addEventListener('click', doFindings);
 
-  async function doFindings() {
-    if (!state.key) return;
+  // v2.9.0：检查确认窗（估算 + 本次文件过滤，预填设置默认，只影响本次）
+  function fndSkipParams() {
+    return { skipDirs: $('txtFndSkipDirs').value.trim(), skipNonCode: $('chkFndSkipNonCode').checked };
+  }
+  async function refreshFndEstimate() {
     const mode = state.findingsMode === 'parallel' ? 'parallel' : 'single';
     const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
-    let est = null;
     try {
-      est = await api('/api/estimate', {
+      const est = await api('/api/estimate', {
         repo: state.repo, base: state.base, target: state.target,
-        useKb: state.useKb, kind: 'findings', mode, mr: mrParam
+        useKb: state.useKb, kind: 'findings', mode, mr: mrParam, ...fndSkipParams()
       });
-    } catch (e) { toast(e.message); return; }
-    if (!est.fileCount) { toast(state.mr ? '该 MR 没有代码变更' : '两个分支没有代码差异'); return; }
-    if (est.confirmNeeded) {
-      const go = confirm(
-        '本次 AI 评审发现预估：\n' +
-        `文件 ${est.fileCount} · 改动 ${est.totalHunks} 处` +
-        (mode === 'parallel' ? ` · ${est.modelCount || state.reviewModelCount} 个模型并行${est.agentCount ? ` + 本地 agent ×${est.agentCount}（按本机 CLI 计费）` : ''}` : '') + '\n' +
-        `输入 ≈${fmtTok(est.totalIn)} / 输出 ≈${fmtTok(est.totalOut)} token · 约 ¥${est.estCost}\n` +
-        est.priceNote + '\n\n确认开始检查？');
-      if (!go) return;
-    }
+      $('fndGoBody').innerHTML = est.fileCount ? (
+        `<div>文件数：<b>${est.fileCount}</b> · 改动处：<b>${est.totalHunks}</b>` +
+        (mode === 'parallel' ? ` · ${est.modelCount || state.reviewModelCount} 个模型并行${est.agentCount ? ` + 本地 agent ×${est.agentCount}（按本机 CLI 计费）` : ''}` : '') + `</div>` +
+        `<div>预估输入：<b>${fmtTok(est.totalIn)}</b> token · 预估输出：<b>${fmtTok(est.totalOut)}</b> token</div>` +
+        `<div>预估费用：<b>≈ ¥${est.estCost}</b></div>`
+      ) : '<div>过滤后没有可检查的文件。</div>';
+      $('fndSkipNote').textContent = est.skipNote || '';
+      $('btnFndGo').disabled = !est.fileCount;
+    } catch (e) { $('fndGoBody').innerHTML = `<div>${esc(e.message)}</div>`; $('btnFndGo').disabled = true; }
+  }
+  $('chkFndSkipNonCode').addEventListener('change', refreshFndEstimate);
+  $('txtFndSkipDirs').addEventListener('change', refreshFndEstimate);
+  $('btnFndCancel').addEventListener('click', () => closeModal($('fndGoMask')));
+  $('btnFndGo').addEventListener('click', async () => {
+    const mode = state.findingsMode === 'parallel' ? 'parallel' : 'single';
+    const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
+    const skip = fndSkipParams();
+    closeModal($('fndGoMask'));
     try {
       const r = await api('/api/findings/generate', {
         repo: state.repo, base: state.base, target: state.target, key: state.key,
-        useKb: state.useKb, confirmCost: true, mode, mr: mrParam
+        useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
       });
       if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
       pollJob(r.jobId, '评审发现检查');
     } catch (e) { toast(e.message); }
+  });
+
+  async function doFindings() {
+    if (!state.key) return;
+    // 预填设置默认，再拉估算开确认窗（过滤控件变更会实时重估）
+    $('chkFndSkipNonCode').checked = !!(settingsCache && settingsCache.genSkipNonCode);
+    $('txtFndSkipDirs').value = (settingsCache && settingsCache.genSkipDirs) || '';
+    $('fndSkipNote').textContent = '';
+    $('fndGoBody').innerHTML = '<div>估算中…</div>';
+    $('btnFndGo').disabled = false;
+    openModal($('fndGoMask'));
+    await refreshFndEstimate();
   }
 
   // ---------- AI 评审发现：面板 ----------

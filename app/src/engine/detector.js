@@ -20,6 +20,7 @@ const { runGit, isSafeRef } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape, validateFindings, findingsSummary } = require('../core/contract');
+const { filterFiles, skipNote } = require('../core/pathfilter');
 const { hunkBlock, mergeSave } = require('./explainer');
 const worktree = require('../core/worktree');
 
@@ -94,6 +95,12 @@ function createDetector(deps) {
     }
     let files = decorateHunks(parseUnifiedDiff(diffText));
     if (payload.paths && payload.paths.length) files = files.filter(f => payload.paths.includes(f.path));
+    // v2.9.0：目录/非代码文档过滤（与说明生成同口径）；payload 未带则不过滤
+    if (payload.skipNonCode || (payload.skipDirs && payload.skipDirs.length)) {
+      const fr = filterFiles(files, payload);
+      files = fr.files;
+      if (fr.skipped.length && ctx && typeof ctx.report === 'function') ctx.report(skipNote(fr.skipped));
+    }
     // v2.6.32：解析层不再丢弃二进制/纯模式变更文件（前端要渲染「已跳过」徽章），
     // 但评审引擎对它们没有任何可检查的内容 —— 这里过滤，并在进度里交代跳过了几个文件。
     const skipped = files.filter(f => !(f.hunks || []).length);

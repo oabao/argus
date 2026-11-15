@@ -418,6 +418,15 @@
     </div>
 
     <h4 class="sec-title">其他</h4>
+    <div class="agent-sec">
+      <label class="agent-switch">
+        <input type="checkbox" id="setSkipNonCode">
+        <span><b>默认跳过非代码文档</b>（.md/.txt/.pdf/图片/音视频/压缩包等改动的说明与检查没有代码意义，跳过省钱）</span>
+      </label>
+      <label>默认跳过目录（逗号或空格分隔，相对仓库根，如 <code>docs/ vendor/ assets/</code>）</label>
+      <input id="setSkipDirs" type="text" placeholder="docs, vendor, assets">
+      <p class="hint">两个默认值在「生成 AI 说明」与「运行 AI 检查」时预填；每次发起前都可在确认窗里临时调整（只影响本次）。</p>
+    </div>
     <div class="agent-sec" id="benchSetRow" style="display:none">
       <label class="agent-switch">
         <input type="checkbox" id="setBenchOn">
@@ -479,12 +488,41 @@
       <label class="hint">附加产物</label>
       <label id="lblGenFc"><input type="checkbox" id="chkFlowchart"> 同时生成流程图（代码调用链 + 业务链路，每处非测试改动一份 HTML）</label>
     </div>
+    <!-- v2.9.0：本次生成的文件过滤（预填设置默认，只影响本次；固定文件/改动时隐藏） -->
+    <div class="scope-row" id="skipGroup">
+      <label class="hint">文件过滤</label>
+      <label><input type="checkbox" id="chkSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
+      <label style="display:flex;align-items:center;gap:6px">跳过目录
+        <input id="txtSkipDirs" type="text" placeholder="docs, vendor（逗号/空格分隔）" style="flex:1;min-width:200px">
+      </label>
+    </div>
+    <div id="skipNote" class="hint"></div>
     <div id="fcNote" class="hint"></div>
     <div id="scopeNote" class="hint"></div>
     <div id="costNote" class="hint"></div>
     <div class="modal-actions">
       <button id="btnCostGo" class="primary">确认生成</button>
       <button id="btnCostCancel" class="ghost">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.9.0：AI 检查确认窗（估算 + 本次文件过滤） -->
+<div id="fndGoMask" class="mask hidden">
+  <div class="modal">
+    <h3>运行 AI 检查</h3>
+    <div id="fndGoBody" class="cost-body"></div>
+    <div class="scope-row">
+      <label class="hint">文件过滤</label>
+      <label><input type="checkbox" id="chkFndSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
+      <label style="display:flex;align-items:center;gap:6px">跳过目录
+        <input id="txtFndSkipDirs" type="text" placeholder="docs, vendor（逗号/空格分隔）" style="flex:1;min-width:200px">
+      </label>
+    </div>
+    <div id="fndSkipNote" class="hint"></div>
+    <div class="modal-actions">
+      <button id="btnFndGo" class="primary">开始检查</button>
+      <button id="btnFndCancel" class="ghost">取消</button>
     </div>
   </div>
 </div>
@@ -713,6 +751,6 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/app.js?v=2.8.1"></script>
+<script src="/app.js?v=2.9.0"></script>
 </body>
 </html>

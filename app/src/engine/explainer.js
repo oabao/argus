@@ -7,6 +7,7 @@ const { runGit, isSafeRef } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, hunkIdsOf, fingerprintOf } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape } = require('../core/contract');
+const { filterFiles, skipNote } = require('../core/pathfilter');
 const { buildMarkdown } = require('../report/report');
 const { FLOWCHART_PROMPT, isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml } = require('./flowchart');
 const worktree = require('../core/worktree');
@@ -153,6 +154,12 @@ function createExplainer(deps) {
     }
     let files = decorateHunks(parseUnifiedDiff(runGit(payload.repo, ['diff', `${payload.base}...${payload.target}`])));
     if (payload.paths && payload.paths.length) files = files.filter(f => payload.paths.includes(f.path));
+    // v2.9.0：目录/非代码文档过滤（用户在生成确认窗或设置里勾选）；payload 未带则不过滤
+    if (payload.skipNonCode || (payload.skipDirs && payload.skipDirs.length)) {
+      const fr = filterFiles(files, payload);
+      files = fr.files;
+      if (fr.skipped.length && ctx && typeof ctx.report === 'function') ctx.report(skipNote(fr.skipped));
+    }
     // v2.6.32：二进制/纯模式变更文件现在保留在解析结果里（前端渲染「已跳过」徽章），
     // 但说明生成对它们无内容可做 —— 引擎侧过滤掉，并在进度里交代跳过了几个文件。
     const skipped = files.filter(f => !(f.hunks || []).length);
