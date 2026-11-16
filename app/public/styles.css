@@ -742,6 +742,12 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
   cursor: pointer; font-size: 12px;
 }
 .mask-x:hover { color: var(--text); border-color: var(--primary); }
+/* v2.9.2：自动注入的 ✕ 吸顶 —— 长弹窗滚动时始终停在可视区右上角，不必滚回顶部关闭。
+   #fsClose（目录选择器）走自己的 modal-head，不套用此规则。 */
+.mask-x-sticky {
+  position: sticky; top: 10px; right: auto; z-index: 5;
+  display: block; margin-left: auto; margin-right: -12px; margin-bottom: -30px;
+}
 
 /* 文件状态徽章（git A/M/D/R）：新增=绿、修改=蓝、删除=红、重命名=橙 */
 .fst {

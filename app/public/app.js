@@ -4277,11 +4277,11 @@
     if (mask.id !== 'siteMask' && !mask.querySelector('.mask-x')) {
       // v2.4：目录选择弹窗在 HTML 里已有 #fsClose，别再注入一个重复的 ✕
       const x = document.createElement('button');
-      x.className = 'mask-x';
+      x.className = 'mask-x mask-x-sticky'; // v2.9.2：自动注入的 ✕ 吸顶，长弹窗滚到底也能直接关
       x.textContent = '✕';
       x.title = '关闭（ESC）';
       x.addEventListener('click', e => { e.stopPropagation(); hideMask(mask); });
-      mask.querySelector('.modal').appendChild(x);
+      mask.querySelector('.modal').prepend(x); // 放到内容最前，配合 position:sticky 吸顶
     }
     mask.addEventListener('mousedown', e => {
       if (e.target === mask) hideMask(mask);   // 只有点在遮罩空白处才关（modal 内部点击不误关）
