@@ -393,6 +393,14 @@ button.expander:hover { background: var(--primary-soft); }
   background: var(--panel); border: 1px solid var(--border-2); border-radius: 10px;
   box-shadow: var(--shadow); padding: var(--sp-3);
 }
+/* v2.9.4：说明卡改成「头部/操作区固定 + 正文自己滚」——
+   此前整张卡 overflow:auto，滚到内容底部时拖拽手柄与 × 一起滚出视口，既拖不动也关不掉；
+   max-height 用 dvh，且由 JS 按实际高度把卡片收进视口（底部不再被系统任务栏压住）。 */
+#card { display: flex; flex-direction: column; overflow: hidden; max-height: min(560px, calc(100dvh - 24px)); }
+#card .card-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+/* 同类问题（划词卡）：头部固定，预览区自己滚，避免滚下去后抓手/关闭键一起消失 */
+#selCard { display: flex; flex-direction: column; overflow: hidden; max-height: min(72vh, calc(100dvh - 24px)); }
+#selCard .card-preview { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .card-head { display: flex; align-items: center; gap: 8px; cursor: move; user-select: none; margin-bottom: 8px; flex-wrap: wrap; }
 .card-head .tag { background: var(--ai); color: #fff; border-radius: 4px; font-size: 12px; font-weight: 600; padding: 1px 6px; }
 .card-file { font-weight: 600; font-size: 12px; word-break: break-all; }

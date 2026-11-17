@@ -1787,6 +1787,21 @@
     });
   }
 
+  // v2.9.4：浮层位置约束 —— 按元素**实际尺寸**把卡片收进视口。
+  // 之前用固定余量（-300 / -60）估算，卡片比估算高时底部就伸出屏幕（被系统任务栏压住），
+  // 而 position:fixed 的元素页面滚动也带不回来。visualViewport 兼容移动端动态工具栏。
+  function clampFloatPos(el, left, top, margin) {
+    const m = margin == null ? 8 : margin;
+    const w = el.offsetWidth || 420;
+    const h = el.offsetHeight || 300;
+    const vw = window.innerWidth;
+    const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    return {
+      left: Math.min(Math.max(m, vw - w - m), Math.max(m, left)),
+      top: Math.min(Math.max(m, vh - h - m), Math.max(m, top))
+    };
+  }
+
   // 重渲染后把已打开的卡片重新锚定到对应改动行（保持内容与位置）
   function reanchorCard() {
     const id = state.currentHunkId;
@@ -1797,8 +1812,9 @@
     card.classList.remove('hidden');
     if (state.pinned) return;
     const rect = rows[0].getBoundingClientRect();
-    card.style.left = Math.min(window.innerWidth - 440, Math.max(8, rect.right + 16)) + 'px';
-    card.style.top = Math.min(window.innerHeight - 300, Math.max(8, rect.top - 8)) + 'px';
+    const pos = clampFloatPos(card, rect.right + 16, rect.top - 8);
+    card.style.left = pos.left + 'px';
+    card.style.top = pos.top + 'px';
   }
 
   function findHunk(id) {
@@ -1837,12 +1853,14 @@
     renderThread(id);
     updateKeepBtn();
     card.classList.remove('hidden');
+    // 换到另一处改动时正文回到顶部（正文是独立滚动区，否则会停在上一处的阅读位置）
+    const bodyEl = $('cardBody');
+    if (bodyEl) bodyEl.scrollTop = 0;
     if (!state.pinned) {
       const rect = anchorRow.getBoundingClientRect();
-      const left = Math.min(window.innerWidth - 440, Math.max(8, rect.right + 16));
-      const top = Math.min(window.innerHeight - 300, Math.max(8, rect.top - 8));
-      card.style.left = left + 'px';
-      card.style.top = top + 'px';
+      const pos = clampFloatPos(card, rect.right + 16, rect.top - 8);
+      card.style.left = pos.left + 'px';
+      card.style.top = pos.top + 'px';
     }
   }
 
@@ -1978,8 +1996,9 @@
     });
     document.addEventListener('mousemove', e => {
       if (!dragging) return;
-      card.style.left = Math.max(4, Math.min(window.innerWidth - 100, ox + e.clientX - sx)) + 'px';
-      card.style.top = Math.max(4, Math.min(window.innerHeight - 60, oy + e.clientY - sy)) + 'px';
+      const pos = clampFloatPos(card, ox + e.clientX - sx, oy + e.clientY - sy, 4);
+      card.style.left = pos.left + 'px';
+      card.style.top = pos.top + 'px';
     });
     document.addEventListener('mouseup', () => { dragging = false; });
   })();
@@ -2447,8 +2466,9 @@
     });
     document.addEventListener('mousemove', e => {
       if (!dragging) return;
-      selCardEl.style.left = Math.max(4, Math.min(window.innerWidth - 120, ox + e.clientX - sx)) + 'px';
-      selCardEl.style.top = Math.max(4, Math.min(window.innerHeight - 80, oy + e.clientY - sy)) + 'px';
+      const pos = clampFloatPos(selCardEl, ox + e.clientX - sx, oy + e.clientY - sy, 4);
+      selCardEl.style.left = pos.left + 'px';
+      selCardEl.style.top = pos.top + 'px';
     });
     document.addEventListener('mouseup', () => { dragging = false; });
   })();
