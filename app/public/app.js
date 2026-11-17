@@ -180,11 +180,14 @@
     const target = state.target || $('targetBranch').value || '?';
     return `${repo} · ${base} → ${target}`;
   }
-  // 收起态的评审策略要点：单模型/并行评审 ×N · 行内/左右对比
+  // 收起态的评审策略要点：单模型/并行评审 ×N/本地 agent · 行内/左右对比
   function barSummaryText() {
+    const agents = (state.reviewAgentCount || 0) + (state.agentEnabled ? 1 : 0);
     const mode = state.findingsMode === 'parallel'
-      ? `并行评审 ×${Math.max(1, (state.reviewModelCount || 1) + (state.reviewAgentCount || 0))}`
-      : '单模型评审';
+      ? `并行评审 ×${Math.max(1, (state.reviewModelCount || 1) + agents)}`
+      : state.findingsMode === 'agent'
+        ? `本地 agent 检查 ×${Math.max(1, agents)}`
+        : '单模型评审';
     return `${mode} · ${state.viewMode === 'split' ? '左右对比' : '行内'}`;
   }
   function refreshFoldLabels() {
@@ -2590,15 +2593,28 @@
     if (!seg) return;
     const models = state.reviewModelCount || 1;
     const agents = state.reviewAgentCount || 0;
-    const parallelable = (models + agents) > 1;
+    // v2.9.3：主 agent 也算一个评审器（AI 检查可直接用它）
+    const mainAgent = state.agentEnabled ? 1 : 0;
+    const agentTotal = agents + mainAgent;
+    const parallelable = (models + agentTotal) > 1 || agentTotal > 0;
     seg.style.display = parallelable ? '' : 'none';
-    $('fmSingle').classList.toggle('active', state.findingsMode !== 'parallel');
-    $('fmParallel').classList.toggle('active', state.findingsMode === 'parallel');
+    // agent 被关掉后，别让上次选的「本地 agent」模式悬空（会直接吃 400）
+    let mode = state.findingsMode === 'agent' ? 'agent'
+      : (state.findingsMode === 'parallel' ? 'parallel' : 'single');
+    if (mode === 'agent' && !agentTotal) { mode = 'single'; state.findingsMode = 'single'; }
+    $('fmSingle').classList.toggle('active', mode === 'single');
+    $('fmParallel').classList.toggle('active', mode === 'parallel');
+    const fa = $('fmAgent');
+    fa.style.display = mainAgent || agents ? '' : 'none'; // 没开 agent 就不露这个按钮
+    fa.classList.toggle('active', mode === 'agent');
     // 段控只显示规模（并行 ×N），「含 agent ×N」放 title —— 否则按钮文字太长、看着像输入框
-    $('fmParallel').textContent = `并行 ×${models + agents}`;
-    seg.title = (state.findingsMode === 'parallel'
-      ? `当前并行评审：${models + agents} 个评审器（模型 ×${models}${agents ? `，本地 agent ×${agents}` : ''}）`
-      : '当前单模型评审：只用主模型找问题') + '；点按钮切换策略';
+    $('fmParallel').textContent = `并行 ×${models + agentTotal}`;
+    $('fmAgent').textContent = agentTotal > 1 ? `本地 agent ×${agentTotal}` : '本地 agent';
+    seg.title = (mode === 'parallel'
+      ? `当前并行评审：${models + agentTotal} 个评审器（模型 ×${models}${agentTotal ? `，本地 agent ×${agentTotal}` : ''}）`
+      : mode === 'agent'
+        ? `当前本地 agent 检查：${agentTotal} 个 agent 深读仓库找问题（按本机 CLI 计费）`
+        : '当前单模型评审：只用主模型找问题') + '；点按钮切换策略';
   }
 
   // v2：风险总览徽章（严重度四色，全站同义）
@@ -3482,19 +3498,27 @@
   function fndSkipParams() {
     return { skipDirs: $('txtFndSkipDirs').value.trim(), skipNonCode: $('chkFndSkipNonCode').checked };
   }
+  function currentFindingsMode() {
+    return state.findingsMode === 'agent' ? 'agent'
+      : (state.findingsMode === 'parallel' ? 'parallel' : 'single');
+  }
   async function refreshFndEstimate() {
-    const mode = state.findingsMode === 'parallel' ? 'parallel' : 'single';
+    const mode = currentFindingsMode();
     const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
     try {
       const est = await api('/api/estimate', {
         repo: state.repo, base: state.base, target: state.target,
         useKb: state.useKb, kind: 'findings', mode, mr: mrParam, ...fndSkipParams()
       });
+      const who = mode === 'agent'
+        ? ` · 本地 agent ×${est.agentCount || 1}（本机 CLI 计费）`
+        : mode === 'parallel'
+          ? ` · ${est.modelCount || state.reviewModelCount} 个模型并行${est.agentCount ? ` + 本地 agent ×${est.agentCount}（按本机 CLI 计费）` : ''}`
+          : '';
       $('fndGoBody').innerHTML = est.fileCount ? (
-        `<div>文件数：<b>${est.fileCount}</b> · 改动处：<b>${est.totalHunks}</b>` +
-        (mode === 'parallel' ? ` · ${est.modelCount || state.reviewModelCount} 个模型并行${est.agentCount ? ` + 本地 agent ×${est.agentCount}（按本机 CLI 计费）` : ''}` : '') + `</div>` +
+        `<div>文件数：<b>${est.fileCount}</b> · 改动处：<b>${est.totalHunks}</b>${who}</div>` +
         `<div>预估输入：<b>${fmtTok(est.totalIn)}</b> token · 预估输出：<b>${fmtTok(est.totalOut)}</b> token</div>` +
-        `<div>预估费用：<b>≈ ¥${est.estCost}</b></div>`
+        `<div>预估费用：<b>≈ ¥${est.estCost}</b>${mode === 'agent' ? '（agent 按本机 CLI 计费，此处仅模型等价参考）' : ''}</div>`
       ) : '<div>过滤后没有可检查的文件。</div>';
       $('fndSkipNote').textContent = est.skipNote || '';
       $('btnFndGo').disabled = !est.fileCount;
@@ -3504,7 +3528,7 @@
   $('txtFndSkipDirs').addEventListener('change', refreshFndEstimate);
   $('btnFndCancel').addEventListener('click', () => closeModal($('fndGoMask')));
   $('btnFndGo').addEventListener('click', async () => {
-    const mode = state.findingsMode === 'parallel' ? 'parallel' : 'single';
+    const mode = currentFindingsMode();
     const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
     const skip = fndSkipParams();
     closeModal($('fndGoMask'));
@@ -3515,7 +3539,7 @@
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
       });
       if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
-      pollJob(r.jobId, '评审发现检查');
+      pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
     } catch (e) { toast(e.message); }
   });
 
@@ -4918,7 +4942,7 @@
     } catch (e) { toast(e.message); }
   });
 
-  // ---------- 评审模式段（单模型 / 并行） ----------
+  // ---------- 评审模式段（单模型 / 并行 / 本地 agent） ----------
   $('fmSingle').addEventListener('click', () => {
     state.findingsMode = 'single';
     localStorage.setItem('crv_fmode', 'single');
@@ -4927,6 +4951,11 @@
   $('fmParallel').addEventListener('click', () => {
     state.findingsMode = 'parallel';
     localStorage.setItem('crv_fmode', 'parallel');
+    syncFindingsModeSeg();
+  });
+  $('fmAgent').addEventListener('click', () => {
+    state.findingsMode = 'agent';
+    localStorage.setItem('crv_fmode', 'agent');
     syncFindingsModeSeg();
   });
 

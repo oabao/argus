@@ -119,9 +119,10 @@
   </div>
   <!-- 第二行：操作（策略选择 + 主操作 + 低频操作收纳） -->
   <div class="rb-row rb-actions">
-    <span class="seg seg-sm" id="findingsModeSeg" title="AI 检查的模型策略：单模型（主模型）或多模型并行（相同问题跨模型合并，标注共识来源）">
+    <span class="seg seg-sm" id="findingsModeSeg" title="AI 检查的评审器策略：单模型（主模型）、并行评审（模型+本地 agent）、本地 agent（只用 agent 深读）">
       <button id="fmSingle" class="seg-btn active">单模型</button>
       <button id="fmParallel" class="seg-btn">并行评审</button>
+      <button id="fmAgent" class="seg-btn" style="display:none">本地 agent</button>
     </span>
     <label class="kb-toggle" id="kbToggleWrap" title="生成说明与提问时自动检索知识库相关片段注入模型上下文">
       <input type="checkbox" id="kbToggle"><span>知识库</span><span id="kbCount" class="kb-count"></span>
@@ -755,6 +756,6 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/app.js?v=2.9.2"></script>
+<script src="/app.js?v=2.9.3"></script>
 </body>
 </html>

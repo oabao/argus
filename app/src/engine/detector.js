@@ -288,13 +288,28 @@ function createDetector(deps) {
     const contexts = {};    // 本轮刷新的 contexts（追问/说明兜底可用）
 
     // 参与本轮评审的评审器（模型 + 本地 agent，多评审器并行）
-    const models = llm.reviewModelsInUse(mode === 'parallel' ? 'parallel' : 'single');
-    const agentRunners = (mode === 'parallel' && agent && agent.reviewAgentsInUse) ? agent.reviewAgentsInUse() : [];
+    // v2.9.3：新增 mode='agent'（只用本地 agent 检查）；parallel 下也把设置里开启的**主 agent**
+    // 一并纳入（此前只有 reviewAgents 清单生效，开了 agent 的普通用户检查仍是纯模型）
+    const agentOnly = mode === 'agent';
+    const parallel = mode === 'parallel';
+    const wantAgents = parallel || agentOnly;
+    const models = agentOnly ? [] : llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
+    let agentRunners = (wantAgents && agent && agent.reviewAgentsInUse) ? agent.reviewAgentsInUse() : [];
+    if (wantAgents && agent && typeof agent.mainRunner === 'function') {
+      const main = agent.mainRunner();
+      if (main && !agentRunners.some(r => r.label === main.label)) agentRunners = [main, ...agentRunners];
+    }
     const runners = [
       ...models.map(m => ({ kind: 'model', cfg: m })),
       ...agentRunners.map(r => ({ kind: 'agent', label: r.label, cfg: r.cfg }))
     ];
-    if (!runners.length) { ctx.report('✗ 未配置任何可用模型或本地 agent（右上角「设置」）'); job.error = '未配置评审器'; return; }
+    if (!runners.length) {
+      ctx.report(agentOnly
+        ? '✗ 本地 agent 未开启或桥接不可用（右上角「设置 → 本地 Agent」）'
+        : '✗ 未配置任何可用模型或本地 agent（右上角「设置」）');
+      job.error = agentOnly ? '本地 agent 未开启' : '未配置评审器';
+      return;
+    }
     // v2.6.29：本轮只要有本地 agent 参与，就先把它要读的目录对齐到目标提交
     // （取 diff 用 target ref，agent 却读工作区 —— 两者不一致时评审结论会跑偏）
     let agentRepo = repo;
@@ -305,10 +320,11 @@ function createDetector(deps) {
       if (ws.warning) ctx.report(`⚠ ${ws.warning}`);
       else if (ws.mode === 'worktree') ctx.report(`✓ 已把 ${target || 'HEAD'} 检出到临时目录给 agent 读（不会动你的工作区）`);
     }
-    if (mode === 'parallel' && runners.length > 1) {
+    if ((parallel || agentOnly) && runners.length) {
       const mNames = models.map(m => m.name).join('、') || '（无模型）';
       const aNames = agentRunners.map(r => r.label).join('、') || '（无 agent）';
-      ctx.report(`并行评审（模型：${mNames}；本地 agent：${aNames}）—— 相同问题自动合并，标注共识来源`);
+      if (agentOnly) ctx.report(`本地 agent 检查（${aNames}）—— 深读仓库后按同一 JSON 契约输出发现`);
+      else ctx.report(`并行评审（模型：${mNames}；本地 agent：${aNames}）—— 相同问题自动合并，标注共识来源`);
     }
     const settings = llm.loadSettings();
     const arbitratorOn = mode === 'parallel' && !!settings.arbitratorEnabled;
@@ -419,14 +435,14 @@ function createDetector(deps) {
     }, {
       findingsModel: detectorNames.join(' + '),
       findingsModels: detectorNames,
-      findingsMode: mode === 'parallel' ? 'parallel' : 'single',
+      findingsMode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'),
       findingsAt: new Date().toISOString(),
       // v2.8.1：供评测台对比报告展示（并行按评审器数量折算估算成本）
       findingsDurationMs: Date.now() - t0,
       estFindingsCost: (() => {
         try {
           const e = require('./cost').estimateFromFiles(files, 'findings');
-          const n = mode === 'parallel' ? Math.max(1, models.length) : 1;
+          const n = parallel ? Math.max(1, models.length) : 1;
           return +(e.estCost * n).toFixed(2);
         } catch (e) { return null; }
       })(),

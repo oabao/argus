@@ -14,9 +14,9 @@ const FLOWCHART_PROMPT =
   '  "hunkId":"8位十六进制，原样使用我给的 ID",\n' +
   '  "summary":"一句话说明这处改动在整个业务中的角色",\n' +
   '  "codeFlow":{\n' +
-  '    "callers":[{"name":"调用方函数/入口","loc":"文件:行号或模块名","depth":1}],\n' +
+  '    "callers":[{"name":"调用方函数/入口","loc":"仓库内相对路径:行号","depth":1}],\n' +
   '    "self":"本改动所在函数/方法名（一句话）",\n' +
-  '    "callees":[{"name":"被调用的下游函数/服务","loc":"文件:行号或模块名","depth":1}]\n' +
+  '    "callees":[{"name":"被调用的下游函数/服务","loc":"仓库内相对路径:行号","depth":1}]\n' +
   '  },\n' +
   '  "bizChain":[{"step":"业务步骤名（如：用户提交订单）","desc":"这一步做什么、与本改动的关系"}],\n' +
   '  "impacts":[{"target":"受影响的链路/模块/调用方","why":"为什么受影响"}]\n' +
@@ -24,6 +24,8 @@ const FLOWCHART_PROMPT =
   '要求：\n' +
   '1. 每个我给的 [HUNK_ID] 都必须有一条，一个都不能漏；\n' +
   '2. callers/callees 必须来自你实际读到的仓库代码（每侧最多 12 个），不确定就宁可少写也不要编造；\n' +
+  '   loc 必须是「仓库内相对路径:行号」（如 src/main/java/com/foo/OrderService.java:42）——' +
+  '评审人要能点节点直接跳到代码；实在定位不到本地文件的（JDK/框架/跨服务调用），loc 留空串，不要写类名或 FQN。\n' +
   '   其中 depth 表示相隔几层调用：1 = 直接调用它 / 直接被它调用；2 = 隔一层；3 = 隔两层……最多到 5。\n' +
   '   复杂系统不要偷懒压成 1：请按真实链路标注层级（例如 Web 层 → Controller → Service → 本方法，Web 层就是 depth:3），' +
   '   每层给 1~3 个最有代表性的节点即可；只标你确实读到的，没读到的层级不要编造。\n' +
@@ -139,8 +141,13 @@ function fcNode(name, loc, role, extra) {
 const CODE_EXT = new Set(('js ts jsx tsx mjs cjs vue svelte py java kt kts scala go rs rb php cs c h cc cpp cxx hpp m mm swift ' +
   'sh bash zsh sql lua dart pl r ex exs erl clj cljs groovy gradle proto graphql yaml yml json toml ini xml html css scss less').split(' '));
 function parseLoc(loc) {
-  const s = String(loc || '').trim();
-  const m = /^(.+?):(\d+)(?:\s*[-~]\s*(\d+))?$/.exec(s);
+  // v2.9.3：中文语境下 agent 常把「文件：12」「12—20」「12 ～ 20」写出来，
+  // 半角正则会把它们全部判为不可定位 → 节点变不可点。这里先归一化标点与空格。
+  const s = String(loc || '').trim()
+    .replace(/：/g, ':')                    // 全角冒号
+    .replace(/[—–－~～]/g, '-')              // 长横线/全角波浪线 → 半角减号
+    .replace(/\s*([:\-])\s*/g, '$1');        // 冒号/减号前后空格
+  const m = /^(.+?):(\d+)(?:-(\d+))?$/.exec(s);
   if (!m) return null;
   const p = m[1].trim().replace(/\\/g, '/');
   const em = /\.[A-Za-z0-9]+$/.exec(p);

@@ -272,6 +272,14 @@ ok('定位解析：定位不到的不硬编成链接（JDK/类名/FQN/无行号�
     assert.strictEqual(parseLoc(s), null, s + ' 不应可点');
   }
 });
+// v2.9.3：中文语境下的全角冒号 / 长横线 / 冒号前后空格，此前一律判为不可点
+ok('定位解析：全角冒号与长横线也认（v2.9.3）', () => {
+  assert.deepStrictEqual(parseLoc('src/order.js：42'), { path: 'src/order.js', start: 42, end: 42 });
+  assert.deepStrictEqual(parseLoc('src/order.js: 42'), { path: 'src/order.js', start: 42, end: 42 });
+  assert.deepStrictEqual(parseLoc('src/order.js：42—58'), { path: 'src/order.js', start: 42, end: 58 });
+  assert.deepStrictEqual(parseLoc('src/order.js:42 – 58'), { path: 'src/order.js', start: 42, end: 58 });
+  assert.deepStrictEqual(parseLoc('src/order.js:42～58'), { path: 'src/order.js', start: 42, end: 58 });
+});
 ok('定位解析：hunk 头取本改动区间', () => {
   assert.deepStrictEqual(parseHeaderRange('@@ -40,6 +40,9 @@'), { start: 40, end: 48 });
   assert.deepStrictEqual(parseHeaderRange('@@ -1 +1 @@'), { start: 1, end: 1 });

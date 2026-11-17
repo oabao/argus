@@ -226,6 +226,15 @@ function createAgent(deps) {
       .map(agentRunnerOf);
   }
 
+  // v2.9.3：把设置里「用本地 code agent 解读」开启的**主 agent**也当成一个评审器，
+  // 供 AI 检查（findings）使用 —— 此前只有 reviewAgents（另配的清单）能参与，
+  // 普通用户只开了主 agent 时，AI 检查永远是纯模型。
+  function mainRunner(label) {
+    const cfg = agentConfig();
+    if (!cfg.enabled) return null;
+    return { label: label || '本地 agent（主）', cfg };
+  }
+
   // 开了 agent 就走 agent，失败自动退回模型直连（INV-7：来源标记必须真实）
   async function aiAnswer({ agentPayload, messages }) {
     const cfg = agentConfig();
@@ -241,7 +250,7 @@ function createAgent(deps) {
     return { answer: await llm.llmChat(messages), via: 'model' };
   }
 
-  return { agentConfig, agentStatus, agentExplain, agentExplainWith, agentRunnerOf, reviewAgentsInUse, aiAnswer, stopBridgeChild, setRoot, resolveAgentTimeoutMs };
+  return { agentConfig, agentStatus, agentExplain, agentExplainWith, agentRunnerOf, reviewAgentsInUse, mainRunner, aiAnswer, stopBridgeChild, setRoot, resolveAgentTimeoutMs };
 }
 
 module.exports = { createAgent };

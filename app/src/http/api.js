@@ -298,6 +298,17 @@ function createApi(deps) {
   }
   function skipActive(skip) { return !!(skip.skipNonCode || skip.skipDirs.length); }
 
+  // v2.9.3：AI 检查的本地 agent 评审器 —— reviewAgents 清单 + 设置里开启的主 agent（去重）
+  function agentRunnersForFindings() {
+    if (!agent) return [];
+    let list = agent.reviewAgentsInUse ? agent.reviewAgentsInUse() : [];
+    if (typeof agent.mainRunner === 'function') {
+      const main = agent.mainRunner();
+      if (main && !list.some(r => r.label === main.label)) list = [main, ...list];
+    }
+    return list;
+  }
+
   // ---- v2.6.33（加固 · 团队模式 repo 路径白名单） ----
   // 审计发现：团队模式（auth 开启）下 viewer 可把 repo 指向服务器任意 git 仓库逐文件读内容。
   // 修法：白名单只约束 viewer——developer 及以上在本机/团队服务器上本来就有权选仓库
@@ -1201,16 +1212,23 @@ function createApi(deps) {
           });
         }
       }
-      if (mode === 'parallel') {
+      if (mode === 'agent') {
+        // v2.9.3：只用本地 agent 检查 —— 模型费用为 0，按本机 CLI 计费
+        const runners = agentRunnersForFindings();
+        est.modelCount = 0;
+        est.estCost = 0;
+        est.agentCount = runners.length;
+        est.priceNote = `本地 agent ×${runners.length}（${runners.map(r => r.label).join('、')}；按本机 CLI 计费，不计入模型费用）`;
+      } else if (mode === 'parallel') {
         const n = Math.max(1, llm.reviewModelsInUse('parallel').length);
         est.totalIn *= n; est.totalOut *= n;
         est.estCost = +(est.estCost * n).toFixed(2);
         est.modelCount = n;
         est.priceNote += `；多模型并行 ×${n}`;
-        const agentRunners = (agent && agent.reviewAgentsInUse) ? agent.reviewAgentsInUse() : [];
+        const agentRunners = agentRunnersForFindings();
         if (agentRunners.length) {
           est.agentCount = agentRunners.length;
-          est.priceNote += `；本地 agent ×${agentRunners.length}（按本机 CLI 计费，不计入估算）`;
+          est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入估算）`;
         }
       }
       return json(res, 200, est);
@@ -1281,10 +1299,19 @@ function createApi(deps) {
     // ================= v2：AI 评审发现（Findings）生成（+ 多模型并行 + MR 模式） =================
     if (req.method === 'POST' && pathname === '/api/findings/generate') {
       const { repo, base, target, key, paths, useKb, confirmCost, mode, mr: mrParam } = body;
+      // v2.9.3：mode 三态 —— single（主模型）/ parallel（模型+agent）/ agent（只用本地 agent）
+      const agentOnly = mode === 'agent';
       const parallel = mode === 'parallel';
-      const models = llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
-      const agentRunners = (parallel && agent && agent.reviewAgentsInUse) ? agent.reviewAgentsInUse() : [];
-      if (!models.length && !agentRunners.length) return json(res, 400, { error: '未配置任何可用模型或本地 agent（右上角「设置」）' });
+      const wantAgents = parallel || agentOnly;
+      const models = agentOnly ? [] : llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
+      const agentRunners = wantAgents ? agentRunnersForFindings() : [];
+      if (!models.length && !agentRunners.length) {
+        return json(res, 400, {
+          error: agentOnly
+            ? '本地 agent 未开启或不可用（设置 → 本地 Agent 开启「用本地 code agent 解读」）'
+            : '未配置任何可用模型或本地 agent（右上角「设置」）'
+        });
+      }
 
       let files, diffText = null, mr = null;
       if (mrParam) {
@@ -1324,19 +1351,20 @@ function createApi(deps) {
         est.totalIn *= n; est.totalOut *= n;
         est.estCost = +(est.estCost * n).toFixed(2);
         est.modelCount = n;
-        if (agentRunners.length) {
-          est.agentCount = agentRunners.length;
-          est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入上方估算）`;
-        }
+      }
+      if (wantAgents && agentRunners.length) {
+        est.agentCount = agentRunners.length;
+        est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入上方估算）`;
       }
       if (est.confirmNeeded && !confirmCost) {
         return json(res, 200, { needConfirm: true, estimate: est });
       }
       const job = queue.enqueue('findings', {
         repo: repo || null, base, target, key, paths: paths || null, useKb: !!useKb,
-        mode: parallel ? 'parallel' : 'single', diffText, mr,
+        mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, remaining: null
-      }, `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}${parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : ''}`);
+      }, `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
+        (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : '')));
       return json(res, 200, { jobId: job.id, key });
     }
 
