@@ -3718,7 +3718,38 @@
     const weak = all.filter(c => c && c.verdict === 'weak').length;
     el.textContent = weak ? ` ${weak}` : '';
     el.title = weak ? `${weak} 处说明建议改进` : '';
+    const fix = $('btnCriticFix');
+    if (fix) {
+      fix.classList.toggle('hidden', !weak);
+      fix.textContent = weak ? `修正待改进 ${weak}` : '修正待改进';
+    }
   }
+
+  // v2.9.6：批量修正 —— 选改法与轮数后，让 agent/模型按审稿意见重写，并自动复审
+  $('btnCriticFix').addEventListener('click', () => {
+    if (!state.key) return;
+    const all = Object.values((state.store && state.store.critic) || {});
+    const weak = all.filter(c => c && c.verdict === 'weak').length;
+    if (!weak) { toast('没有「建议改进」的说明，先点「审稿」'); return; }
+    $('fixSummary').textContent = `共 ${weak} 处说明被审稿判为「建议改进」，将按意见逐条重写。`;
+    const agentRadio = document.querySelector('input[name="fixBy"][value="agent"]');
+    agentRadio.disabled = !state.agentEnabled;
+    agentRadio.closest('label').classList.toggle('disabled', !state.agentEnabled);
+    document.querySelector('input[name="fixBy"][value="' + (state.agentEnabled ? 'agent' : 'model') + '"]').checked = true;
+    openModal($('fixMask'));
+  });
+  $('btnFixCancel').addEventListener('click', () => closeModal($('fixMask')));
+  $('btnFixGo').addEventListener('click', async () => {
+    const el = document.querySelector('input[name="fixBy"]:checked');
+    const judgeType = el ? el.value : 'model';
+    const rounds = Number($('fixRounds').value) || 1;
+    closeModal($('fixMask'));
+    try {
+      const r = await api('/api/critic/fix', { key: state.key, judgeType, rounds });
+      toast(`开始修正 ${r.count} 处（${r.by === 'agent' ? '本地 agent' : '模型'}）`);
+      pollJob(r.jobId, '修正说明');
+    } catch (e) { toast(e.message); }
+  });
   $('btnCritic').addEventListener('click', async () => {
     if (!state.key) return;
     if (!state.store || !Object.keys(state.store.hunks || {}).length) { toast('先「生成 AI 说明」，再来审稿'); return; }
@@ -3767,6 +3798,9 @@
     try {
       const r = await api('/api/explain/rewrite', { key: state.key, hunkId: id });
       msg.remove();
+      const who = document.createElement('div');
+      who.className = 'hint';
+      who.textContent = `建议稿（由 ${r.by || '模型'} 按审稿意见重写，采用后才会覆盖原说明）`;
       const box = document.createElement('div');
       box.className = 'critic-sug';
       box.textContent = r.body;
@@ -3784,9 +3818,9 @@
       });
       const cancel = document.createElement('button');
       cancel.type = 'button'; cancel.className = 'mini'; cancel.textContent = '放弃';
-      cancel.addEventListener('click', () => { box.remove(); act.remove(); });
+      cancel.addEventListener('click', () => { box.remove(); act.remove(); who.remove(); });
       act.appendChild(use); act.appendChild(cancel);
-      el.appendChild(box); el.appendChild(act);
+      el.appendChild(who); el.appendChild(box); el.appendChild(act);
     } catch (e) { msg.textContent = '重写失败：' + e.message; }
   }
 

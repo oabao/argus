@@ -52,7 +52,8 @@ function clampResult(p) {
 function createCritic(deps) {
   const { artifacts, llm, agent, queue } = deps;
 
-  // 审一份说明：优先本地 agent（能读仓库，判断"臆测"更准），否则主模型
+  // 审一份说明。v2.9.6：改为**模型直连**为主 —— 桥接的 agent 只有带 question 时才走「简短追问」模式，
+  // 不会输出 JSON；用 agent 审只会稳定失败。若调用方坚持用 agent，失败会自动回落模型（不静默丢结果）。
   async function critiqueOne({ file, header, diffText, body, repo, useAgent }) {
     const user = buildAsk({ file, header, diffText, body });
     let text = '', by = 'model';
@@ -63,9 +64,9 @@ function createCritic(deps) {
           header: header || '', diffText: String(diffText || '').slice(0, 6000),
           question: CRITIC_SYSTEM + '\n\n' + user
         });
-        text = r.answer;
-        by = 'agent:' + (r.agent || 'agent');
-      } catch (e) { text = ''; }
+        const p0 = extractJson(r.answer);
+        if (p0) { text = r.answer; by = 'agent:' + (r.agent || 'agent'); }
+      } catch (e) { /* 回落模型 */ }
     }
     if (!text) {
       text = await llm.llmChat([{ role: 'system', content: CRITIC_SYSTEM }, { role: 'user', content: user }]);
@@ -74,6 +75,51 @@ function createCritic(deps) {
     const parsed = extractJson(text);
     if (!parsed) throw new Error('审稿输出不是合法 JSON');
     return Object.assign(clampResult(parsed), { by });
+  }
+
+  const REWRITE_SYSTEM = '你是资深代码评审助手。用户会给你一处代码改动、一份**不够好的旧说明**以及审稿意见。' +
+    '请按审稿意见重写这份说明：保留事实、去掉机械复述与套话、把「为什么改 / 影响谁 / 有什么风险」讲清楚，' +
+    '让不懂这块代码的人也能读懂。严格输出四段，每段一行，不要任何前置说明：\n' +
+    '**改动逻辑**：…\n**为什么这样改**：…\n**影响面**：…\n**风险点**：…';
+
+  function critiqueText({ issues, questions, rewriteHint }) {
+    return [
+      rewriteHint ? '改写方向：' + rewriteHint : '',
+      ...(issues || []).map(x => `- [${x.kind}] ${x.detail}`),
+      ...(questions || []).map(x => '- 读者会追问：' + x)
+    ].filter(Boolean).join('\n');
+  }
+
+  // 按审稿意见重写一处说明。
+  // useAgent=true 时走本地 agent 的**四段式生成**（传 explanation，不传 question —— 见桥接 buildPrompt），
+  // 这样 agent 能深读仓库补事实；失败回落模型。
+  async function rewriteOne({ file, header, diffText, body, critique, repo, base, target, useAgent }) {
+    const hint = critiqueText(critique || {});
+    if (useAgent && agent && agent.agentExplain && !/^gitlab-mr:/.test(repo || '')) {
+      try {
+        const r = await agent.agentExplain({
+          kind: 'hunk',
+          repoPath: repo || null,
+          filePath: file || '',
+          header: header || '',
+          diffText: String(diffText || '').slice(0, 24000),
+          mrTitle: [base, target].filter(Boolean).join(' → '),
+          // 桥接把 explanation 当作「已有的浅层说明（可直接纠错补充）」，正合适
+          explanation: [String(body || '').slice(0, 6000), '', '【审稿意见（必须逐条落实）】', hint].filter(Boolean).join('\n')
+        });
+        const text = String((r && r.answer) || '').trim();
+        if (text) return { body: text, by: 'agent:' + (r.agent || 'agent') };
+      } catch (e) { /* 回落模型 */ }
+    }
+    const usr = [
+      `文件：${file || ''}`,
+      header ? `位置：${header}` : '',
+      '【代码改动】', String(diffText || '').slice(0, 6000), '',
+      '【旧说明】', String(body || '').slice(0, 6000), '',
+      hint ? '【审稿意见】\n' + hint : ''
+    ].join('\n');
+    const text = await llm.llmChat([{ role: 'system', content: REWRITE_SYSTEM }, { role: 'user', content: usr }]);
+    return { body: String(text || '').trim(), by: 'model' };
   }
 
   // 队列任务：对当前评审里所有已有说明的改动逐处审稿
@@ -125,7 +171,76 @@ function createCritic(deps) {
 
   if (queue) queue.on('critic', handler);
 
-  return { critiqueOne, handler, CRITIC_SYSTEM, clampResult };
+  // v2.9.6：批量修正 —— 对「建议改进」的说明按审稿意见重写，并用模型复审验证是否真的变好；
+  // 只有分数严格提高才写回（否则保留原文，避免越改越差）。可多轮（每轮都重新审、重新改）。
+  async function fixHandler(job, ctx) {
+    const { key, hunkIds, useAgent, rounds } = job.payload || {};
+    const store = await artifacts.loadReview(key);
+    const criticMap = (store && store.critic) || {};
+    if (!store || !store.hunks || !Object.keys(store.hunks).length) {
+      ctx.report('还没有 AI 说明，无法修正');
+      job.error = '没有可修的说明';
+      return;
+    }
+    const targets = (Array.isArray(hunkIds) && hunkIds.length
+      ? hunkIds
+      : Object.keys(criticMap).filter(id => criticMap[id] && criticMap[id].verdict === 'weak'))
+      .filter(id => store.hunks[id]);
+    if (!targets.length) { ctx.report('没有「建议改进」的说明（先跑一次审稿）'); return; }
+    const maxRounds = Math.max(1, Math.min(3, Number(rounds) || 1));
+    ctx.report(`开始修正 ${targets.length} 处说明（改法：${useAgent ? '本地 agent 深读后重写' : '模型重写'}；最多 ${maxRounds} 轮，每轮改完复审）`);
+    let improved = 0, failed = 0, i = 0;
+    for (const id of targets) {
+      if (ctx.isCanceled()) { ctx.report(`已取消：已修正 ${improved} 处，可重新发起`); break; }
+      i++;
+      const h = store.hunks[id] || {};
+      const c = (store.contexts || {})[id] || {};
+      const cr0 = criticMap[id] || {};
+      let bestBody = h.body || '';
+      let bestCritic = cr0;
+      let bestScore = Number(cr0.score) || 0;
+      let usedBy = '';
+      try {
+        for (let round = 1; round <= maxRounds; round++) {
+          const rw = await rewriteOne({
+            file: h.file || c.file || '', header: c.header || '', diffText: c.diffText || '',
+            body: bestBody, critique: bestCritic, repo: store.repo, base: store.base, target: store.target, useAgent
+          });
+          if (!rw.body) break;
+          const nc = await critiqueOne({
+            file: h.file || c.file || '', header: c.header || '', diffText: c.diffText || '',
+            body: rw.body, repo: store.repo, useAgent: false
+          });
+          nc.rewroteBy = rw.by;
+          if (nc.score > bestScore) { bestBody = rw.body; bestCritic = nc; bestScore = nc.score; usedBy = rw.by; }
+          if (nc.verdict === 'ok') break;
+        }
+        if (bestBody && bestBody !== (h.body || '')) {
+          await mergeSave(artifacts, key, {
+            repo: store.repo, base: store.base, target: store.target,
+            hunks: { [id]: { file: h.file, body: bestBody.slice(0, 12000), via: h.via } },
+            critic: { [id]: Object.assign({}, bestCritic, { rewroteBy: bestCritic.rewroteBy || usedBy }) }
+          });
+          improved++;
+          ctx.report(`  ✓ ${String(h.file || '').split('/').pop()} 已重写（${cr0.score || '-'} → ${bestScore} 分${usedBy ? '，' + usedBy : ''}）`);
+        } else {
+          ctx.report(`  · ${String(h.file || '').split('/').pop()} 改写后没有更好，保留原说明`);
+        }
+      } catch (e) {
+        failed++;
+        ctx.report(`  ✗ ${String(h.file || '').split('/').pop()} 修正失败：${String(e.message).slice(0, 120)}`);
+      }
+      if (i % 2 === 0 || i === targets.length) ctx.touch();
+    }
+    if (!ctx.isCanceled()) {
+      ctx.report(`修正完成：${improved} 处已改进${failed ? `，${failed} 处失败` : ''}；报告已按新说明更新`);
+    }
+    if (failed && !improved) job.error = '全部修正失败';
+  }
+
+  if (queue) queue.on('criticfix', fixHandler);
+
+  return { critiqueOne, rewriteOne, handler, fixHandler, CRITIC_SYSTEM, clampResult };
 }
 
 module.exports = { createCritic, CRITIC_SYSTEM, clampResult };

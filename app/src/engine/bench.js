@@ -270,7 +270,10 @@ function createBench(deps) {
         header: '', diffText: String(hunkDiffText).slice(0, 9000),
         question: JUDGE_SYSTEM + '\n\n' + parts.slice(4).join('\n')
       });
-      return r.answer;
+      // v2.9.6：桥接带 question 时走「简短追问」模式，不保证输出 JSON ——
+      // 解析不了就回落到模型评委，而不是让整处评分失败
+      if (extractJson(r.answer)) return r.answer;
+      run.judgeFallback = 'agent 输出非 JSON，已回落模型评委';
     }
     const candidates = llm.reviewModelsInUse('parallel');
     const cfg = candidates.find(m => m.name === run.judge.name) || candidates[0];

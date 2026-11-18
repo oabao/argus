@@ -136,6 +136,7 @@
     <button id="btnGenerate" class="primary" title="为差异生成 AI 改动说明（可先查看成本评估）">生成 AI 说明</button>
     <button id="btnFindings" class="secondary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是待处置（草稿），人守门">运行 AI 检查</button>
     <button id="btnCritic" class="secondary" title="审稿：检查 AI 说明是否「人能看懂、不偷懒」（机械复述 / 空话 / 歧义 / 遗漏），给出意见并可一键重写">审稿<span id="criticBadge" class="cnt-chip"></span></button>
+    <button id="btnCriticFix" class="secondary hidden" title="把审稿判为「建议改进」的说明按意见重写，改完自动复审；只有变好才写回">修正待改进</button>
     <details class="more-menu" id="moreMenu">
       <summary class="mini" title="回写 MR 评论 / 全部重算 / 清除记录">更多</summary>
       <div class="more-body">
@@ -482,6 +483,31 @@
   </div>
 </div>
 
+<!-- v2.9.6：批量修正待改进说明（选改法 + 轮数） -->
+<div id="fixMask" class="mask hidden">
+  <div class="modal">
+    <h3>按审稿意见修正说明</h3>
+    <p id="fixSummary" class="hint"></p>
+    <div class="scope-row">
+      <label class="hint">谁来改</label>
+      <label><input type="radio" name="fixBy" value="agent" checked> 本地 agent（深读仓库后重写，慢但更准）</label>
+      <label><input type="radio" name="fixBy" value="model"> 模型直连（快、便宜）</label>
+    </div>
+    <div class="scope-row">
+      <label class="hint">轮数</label>
+      <select id="fixRounds" style="width:auto">
+        <option value="1">1 轮（改写一次 + 复审）</option>
+        <option value="2">2 轮（仍不达标再改一次）</option>
+      </select>
+    </div>
+    <p class="hint">每轮改完都会用模型复审；<b>只有分数变高才写回</b>，没变好的会保留原说明，不会越改越差。</p>
+    <div class="modal-actions">
+      <button id="btnFixGo" class="primary">开始修正</button>
+      <button id="btnFixCancel" class="ghost">取消</button>
+    </div>
+  </div>
+</div>
+
 <!-- v2.9.5：目录树选择（排除目录，免得手输路径） -->
 <div id="treeMask" class="mask hidden">
   <div class="modal wide">
@@ -785,6 +811,6 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/app.js?v=2.9.5"></script>
+<script src="/app.js?v=2.9.6"></script>
 </body>
 </html>

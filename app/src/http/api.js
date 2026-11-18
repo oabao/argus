@@ -1330,35 +1330,45 @@ function createApi(deps) {
       const store = await loadStore(key);
       return json(res, 200, { critic: (store && store.critic) || {}, at: (store && store.criticAt) || null });
     }
-    // 按审稿意见重写一处说明（只出建议稿，不覆盖原说明）
+    // 按审稿意见重写一处说明（只出建议稿，不覆盖原说明）。
+    // v2.9.6：judgeType=agent 时由本地 agent 深读仓库后按四段式重写（传 explanation 而非 question），失败回落模型
     if (req.method === 'POST' && pathname === '/api/explain/rewrite') {
-      const { key, hunkId } = body;
+      const { key, hunkId, judgeType } = body;
       if (!/^[0-9a-f]{16}$/.test(String(key || '')) || !hunkId) return json(res, 400, { error: '参数不合法' });
       const store = await loadStore(key);
       const h = store && store.hunks && store.hunks[hunkId];
       if (!h) return json(res, 404, { error: '这一处还没有说明' });
+      if (!critic) return json(res, 400, { error: '审稿模块不可用' });
       const c = (store.contexts || {})[hunkId] || {};
       const cr = (store.critic || {})[hunkId] || {};
-      const hint = [
-        cr.rewriteHint ? '审稿建议：' + cr.rewriteHint : '',
-        ...(cr.issues || []).map(x => `- [${x.kind}] ${x.detail}`),
-        ...(cr.questions || []).map(x => '- 读者会追问：' + x)
-      ].filter(Boolean).join('\n');
-      const sys = '你是资深代码评审助手。用户会给你一处代码改动、一份**不够好的旧说明**，以及审稿意见。' +
-        '请按审稿意见重写这份说明：保留事实、去掉机械复述与套话、把「为什么改/影响谁/有什么风险」讲清楚，' +
-        '让不懂这块代码的人也能读懂。严格输出四段，每段一行，不要标题以外的任何内容：\n' +
-        '**改动逻辑**：…\n**为什么这样改**：…\n**影响面**：…\n**风险点**：…';
-      const usr = [
-        `文件：${h.file || c.file || ''}`,
-        c.header ? `位置：${c.header}` : '',
-        '【代码改动】', String(c.diffText || '').slice(0, 6000), '',
-        '【旧说明】', String(h.body || '').slice(0, 6000), '',
-        hint ? '【审稿意见】\n' + hint : ''
-      ].filter(Boolean).join('\n');
+      const wantAgent = judgeType === 'agent' || (judgeType == null && llm.loadSettings().agentEnabled);
       try {
-        const text = await llm.llmChat([{ role: 'system', content: sys }, { role: 'user', content: usr }]);
-        return json(res, 200, { body: String(text || '').trim() });
+        const rw = await critic.rewriteOne({
+          file: h.file || c.file || '', header: c.header || '', diffText: c.diffText || '',
+          body: h.body || '', critique: cr, repo: store.repo, base: store.base, target: store.target,
+          useAgent: wantAgent
+        });
+        return json(res, 200, { body: rw.body, by: rw.by });
       } catch (e) { return json(res, 500, { error: '重写失败：' + String(e.message || e).slice(0, 200) }); }
+    }
+    // 批量修正「建议改进」的说明：重写 → 复审 → 只有变好才写回（可多轮）
+    if (req.method === 'POST' && pathname === '/api/critic/fix') {
+      if (!critic) return json(res, 400, { error: '审稿模块不可用' });
+      const { key, hunkIds, judgeType, rounds } = body;
+      if (!/^[0-9a-f]{16}$/.test(String(key || ''))) return json(res, 400, { error: 'key 不合法' });
+      const store = await loadStore(key);
+      if (!store || !store.hunks || !Object.keys(store.hunks).length) {
+        return json(res, 400, { error: '还没有 AI 说明' });
+      }
+      const criticMap = store.critic || {};
+      const weak = Object.keys(criticMap).filter(id => criticMap[id] && criticMap[id].verdict === 'weak');
+      if (!weak.length) return json(res, 400, { error: '没有「建议改进」的说明（先跑一次审稿）' });
+      const useAgent = judgeType === 'agent' || (judgeType == null && llm.loadSettings().agentEnabled);
+      const job = queue.enqueue('criticfix', {
+        key, hunkIds: Array.isArray(hunkIds) && hunkIds.length ? hunkIds : null,
+        useAgent, rounds: Math.max(1, Math.min(3, Number(rounds) || 1))
+      }, `修正说明：${(Array.isArray(hunkIds) && hunkIds.length) ? hunkIds.length : weak.length} 处（${useAgent ? '本地 agent' : '模型'}）`);
+      return json(res, 200, { jobId: job.id, count: (Array.isArray(hunkIds) && hunkIds.length) ? hunkIds.length : weak.length, by: useAgent ? 'agent' : 'model' });
     }
     // 采用建议稿：写回该处说明
     if (req.method === 'POST' && pathname === '/api/explain/apply') {
