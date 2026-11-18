@@ -92,11 +92,15 @@
     </div>
     <div class="row">
       <label>基准分支（base）</label>
-      <select id="baseBranch" disabled></select>
+      <!-- v2.9.5：可输入筛选（datalist 原生过滤），列表按最近提交时间排序 -->
+      <input id="baseBranch" list="baseBranchOpts" type="text" placeholder="输入或选择分支" autocomplete="off" disabled>
+      <datalist id="baseBranchOpts"></datalist>
       <label>目标分支（target）</label>
-      <select id="targetBranch" disabled></select>
+      <input id="targetBranch" list="targetBranchOpts" type="text" placeholder="输入或选择分支" autocomplete="off" disabled>
+      <datalist id="targetBranchOpts"></datalist>
       <button id="btnDiff" disabled>查看差异</button>
     </div>
+    <p id="branchHint" class="hint" style="margin:2px 0 0">分支按最近提交时间排序，可直接输入关键字筛选；也可手动填任意 ref（如 tag / 提交 sha）。</p>
     <div id="cfgMsg" class="msg"></div>
   </div>
 </section>
@@ -131,6 +135,7 @@
     <span id="genEstimate" class="estimate"></span>
     <button id="btnGenerate" class="primary" title="为差异生成 AI 改动说明（可先查看成本评估）">生成 AI 说明</button>
     <button id="btnFindings" class="secondary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是待处置（草稿），人守门">运行 AI 检查</button>
+    <button id="btnCritic" class="secondary" title="审稿：检查 AI 说明是否「人能看懂、不偷懒」（机械复述 / 空话 / 歧义 / 遗漏），给出意见并可一键重写">审稿<span id="criticBadge" class="cnt-chip"></span></button>
     <details class="more-menu" id="moreMenu">
       <summary class="mini" title="回写 MR 评论 / 全部重算 / 清除记录">更多</summary>
       <div class="more-body">
@@ -231,6 +236,8 @@
     <button id="btnFindBackList" class="mini" title="回到评审发现列表（保留当前筛选）">回到列表</button>
   </div>
   <div id="cardBody" class="card-body"></div>
+  <!-- v2.9.5：审稿意见（机械复述/空话/歧义/遗漏），可一键按意见重写 -->
+  <div id="cardCritic" class="card-critic hidden"></div>
   <div id="cardThread" class="card-thread"></div>
   <div class="card-actions">
     <button id="btnExplain" class="primary">AI 实时解读</button>
@@ -429,7 +436,10 @@
         <span><b>默认跳过非代码文档</b>（.md/.txt/.pdf/图片/音视频/压缩包等改动的说明与检查没有代码意义，跳过省钱）</span>
       </label>
       <label>默认跳过目录（逗号或空格分隔，相对仓库根，如 <code>docs/ vendor/ assets/</code>）</label>
-      <input id="setSkipDirs" type="text" placeholder="docs, vendor, assets">
+      <div class="row" style="margin-top:4px">
+        <input id="setSkipDirs" type="text" placeholder="docs, vendor, assets" style="flex:1">
+        <button id="btnSetTree" class="mini" type="button" title="从仓库文件树勾选要排除的目录">文件树选…</button>
+      </div>
       <p class="hint">两个默认值在「生成 AI 说明」与「运行 AI 检查」时预填；每次发起前都可在确认窗里临时调整（只影响本次）。</p>
     </div>
     <div class="agent-sec" id="benchSetRow" style="display:none">
@@ -472,6 +482,23 @@
   </div>
 </div>
 
+<!-- v2.9.5：目录树选择（排除目录，免得手输路径） -->
+<div id="treeMask" class="mask hidden">
+  <div class="modal wide">
+    <h3>选择要排除的目录</h3>
+    <p class="hint">勾选目录 = 「生成 AI 说明 / 运行 AI 检查」时整体跳过它（含子目录）。勾父目录后再单独取消某子目录，会自动改成勾子目录的兄弟层级。可在上方搜索过滤。</p>
+    <input id="treeSearch" type="text" placeholder="搜索目录（如 tenant、docs、test）…" autocomplete="off">
+    <div id="treeList" class="tree-list"></div>
+    <div id="treeMsg" class="hint"></div>
+    <div class="modal-actions">
+      <span id="treeCount" class="hint" style="margin-right:auto"></span>
+      <button id="btnTreeClear" class="ghost mini">清空</button>
+      <button id="btnTreeCancel" class="ghost">取消</button>
+      <button id="btnTreeOk" class="primary">确定</button>
+    </div>
+  </div>
+</div>
+
 <!-- 成本确认弹窗 -->
 <div id="costMask" class="mask hidden">
   <div class="modal">
@@ -499,6 +526,7 @@
       <label><input type="checkbox" id="chkSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
       <label style="display:flex;align-items:center;gap:6px">跳过目录
         <input id="txtSkipDirs" type="text" placeholder="docs, vendor（逗号/空格分隔）" style="flex:1;min-width:200px">
+        <button id="btnCostTree" class="mini" type="button" title="从仓库文件树勾选要排除的目录">文件树选…</button>
       </label>
     </div>
     <div id="skipNote" class="hint"></div>
@@ -522,6 +550,7 @@
       <label><input type="checkbox" id="chkFndSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
       <label style="display:flex;align-items:center;gap:6px">跳过目录
         <input id="txtFndSkipDirs" type="text" placeholder="docs, vendor（逗号/空格分隔）" style="flex:1;min-width:200px">
+        <button id="btnFndTree" class="mini" type="button" title="从仓库文件树勾选要排除的目录">文件树选…</button>
       </label>
     </div>
     <div id="fndSkipNote" class="hint"></div>
@@ -756,6 +785,6 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/app.js?v=2.9.4"></script>
+<script src="/app.js?v=2.9.5"></script>
 </body>
 </html>

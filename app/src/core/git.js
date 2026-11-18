@@ -59,12 +59,36 @@ function validateRepo(repo) {
   try { runGit(repo, ['rev-parse', '--is-inside-work-tree']); return true; } catch (e) { return false; }
 }
 
+// v2.9.5：分支按**最近提交时间倒序**（分支很多时活跃的排前面），并带出最后提交时间供前端展示。
+// branches 仍是「名字数组」（保持既有调用方兼容），detail 是 [{name, date, remote}]。
 function listBranches(repo) {
   const cur = runGit(repo, ['rev-parse', '--abbrev-ref', 'HEAD']).trim();
-  const locals = runGit(repo, ['for-each-ref', 'refs/heads/', '--format=%(refname:short)']).split('\n').filter(Boolean);
-  const remotes = runGit(repo, ['for-each-ref', 'refs/remotes/', '--format=%(refname:short)']).split('\n')
-    .filter(Boolean).filter(b => !b.endsWith('/HEAD'));
-  return { current: cur, branches: [...locals, ...remotes] };
+  let detail = [];
+  try {
+    detail = runGit(repo, ['for-each-ref', '--sort=-committerdate',
+      '--format=%(refname:short)%09%(committerdate:iso-strict)%09%(refname)',
+      'refs/heads/', 'refs/remotes/'])
+      .split('\n').filter(Boolean)
+      .map(line => {
+        const [name, date, full] = line.split('\t');
+        return { name: String(name || ''), date: String(date || ''), remote: /^refs\/remotes\//.test(full || '') };
+      })
+      // 远端 HEAD 是符号引用，不是可评审分支
+      .filter(b => b.name && !/(^|\/)HEAD$/.test(b.name));
+  } catch (e) { detail = []; }
+  if (!detail.length) {
+    // 老 git / 异常时退回旧口径（无时间排序）
+    try {
+      const locals = runGit(repo, ['for-each-ref', 'refs/heads/', '--format=%(refname:short)']).split('\n').filter(Boolean);
+      const remotes = runGit(repo, ['for-each-ref', 'refs/remotes/', '--format=%(refname:short)']).split('\n')
+        .filter(Boolean).filter(b => !b.endsWith('/HEAD'));
+      detail = [...locals, ...remotes].map(name => ({ name, date: '', remote: false }));
+    } catch (e) { detail = []; }
+  }
+  // 当前分支永远排第一，其余按时间倒序（服务端已排序，这里只做置顶）
+  const names = detail.map(b => b.name);
+  const ordered = names.includes(cur) ? [cur, ...names.filter(n => n !== cur)] : names;
+  return { current: cur, branches: ordered, detail };
 }
 
 function verifyRef(repo, ref) {

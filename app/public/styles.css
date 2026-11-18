@@ -490,6 +490,29 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 .modal input[type="checkbox"], .modal input[type="radio"] { width: auto; margin: 0; }
 .modal-actions { display: flex; gap: 10px; margin-top: 16px; }
 
+/* ---------- v2.9.5：审稿意见（说明卡内） ---------- */
+.card-critic { border-top: 1px dashed var(--border-2); padding-top: 8px; margin-bottom: 8px; font-size: 12px; }
+.critic-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.critic-title { font-weight: 600; }
+.critic-badge { border-radius: 4px; padding: 0 6px; font-size: 11px; color: #fff; background: var(--sev-minor); }
+.critic-badge.ok { background: var(--ok); }
+.critic-list { margin: 4px 0 6px; padding-left: 18px; }
+.critic-list li { margin: 2px 0; line-height: 1.6; }
+.critic-q { display: block; width: 100%; text-align: left; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; margin: 3px 0; cursor: pointer; font-size: 12px; color: var(--text); }
+.critic-q:hover { border-color: var(--primary); }
+.critic-sug { white-space: pre-wrap; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; margin: 6px 0; line-height: 1.7; }
+
+/* ---------- v2.9.5：目录树（排除目录） ---------- */
+.tree-list { max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px; margin-top: 8px; background: var(--panel); }
+.tree-row { display: flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 6px; line-height: 1.9; }
+.tree-row:hover { background: var(--bg); }
+.tree-row .tw { width: 16px; flex: none; text-align: center; color: var(--muted); cursor: pointer; user-select: none; font-size: 11px; }
+.tree-row .tw.is-leaf { cursor: default; opacity: .35; }
+.tree-row input[type="checkbox"] { margin: 0; flex: none; }
+.tree-row .tn { font-family: Menlo, monospace; font-size: 12px; word-break: break-all; }
+.tree-row .tc { color: var(--faint); font-size: 11px; flex: none; }
+.tree-row.is-sel .tn { color: var(--ai); font-weight: 600; }
+
 /* ---------- v2：评审发现（Findings）面板 ---------- */
 .findings-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
 .findings-list { max-height: 60vh; overflow: auto; margin: 8px 0; }

@@ -260,7 +260,7 @@ function isFuncLine(text, name) {
 }
 
 function createApi(deps) {
-  const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench } = deps;
+  const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic } = deps;
 
   // ---- 关于产物：所有读写都经 ArtifactStore（个人模式 = 本地 JSON，格式兼容 v1） ----
   const loadStore = (key) => artifacts.loadReview(key);
@@ -1048,9 +1048,24 @@ function createApi(deps) {
       const repo = path.resolve(body.repo || '');
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
-      const { current, branches } = listBranches(repo);
-      return json(res, 200, { repo, current, branches });
+      const { current, branches, detail } = listBranches(repo);
+      // v2.9.5：detail 带每个分支的最后提交时间（前端按最近活跃排序展示、可输入筛选）
+      return json(res, 200, { repo, current, branches, branchDetail: detail || [] });
     }
+    // v2.9.5：仓库目录树（只列目录，git 不跟踪空目录）—— 供「排除目录」勾选，免得手输路径
+    if (req.method === 'GET' && pathname === '/api/tree') {
+      const repo = q.get('repo') || '';
+      const ref = q.get('ref') || 'HEAD';
+      if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：白名单之外一律拒绝
+      if (!isSafeRef(repo, ref)) return json(res, 400, { error: '分支不存在或 ref 不合法：' + ref });
+      try {
+        const all = runGit(repo, ['ls-tree', '-r', '-d', '--name-only', ref]).split('\n').filter(Boolean);
+        const MAX = 4000;
+        return json(res, 200, { dirs: all.slice(0, MAX), total: all.length, truncated: all.length > MAX });
+      } catch (e) { return json(res, 400, { error: '读取目录失败：' + String(e.message || e).slice(0, 200) }); }
+    }
+
     if (req.method === 'POST' && pathname === '/api/diff') {
       const { repo, base, target } = body;
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
@@ -1294,6 +1309,72 @@ function createApi(deps) {
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, remaining: null
       }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}${flowchart && viaAgent ? '（含流程图）' : ''}`);
       return json(res, 200, { jobId: job.id, key });
+    }
+
+    // ================= v2.9.5：审稿人（Critic）—— 检查 AI 说明是否「人能看懂、不偷懒」 =================
+    if (req.method === 'POST' && pathname === '/api/critic/run') {
+      if (!critic) return json(res, 400, { error: '审稿模块不可用' });
+      const { key, hunkIds, force } = body;
+      if (!/^[0-9a-f]{16}$/.test(String(key || ''))) return json(res, 400, { error: 'key 不合法' });
+      const store = await loadStore(key);
+      if (!store || !store.hunks || !Object.keys(store.hunks).length) {
+        return json(res, 400, { error: '还没有 AI 说明，先把说明生成出来再审稿' });
+      }
+      const job = queue.enqueue('critic', { key, hunkIds: Array.isArray(hunkIds) ? hunkIds : null, force: !!force },
+        '审稿：检查 AI 说明是否清晰、不偷懒');
+      return json(res, 200, { jobId: job.id });
+    }
+    if (req.method === 'GET' && pathname === '/api/critic') {
+      const key = q.get('key') || '';
+      if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: 'key 不合法' });
+      const store = await loadStore(key);
+      return json(res, 200, { critic: (store && store.critic) || {}, at: (store && store.criticAt) || null });
+    }
+    // 按审稿意见重写一处说明（只出建议稿，不覆盖原说明）
+    if (req.method === 'POST' && pathname === '/api/explain/rewrite') {
+      const { key, hunkId } = body;
+      if (!/^[0-9a-f]{16}$/.test(String(key || '')) || !hunkId) return json(res, 400, { error: '参数不合法' });
+      const store = await loadStore(key);
+      const h = store && store.hunks && store.hunks[hunkId];
+      if (!h) return json(res, 404, { error: '这一处还没有说明' });
+      const c = (store.contexts || {})[hunkId] || {};
+      const cr = (store.critic || {})[hunkId] || {};
+      const hint = [
+        cr.rewriteHint ? '审稿建议：' + cr.rewriteHint : '',
+        ...(cr.issues || []).map(x => `- [${x.kind}] ${x.detail}`),
+        ...(cr.questions || []).map(x => '- 读者会追问：' + x)
+      ].filter(Boolean).join('\n');
+      const sys = '你是资深代码评审助手。用户会给你一处代码改动、一份**不够好的旧说明**，以及审稿意见。' +
+        '请按审稿意见重写这份说明：保留事实、去掉机械复述与套话、把「为什么改/影响谁/有什么风险」讲清楚，' +
+        '让不懂这块代码的人也能读懂。严格输出四段，每段一行，不要标题以外的任何内容：\n' +
+        '**改动逻辑**：…\n**为什么这样改**：…\n**影响面**：…\n**风险点**：…';
+      const usr = [
+        `文件：${h.file || c.file || ''}`,
+        c.header ? `位置：${c.header}` : '',
+        '【代码改动】', String(c.diffText || '').slice(0, 6000), '',
+        '【旧说明】', String(h.body || '').slice(0, 6000), '',
+        hint ? '【审稿意见】\n' + hint : ''
+      ].filter(Boolean).join('\n');
+      try {
+        const text = await llm.llmChat([{ role: 'system', content: sys }, { role: 'user', content: usr }]);
+        return json(res, 200, { body: String(text || '').trim() });
+      } catch (e) { return json(res, 500, { error: '重写失败：' + String(e.message || e).slice(0, 200) }); }
+    }
+    // 采用建议稿：写回该处说明
+    if (req.method === 'POST' && pathname === '/api/explain/apply') {
+      const { key, hunkId, body: newBody } = body;
+      if (!/^[0-9a-f]{16}$/.test(String(key || '')) || !hunkId) return json(res, 400, { error: '参数不合法' });
+      const text = String(newBody || '').trim();
+      if (!text) return json(res, 400, { error: '内容为空' });
+      const store = await loadStore(key);
+      const h = store && store.hunks && store.hunks[hunkId];
+      if (!h) return json(res, 404, { error: '这一处还没有说明' });
+      const { mergeSave } = require('../engine/explainer');
+      await mergeSave(artifacts, key, { hunks: { [hunkId]: { file: h.file, body: text.slice(0, 12000), via: h.via } } });
+      // 旧稿已改，旧审稿意见随之失效
+      const latest = (await loadStore(key)) || {};
+      if (latest.critic) { delete latest.critic[hunkId]; await saveStore(key, latest); }
+      return json(res, 200, { ok: true });
     }
 
     // ================= v2：AI 评审发现（Findings）生成（+ 多模型并行 + MR 模式） =================

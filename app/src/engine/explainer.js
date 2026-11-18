@@ -136,6 +136,11 @@ async function mergeSave(artifacts, key, patch, metaPatch) {
   Object.assign(latest.contexts, p.contexts || {});
   Object.assign(latest.flowcharts, p.flowcharts || {});
   if (p.findings) for (const [id, list] of Object.entries(p.findings)) latest.findings[id] = list;
+  // v2.9.5：审稿意见按 hunkId 合并（并发写保护与其它字段一致：读最新再叠加）
+  if (p.critic) {
+    if (!latest.critic) latest.critic = {};
+    for (const [id, v] of Object.entries(p.critic)) latest.critic[id] = v;
+  }
   // meta：浅合并（meta 不存在时先铺 metaDefaults，等价于原「store.meta = store.meta || 默认」）
   latest.meta = Object.assign(latest.meta || p.metaDefaults || {}, metaPatch || {});
   if (typeof p.md === 'function') latest.md = p.md(latest.hunks, latest.meta);

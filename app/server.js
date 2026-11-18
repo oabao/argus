@@ -106,6 +106,9 @@ const detector = createDetector({ artifacts, llm, kb, queue, rules, agent });
 // getDataDir 延迟取值以兼容站点工作目录热切换。
 const { createBench } = require('./src/engine/bench');
 const bench = createBench({ artifacts, llm, agent, queue, getDataDir: () => currentDataDir });
+// v2.9.5：审稿人（Critic）—— 检查 AI 说明是否人能看懂、不偷懒（模型或本地 agent）
+const { createCritic } = require('./src/engine/critic');
+const critic = createCritic({ artifacts, llm, agent, queue });
 
 // ---------- 站点热切换（v2.5）：改完目录不用重启 ----------
 // 依次通知所有持有目录的对象重算内部路径；最后写 site.json（指针 + 新目录自标识两处）。
@@ -130,7 +133,7 @@ const site = {
   }
 };
 
-const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench });
+const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic });
 
 // ---------- 静态资源 ----------
 const MIME = {

@@ -628,16 +628,21 @@
     try { await openRepoAt(repo); } catch (e) { cfgError(e.message); }
   });
 
-  function fillBranches(sel, r, preferCurrent, defaultValue) {
-    sel.innerHTML = '';
-    const sorted = [...r.branches].sort((a, b) => (a === r.current ? -1 : b === r.current ? 1 : a.localeCompare(b)));
-    for (const b of sorted) {
-      const o = document.createElement('option');
-      o.value = b; o.textContent = b + (b === r.current ? '（当前）' : '');
-      sel.appendChild(o);
-    }
-    const prefer = defaultValue || (preferCurrent && r.branches.includes(preferCurrent) ? preferCurrent : null);
-    if (prefer) sel.value = prefer;
+  // v2.9.5：分支改成「输入框 + datalist」——原生支持输入筛选；顺序用服务端的最近提交时间倒序
+  // （当前分支置顶）。detail 里的时间只用于 title 提示，不参与排序。
+  function fillBranches(inputEl, listEl, r, preferCurrent, defaultValue) {
+    const names = r.branches || [];
+    const cur = r.current;
+    const sorted = names.includes(cur) ? [cur, ...names.filter(n => n !== cur)] : names.slice();
+    const dateOf = {};
+    for (const d of r.branchDetail || []) if (d && d.name) dateOf[d.name] = d.date || '';
+    listEl.innerHTML = sorted.map(n =>
+      `<option value="${esc(n)}"${dateOf[n] ? ` label="${esc(String(dateOf[n]).slice(0, 16).replace('T', ' '))}"` : ''}>${esc(n)}${n === cur ? '（当前）' : ''}</option>`
+    ).join('');
+    const prefer = defaultValue || (preferCurrent && names.includes(preferCurrent) ? preferCurrent : null);
+    inputEl.value = prefer || (names.length ? sorted[0] : '');
+    inputEl.disabled = !names.length;
+    inputEl.title = '共 ' + names.length + ' 个分支，最近活跃在列表前面；可直接输入关键字筛选';
   }
 
   // ---------- 差异加载 ----------
@@ -759,8 +764,8 @@
 
   function applyRepo(r) {
     state.repo = r.repo; state.branches = r.branches;
-    fillBranches($('baseBranch'), r, 'main');
-    fillBranches($('targetBranch'), r, null, r.current);
+    fillBranches($('baseBranch'), $('baseBranchOpts'), r, 'main');
+    fillBranches($('targetBranch'), $('targetBranchOpts'), r, null, r.current);
     $('baseBranch').disabled = $('targetBranch').disabled = false;
     $('btnDiff').disabled = false;
     $('btnFetch').classList.remove('hidden');   // v2.4：仓库加载后允许「拉取更新」
@@ -1850,6 +1855,7 @@
     $('cardPos').title = hunk.header || '';
     $('cardErr').textContent = '';
     renderCardBody(id);
+    renderCritic(id);
     renderThread(id);
     updateKeepBtn();
     card.classList.remove('hidden');
@@ -2542,6 +2548,7 @@
     }
     $('kbToggle').checked = state.useKb;
     updateKbCountLabel();
+    updateCriticBadge();   // v2.9.5：审稿待改进数
     // MR 模式：说明生成/知识库不可用（无本地 git），显示 MR 徽章与回写按钮
     const mrB = $('mrBadge');
     if (mrB) {
@@ -3069,6 +3076,8 @@
             state.stale = null;
             updateCoverage(); renderFileList(); updateReviewBar({});
             renderFindingsPanelIfOpen();
+            // 卡片开着时同步刷新审稿块（审稿任务完成后能立刻看到意见）
+            if (state.currentHunkId) renderCritic(state.currentHunkId);
             refreshEstimate();
             toast(isCanceled
               ? esc(what) + '已停止：已生成的部分已保留，可用「只补缺失」继续'
@@ -3150,6 +3159,121 @@
     localStorage.setItem('dw_usekb', state.useKb ? '1' : '0');
     refreshEstimate();
   });
+
+  // ---------- v2.9.5：目录树选择（排除目录，免手输） ----------
+  const TREE = { dirs: [], sel: new Set(), open: new Set(), target: null, q: '' };
+
+  function parseDirText(v) {
+    return String(v || '').split(/[,;\s\n]+/).map(x => x.replace(/^\/+|\/+$/g, '')).filter(Boolean);
+  }
+
+  async function openTreePicker(targetId) {
+    if (!state.repo) { toast('先加载仓库并查看差异，再来挑目录'); return; }
+    TREE.target = targetId;
+    TREE.sel = new Set(parseDirText($(targetId).value));
+    TREE.open = new Set();
+    TREE.q = '';
+    $('treeSearch').value = '';
+    $('treeMsg').textContent = '';
+    $('treeCount').textContent = '';
+    $('treeList').innerHTML = '<div class="empty">读取目录…</div>';
+    openModal($('treeMask'));
+    try {
+      const ref = state.target || state.base || 'HEAD';
+      const r = await api('/api/tree?repo=' + encodeURIComponent(state.repo) + '&ref=' + encodeURIComponent(ref));
+      TREE.dirs = r.dirs || [];
+      // 默认展开第一层（可折叠）
+      TREE.open = new Set(TREE.dirs.filter(d => !d.includes('/')));
+      if (r.truncated) $('treeMsg').textContent = `目录较多，仅显示前 ${TREE.dirs.length} 个（共 ${r.total}）`;
+      renderTree();
+    } catch (e) { $('treeList').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  }
+
+  function buildDirTree(dirs) {
+    const root = { name: '', path: '', kids: new Map() };
+    for (const d of dirs) {
+      const parts = String(d).split('/').filter(Boolean);
+      let n = root;
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts.slice(0, i + 1).join('/');
+        if (!n.kids.has(parts[i])) n.kids.set(parts[i], { name: parts[i], path: p, kids: new Map() });
+        n = n.kids.get(parts[i]);
+      }
+    }
+    return root;
+  }
+  function treeMatches(node, q) {
+    if (!q) return true;
+    if (node.path.toLowerCase().includes(q)) return true;
+    for (const k of node.kids.values()) if (treeMatches(k, q)) return true;
+    return false;
+  }
+  function hasSelUnder(p) {
+    for (const s of TREE.sel) if (s.startsWith(p + '/')) return true;
+    return false;
+  }
+  // 勾子目录 → 去掉祖先（否则祖先已把整个子树排除，勾子目录没意义）；
+  // 勾父目录 → 去掉子目录（保持排除清单最小）
+  function toggleDirNode(path, on) {
+    if (on) {
+      for (const s of [...TREE.sel]) if (path.startsWith(s + '/')) TREE.sel.delete(s);
+      TREE.sel.add(path);
+      for (const s of [...TREE.sel]) if (s !== path && s.startsWith(path + '/')) TREE.sel.delete(s);
+    } else {
+      TREE.sel.delete(path);
+    }
+  }
+
+  function renderTree() {
+    const q = TREE.q.trim().toLowerCase();
+    const root = buildDirTree(TREE.dirs);
+    const rows = [];
+    const walk = (node, depth) => {
+      const kids = [...node.kids.values()].sort((a, b) => a.name.localeCompare(b.name));
+      for (const kid of kids) {
+        if (!treeMatches(kid, q)) continue;
+        const hasKids = kid.kids.size > 0;
+        const open = q ? true : TREE.open.has(kid.path);
+        const sel = TREE.sel.has(kid.path);
+        const partial = !sel && hasSelUnder(kid.path);
+        rows.push(`<div class="tree-row${sel ? ' is-sel' : ''}" style="padding-left:${depth * 16 + 4}px">` +
+          `<span class="tw${hasKids ? '' : ' is-leaf'}" data-tw="${esc(kid.path)}">${hasKids ? (open ? '▾' : '▸') : '·'}</span>` +
+          `<input type="checkbox" data-ck="${esc(kid.path)}"${sel ? ' checked' : ''}${partial ? ' data-partial="1"' : ''}>` +
+          `<span class="tn">${esc(kid.name)}</span>` +
+          (partial ? '<span class="tc">含已排除子目录</span>' : '') + '</div>');
+        if (hasKids && open) walk(kid, depth + 1);
+      }
+    };
+    walk(root, 0);
+    const list = $('treeList');
+    list.innerHTML = rows.join('') || '<div class="empty">没有匹配的目录</div>';
+    list.querySelectorAll('input[data-partial]').forEach(cb => { cb.indeterminate = true; });
+    list.querySelectorAll('[data-ck]').forEach(cb => cb.addEventListener('change', () => {
+      toggleDirNode(cb.dataset.ck, cb.checked); renderTree();
+    }));
+    list.querySelectorAll('[data-tw]').forEach(tw => tw.addEventListener('click', () => {
+      const p = tw.dataset.tw;
+      if (TREE.open.has(p)) TREE.open.delete(p); else TREE.open.add(p);
+      renderTree();
+    }));
+    $('treeCount').textContent = TREE.sel.size ? `已选 ${TREE.sel.size} 个目录` : '未选择（= 不排除任何目录）';
+  }
+
+  $('treeSearch').addEventListener('input', () => { TREE.q = $('treeSearch').value; renderTree(); });
+  $('btnTreeCancel').addEventListener('click', () => closeModal($('treeMask')));
+  $('btnTreeClear').addEventListener('click', () => { TREE.sel.clear(); renderTree(); });
+  $('btnTreeOk').addEventListener('click', () => {
+    const el = $(TREE.target);
+    if (el) {
+      el.value = [...TREE.sel].sort().join(', ');
+      el.dispatchEvent(new Event('change'));   // 让成本估算/提示立即刷新
+    }
+    closeModal($('treeMask'));
+    toast(TREE.sel.size ? `已排除 ${TREE.sel.size} 个目录` : '已清空排除目录');
+  });
+  $('btnSetTree').addEventListener('click', () => openTreePicker('setSkipDirs'));
+  $('btnCostTree').addEventListener('click', () => openTreePicker('txtSkipDirs'));
+  $('btnFndTree').addEventListener('click', () => openTreePicker('txtFndSkipDirs'));
 
   // ---------- 设置（模型 + 本地 agent） ----------
   let settingsCache = null;
@@ -3581,6 +3705,90 @@
     openModal($('findingsMask'));
   });
   $('btnFindingsClose').addEventListener('click', () => closeModal($('findingsMask')));
+
+  // ---------- v2.9.5：审稿（Critic）—— 判断 AI 说明是否「人能看懂、不偷懒」 ----------
+  const CRITIC_KIND = { mechanical: '机械复述', vague: '空话套话', ambiguous: '有歧义', missing: '信息缺失', unsupported: '缺乏依据', other: '其他' };
+  function criticOf(id) {
+    return (state.store && state.store.critic && state.store.critic[id]) || null;
+  }
+  function updateCriticBadge() {
+    const el = $('criticBadge');
+    if (!el) return;
+    const all = Object.values((state.store && state.store.critic) || {});
+    const weak = all.filter(c => c && c.verdict === 'weak').length;
+    el.textContent = weak ? ` ${weak}` : '';
+    el.title = weak ? `${weak} 处说明建议改进` : '';
+  }
+  $('btnCritic').addEventListener('click', async () => {
+    if (!state.key) return;
+    if (!state.store || !Object.keys(state.store.hunks || {}).length) { toast('先「生成 AI 说明」，再来审稿'); return; }
+    try {
+      const r = await api('/api/critic/run', { key: state.key });
+      toast('已开始审稿：逐处检查是否机械复述、空话、歧义或漏关键信息');
+      pollJob(r.jobId, '审稿');
+    } catch (e) { toast(e.message); }
+  });
+
+  function renderCritic(id) {
+    const el = $('cardCritic');
+    if (!el) return;
+    const c = criticOf(id);
+    if (!c) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    el.classList.remove('hidden');
+    const bad = c.verdict === 'weak';
+    el.innerHTML =
+      `<div class="critic-head"><span class="critic-title">审稿意见</span>` +
+      `<span class="critic-badge${bad ? '' : ' ok'}">${Number(c.score) || 0} 分 · ${bad ? '建议改进' : '通过'}</span>` +
+      `<span class="hint" style="margin-left:auto">${esc(c.by || '')}</span></div>` +
+      (c.issues && c.issues.length
+        ? `<ul class="critic-list">${c.issues.map(x => `<li><b>${esc(CRITIC_KIND[x.kind] || x.kind)}</b>：${esc(x.detail)}</li>`).join('')}</ul>`
+        : '') +
+      (c.questions && c.questions.length
+        ? '<div class="hint">读者会追问（点一下填进下方提问框）：</div>' +
+          c.questions.map(q => `<button type="button" class="critic-q" data-cq="${esc(q)}">${esc(q)}</button>`).join('')
+        : '') +
+      (c.rewriteHint ? `<div class="hint" style="margin-top:4px">改写方向：${esc(c.rewriteHint)}</div>` : '') +
+      `<div class="card-actions"><button type="button" class="mini" id="btnCriticRewrite">按意见重写</button></div>`;
+    el.querySelectorAll('[data-cq]').forEach(b => b.addEventListener('click', () => {
+      $('askInput').value = b.dataset.cq;
+      $('askInput').focus();
+    }));
+    const rw = el.querySelector('#btnCriticRewrite');
+    if (rw) rw.addEventListener('click', () => rewriteByCritic(id));
+  }
+
+  // 按审稿意见生成「建议稿」→ 用户确认后写回（不自动覆盖原文）
+  async function rewriteByCritic(id) {
+    const el = $('cardCritic');
+    if (!el) return;
+    let msg = el.querySelector('#criticRwMsg');
+    if (!msg) { msg = document.createElement('div'); msg.id = 'criticRwMsg'; msg.className = 'hint'; el.appendChild(msg); }
+    msg.textContent = '正在按审稿意见重写…';
+    try {
+      const r = await api('/api/explain/rewrite', { key: state.key, hunkId: id });
+      msg.remove();
+      const box = document.createElement('div');
+      box.className = 'critic-sug';
+      box.textContent = r.body;
+      const act = document.createElement('div');
+      act.className = 'card-actions';
+      const use = document.createElement('button');
+      use.type = 'button'; use.className = 'mini primary'; use.textContent = '采用此稿';
+      use.addEventListener('click', async () => {
+        try {
+          await api('/api/explain/apply', { key: state.key, hunkId: id, body: r.body });
+          await refreshStore();
+          renderCardBody(id); renderCritic(id); updateCriticBadge();
+          toast('已采用重写稿');
+        } catch (e) { toast(e.message); }
+      });
+      const cancel = document.createElement('button');
+      cancel.type = 'button'; cancel.className = 'mini'; cancel.textContent = '放弃';
+      cancel.addEventListener('click', () => { box.remove(); act.remove(); });
+      act.appendChild(use); act.appendChild(cancel);
+      el.appendChild(box); el.appendChild(act);
+    } catch (e) { msg.textContent = '重写失败：' + e.message; }
+  }
 
   function renderFindingsPanelIfOpen() {
     if (!$('findingsMask').classList.contains('hidden')) renderFindingsPanel();
