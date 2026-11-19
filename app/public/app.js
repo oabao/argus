@@ -47,6 +47,8 @@
     gapCount: new Map(),       // `${fi}:${gi}` -> 已展开行数
     openFolders: new Set(),
     filter: '',
+    // v2.9.8：文件树是否显示「已排除目录」里的文件（👁 开关，默认隐藏）
+    showExcluded: localStorage.getItem('crv_show_excluded') === '1',
     estimate: null,
     estimateError: null,      // v2.6.30：预估读取失败留痕（genEstimate 显示「点击重试」），不再静默当成无预估
     stale: null,           // 当前 diff 与已生成说明的差异（变更提示 + 增量重建）
@@ -243,6 +245,7 @@
     fold.cfgManual = lsGet(FOLD_KEYS.cfgManual);
     fold.barManual = lsGet(FOLD_KEYS.barManual);
     applyFold();
+    syncEyeBtn();   // v2.9.8：文件树「显示已排除文件」开关的初始状态
     $('btnCfgFold').addEventListener('click', () => setFold('cfg', !fold.cfg, { manual: true }));
     $('btnBarFold').addEventListener('click', () => setFold('bar', !fold.bar, { manual: true }));
     $('btnSideFold').addEventListener('click', () => setFold('side', !fold.side));
@@ -1040,6 +1043,33 @@
     return { hit, total };
   }
 
+  // v2.9.8：当前生效的排除目录 = 仓库记忆 ∪ 设置默认（与生成/检查确认窗同口径）
+  function skipDirList() {
+    const mem = readSkipMem(state.repo);
+    const def = parseDirText((settingsCache && settingsCache.genSkipDirs) || '');
+    return [...new Set([...mem, ...def])];
+  }
+  function isExcludedFile(p) {
+    const s = String(p || '');
+    return skipDirList().some(d => s === d || s.startsWith(d + '/'));
+  }
+  function syncEyeBtn() {
+    const b = $('btnEyeSkip');
+    if (!b) return;
+    b.classList.toggle('active', !!state.showExcluded);
+    b.textContent = state.showExcluded ? '👁' : '🚫';
+    b.title = state.showExcluded
+      ? '当前显示「已排除目录」里的文件（点击隐藏）'
+      : '当前隐藏「已排除目录」里的文件（点击显示；排除目录在生成/检查确认窗或设置里配置）';
+  }
+  $('btnEyeSkip').addEventListener('click', () => {
+    state.showExcluded = !state.showExcluded;
+    try { localStorage.setItem('crv_show_excluded', state.showExcluded ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
+    syncEyeBtn();
+    renderFileList();
+    toast(state.showExcluded ? '已显示排除目录里的文件（半透明标记）' : '已隐藏排除目录里的文件');
+  });
+
   function renderFileList() {
     const covered = coveredHunkIds();
     const listEl = $('fileTree');
@@ -1047,16 +1077,23 @@
     const keepTop = listEl.scrollTop;
     listEl.innerHTML = '';
     const q = state.filter.toLowerCase();
-    const entries = state.files
+    const matched = state.files
       .map((f, i) => ({ path: f.path, i, hunks: f.hunks }))
       .filter(e => !q || e.path.toLowerCase().includes(q));
+    // v2.9.8：默认隐藏「已排除目录」里的文件；👁 打开时显示（半透明 + 「已排除」徽章）
+    const excluded = matched.filter(e => isExcludedFile(e.path));
+    const entries = state.showExcluded ? matched : matched.filter(e => !isExcludedFile(e.path));
+    const note = excluded.length && !state.showExcluded
+      ? `<div class="empty" style="padding:6px 8px">已隐藏 ${excluded.length} 个文件（落在排除目录，点右上 👁 显示）</div>`
+      : '';
     if (!entries.length) {
       // v2.6.30：区分两种「空」——筛选把文件筛没了 vs 本次比对本来就没有差异（后者 diff 区有完整空状态）
-      listEl.innerHTML = '<div class="empty">' + (state.files.length ? '无匹配文件' : '本次比对没有差异') + '</div>';
+      listEl.innerHTML = note + '<div class="empty">' + (state.files.length ? '无匹配文件' : '本次比对没有差异') + '</div>';
       return;
     }
     const tree = buildTree(entries);
     renderTreeNode(tree, 0, listEl, '', covered, !!q);
+    if (note) listEl.insertAdjacentHTML('beforeend', note);
     if (keepTop) requestAnimationFrame(() => { listEl.scrollTop = keepTop; });
   }
 
@@ -1107,12 +1144,15 @@
       const row = document.createElement('div');
       row.className = 'titem file';
       row.style.paddingLeft = (8 + (depth + 1) * 14) + 'px';
-      row.title = f.path;
+      const ex = isExcludedFile(f.path);
+      row.title = f.path + (ex ? '\n（已排除：命中跳过目录）' : '');
       row.dataset.path = f.path;
       if (state.activePath === f.path) row.classList.add('active');
+      if (ex) row.classList.add('excluded');
       row.innerHTML = `<span class="fname">${esc(f.path.split('/').pop())}</span>` +
         stBadgeHTML(f) +
         skipBadgeHTML(f) +
+        (ex ? '<span class="excl-badge">已排除</span>' : '') +
         `<span class="cnt ${hit ? '' : 'none'}">${hit}/${f.hunks.length}</span>`;
       row.addEventListener('click', () => scrollToFile(ent.i, row));
       container.appendChild(row);
@@ -1293,6 +1333,10 @@
       (skipWhy ? '<span class="covered">无可评审的文本差异</span>'
                : `<span class="covered">${hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明'}</span>`) +
       `<span class="spacer"></span>` +
+      // v2.9.8：md / html 改动可预览（右上角），Markdown 里的 mermaid 会画成图
+      (previewKind(f.path) && f.status !== 'D'
+        ? `<button class="mini" data-preview="${esc(f.path)}" title="预览渲染效果（${previewKind(f.path) === 'md' ? 'Markdown，含 Mermaid' : 'HTML'}）">预览</button>`
+        : '') +
       (skipWhy ? '' :
         // v2.7.0（5.7）：MR 模式无本地仓库，单文件生成禁用并说明原因
         (state.mr
@@ -1409,7 +1453,38 @@
     return state.blobs[f.path];
   }
 
-  // 上下文读取失败：只占一行，点一下就重试（绝不插入空代码行假装「文件是空的」）
+  // ---------- v2.9.8：Markdown / HTML 预览（隔离沙箱渲染，Markdown 支持 Mermaid） ----------
+  // 渲染逻辑在 public/preview.js（可单测）；这里只做取文件 + 装进 iframe
+  const PVR = (typeof window !== 'undefined' && window.ArgusPreview) || {};
+  const previewKind = PVR.previewKind || (() => '');
+  const mdToHtml = PVR.mdToHtml || (() => '');
+  const mdDoc = PVR.mdDoc || (() => '');
+  async function openPreview(path) {
+    if (!state.repo || state.mr) { toast('MR 模式暂不支持预览，请到 GitLab 查看'); return; }
+    const fi = state.files.findIndex(f => f.path === path);
+    if (fi < 0) return;
+    $('pvPath').textContent = path;
+    $('pvBody').innerHTML = '<div class="empty">读取文件内容…</div>';
+    $('pvNote').textContent = '';
+    openModal($('pvMask'));
+    const blob = await ensureBlob(fi);
+    if (!blob || blob.error || !blob.targetLines) {
+      $('pvBody').innerHTML = '<div class="empty">读不到该文件内容（可能已删除、为二进制或读取失败）</div>';
+      return;
+    }
+    const text = blob.targetLines.join('\n');
+    const kind = previewKind(path);
+    if (kind === 'html') {
+      $('pvBody').innerHTML = '<iframe class="pv-frame" sandbox="allow-scripts allow-forms" srcdoc="' + esc(text) + '"></iframe>';
+      $('pvNote').textContent = 'HTML 在隔离沙箱中渲染：脚本与样式可用，但相对路径的外部资源可能无法加载。';
+    } else {
+      $('pvBody').innerHTML = '<iframe class="pv-frame" sandbox="allow-scripts" srcdoc="' + esc(mdDoc(mdToHtml(text))) + '"></iframe>';
+      $('pvNote').textContent = 'Markdown 已渲染；代码块里的 ```mermaid 会自动画成图（库已内置，离线可用）。';
+    }
+  }
+  $('pvClose').addEventListener('click', () => closeModal($('pvMask')));
+
+  // 上下文读取失败：只占一行，点一下就重试（绝不插入空行假装「文件是空的」）
   function errorRow(fi) {
     const colspan = state.viewMode === 'split' ? 4 : 2;
     const tr = document.createElement('tr');
@@ -1781,6 +1856,13 @@
       btn.addEventListener('click', e => {
         e.stopPropagation();
         generateForPaths([btn.dataset.genFile]);
+      });
+    });
+    // v2.9.8：md / html 预览
+    scope.querySelectorAll('button[data-preview]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        openPreview(btn.dataset.preview);
       });
     });
     // v2.2：hunk 头的行内评论按钮（免到评论面板手动找改动处）

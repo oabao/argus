@@ -157,6 +157,7 @@
   <aside id="sidebar">
     <div class="side-head">
       <span class="side-title">文件</span>
+      <button id="btnEyeSkip" class="mini" title="显示/隐藏「已排除目录」里的文件（跳过目录在生成确认窗或设置里配置）">👁</button>
       <button id="btnSideFold" class="mini" title="收起/展开文件树（选择会被记住）">收起</button>
     </div>
     <div id="sideBody">
@@ -480,6 +481,18 @@
       </div>
     </div>
     <div id="kbMsg" class="msg"></div>
+  </div>
+</div>
+
+<!-- v2.9.8：Markdown / HTML 预览（隔离沙箱；Markdown 支持 Mermaid） -->
+<div id="pvMask" class="mask hidden">
+  <div class="modal wide pv-modal">
+    <div class="modal-head">
+      <h3>预览 <span id="pvPath" class="hint" style="font-weight:400"></span></h3>
+      <button id="pvClose" class="mask-x" title="关闭">✕</button>
+    </div>
+    <div id="pvBody" class="pv-body"><div class="empty">加载中…</div></div>
+    <p id="pvNote" class="hint"></p>
   </div>
 </div>
 
@@ -815,6 +828,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/app.js?v=2.9.7"></script>
+<script src="/preview.js?v=2.9.8"></script>
+<script src="/app.js?v=2.9.8"></script>
 </body>
 </html>
