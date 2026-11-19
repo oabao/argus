@@ -501,6 +501,24 @@
   </div>
 </div>
 
+<!-- v2.12.1：没填「本次改动背景」时的二次确认 -->
+<div id="intentWarnMask" class="mask hidden">
+  <div class="modal">
+    <h3>还没填写「本次改动背景」</h3>
+    <p class="hint">不填也能生成，但 AI 只能<b>从代码反推</b>你的意图，会带来这些影响：</p>
+    <ul class="intent-warn-list">
+      <li><b>解读偏泛</b>：只能看出「改了什么」，很难说清「为什么改、影响谁」，容易变成复述代码；</li>
+      <li><b>检查跑偏</b>：无法判断改动是否<strong>达成目标</strong>，可能把「需求没写完」当成没问题，也可能把正常实现误报成风险；</li>
+      <li><b>审稿更容易判「建议改进」</b>：缺少背景，审稿人只能按通用标准挑刺。</li>
+    </ul>
+    <p class="hint">只要一两句话：<b>做什么 / 为什么 / 期望行为 / 已知边界</b>。有设计或需求文档，也可以导进知识库。</p>
+    <div class="modal-actions">
+      <button id="btnIntentWarnGo" class="ghost">仍然不填写</button>
+      <button id="btnIntentWarnBack" class="primary">回去填写</button>
+    </div>
+  </div>
+</div>
+
 <!-- v2.9.6：批量修正待改进说明（选改法 + 轮数） -->
 <div id="fixMask" class="mask hidden">
   <div class="modal">
@@ -853,7 +871,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.12.0"></script>
-<script src="/app.js?v=2.12.0"></script>
+<script src="/preview.js?v=2.12.1"></script>
+<script src="/app.js?v=2.12.1"></script>
 </body>
 </html>

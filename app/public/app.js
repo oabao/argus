@@ -3061,30 +3061,58 @@
     updateFcNote();
   });
 
+  // v2.12.1：没填「本次改动背景」时先确认一次 —— 说明不填的负面影响，
+  // 「仍然不填写」继续生成；「回去填写」关掉本弹窗、回到上一个确认窗继续填。
+  let intentWarnProceed = null;
+  function confirmIntentOrRun(which, proceed) {
+    const el = $(which === 'fnd' ? 'fndIntent' : 'genIntent');
+    const txt = (el && el.value || '').trim();
+    if (txt) { proceed(); return; }
+    intentWarnProceed = proceed;
+    $('intentWarnMask').dataset.source = which;   // 取消时据此把焦点放回对应输入框
+    openModal($('intentWarnMask'));
+    setTimeout(() => { try { $('btnIntentWarnBack').focus(); } catch (e) { /* 忽略 */ } }, 30);
+  }
+  $('btnIntentWarnGo').addEventListener('click', () => {
+    const go = intentWarnProceed;
+    intentWarnProceed = null;
+    closeModal($('intentWarnMask'));
+    if (typeof go === 'function') go();
+  });
+  $('btnIntentWarnBack').addEventListener('click', () => {
+    intentWarnProceed = null;
+    closeModal($('intentWarnMask'));   // 回到下面的确认窗（它一直没关）
+    const el = $('intentWarnMask').dataset.source === 'fnd' ? $('fndIntent') : $('genIntent');
+    if (el) { try { el.focus(); el.scrollIntoView({ block: 'center' }); } catch (e) { /* 忽略 */ } }
+  });
+
   $('btnCostGo').addEventListener('click', () => {
-    const scope = document.querySelector('input[name="genScope"]:checked').value;
-    const viaAgent = currentMode() === 'agent';
-    const wantFc = viaAgent && $('chkFlowchart').checked; // v2.6：仅 agent 模式可勾选
-    const fixed = $('costMask').dataset.fixedPaths;
-    const fixedHunks = $('costMask').dataset.fixedHunks;
-    const skip = costSkipParams(); // v2.9.0：本次过滤（只影响本次，不回写设置）
-    // v2.10.0：关窗前取走「本次改动背景」（关了就取不到了）
-    const intent = ($('genIntent').value || '').trim();
-    writeIntentMem(state.repo, intent);
-    closeModal($('costMask'));
-    if (fixedHunks && fixedHunks !== 'undefined' && fixedHunks !== '') {
-      doGenerate(fixed && fixed !== 'undefined' && fixed !== '' ? JSON.parse(fixed) : null,
-        true, JSON.parse(fixedHunks), viaAgent, wantFc, null, intent);
-      return;
-    }
-    if (fixed && fixed !== 'undefined' && fixed !== '') {
-      doGenerate(JSON.parse(fixed), true, null, viaAgent, wantFc, null, intent);
-      return;
-    }
-    if (scope === 'all') { doGenerate(null, true, null, viaAgent, wantFc, skip, intent); return; }
-    const missing = filesMissingCoverage();
-    if (!missing.length) { toast('所有改动都已有 AI 说明，想重做请选「全部重新生成」'); return; }
-    doGenerate(missing, true, null, viaAgent, wantFc, skip, intent);
+    // 先问背景；确认后再执行（原确认窗保持打开，取消可回来继续填）
+    confirmIntentOrRun('gen', () => {
+      const scope = document.querySelector('input[name="genScope"]:checked').value;
+      const viaAgent = currentMode() === 'agent';
+      const wantFc = viaAgent && $('chkFlowchart').checked; // v2.6：仅 agent 模式可勾选
+      const fixed = $('costMask').dataset.fixedPaths;
+      const fixedHunks = $('costMask').dataset.fixedHunks;
+      const skip = costSkipParams(); // v2.9.0：本次过滤（只影响本次，不回写设置）
+      // v2.10.0：关窗前取走「本次改动背景」（关了就取不到了）
+      const intent = ($('genIntent').value || '').trim();
+      writeIntentMem(state.repo, intent);
+      closeModal($('costMask'));
+      if (fixedHunks && fixedHunks !== 'undefined' && fixedHunks !== '') {
+        doGenerate(fixed && fixed !== 'undefined' && fixed !== '' ? JSON.parse(fixed) : null,
+          true, JSON.parse(fixedHunks), viaAgent, wantFc, null, intent);
+        return;
+      }
+      if (fixed && fixed !== 'undefined' && fixed !== '') {
+        doGenerate(JSON.parse(fixed), true, null, viaAgent, wantFc, null, intent);
+        return;
+      }
+      if (scope === 'all') { doGenerate(null, true, null, viaAgent, wantFc, skip, intent); return; }
+      const missing = filesMissingCoverage();
+      if (!missing.length) { toast('所有改动都已有 AI 说明，想重做请选「全部重新生成」'); return; }
+      doGenerate(missing, true, null, viaAgent, wantFc, skip, intent);
+    });
   });
 
   // hunkIds：增量重建，只处理这批改动（内容变过 = 新锚点）
@@ -3891,22 +3919,25 @@
     refreshFndEstimate();
   });
   $('btnFndCancel').addEventListener('click', () => closeModal($('fndGoMask')));
-  $('btnFndGo').addEventListener('click', async () => {
-    const mode = currentFindingsMode();
-    const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
-    const skip = fndSkipParams();
-    const intent = ($('fndIntent').value || '').trim();   // v2.10.0：关窗前取走
-    writeIntentMem(state.repo, intent);
-    closeModal($('fndGoMask'));
-    try {
-      const r = await api('/api/findings/generate', {
-        repo: state.repo, base: state.base, target: state.target, key: state.key,
-        useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
-        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent
-      });
-      if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
-      pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
-    } catch (e) { toast(e.message); }
+  $('btnFndGo').addEventListener('click', () => {
+    // v2.12.1：同样先确认「没填背景」；取消可回到本确认窗继续填
+    confirmIntentOrRun('fnd', async () => {
+      const mode = currentFindingsMode();
+      const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
+      const skip = fndSkipParams();
+      const intent = ($('fndIntent').value || '').trim();   // v2.10.0：关窗前取走
+      writeIntentMem(state.repo, intent);
+      closeModal($('fndGoMask'));
+      try {
+        const r = await api('/api/findings/generate', {
+          repo: state.repo, base: state.base, target: state.target, key: state.key,
+          useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
+          skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent
+        });
+        if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
+        pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
+      } catch (e) { toast(e.message); }
+    });
   });
 
   async function doFindings() {

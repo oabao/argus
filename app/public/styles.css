@@ -490,6 +490,10 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 .modal input[type="checkbox"], .modal input[type="radio"] { width: auto; margin: 0; }
 .modal-actions { display: flex; gap: 10px; margin-top: 16px; }
 
+/* ---------- v2.12.1：未填背景的二次确认 ---------- */
+.intent-warn-list { margin: 8px 0 10px; padding-left: 20px; font-size: 13px; line-height: 1.8; }
+.intent-warn-list li { margin: 4px 0; }
+
 /* ---------- v2.11.0：改动背景字数提示 ---------- */
 .intent-count { min-height: 16px; }
 .intent-count.warn { color: var(--sev-minor); }
