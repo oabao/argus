@@ -3456,10 +3456,17 @@
       ...(skip ? { skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode } : {})
     };
     // v2.15.0：kbBranchPlan 只在「分支缺失」重发时附加 —— 同一次生成，不重弹成本确认、不重复 toast
-    const submit = async (kbBranchPlan) => {
+    // v2.15.4：extra 用于 replaceActive（用户选择「停掉旧任务再生成」）
+    const submit = async (kbBranchPlan, extra) => {
       try {
-        const payload = kbBranchPlan ? Object.assign({}, body, { kbBranchPlan }) : body;
+        const payload = Object.assign({}, body,
+          kbBranchPlan ? { kbBranchPlan } : {}, extra || {});
         const r = await api('/api/generate', payload);
+        // v2.15.4：这份评审已有任务在跑 → 让用户决定，别叠着跑
+        if (r && r.activeJob) {
+          openBusyModal(r.activeJob, () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })));
+          return;
+        }
         // needKbBranch 是 HTTP 200 的响应体，不是错误：让用户选完分支后原样重发这一次生成
         if (r && r.needKbBranch) { openKbBranchModal(r.needKbBranch, submit); return; }
         if (r.reused) { await loadDiff(); toast('已有产物可直接复用'); return; }
@@ -3854,6 +3861,30 @@
     el.textContent = '本次会先把 git 知识库同步到 ' + (state.target || '目标') + ' 分支；若该分支不存在会让你选。';
     el.classList.remove('hidden');
   }
+
+  // ---------- v2.15.4：同一份评审已有任务在跑 ----------
+  // 服务端不再让两次生成叠着跑（成本翻倍、两个进度框、并发写产物），这里负责「问用户」。
+  let busyPending = null;      // { job, retry }
+  function openBusyModal(job, retry) {
+    if (!job || !job.id) { if (typeof retry === 'function') retry(); return; }
+    busyPending = { job, retry };
+    const kind = JOB_TYPE_LABEL[job.type] || job.label || '任务';
+    $('busyWhat').textContent = `${kind}还在跑（${job.label || ''}）。你可以等它跑完，或者停掉它按当前的设置重新生成。`;
+    const lines = (job.progress || []).map(x => `<div>${esc(x)}</div>`).join('');
+    $('busyLines').innerHTML = lines || '<div>（还没有进度输出）</div>';
+    openModal($('busyMask'));
+  }
+  $('btnBusyWait').addEventListener('click', () => {
+    busyPending = null;
+    closeModal($('busyMask'));
+    toast('已保持原样：那个任务会继续跑完');
+  });
+  $('btnBusyReplace').addEventListener('click', () => {
+    const p = busyPending;
+    busyPending = null;
+    closeModal($('busyMask'));
+    if (p && typeof p.retry === 'function') p.retry();
+  });
 
   // ---------- v2.15.0：生成前的分支缺失握手（契约 §5.1 / §6.2） ----------
   // 目标分支在知识库仓库里不存在时，服务端返回的是 200 + needKbBranch（不是错误，别走 catch）。
@@ -4632,10 +4663,16 @@
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent
       };
       // v2.15.0：同上 —— 分支缺失时选完分支带着 kbBranchPlan 重发这一次检查
-      const submit = async (kbBranchPlan) => {
+      const submit = async (kbBranchPlan, extra) => {
         try {
-          const payload = kbBranchPlan ? Object.assign({}, body, { kbBranchPlan }) : body;
+          const payload = Object.assign({}, body,
+            kbBranchPlan ? { kbBranchPlan } : {}, extra || {});
           const r = await api('/api/findings/generate', payload);
+          // v2.15.4：这份评审已有任务在跑 → 让用户决定
+          if (r && r.activeJob) {
+            openBusyModal(r.activeJob, () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })));
+            return;
+          }
           if (r && r.needKbBranch) { openKbBranchModal(r.needKbBranch, submit); return; }
           if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
           pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
@@ -7051,11 +7088,17 @@
       force: o.force !== false
     };
     if (o.overwriteManual) body.overwriteManual = true;
+    if (o.replaceActive) body.replaceActive = true;   // v2.15.4：用户选择「停掉旧任务再生成」
     // v2.15.0：分支缺失时用户已选好的方案。旅程是「两次确认」流程（覆盖 → 成本），
     // 后续那次重发必须把方案一起带上，否则会再问一遍分支。
     if (jrKbPlan) body.kbBranchPlan = jrKbPlan;
     try {
       const r = await api('/api/journey/generate', body);
+      // v2.15.4：这份评审已有任务在跑 → 让用户决定（停掉旧的再生成）
+      if (r && r.activeJob) {
+        openBusyModal(r.activeJob, () => jrGenerate(Object.assign({}, opts, { replaceActive: true })));
+        return;
+      }
       // v2.15.0：知识库缺本次目标分支 → 让用户选，选完带着 kbBranchPlan 重走一遍本函数
       if (r && r.needKbBranch) {
         jrKbPlan = null;                      // 旧方案作废，交给用户重选

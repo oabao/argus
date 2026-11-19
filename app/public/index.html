@@ -717,6 +717,20 @@
   </div>
 </div>
 
+<!-- v2.15.4：同一份评审已有任务在跑 —— 不叠着跑（成本翻倍 + 两个进度框 + 并发写产物） -->
+<div id="busyMask" class="mask hidden">
+  <div class="modal">
+    <h3>这份评审已有一个任务在跑</h3>
+    <p class="hint" id="busyWhat"></p>
+    <div class="busy-lines" id="busyLines"></div>
+    <p class="hint">同时跑两个会：①成本翻倍；②页面上出现两个进度框、分不清哪个是这次；③两个任务都「读最新产物再整份写回」，并发写可能互相覆盖。所以默认不叠着跑。</p>
+    <div class="modal-actions">
+      <button id="btnBusyWait" class="ghost">等它跑完（我先不动）</button>
+      <button id="btnBusyReplace" class="primary">停掉它，按当前设置重新生成</button>
+    </div>
+  </div>
+</div>
+
 <!-- v2.9.0：AI 检查确认窗（估算 + 本次文件过滤） -->
 <div id="fndGoMask" class="mask hidden">
   <div class="modal">
@@ -1027,7 +1041,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.3"></script>
-<script src="/app.js?v=2.15.3"></script>
+<script src="/preview.js?v=2.15.4"></script>
+<script src="/app.js?v=2.15.4"></script>
 </body>
 </html>

@@ -336,6 +336,34 @@ function createApi(deps) {
     onSaved: () => { try { if (kb && typeof kb.bust === 'function') kb.bust(); } catch (e) { /* 忽略 */ } }
   });
 
+  // v2.15.4：同一份评审同时只允许一个任务在跑。
+  // 之前再点一次「生成」会真的并行跑两个（队列 concurrency=2）：成本翻倍、两个进度框，
+  // 而且两个任务都是「读最新产物 → 整份写回」，并发写会互相覆盖（丢更新）。
+  async function activeJobOf(key) {
+    if (!key || typeof queue.listByKey !== 'function') return null;
+    try {
+      const rows = await queue.listByKey(key, { activeOnly: true });
+      const j = (rows || [])[0];
+      if (!j) return null;
+      return {
+        id: j.id, type: j.type, label: j.label || '',
+        progress: (j.progress || []).slice(-3).map(x => String(x))
+      };
+    } catch (e) { return null; }
+  }
+  // 取消是「文件间」协作式停止，所以要等它真的退出再入队新的，否则会重叠跑一小段
+  async function cancelAndWait(id, ms) {
+    try { await queue.cancel(id); } catch (e) { /* 忽略 */ }
+    const deadline = Date.now() + (ms || 6000);
+    while (Date.now() < deadline) {
+      let j = null;
+      try { j = await queue.get(id); } catch (e) { j = null; }
+      if (!j || j.done || ['canceled', 'failed', 'done'].includes(j.status)) return true;
+      await new Promise(r => setTimeout(r, 150));
+    }
+    return false;
+  }
+
   // 预检 + 实拉：返回 { need:[缺分支] } 或 { branchMap, warnings }
   //  - 缺分支且用户还没选（没有 kbBranchPlan）→ 交给 HTTP 层回 needKbBranch，不入队；
   //  - 否则按 plan 逐源同步（每次生成前强制先拉，契约 §5.2）。
@@ -1362,6 +1390,12 @@ function createApi(deps) {
         return json(res, 200, { needConfirm: true, estimate: est });
       }
 
+      // v2.15.4：这份评审已经有任务在跑 → 让用户决定（默认不叠着跑）
+      const busyG = await activeJobOf(expectKey);
+      if (busyG) {
+        if (!body.replaceActive) return json(res, 200, { activeJob: busyG });
+        await cancelAndWait(busyG.id);
+      }
       const job = queue.enqueue('generate', {
         repo, base, target, key, paths: paths || null, hunkIds: hunkIds || null,
         useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
@@ -1417,6 +1451,11 @@ function createApi(deps) {
       const manual = store0 && store0.journey && store0.journey.manual;
       if (manual && !overwriteManual) return json(res, 200, { needOverwriteConfirm: true });
       const steps = est.totalHunks || files.reduce((s, f) => s + f.hunks.length, 0);
+      const busyJ = await activeJobOf(jkey);
+      if (busyJ) {
+        if (!body.replaceActive) return json(res, 200, { activeJob: busyJ });
+        await cancelAndWait(busyJ.id);
+      }
       const job = queue.enqueue('journey', {
         repo, base, target, key: jkey, paths: paths || null, hunkIds: hunkIds || null,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
@@ -1629,6 +1668,11 @@ function createApi(deps) {
       }
       if (est.confirmNeeded && !confirmCost) {
         return json(res, 200, { needConfirm: true, estimate: est });
+      }
+      const busyF = await activeJobOf(key);
+      if (busyF) {
+        if (!body.replaceActive) return json(res, 200, { activeJob: busyF });
+        await cancelAndWait(busyF.id);
       }
       const job = queue.enqueue('findings', {
         repo: repo || null, base, target, key, paths: paths || null, useKb: !!useKb,

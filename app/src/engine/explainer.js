@@ -118,7 +118,20 @@ function splitHunkBatches(hunks, maxHunks) {
 //   md                   字符串，或 (hunks, meta) => string（基于合并后的视图生成 Markdown）
 //   metaDefaults         仅在最新 store 没有 meta 时使用的兜底字段
 // metaPatch：浅合并进 latest.meta 的字段（只覆盖显式给出的键，其他任务的元信息原样保留）。
+// v2.15.4：同一份评审的「读最新 → 整份写回」必须串行，否则并发写会丢更新
+// （A 读到 {h1}，B 读到 {h1}，A 写 {h1,h2}，B 写 {h1,h3} → h2 不见了）。
+// 除了 API 层的「同 key 不叠加任务」，这里再加一道锁兜住收尾链路（说明任务末尾自动入队的旅程）。
+const mergeLocks = new Map();     // key -> 该 key 最后一个排队中的写
 async function mergeSave(artifacts, key, patch, metaPatch) {
+  const k = String(key || '');
+  const prev = mergeLocks.get(k) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => _mergeSave(artifacts, key, patch, metaPatch));
+  const tail = run.catch(() => {});
+  mergeLocks.set(k, tail);
+  tail.then(() => { if (mergeLocks.get(k) === tail) mergeLocks.delete(k); });
+  return run;
+}
+async function _mergeSave(artifacts, key, patch, metaPatch) {
   const p = patch || {};
   const latest = ensureStoreShape(await artifacts.loadReview(key) || {
     repo: p.repo || '', base: p.base || null, target: p.target || null,
