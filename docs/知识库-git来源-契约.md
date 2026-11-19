@@ -11,6 +11,9 @@
 5. 文档按 `(sourceId, branch)` 存快照，**整分支替换**：同一分支重复同步不会产生重复文档。
 6. 一个来源必须指定 `subdir`（仓库根下的相对目录），只取该目录内的文档。
 7. 不限制 host / 内网地址（与个人模式一致）。仅拒绝 `ext::` 协议与 `-` 开头的参数（前者等于任意命令执行，后者是 git 选项注入）。
+8. **kb json 的写操作必须按仓库串行**（`withRepoLock`）：队列 concurrency=2，同一仓库的不同分支会同时同步，
+   「loadKb → git fetch(await) → saveKb」这种读-改-写不串行就会丢更新（后保存的覆盖先保存的分支快照）。
+   已被 `test/concurrency_test.js` 场景二钉住。
 
 ## 2. 数据模型（`data/kb/<repoHash>.json`）
 

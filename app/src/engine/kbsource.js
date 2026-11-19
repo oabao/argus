@@ -226,6 +226,21 @@ function writeBranchDocs(kb, source, branch, scanned, commit) {
   }
 }
 
+// 按仓库串行化「读-改-写 kb json」的操作。
+// 为什么必须锁：队列 concurrency=2，两个任务（同一仓库的不同分支）会同时跑，
+// 而同步是「loadKb → git fetch（await，控制权切走）→ saveKb」。不锁就会丢更新：
+// 后保存的请求把先保存的那份快照覆盖掉，先同步的分支在检索时凭空少了文档（已用并发用例复现）。
+function withRepoLock(repo, fn) {
+  const key = String(repo || '');
+  const prev = repoLocks.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run.catch(() => {});
+  repoLocks.set(key, tail);
+  tail.then(() => { if (repoLocks.get(key) === tail) repoLocks.delete(key); });
+  return run;
+}
+const repoLocks = new Map();     // repo -> 该仓库最后一个排队任务的 promise
+
 function createKbSource(deps) {
   const artifacts = deps.artifacts;
   const dataDir = deps.dataDir;                       // 站点工作目录（克隆放 <data>/kbgit 下）
@@ -269,7 +284,7 @@ function createKbSource(deps) {
     } catch (e) { return ''; }
   }
 
-  async function addSource({ repo, url, subdir }) {
+  async function _addSource({ repo, url, subdir }) {
     const v = validateGitUrl(url);
     if (!v.ok) throw bad(v.error);
     const sd = normalizeSubdir(subdir);
@@ -308,7 +323,7 @@ function createKbSource(deps) {
   }
 
   // 同步到指定分支。失败抛错（调用方决定是报错还是降级用快照）。
-  async function syncSource({ repo, id, branch, kb: kbIn }) {
+  async function _syncSource({ repo, id, branch, kb: kbIn }) {
     const kb = kbIn || await loadKb(repo);
     const source = kb.sources.find(s => s.id === String(id || ''));
     if (!source) throw bad('这个 git 来源不存在（可能已被删除）');
@@ -339,7 +354,7 @@ function createKbSource(deps) {
     return { source, stats: { branch: want, commit, files: scanned.files.length, chars: scanned.chars, truncated: !!scanned.truncated, skipped: scanned.skipped || 0 } };
   }
 
-  async function deleteSource({ repo, id }) {
+  async function _deleteSource({ repo, id }) {
     const kb = await loadKb(repo);
     const sid = String(id || '');
     const source = kb.sources.find(s => s.id === sid);
@@ -381,7 +396,7 @@ function createKbSource(deps) {
   // 任务开始前的实拉：逐源同步到 branchMap 指定的分支。
   // 失败不抛：保留该分支已有的快照继续用（返回 warnings 让调用方写进进度），
   // 若该分支从没成功同步过 → 把它降级为 null（本次不贡献文档）。
-  async function applySync({ repo, branchMap }) {
+  async function _applySync({ repo, branchMap }) {
     const kb = await loadKb(repo);
     const map = Object.assign({}, branchMap || {});
     const warnings = [];
@@ -389,7 +404,7 @@ function createKbSource(deps) {
       const want = map[s.id];
       if (!want) continue;                                                // null/缺省 = 本次不用
       try {
-        const r = await syncSource({ repo, id: s.id, branch: want, kb });
+        const r = await _syncSource({ repo, id: s.id, branch: want, kb });
         warnings.push({ level: 'ok', text: `✓ 知识库 ${repoLabel(s.url)}（${s.subdir} @ ${r.stats.branch}）：` +
           `${r.stats.files} 个文件 / ` + (r.stats.chars < 1024 ? `${r.stats.chars} 字` : `${Math.round(r.stats.chars / 1024)}KB`) +
           (r.stats.truncated ? `（已截断，上限 ${FILES_MAX} 篇 / ${Math.round(TOTAL_MAX / 1024)}KB）` : '') });
@@ -409,7 +424,17 @@ function createKbSource(deps) {
     return { branchMap: map, warnings };
   }
 
-  return { validateGitUrl, normalizeSubdir, repoLabel, remoteBranches, addSource, syncSource, deleteSource, precheck, applySync, loadKb, FILES_MAX, TOTAL_MAX };
+  return {
+    validateGitUrl, normalizeSubdir, repoLabel, remoteBranches, precheck, loadKb,
+    // 写操作一律经仓库级串行锁：同一仓库的并发同步/增删不会互相覆盖快照
+    addSource: (a) => withRepoLock(a.repo, () => _addSource(a)),
+    syncSource: (a) => withRepoLock(a.repo, () => _syncSource(a)),
+    deleteSource: (a) => withRepoLock(a.repo, () => _deleteSource(a)),
+    applySync: (a) => withRepoLock(a.repo, () => _applySync(a)),
+    // 手工文档的增删也走同一把锁（它们同样是 kb json 的读-改-写）
+    withLock: withRepoLock,
+    FILES_MAX, TOTAL_MAX
+  };
 }
 
 module.exports = { createKbSource, scanDocs, validateGitUrl, normalizeSubdir, repoLabel, redact, humanizeGitError, DOC_EXT, FILES_MAX, TOTAL_MAX, BRANCH_KEEP };

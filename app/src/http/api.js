@@ -1933,26 +1933,34 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/kb/add') {
       const { repo, name, content } = body;
       if (!repo || !content || !String(content).trim()) return json(res, 400, { error: '文档内容为空' });
-      const kbData = await artifacts.loadKb(repo);
-      kbData.docs = kbData.docs || [];
-      const doc = {
-        id: crypto.randomBytes(5).toString('hex'),
-        name: (name || '未命名文档').slice(0, 80),
-        content: String(content),
-        addedAt: new Date().toISOString()
-      };
-      kbData.docs.push(doc);
-      await artifacts.saveKb(repo, kbData);
+      // v2.15.1：与 git 来源的同步共用一把仓库级锁 —— 否则「正在同步」时手工加一篇，
+      // 两边的读-改-写会互相覆盖（并发用例 test/concurrency_test.js 覆盖这类丢更新）
+      const r = await kbsource.withLock(repo, async () => {
+        const kbData = await artifacts.loadKb(repo);
+        kbData.docs = kbData.docs || [];
+        const doc = {
+          id: crypto.randomBytes(5).toString('hex'),
+          name: (name || '未命名文档').slice(0, 80),
+          content: String(content),
+          addedAt: new Date().toISOString()
+        };
+        kbData.docs.push(doc);
+        await artifacts.saveKb(repo, kbData);
+        return { id: doc.id, total: kbData.docs.length };
+      });
       try { if (kb && kb.bust) kb.bust(); } catch (e) { /* 忽略 */ }
-      return json(res, 200, { ok: true, id: doc.id, total: kbData.docs.length });
+      return json(res, 200, { ok: true, id: r.id, total: r.total });
     }
     if (req.method === 'POST' && pathname === '/api/kb/delete') {
       const { repo, id } = body;
-      const kbData = await artifacts.loadKb(repo);
-      kbData.docs = (kbData.docs || []).filter(d => d.id !== id);
-      await artifacts.saveKb(repo, kbData);
+      const total = await kbsource.withLock(repo, async () => {
+        const kbData = await artifacts.loadKb(repo);
+        kbData.docs = (kbData.docs || []).filter(d => d.id !== id);
+        await artifacts.saveKb(repo, kbData);
+        return kbData.docs.length;
+      });
       try { if (kb && kb.bust) kb.bust(); } catch (e) { /* 忽略 */ }
-      return json(res, 200, { ok: true, total: kbData.docs.length });
+      return json(res, 200, { ok: true, total });
     }
 
     // ---- v2.15.0：git 来源的增 / 同步 / 删 ----
