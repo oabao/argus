@@ -167,7 +167,8 @@
         <button id="btnExpandAll" class="mini" title="一键展开/折叠文件树里的所有目录">全部展开</button>
         <button id="btnEyeSkip" class="mini" title="显示/隐藏「已排除目录」里的文件（排除目录在生成/检查确认窗或设置里配置）">👁 显示已排除</button>
       </div>
-      <div id="fileTree"></div>
+      <!-- v2.13.0：文件树是一棵树，整体一个 Tab 停靠点；树内 j/k（或 ↑/↓）选文件、回车打开 -->
+      <div id="fileTree" tabindex="0" role="tree" aria-label="改动文件树（j/k 或上下键选文件，回车打开，左右键展开/收起目录）"></div>
     </div>
   </aside>
   <section id="diffView"></section>
@@ -871,7 +872,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.12.1"></script>
-<script src="/app.js?v=2.12.1"></script>
+<script src="/preview.js?v=2.13.0"></script>
+<script src="/app.js?v=2.13.0"></script>
 </body>
 </html>

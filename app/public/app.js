@@ -57,6 +57,7 @@
     switching: false,      // 重渲染中（抑制卡片自动隐藏）
     selecting: false,      // 正在拖选代码：期间不弹说明卡片
     activePath: null,      // 当前选中的文件，重渲染后恢复高亮
+    treeFocusKey: null,    // v2.13.0：文件树键盘焦点所在行（'file:路径' / 'dir:前缀'），重渲染后恢复
     pendingScroll: null,   // 从文件树点进来、等待加载完成后对齐的文件
     site: null             // v2.5：/api/site/config 的快照（dataDir / defaultCodeDir 等）
   };
@@ -1088,9 +1089,11 @@
     toast(state.showExcluded ? '已显示排除目录里的文件（半透明标记）' : '已隐藏排除目录里的文件');
   });
 
+  let treeRowSeq = 0;   // v2.13.0：每次重绘重置，给树行分配稳定的 DOM id（aria-activedescendant 用）
   function renderFileList() {
     const covered = coveredHunkIds();
     const listEl = $('fileTree');
+    treeRowSeq = 0;
     // v2.7.0：重建前记住滚动位置，下一帧恢复 —— 否则点文件、筛文件、展开目录后文件树会跳回顶部
     const keepTop = listEl.scrollTop;
     listEl.innerHTML = '';
@@ -1107,12 +1110,14 @@
     if (!entries.length) {
       // v2.6.30：区分两种「空」——筛选把文件筛没了 vs 本次比对本来就没有差异（后者 diff 区有完整空状态）
       listEl.innerHTML = note + '<div class="empty">' + (state.files.length ? '无匹配文件' : '本次比对没有差异') + '</div>';
+      syncTreeFocus();
       return;
     }
     const tree = buildTree(entries);
     // v2.9.9：q（搜索）或「全部展开」都强制展开所有目录
     renderTreeNode(tree, 0, listEl, '', covered, !!q || !!state.openAll);
     if (note) listEl.insertAdjacentHTML('beforeend', note);
+    syncTreeFocus();
     if (keepTop) requestAnimationFrame(() => { listEl.scrollTop = keepTop; });
   }
 
@@ -1148,11 +1153,19 @@
       const row = document.createElement('div');
       row.className = 'titem dir';
       row.style.paddingLeft = (8 + depth * 14) + 'px';
+      // v2.13.0：目录行也是可选中的树节点（键盘可展开/收起）
+      row.dataset.tkey = 'dir:' + key;
+      row.id = 'ftRow' + (treeRowSeq++);
+      row.setAttribute('role', 'treeitem');
+      row.setAttribute('aria-level', String(depth + 1));
+      row.setAttribute('aria-expanded', open ? 'true' : 'false');
       row.innerHTML = `<span class="tw">${open ? '▾' : '▸'}</span><span class="dname">${esc(name)}/</span>` +
         `<span class="cnt ${agg.hit ? '' : 'none'}">${agg.hit}/${agg.total}</span>`;
       row.addEventListener('click', () => {
+        state.treeFocusKey = row.dataset.tkey;
         if (state.openFolders.has(key)) state.openFolders.delete(key); else state.openFolders.add(key);
         renderFileList();
+        focusTreeContainer();
       });
       container.appendChild(row);
       if (open) renderTreeNode(child, depth + 1, container, key + '/', covered, forceOpen);
@@ -1166,27 +1179,149 @@
       const ex = isExcludedFile(f.path);
       row.title = f.path + (ex ? '\n（已排除：命中跳过目录）' : '');
       row.dataset.path = f.path;
-      if (state.activePath === f.path) row.classList.add('active');
+      row.dataset.i = String(ent.i);
+      // v2.13.0：键盘焦点与「当前打开」分开——active 是打开的文件，kb 是键盘所在行
+      row.dataset.tkey = 'file:' + f.path;
+      row.id = 'ftRow' + (treeRowSeq++);
+      row.setAttribute('role', 'treeitem');
+      row.setAttribute('aria-level', String(depth + 2));
+      if (state.activePath === f.path) { row.classList.add('active'); row.setAttribute('aria-current', 'true'); }
       if (ex) row.classList.add('excluded');
       row.innerHTML = `<span class="fname">${esc(f.path.split('/').pop())}</span>` +
         stBadgeHTML(f) +
         skipBadgeHTML(f) +
         (ex ? '<span class="excl-badge">已排除</span>' : '') +
         `<span class="cnt ${hit ? '' : 'none'}">${hit}/${f.hunks.length}</span>`;
-      row.addEventListener('click', () => scrollToFile(ent.i, row));
+      row.addEventListener('click', () => {
+        state.treeFocusKey = row.dataset.tkey;
+        scrollToFile(ent.i, row);
+        focusTreeContainer();
+        syncTreeFocus();     // 点击即把键盘焦点行挪过来，接着按 j/k 从这里继续
+      });
       container.appendChild(row);
     }
   }
 
   function scrollToFile(i, row) {
-    document.querySelectorAll('#fileTree .titem').forEach(x => x.classList.remove('active'));
+    document.querySelectorAll('#fileTree .titem').forEach(x => {
+      x.classList.remove('active');
+      x.removeAttribute('aria-current');
+    });
     row.classList.add('active');
+    row.setAttribute('aria-current', 'true');
     state.activePath = state.files[i].path;
     state.pendingScroll = state.files[i].path;   // 加载完成后重新对齐
     scheduleLoad(i);                 // 懒加载：点文件树即刻拉这块差异
     const block = document.getElementById('fb-' + i);
     if (block) block.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
+
+  // ---------- v2.13.0：文件树键盘导航（树内 j/k 选文件，树外 j/k 跳改动处） ----------
+  // 设计：整棵树只有一个 Tab 停靠点（#fileTree tabindex=0），焦点在树上时用 roving 的 .kb 行
+  // 表示当前行，并通过 aria-activedescendant 交给读屏。树行重绘频繁（点目录/筛选/生成完成），
+  // 所以焦点不放在行上，而是按 treeFocusKey 在重绘后恢复。
+  function treeRows() {
+    const el = $('fileTree');
+    return el ? [...el.querySelectorAll('.titem')] : [];
+  }
+  function kbdRow() {
+    const el = $('fileTree');
+    return el ? el.querySelector('.titem.kb') : null;
+  }
+  function focusTreeContainer() {
+    const el = $('fileTree');
+    if (!el) return;
+    try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+  }
+  // 重绘后按 treeFocusKey 找回焦点行；找不到就退到「当前打开的文件 → 第一个文件 → 第一行」
+  function syncTreeFocus() {
+    const el = $('fileTree');
+    if (!el) return;
+    const rows = treeRows();
+    if (!rows.length) {
+      state.treeFocusKey = null;
+      el.removeAttribute('aria-activedescendant');
+      return;
+    }
+    let row = state.treeFocusKey ? rows.find(r => r.dataset.tkey === state.treeFocusKey) : null;
+    if (!row && state.activePath) row = rows.find(r => r.classList.contains('file') && r.dataset.path === state.activePath);
+    if (!row) row = rows.find(r => r.classList.contains('file')) || rows[0];
+    rows.forEach(r => r.classList.remove('kb'));
+    row.classList.add('kb');
+    state.treeFocusKey = row.dataset.tkey;
+    el.setAttribute('aria-activedescendant', row.id);
+  }
+  // 把键盘焦点移到某一行（滚动到可视范围内，但不抢滚动容器的滚动位置）
+  function focusTreeRow(row) {
+    if (!row) return;
+    const rows = treeRows();
+    rows.forEach(r => r.classList.remove('kb'));
+    row.classList.add('kb');
+    state.treeFocusKey = row.dataset.tkey;
+    const el = $('fileTree');
+    if (el) el.setAttribute('aria-activedescendant', row.id);
+    try { row.scrollIntoView({ block: 'nearest' }); } catch (e) { /* 忽略 */ }
+  }
+  function activateTreeRow(row) {
+    if (!row) return;
+    if (row.classList.contains('dir')) {
+      const key = row.dataset.tkey.replace(/^dir:/, '');
+      state.treeFocusKey = row.dataset.tkey;
+      if (state.openFolders.has(key)) state.openFolders.delete(key); else state.openFolders.add(key);
+      renderFileList();
+      focusTreeContainer();
+      return;
+    }
+    const i = Number(row.dataset.i);
+    if (Number.isInteger(i) && state.files[i]) {
+      scrollToFile(i, row);
+      focusTreeContainer();
+    }
+  }
+  (function initTreeKeyboard() {
+    const el = $('fileTree');
+    if (!el) return;
+    el.addEventListener('keydown', e => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const rows = treeRows();
+      if (!rows.length) return;
+      const cur = kbdRow();
+      const at = cur ? rows.indexOf(cur) : -1;
+      const move = to => {
+        const t = rows[Math.max(0, Math.min(rows.length - 1, to))];
+        if (t && t !== cur) focusTreeRow(t);
+        if (t) e.preventDefault();
+      };
+      switch (e.key) {
+        case 'j': case 'J': case 'ArrowDown': move(at + 1); return;
+        case 'k': case 'K': case 'ArrowUp': move(at - 1); return;
+        case 'Home': move(0); return;
+        case 'End': move(rows.length - 1); return;
+        case 'ArrowRight': case 'ArrowLeft': {
+          // 只对目录行有意义：右键展开、左键收起（文件行不吞键，交给浏览器）
+          if (!cur || !cur.classList.contains('dir')) return;
+          const key = cur.dataset.tkey.replace(/^dir:/, '');
+          const open = cur.getAttribute('aria-expanded') === 'true';
+          const want = e.key === 'ArrowRight';
+          if (open === want) return;
+          e.preventDefault();
+          state.treeFocusKey = cur.dataset.tkey;
+          if (want) state.openFolders.add(key); else state.openFolders.delete(key);
+          renderFileList();
+          return;
+        }
+        case 'Enter': case ' ': {
+          if (!cur) return;
+          e.preventDefault();
+          activateTreeRow(cur);
+          return;
+        }
+        default: return;
+      }
+    });
+    // 树内打字（没有输入框的场景）不应误触发页面级快捷键：由上面的 handler 处理，这里只做兜底
+    el.addEventListener('focus', () => { if (!kbdRow()) syncTreeFocus(); });
+  })();
 
   function renderAll() {
     // 重渲染时保住已打开的说明卡片（生成完成、复用产物后不丢）
@@ -4906,8 +5041,12 @@
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (!e.key) return;
     const k = e.key;
-    if (k === 'j' || k === 'J') { e.preventDefault(); gotoAdjacentHunk(1); return; }
-    if (k === 'k' || k === 'K') { e.preventDefault(); gotoAdjacentHunk(-1); return; }
+    // v2.13.0：焦点在文件树里时 j/k 归树用（选文件），不再跳改动处；n/p 仍可跳发现
+    const inTree = !!(e.target && e.target.closest && e.target.closest('#fileTree'));
+    if (!inTree) {
+      if (k === 'j' || k === 'J') { e.preventDefault(); gotoAdjacentHunk(1); return; }
+      if (k === 'k' || k === 'K') { e.preventDefault(); gotoAdjacentHunk(-1); return; }
+    }
     if (k === 'n' || k === 'N') { e.preventDefault(); gotoAdjacentFinding(1); return; }
     if (k === 'p' || k === 'P') { e.preventDefault(); gotoAdjacentFinding(-1); return; }
     if (k === '/') {

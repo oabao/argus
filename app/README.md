@@ -243,6 +243,7 @@ node test/e2e_team.js             # 15 项：团队模式（401/403/角色矩阵
 # 可选：浏览器级 UI 验证（需 playwright-core + 本地 chromium；BASE 指向已初始化的隔离实例）
 BASE=http://127.0.0.1:8798 REPO=/path/to/repo node test/ui_intent_warn.js   # 未填背景的二次确认（个人模式实例）
 BASE=http://127.0.0.1:8820 node test/ui_auth.js                            # 登录/注册全流程（登录开启且尚无账号的实例）
+BASE=http://127.0.0.1:8798 REPO=/path/to/repo node test/ui_tree_kbd.js     # 文件树键盘导航（个人模式实例）
 ```
 
 ## 新增 API

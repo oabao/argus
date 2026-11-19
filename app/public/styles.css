@@ -317,6 +317,14 @@ main { display: flex; align-items: flex-start; flex: 1 1 auto; min-height: 0; ov
 /* v2：文件树上的风险角标 */
 #fileTree .risk-dot { color: var(--sev-blocker); font-size: 12px; flex-shrink: 0; }
 
+/* v2.13.0：文件树键盘导航 —— 整棵树一个 Tab 停靠点，焦点行用 .kb 描边（与 .active「已打开」区分开） */
+#fileTree:focus { outline: none; }
+#fileTree .titem.kb {
+  outline: 2px solid var(--primary); outline-offset: -2px;
+  background: var(--bg);
+}
+#fileTree .titem.kb.active { background: var(--primary-soft); }
+
 #diffView { flex: 1; padding: var(--sp-3) var(--sp-4); min-width: 0; overflow-anchor: none; }
 .file-block { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px; overflow: clip; }
 .file-title {
