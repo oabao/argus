@@ -539,6 +539,23 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 .tree-row .tn { font-family: Menlo, monospace; font-size: 12px; word-break: break-all; }
 .tree-row .tc { color: var(--faint); font-size: 11px; flex: none; }
 .tree-row.is-sel .tn { color: var(--ai); font-weight: 600; }
+/* v2.14.3：文件叶子（可单独排除某个文件，含仓库根下的 CLAUDE.md 这类） */
+.tree-row.is-file { background: transparent; }
+.tree-row.is-file .tn { color: var(--muted); }
+.tree-row.is-file:hover .tn { color: var(--text); }
+.tree-row.is-file input[type="checkbox"]:disabled + .tn { opacity: .5; }
+.tree-row.is-file.is-sel .tn { color: var(--ai); font-weight: 600; }
+
+/* v2.14.3：右侧 diff 与左侧文件树联动（排除清单里的文件默认不渲染） */
+.diff-skip-note {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 12px; margin-bottom: 12px; border-radius: 8px;
+  background: var(--bg); border: 1px dashed var(--border); color: var(--muted); font-size: 12.5px;
+}
+.diff-skip-note .mini { flex: none; }
+.file-block.is-excluded { opacity: .62; }
+.file-block.is-excluded .file-title { background: repeating-linear-gradient(45deg, transparent, transparent 6px, rgba(128,128,128,.05) 6px, rgba(128,128,128,.05) 12px); }
+.file-block.is-excluded:hover { opacity: 1; }
 
 /* ---------- v2：评审发现（Findings）面板 ---------- */
 .findings-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }

@@ -1075,16 +1075,28 @@
     return { hit, total };
   }
 
-  // v2.9.8：当前生效的排除目录 = 仓库记忆 ∪ 设置默认（与生成/检查确认窗同口径）
+  // v2.9.8：当前生效的排除清单 = 仓库记忆 ∪ 设置默认（与生成/检查确认窗同口径）
+  // v2.14.3：条目既可以是目录（前缀匹配）也可以是单个文件（精确匹配，如仓库根下的 CLAUDE.md）。
+  //          加一层按「原始字符串」索引的缓存 —— diff 渲染时每个文件都要判一次，几千文件下
+  //          逐次读 localStorage + split 会明显拖慢首屏。
+  let skipListCache = { sig: null, list: [] };
   function skipDirList() {
-    const mem = readSkipMem(state.repo);
-    const def = parseDirText((settingsCache && settingsCache.genSkipDirs) || '');
-    return [...new Set([...mem, ...def])];
+    let raw = '';
+    try { raw = localStorage.getItem(skipMemKey(state.repo)) || ''; } catch (e) { raw = ''; }
+    const defRaw = String((settingsCache && settingsCache.genSkipDirs) || '');
+    const sig = String(state.repo || '') + '\u0000' + raw + '\u0000' + defRaw;
+    if (skipListCache.sig === sig) return skipListCache.list;
+    const list = [...new Set([...parseDirText(raw), ...parseDirText(defRaw)])];
+    skipListCache = { sig, list };
+    return list;
   }
   function isExcludedFile(p) {
     const s = String(p || '');
+    if (!s) return false;
     return skipDirList().some(d => s === d || s.startsWith(d + '/'));
   }
+  // v2.14.3：某文件当前是否应该出现在界面上 —— 左边文件树和右边 diff 必须同一个口径
+  function fileVisible(p) { return !!state.showExcluded || !isExcludedFile(p); }
   function syncEyeBtn() {
     const b = $('btnEyeSkip');
     if (!b) return;
@@ -1109,11 +1121,32 @@
     syncExpandBtn();
     renderFileList();
   });
-  $('btnEyeSkip').addEventListener('click', () => {
-    state.showExcluded = !state.showExcluded;
+  // v2.14.3：排除清单变了 → 立刻让左右两侧回到同一口径（不必等下一次比对/刷新）
+  function resyncSkipView() {
+    if (!state.files.length) return;
+    if (!state.showExcluded && state.activePath && isExcludedFile(state.activePath)) {
+      state.activePath = '';                                  // 打开的文件被藏了，别把高亮留在不存在的行上
+      if (card) card.classList.add('hidden');                 // 说明卡锚点随 DOM 一起被清掉
+    }
+    const sc = getScroller();
+    const y = sc ? sc.scrollTop : 0;
+    state.switching = true;
+    renderFileList();
+    renderDiff();
+    if (sc) sc.scrollTop = y;
+    setTimeout(() => { state.switching = false; }, 350);
+  }
+
+  // v2.14.3：👁 切换 = 左右联动切换。之前只重绘文件树，右侧 diff 照旧渲染 →
+  // 「左边已经隐藏排除目录，右侧 diff 里还在」。现在两侧统一走 fileVisible()。
+  function toggleExcluded(force) {
+    state.showExcluded = (typeof force === 'boolean') ? force : !state.showExcluded;
     try { localStorage.setItem('crv_show_excluded', state.showExcluded ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
     syncEyeBtn();
-    renderFileList();
+    resyncSkipView();
+  }
+  $('btnEyeSkip').addEventListener('click', () => {
+    toggleExcluded();
     toast(state.showExcluded ? '已显示排除目录里的文件（半透明标记）' : '已隐藏排除目录里的文件');
   });
 
@@ -1468,6 +1501,22 @@
     }
   }
 
+  // v2.14.3：右侧 diff 顶部的一条提示 —— 让「看起来少了一堆文件」有解释，并能一键显示
+  function excludedNote(n) {
+    const box = document.createElement('div');
+    box.className = 'diff-skip-note';
+    const txt = document.createElement('span');
+    txt.textContent = `已按「排除目录」隐藏 ${n} 个文件（左侧文件树也不再列出它们）`;
+    const btn = document.createElement('button');
+    btn.className = 'mini';
+    btn.textContent = '显示它们';
+    btn.title = '临时显示被排除的文件（不修改排除清单）';
+    btn.addEventListener('click', () => toggleExcluded(true));
+    box.appendChild(txt);
+    box.appendChild(btn);
+    return box;
+  }
+
   function renderDiff() {
     const view = $('diffView'); view.innerHTML = '';
     hideSelHint();                    // 旧 DOM 被清掉，选区锚点失效
@@ -1493,7 +1542,27 @@
       updateLoadStat();
       return;
     }
-    state.files.forEach((f, i) => view.appendChild(renderFileBlock(i)));
+    // v2.14.3：与左侧文件树同一口径 —— 排除清单里的文件默认不渲染。
+    // 注意 i 始终是 state.files 的下标（fb-<i> / 懒加载 / 跳转都靠它），不能压缩成新数组。
+    const shown = [];
+    let hiddenN = 0;
+    state.files.forEach((f, i) => { if (fileVisible(f.path)) shown.push(i); else hiddenN++; });
+    if (!shown.length) {
+      const box = document.createElement('div');
+      box.className = 'diff-empty';
+      box.innerHTML =
+        '<div class="de-icon">🙈</div>' +
+        '<div class="de-title">本次改动全部落在「排除目录」里</div>' +
+        `<div class="hint">${state.files.length} 个文件按当前排除清单被隐藏，所以这里没有可看的改动。` +
+        '（排除清单位于生成/检查确认窗或设置里）</div>' +
+        '<button class="ghost" id="btnEmptyShowExcl">显示这些文件</button>';
+      box.querySelector('#btnEmptyShowExcl').addEventListener('click', () => toggleExcluded(true));
+      view.appendChild(box);
+      updateLoadStat();
+      return;
+    }
+    if (hiddenN) view.appendChild(excludedNote(hiddenN));
+    for (const i of shown) view.appendChild(renderFileBlock(i));
     bindHover();
     updateLoadStat();
   }
@@ -1506,12 +1575,16 @@
     block.className = 'file-block'; block.id = 'fb-' + i;
     block.dataset.path = f.path;      // 划词分析用它反查文件路径
     block.dataset.fi = i;
+    // v2.14.3：👁「显示已排除」时这些文件也会出现在 diff 里 —— 半透明 + 徽章，别和正常文件混淆
+    const exFile = isExcludedFile(f.path);
+    if (exFile) block.classList.add('is-excluded');
     const skipWhy = skipText(f);
     const title = document.createElement('div');
     title.className = 'file-title';
     title.innerHTML = `<span class="ft-path">${esc(f.path)}</span>` +
       stBadgeHTML(f) +
       skipBadgeHTML(f) +
+      (exFile ? '<span class="excl-badge">已排除</span>' : '') +
       (skipWhy ? '<span class="covered">无可评审的文本差异</span>'
                : `<span class="covered">${hit ? `${hit}/${f.hunks.length} 处已有 AI 说明` : '暂无 AI 说明'}</span>`) +
       `<span class="spacer"></span>` +
@@ -1754,18 +1827,23 @@
   function updateLoadStat() {
     const el = $('loadStat');
     if (!el) return;
-    const total = state.files.length;
-    const loaded = state.files.filter(f => state.fileCache.has(f.path)).length;
-    el.textContent = total ? `已加载 ${loaded}/${total} 个文件` : '';
+    // v2.14.3：只统计当前真正渲染的文件 —— 隐藏的文件没必要再去拉差异
+    const vis = state.files.filter(f => fileVisible(f.path));
+    const total = vis.length;
+    const loaded = vis.filter(f => state.fileCache.has(f.path)).length;
+    const hiddenN = state.files.length - total;
+    el.textContent = total
+      ? `已加载 ${loaded}/${total} 个文件` + (hiddenN ? `（另有 ${hiddenN} 个已排除，未加载）` : '')
+      : '';
     const btn = $('btnLoadAll');
     if (btn) btn.disabled = !total || loaded >= total;
   }
 
   $('btnLoadAll').addEventListener('click', () => {
-    const rest = state.files.filter(f => !state.fileCache.has(f.path));
+    const rest = state.files.filter(f => fileVisible(f.path) && !state.fileCache.has(f.path));
     if (!rest.length) { toast('已经全部加载'); return; }
     if (rest.length > 60 && !confirm(`还有 ${rest.length} 个文件未加载，全部加载会占用较多内存、可能卡顿，继续？`)) return;
-    state.files.forEach((f, i) => { if (!state.fileCache.has(f.path)) scheduleLoad(i); });
+    state.files.forEach((f, i) => { if (fileVisible(f.path) && !state.fileCache.has(f.path)) scheduleLoad(i); });
     toast(`开始加载剩余 ${rest.length} 个文件…`);
   });
 
@@ -3082,6 +3160,7 @@
   $('txtSkipDirs').addEventListener('change', () => {
     // v2.9.7：手输也记住（下次同仓库自动带出）
     writeSkipMem(state.repo, parseDirText($('txtSkipDirs').value));
+    resyncSkipView();                 // v2.14.3：排除清单改了，左右两侧立刻同步
     refreshCostEstimate(); updateFcNote();
   });
 
@@ -3495,7 +3574,9 @@
   // ① 默认只列「本次比对里有变更的目录」（不再一次性铺全仓库）；
   // ② 选择结果记到 localStorage（按仓库），下次重跑自动带出；
   // ③ 弹窗层级由 openModal 按打开顺序递增，不再被底下的确认窗盖住。
-  const TREE = { dirs: [], allDirs: null, sel: new Set(), open: new Set(), target: null, q: '', repo: '' };
+  // v2.14.3：④ 树上多一层「文件叶子」—— 只排除一个文件（尤其仓库根下的 CLAUDE.md 这类）
+  //            以前根本选不到（列表只有目录），现在可以直接勾。
+  const TREE = { dirs: [], files: [], allDirs: null, sel: new Set(), open: new Set(), target: null, q: '', repo: '' };
 
   function parseDirText(v) {
     return String(v || '').split(/[,;\s\n]+/).map(x => x.replace(/^\/+|\/+$/g, '')).filter(Boolean);
@@ -3577,6 +3658,8 @@
     $('treeCount').textContent = '';
     // 默认：只看本次有变更的目录
     const diffDirs = dirsOfFiles(state.files);
+    // v2.14.3：本次有变更的「文件」也进树（可单独排除某个文件，含仓库根下的文件）
+    TREE.files = (state.files || []).map(f => ({ path: f.path, name: String(f.path).split('/').pop() }));
     // 只要当前有比对结果就默认「只看变更目录」（哪怕改动都在仓库根、没有任何子目录）
     const canDiff = !!(state.files && state.files.length);
     $('chkTreeAll').checked = !canDiff;
@@ -3595,8 +3678,8 @@
     const all = $('chkTreeAll').checked;
     const n = TREE.dirs.length;
     $('treeMsg').textContent = all
-      ? `仓库全部目录：${n} 个${TREE.allTruncated ? `（共 ${TREE.allTruncated.total}，仅显示前 ${n}）` : ''}`
-      : `只看本次比对有变更的目录：${n} 个（勾选会跳过该目录下所有改动）`;
+      ? `仓库全部目录：${n} 个${TREE.allTruncated ? `（共 ${TREE.allTruncated.total}，仅显示前 ${n}）` : ''} · 本次变更文件：${TREE.files.length} 个`
+      : `只看本次比对有变更的目录与文件：${n} 个目录 / ${TREE.files.length} 个文件（勾选会跳过它以及它下面所有改动）`;
   }
 
   $('chkTreeAll').addEventListener('change', async () => {
@@ -3609,34 +3692,54 @@
     } catch (e) { $('treeList').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   });
 
-  function buildDirTree(dirs) {
-    const root = { name: '', path: '', kids: new Map() };
+  // v2.14.3：目录 + 文件合成一棵树。根下的文件（如 CLAUDE.md）挂在 root 上，
+  // 否则「本次改动都在根目录」时树是空的，一个文件也勾不到。
+  function buildSkipTree(dirs, files) {
+    const root = { name: '', path: '', kids: new Map(), files: [] };
     for (const d of dirs) {
       const parts = String(d).split('/').filter(Boolean);
       let n = root;
       for (let i = 0; i < parts.length; i++) {
         const p = parts.slice(0, i + 1).join('/');
-        if (!n.kids.has(parts[i])) n.kids.set(parts[i], { name: parts[i], path: p, kids: new Map() });
+        if (!n.kids.has(parts[i])) n.kids.set(parts[i], { name: parts[i], path: p, kids: new Map(), files: [] });
         n = n.kids.get(parts[i]);
       }
+    }
+    for (const f of files || []) {
+      const parts = String(f.path || '').split('/').filter(Boolean);
+      if (!parts.length) continue;
+      const leaf = { path: f.path, name: parts[parts.length - 1] };
+      if (parts.length === 1) { root.files.push(leaf); continue; }
+      let n = root;
+      for (let i = 0; i < parts.length - 1; i++) {
+        // 文件所在目录不一定在 dirs 里（例如「全部目录」模式被截断），缺了就补出来
+        if (!n.kids.has(parts[i])) n.kids.set(parts[i], { name: parts[i], path: parts.slice(0, i + 1).join('/'), kids: new Map(), files: [] });
+        n = n.kids.get(parts[i]);
+      }
+      n.files.push(leaf);
     }
     return root;
   }
   function treeMatches(node, q) {
     if (!q) return true;
-    if (node.path.toLowerCase().includes(q)) return true;
+    if (node.path && node.path.toLowerCase().includes(q)) return true;
     for (const k of node.kids.values()) if (treeMatches(k, q)) return true;
+    for (const f of (node.files || [])) if (String(f.path).toLowerCase().includes(q)) return true;
     return false;
   }
   function hasSelUnder(p) {
     for (const s of TREE.sel) if (s.startsWith(p + '/')) return true;
     return false;
   }
-  // 勾子目录 → 去掉祖先（否则祖先已把整个子树排除，勾子目录没意义）；
-  // 勾父目录 → 去掉子目录（保持排除清单最小）
-  function toggleDirNode(path, on) {
+  // 勾了上级目录 = 整个子树连带排除；所以被祖先覆盖的项渲染成禁用（而不是允许勾选后
+  // 悄悄把祖先替换掉——那样会把同级目录又放出来，属于意外副作用）
+  function coveredByAncestor(p) {
+    for (const s of TREE.sel) if (s !== p && String(p).startsWith(s + '/')) return s;
+    return '';
+  }
+  // 勾选/取消一项；勾父级时清掉它下面已单列的子孙（保持排除清单最小）
+  function togglePath(path, on) {
     if (on) {
-      for (const s of [...TREE.sel]) if (path.startsWith(s + '/')) TREE.sel.delete(s);
       TREE.sel.add(path);
       for (const s of [...TREE.sel]) if (s !== path && s.startsWith(path + '/')) TREE.sel.delete(s);
     } else {
@@ -3646,13 +3749,23 @@
 
   function renderTree() {
     const q = TREE.q.trim().toLowerCase();
-    const root = buildDirTree(TREE.dirs);
+    const root = buildSkipTree(TREE.dirs, TREE.files);
     const rows = [];
+    const fileRow = (f, depth) => {
+      const sel = TREE.sel.has(f.path);
+      const cover = coveredByAncestor(f.path);
+      rows.push(`<div class="tree-row is-file${sel ? ' is-sel' : ''}" style="padding-left:${depth * 16 + 20}px">` +
+        `<span class="tw is-leaf">·</span>` +
+        `<input type="checkbox" data-ckf="${esc(f.path)}"${sel ? ' checked' : ''}${cover ? ' disabled' : ''} title="${esc(f.path)}">` +
+        `<span class="tn">${esc(f.name)}</span>` +
+        (cover ? `<span class="tc">已被上级目录排除</span>` : '') +
+        (depth ? '' : '<span class="tc">仓库根</span>') + '</div>');
+    };
     const walk = (node, depth) => {
       const kids = [...node.kids.values()].sort((a, b) => a.name.localeCompare(b.name));
       for (const kid of kids) {
         if (!treeMatches(kid, q)) continue;
-        const hasKids = kid.kids.size > 0;
+        const hasKids = kid.kids.size > 0 || (kid.files || []).length > 0;
         const open = q ? true : TREE.open.has(kid.path);
         const sel = TREE.sel.has(kid.path);
         const partial = !sel && hasSelUnder(kid.path);
@@ -3663,24 +3776,38 @@
           (partial ? '<span class="tc">含已排除子目录</span>' : '') + '</div>');
         if (hasKids && open) walk(kid, depth + 1);
       }
+      // 文件叶子：本次比对里真的有改动的文件才能被单独排除
+      const parentHit = !q || (!!node.path && node.path.toLowerCase().includes(q));
+      for (const f of (node.files || [])) {
+        if (q && !parentHit && !String(f.path).toLowerCase().includes(q)) continue;
+        fileRow(f, depth);
+      }
     };
     walk(root, 0);
     const list = $('treeList');
     list.innerHTML = rows.join('') || (q
-      ? '<div class="empty">没有匹配的目录</div>'
+      ? '<div class="empty">没有匹配的目录或文件</div>'
       : (!$('chkTreeAll').checked
-        ? '<div class="empty">本次改动都在仓库根目录，没有可排除的子目录（可勾选上方「显示仓库全部目录」）</div>'
+        ? '<div class="empty">本次比对没有可排除的目录或文件</div>'
         : '<div class="empty">仓库里没有子目录</div>'));
     list.querySelectorAll('input[data-partial]').forEach(cb => { cb.indeterminate = true; });
     list.querySelectorAll('[data-ck]').forEach(cb => cb.addEventListener('change', () => {
-      toggleDirNode(cb.dataset.ck, cb.checked); renderTree();
+      togglePath(cb.dataset.ck, cb.checked); renderTree();
+    }));
+    list.querySelectorAll('[data-ckf]').forEach(cb => cb.addEventListener('change', () => {
+      togglePath(cb.dataset.ckf, cb.checked); renderTree();
     }));
     list.querySelectorAll('[data-tw]').forEach(tw => tw.addEventListener('click', () => {
       const p = tw.dataset.tw;
       if (TREE.open.has(p)) TREE.open.delete(p); else TREE.open.add(p);
       renderTree();
     }));
-    $('treeCount').textContent = TREE.sel.size ? `已选 ${TREE.sel.size} 个目录` : '未选择（= 不排除任何目录）';
+    const fileSet = new Set((TREE.files || []).map(f => f.path));
+    const fileN = [...TREE.sel].filter(p => fileSet.has(p)).length;
+    const dirN = TREE.sel.size - fileN;
+    $('treeCount').textContent = TREE.sel.size
+      ? `已选 ${TREE.sel.size} 项（目录 ${dirN} / 文件 ${fileN}）`
+      : '未选择（= 不排除任何目录或文件）';
   }
 
   $('treeSearch').addEventListener('input', () => { TREE.q = $('treeSearch').value; renderTree(); });
@@ -3695,8 +3822,10 @@
     writeSkipMem(TREE.repo || state.repo, list);
     // 触发 change：成本估算/检查估算立即按新过滤重算
     try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) { /* 老浏览器 */ }
+    // v2.14.3：确认选择后直接刷新左右两侧，别让用户以为「勾了没反应」
+    resyncSkipView();
     closeModal($('treeMask'));
-    toast(list.length ? `已排除 ${list.length} 个目录（已记住，下次自动带出）` : '已清空排除目录');
+    toast(list.length ? `已排除 ${list.length} 项（已记住，下次自动带出）` : '已清空排除清单');
   });
   $('btnSetTree').addEventListener('click', () => openTreePicker('setSkipDirs'));
   $('btnCostTree').addEventListener('click', () => openTreePicker('txtSkipDirs'));
@@ -3864,6 +3993,7 @@
       }
       state.benchEnabled = $('setBenchOn').checked;
       syncBenchEntry();
+      resyncSkipView();                 // v2.14.3：设置里的默认排除清单变了，左右两侧立刻同步
       closeModal($('settingsMask'));
       toast($('setAgentOn').checked ? '已保存：解读将交给本地 agent' : '模型设置已保存');
       refreshAgentBadge();
@@ -4104,6 +4234,7 @@
   $('chkFndSkipNonCode').addEventListener('change', refreshFndEstimate);
   $('txtFndSkipDirs').addEventListener('change', () => {
     writeSkipMem(state.repo, parseDirText($('txtFndSkipDirs').value));
+    resyncSkipView();                   // v2.14.3：排除清单改了，左右两侧立刻同步
     refreshFndEstimate();
   });
   $('btnFndCancel').addEventListener('click', () => closeModal($('fndGoMask')));
@@ -4389,6 +4520,9 @@
     if (!ctx) { toast('该处改动不在当前差异里（代码可能已变化）'); return; }
     const idx = state.files.findIndex(f => f.path === ctx.file);
     if (idx < 0) { toast('该处所在文件不在当前文件列表里'); return; }
+    // v2.14.3：目标文件可能正被「排除目录」藏着 —— 先切到「显示已排除」，
+    // 否则跳过去只有一片空白（旅程节点 / 说明卡跳转都会撞上）
+    if (!fileVisible(ctx.file)) { toggleExcluded(true); toast('该处所在文件在排除目录里，已临时显示'); }
     scheduleLoad(idx);
     const tryScroll = (n) => {
       const rows = [...document.querySelectorAll(`tr[data-hunk-id="${hunkId}"]`)];
