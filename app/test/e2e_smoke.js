@@ -50,7 +50,8 @@ async function ensureSession() {
     `既不能注册也不能登录（用户 ${user}）：${r.data.error || r.status}。` +
     '若目标实例已由真人注册，请用 ARGUS_USER / ARGUS_PASS 传入其凭据，或用 ISOLATE=1 起一个隔离实例');
   const setCookie = r.headers.get('set-cookie');
-  assert.ok(setCookie && /crv_token=/.test(setCookie), '登录应下发会话 Cookie');
+  // v2.15.6：会话 cookie 名带端口（crv_token_8799），不能写死名字 —— 只校验「下发了 <name>=<token>」
+  assert.ok(setCookie && /^[A-Za-z0-9_]+=[a-f0-9]+/.test(String(setCookie).trim()), '登录应下发会话 Cookie');
   return { enabled: true, author: r.data.user.username, cookie: setCookie.split(';')[0] };
 }
 
