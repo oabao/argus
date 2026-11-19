@@ -11,7 +11,8 @@
 //   · 前置：本机可用的 chromium（playwright-core）与 git。没有任何模型配置 → 旅程走 rule 降级，
 //     本测试正是断言这条「无模型也能用」的路径（来源必须如实说「本地规则」）。
 //   · 可选环境变量：PORT（首选端口，默认 8795）、JR_WORK（工作目录，默认 /tmp/jr-ui）、
-//     CHROME_PATH（chromium 可执行文件）、KEEP=1（失败时保留现场）、SHOT=<png 路径>（截一张图）。
+//     CHROME_PATH（chromium 可执行文件）、KEEP=1（失败时保留现场）、SHOT=<png 路径>（截一张图）、
+//     JR_BIG=1（额外跑「2000 处改动的全量渲染 + 概览点阵」慢用例；默认跳过，日常 6～8s）。
 //   · 不纳入 run_tests（需要浏览器与真实实例），与 test/ui_tree_kbd.js / test/ui_auth.js 同类。
 'use strict';
 const fs = require('fs');
@@ -193,6 +194,53 @@ async function blankPoint(sel) {
     }
     return null;
   }, sel);
+}
+
+// ---------- JR_BIG 慢用例的数据注入（默认不跑） ----------
+// 造 2000 个 hunk 的 git 仓库太慢也太脆，这里直接往产物文件里注入一份「规模等价」的 store：
+// 保留真实 hunks/contexts（页面照常渲染差异），只替换 journey。假 hunkId 用 8 位十六进制
+// （normalizeJourney 与前端都按这个格式认），但它们没有对应的差异锚点 —— 所以这条用例
+// **只断言渲染与缩放，不点节点跳转**（跳不到会 toast，属预期行为）。
+const BIG_N = 2000;
+
+function bigJourney() {
+  const order = [];
+  const nodes = {};
+  for (let i = 0; i < BIG_N; i++) {
+    const id = (0x10000000 + i).toString(16);          // 10000000…100007cf，恰好 8 位
+    order.push(id);
+    nodes[id] = {
+      t: '批量改动 ' + (i + 1),
+      why: '',
+      m: '批量模块',
+      f: 'src/bulk/f' + (i % 40) + '.js',
+      at: i + 1,
+      k: i % 5 === 0 ? 'test' : 'biz',                 // 顺带让类型筛选计数跑一遍 2000 个节点
+      c: 0
+    };
+  }
+  return {
+    v: 1,
+    mode: 'rule',
+    order,
+    nodes,
+    edges: {},
+    modules: [{ n: '批量模块', summary: '注入的 ' + BIG_N + ' 处改动，只用于验证规模渲染与缩放。' }],
+    knowledge: [
+      { lv: '概念', t: '全量渲染', short: '筛选只改视图、缩放只改密度，永不截断或分页。', where: 'public/app.js' },
+      { lv: '组件', t: '概览点阵', short: '每处改动一个点，描边色 = 类型，填充色 = 状态。', where: 'public/app.js' }
+    ],
+    stats: { hunks: BIG_N, coversAll: true, patched: 0, degraded: 'no-llm' },
+    at: new Date().toISOString()
+  };
+}
+
+function injectBigStore(key) {
+  const file = path.join(DATA, 'reviews', key + '.json');
+  const store = JSON.parse(fs.readFileSync(file, 'utf8'));
+  store.journey = bigJourney();
+  fs.writeFileSync(file, JSON.stringify(store, null, 2) + '\n', 'utf8');
+  return file;
 }
 
 let page = null;
@@ -437,6 +485,53 @@ let page = null;
     const closedByEsc = await waitFor(() => page.evaluate(() =>
       document.getElementById('jrDrawer').classList.contains('hidden')), 3000);
     check('按 Escape → 收起', !!closedByEsc);
+
+    // ========== JR_BIG 慢用例（默认跳过；JR_BIG=1 才跑） ==========
+    // 关注的是「2000 处改动的全量渲染与缩放」会不会卡死，而不是功能正确性（功能已由上面 47 条钉住）。
+    if (!process.env.JR_BIG) {
+      console.log('\n  · 跳过 JR_BIG（设 JR_BIG=1 跑 2000 节点慢用例）');
+    } else {
+      console.log('\n· JR_BIG：注入 ' + BIG_N + ' 节点 store，验渲染与缩放 …');
+      const errsBefore = errs.length;
+      const storeFile = injectBigStore(key);
+      console.log('  · 已注入 journey：' + storeFile.replace(WORK, '<work>'));
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      const tabReady = await waitFor(() => page.evaluate(() => !document.getElementById('jrTab').disabled), 40000);
+      check('JR_BIG 注入后页面正常加载（#jrTab 可点）', !!tabReady);
+
+      // 100% 标准档：2000 个完整节点卡
+      const t1 = Date.now();
+      await page.click('#jrTab');
+      const many = await waitFor(() => page.evaluate(() => document.querySelectorAll('#jrFlow .jr-node').length), 90000, 200);
+      const nodeMs = Date.now() - t1;
+      check('JR_BIG 100% 档渲染 ' + BIG_N + ' 个节点（全量、不截断）', many === BIG_N, 'nodes=' + many);
+      check('JR_BIG #jrTotalNo === 2000', (await textOf('#jrTotalNo')) === String(BIG_N), await textOf('#jrTotalNo'));
+      check('JR_BIG #jrCoverChip 仍 2000/2000 全覆盖',
+        /2000\/2000/.test(await textOf('#jrCoverChip')), await textOf('#jrCoverChip'));
+      check('JR_BIG 类型筛选计数跑完整 2000（全部 2000 / 业务 1600 / 测试 400）', await page.evaluate(() => {
+        const btns = [...document.querySelectorAll('#jrKindChips button')];
+        const get = k => {
+          const b = btns.find(x => x.dataset.jrKind === k);
+          return b ? Number((b.textContent || '').replace(/[^\d]/g, '')) : -1;
+        };
+        return get('all') === 2000 && get('biz') === 1600 && get('test') === 400;
+      }), await textOf('#jrKindChips'));
+
+      // 概览点阵档：2000 个点
+      const t2 = Date.now();
+      await page.click('#jrZoomFit');
+      const dots = await waitFor(() => page.evaluate(() => document.querySelectorAll('#jrFlow .jr-hdot').length), 90000, 200);
+      const dotMs = Date.now() - t2;
+      check('JR_BIG 概览点阵 ' + BIG_N + ' 个点', dots === BIG_N, 'dots=' + dots);
+      check('JR_BIG 点阵按模块分组（.jr-dgroup ≥ 1）',
+        await page.evaluate(() => document.querySelectorAll('#jrFlow .jr-dgroup').length) >= 1);
+      check('JR_BIG #jrZoomLab 显示「概览（点阵）」', (await textOf('#jrZoomLab')) === '概览（点阵）');
+
+      const total = nodeMs + dotMs;
+      console.log('  · JR_BIG 耗时：节点档 ' + nodeMs + 'ms · 点阵档 ' + dotMs + 'ms · 合计 ' + total + 'ms' +
+        (nodeMs > 5000 || dotMs > 5000 ? '（⚠ 单档超过 5s）' : '（单档均低于 5s）'));
+      check('JR_BIG 规模档未产生新的 console error', errs.length === errsBefore, errs.slice(errsBefore, errsBefore + 2).join(' | '));
+    }
 
     // m) 全程无脚本错误
     check('全程 pageerror 与 console error 均为 0', errs.length === 0, errs.slice(0, 3).join(' | '));

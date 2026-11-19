@@ -1,6 +1,7 @@
 // test/journey_test.js —— v2.14.0「代码走读旅程」后端契约测试（零依赖）
 // 覆盖：kind 判定（契约 §3）/ normalizeJourney 补齐丢弃（§1）/ gapInfo（§4）/ validateOrder（§6）
-//       无模型确定性降级（§4）/ 人工顺序保护（§2）
+//       无模型确定性降级（§4）/ 人工顺序保护（§2）/ 组件知识缓存按仓库隔离（§4）
+//       路由层响应形状（§6：GET 空态、progress 脏 id、order 非法排列、generate 入队）
 // 运行：node test/journey_test.js
 'use strict';
 const assert = require('assert');
@@ -418,6 +419,162 @@ function makeRepo() {
   });
 
   fs.rmSync(repo, { recursive: true, force: true });
+
+  // ---------- 7. 路由层契约（浏览器用例打不到的三条，QA 建议补） ----------
+  // 说明：这里只 mock req/res、用真实 LocalFsArtifactStore + 真 createApi，
+  // 验证「响应形状」而不是引擎行为（引擎行为在上面 1~6 已覆盖）。
+  const APP = path.join(__dirname, '..');
+  const { createApi } = require(path.join(APP, 'src/http/api'));
+  const { createArtifactStore } = require(path.join(APP, 'src/storage/artifactStore'));
+  const { createLlm } = require(path.join(APP, 'src/engine/llm'));
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-journey-api-'));
+  const store = createArtifactStore(null, dataDir);
+  const llm = createLlm(dataDir);              // 没有 settings.json → 无 apiKey（与线上降级同条件）
+  const enqueued = [];
+  const api = createApi({
+    artifacts: store,
+    queue: {
+      enqueue: (type, payload, label) => {
+        const j = { id: 'job-' + (enqueued.length + 1), type, payload, label };
+        enqueued.push(j); return j;
+      },
+      get: async () => null, cancel: () => false
+    },
+    llm, agent: null,
+    config: {}, appTitle: 'journey-api-test',
+    kb: { buildBlock: async () => ({ block: '', used: 0 }), retrieve: async () => [] },
+    rules: { load: () => ({}), save: d => d, deleteCustom: () => {} },
+    gitlab: { configured: () => false, baseUrl: '' },
+    archive: { archive: () => ({}), list: async () => [], readHtml: () => null, remove: () => {} },
+    auth: { enabled: false, userOf: () => null },
+    meta: { get: () => null, put: () => {} },
+    site: { get: () => null, configured: false, getDataDir: () => dataDir, switchTo: () => {} }
+  });
+  const mockRes = () => ({
+    status: 0, body: '', headers: {},
+    writeHead(code, headers) { this.status = code; Object.assign(this.headers, headers || {}); },
+    setHeader(k, v) { this.headers[k] = v; },
+    end(data) { this.body = data == null ? '' : String(data); },
+    json() { try { return JSON.parse(this.body); } catch (e) { return null; } }
+  });
+  async function call(method, url, body) {
+    const u = new URL(url, 'http://x');
+    const res = mockRes();
+    await api.handleApi({ url, method }, res, u.pathname, body || {}, null);
+    return res;
+  }
+
+  await ok('路由：GET /api/journey 无产物 → journey:null 且 progress 两个数组不为 undefined', async () => {
+    const r = await call('GET', '/api/journey?key=' + '0'.repeat(16));
+    const d = r.json();
+    assert.strictEqual(r.status, 200, 'body=' + r.body);
+    assert.strictEqual(d.journey, null, '无产物时 journey 必须是 null');
+    // 前端空态直接 .length / .indexOf，这里退化成 undefined 会白屏
+    assert.ok(Array.isArray(d.progress.visited), 'progress.visited 必须是数组：' + r.body);
+    assert.ok(Array.isArray(d.progress.confirmed), 'progress.confirmed 必须是数组：' + r.body);
+    assert.strictEqual(d.progress.visited.length, 0);
+    assert.strictEqual(d.progress.confirmed.length, 0);
+    assert.strictEqual(d.progress.at, null);
+  });
+
+  await ok('路由：/api/journey/progress 过滤非法 id → 200（不 400 不 500）且大小写归一去重', async () => {
+    const key = '1'.repeat(16);
+    await store.saveReview(key, {
+      repo: '', base: null, target: null, hunks: {}, contexts: {}, threads: {}, md: '', meta: null
+    });
+    const r = await call('POST', '/api/journey/progress', {
+      key,
+      visited: ['../../etc/passwd', 'zzzzzzzz', 'abcd1234', 'ABCD1234', '', '1234567'],
+      confirmed: ['deadbeef']
+    });
+    const d = r.json();
+    assert.strictEqual(r.status, 200, '脏 id 必须被静默过滤而不是报错：' + r.body);
+    assert.deepStrictEqual(d.visited, ['abcd1234'], '非法 id 丢弃 + 大小写归一后去重：' + r.body);
+    assert.deepStrictEqual(d.confirmed, ['deadbeef']);
+    // 落盘结果与响应一致（防止只改响应不写盘）
+    const saved = await store.loadReview(key);
+    assert.deepStrictEqual(saved.journeyProgress.visited, ['abcd1234']);
+    assert.deepStrictEqual(saved.journeyProgress.confirmed, ['deadbeef']);
+    // 第二轮（team-lead 给的原始形状）：只有 c60e35aa 合法 → 与已有值求并集，confirmed 的脏值不写入
+    const r2 = await call('POST', '/api/journey/progress', {
+      key, visited: ['zzzz', '123', 'c60e35aa'], confirmed: ['not-hex']
+    });
+    assert.strictEqual(r2.status, 200, 'body=' + r2.body);
+    assert.deepStrictEqual(r2.json().visited, ['abcd1234', 'c60e35aa'], '并集且只收 8 位 hex：' + r2.body);
+    assert.deepStrictEqual(r2.json().confirmed, ['deadbeef'], '脏 confirmed 不能清掉已有值：' + r2.body);
+  });
+
+  await ok('路由：/api/journey/order 重复/缺项 → 400 且不写盘；合法排列 → 200 写 manual', async () => {
+    const key = '2'.repeat(16);
+    const order = ['aaaaaaaa', 'bbbbbbbb', 'cccccccc'];
+    await store.saveReview(key, {
+      repo: '', base: null, target: null, hunks: {}, contexts: {}, threads: {}, md: '', meta: null,
+      journey: {
+        v: 1, at: new Date().toISOString(), mode: 'rule', model: '',
+        order, nodes: {}, edges: {}, modules: [], knowledge: [],
+        stats: { hunks: 3, modules: 0, knowledge: 0, coversAll: true, patched: 0, degraded: 'no-llm' }
+      }
+    });
+    const dup = await call('POST', '/api/journey/order', { key, order: ['aaaaaaaa', 'aaaaaaaa', 'bbbbbbbb'] });
+    assert.strictEqual(dup.status, 400, '重复 id 应 400：' + dup.body);
+    const short = await call('POST', '/api/journey/order', { key, order: ['aaaaaaaa', 'bbbbbbbb'] });
+    assert.strictEqual(short.status, 400, '缺项应 400：' + short.body);
+    const extra = await call('POST', '/api/journey/order', { key, order: [...order, 'dddddddd'] });
+    assert.strictEqual(extra.status, 400, '越界 id 应 400：' + extra.body);
+    const beforeManual = (await store.loadReview(key)).journey.manual;
+    assert.strictEqual(beforeManual, undefined, '失败的请求不能留下 manual');
+
+    const good = await call('POST', '/api/journey/order', { key, order: ['cccccccc', 'aaaaaaaa', 'bbbbbbbb'] });
+    assert.strictEqual(good.status, 200, 'body=' + good.body);
+    assert.deepStrictEqual(good.json().manual.order, ['cccccccc', 'aaaaaaaa', 'bbbbbbbb']);
+    const after = (await store.loadReview(key)).journey;
+    assert.deepStrictEqual(after.manual.order, ['cccccccc', 'aaaaaaaa', 'bbbbbbbb'], 'manual 必须落盘');
+    assert.deepStrictEqual(after.order, order, '改人工顺序不能动 order 本身');
+  });
+
+  // team-lead 问的语义边界：已有 manual 时再 POST 一次 order 会怎样？
+  // 实测：**直接覆盖**（manual 是「当前这一份人工顺序」的单值状态，拖动就是不停改写它），
+  // 不需要二次确认——「覆盖确认」只属于「重新生成」（生成会重排 order，人工顺序可能失效），
+  // 而改 order 不触碰 order 本身，所以两者语义不冲突。
+  await ok('路由：已有 manual 时再次 POST order → 直接覆盖同名一份 manual（无确认，与 generate 的覆盖确认分工不冲突）', async () => {
+    const key = '2'.repeat(16);            // 复用上一条用例留下的 journey + manual
+    const prev = (await store.loadReview(key)).journey.manual;
+    assert.ok(prev && prev.order.length === 3, '前置：应已有 manual');
+
+    const r = await call('POST', '/api/journey/order', { key, order: ['bbbbbbbb', 'cccccccc', 'aaaaaaaa'] });
+    assert.strictEqual(r.status, 200, 'body=' + r.body);
+    assert.deepStrictEqual(r.json().manual.order, ['bbbbbbbb', 'cccccccc', 'aaaaaaaa']);
+    const cur = (await store.loadReview(key)).journey;
+    assert.deepStrictEqual(cur.manual.order, ['bbbbbbbb', 'cccccccc', 'aaaaaaaa'], 'manual 被抓新的覆盖');
+    assert.ok(cur.manual.at >= prev.at, 'manual.at 必须刷新（at 是字符串 ISO，可比较）');
+    assert.deepStrictEqual(cur.order, ['aaaaaaaa', 'bbbbbbbb', 'cccccccc'], 'order 始终不变');
+
+    // 边角：覆盖后仍存在 manual，所以「重新生成」依旧要覆盖确认（两者互不影响）
+    assert.ok(cur.manual, 'manual 仍在 → 下次 generate 仍会弹 needOverwriteConfirm');
+  });
+
+  await ok('路由：/api/journey/generate 无模型也照常入队（降级发生在任务内，不在入口拦）', async () => {
+    const repo2 = makeRepo();
+    const r = await call('POST', '/api/journey/generate', {
+      repo: repo2, base: 'main', target: 'feature', confirmCost: true
+    });
+    const d = r.json();
+    assert.strictEqual(r.status, 200, 'body=' + r.body);
+    assert.ok(d.jobId, '应返回 jobId：' + r.body);
+    assert.strictEqual(enqueued.length, 1);
+    assert.strictEqual(enqueued[0].type, 'journey', '必须入队 journey 任务');
+    assert.ok(/^走读旅程：\d+ 步$/.test(enqueued[0].label), '队列标签：' + enqueued[0].label);
+    assert.strictEqual(enqueued[0].payload.key, store.storeKey(repo2, 'main', 'feature'), 'key 必须由服务端重算');
+    // 同一比对再请求一次：没有 manual → 不该弹覆盖确认
+    const again = await call('POST', '/api/journey/generate', {
+      repo: repo2, base: 'main', target: 'feature', confirmCost: true
+    });
+    assert.strictEqual(again.status, 200);
+    assert.ok(again.json().jobId, '无 manual 时第二次也应直接入队：' + again.body);
+    fs.rmSync(repo2, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
 
   console.log(`\n结果：${pass} 通过，${fail} 失败`);
   process.exit(fail ? 1 : 0);
