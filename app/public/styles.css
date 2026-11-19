@@ -1393,3 +1393,6 @@ tr.err-row button.expander { color: var(--sev-major); }
 .jr-node .jr-grip.locked { cursor: default; opacity: 0.45; }
 .jr-ok:disabled { opacity: 0.4; cursor: not-allowed; }
 .jr-ok:disabled:hover { border-color: var(--border-2); color: var(--faint); }
+
+/* 走读顺序区的键盘提示：单独一行，颜色更淡（只写真正绑定的键，见 jr 段的 keydown 处理） */
+.jr-tip .jr-kb { display: block; margin-top: 2px; color: var(--faint); opacity: 0.9; }

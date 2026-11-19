@@ -84,11 +84,15 @@ async function waitJob(id, timeoutMs) {
 }
 
 // ---------- 隔离副本 + 实例 ----------
-// 端口可能被别的实例占着（团队并行开发时很常见）：逐个往后探一个空闲的，绝不连到别人的实例上。
-// 起来之后再用 /api/version 的 pid 核对「响应的确实是我启的进程」。
+// 端口可能被别的实例占着（团队并行开发时很常见）：逐个往后探一个空闲的，绝不连到别人的实例上；
+// 起来之后再用 /api/version 的 pid 核对「响应的确实是我启的进程」。探到的端口也可能在 spawn 之前
+// 被别的进程抢走（并发跑测试时真会撞上）→ 绑定失败就换下一个端口重试，最多 4 轮。
+const triedPorts = new Set();
+
 async function pickPort() {
   for (let i = 0; i < 12; i++) {
     const p = WANT_PORT + i;
+    if (triedPorts.has(p)) continue;
     let busy = false;
     try { await fetch('http://127.0.0.1:' + p + '/api/version'); busy = true; } catch (e) { busy = false; }
     if (busy) continue;
@@ -108,21 +112,41 @@ function prepareCopy() {
 }
 
 async function startServer() {
-  const env = Object.assign({}, process.env, { CRV_CONFIG: path.join(APP, 'config.yaml') });
-  server = spawn(process.execPath, ['server.js', String(PORT)], {
-    cwd: APP, env, stdio: ['ignore', 'pipe', 'pipe']
-  });
-  const collect = d => { serverLog += String(d); if (serverLog.length > 20000) serverLog = serverLog.slice(-12000); };
-  server.stdout.on('data', collect);
-  server.stderr.on('data', collect);
-  server.on('exit', code => { serverLog += '\n[server exit ' + code + ']'; });
-  const up = await waitFor(async () => {
-    const r = await fetch(BASE + 'api/version');
-    if (!r.ok) return false;
-    const j = await r.json();
-    return j && j.pid === server.pid;      // 必须是本进程，不是别人占着端口的实例
-  }, 25000, 250);
-  if (!up) throw new Error('实例没起来（端口 ' + PORT + '）：\n' + serverLog.slice(-1200));
+  let lastLog = '';
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const port = await pickPort();
+    triedPorts.add(port);
+    const env = Object.assign({}, process.env, { CRV_CONFIG: path.join(APP, 'config.yaml') });
+    serverLog = '';
+    server = spawn(process.execPath, ['server.js', String(port)], {
+      cwd: APP, env, stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const child = server;
+    const collect = d => {
+      if (child !== server) return;                      // 已经被换掉的旧进程，日志不再混进来
+      serverLog += String(d);
+      if (serverLog.length > 20000) serverLog = serverLog.slice(-12000);
+    };
+    child.stdout.on('data', collect);
+    child.stderr.on('data', collect);
+    child.on('exit', code => collect('\n[server exit ' + code + ']'));
+    // 就绪判定：必须是我这个 pid 在回答；进程提前退出（典型：端口刚被别人抢走）→ 立刻换端口重试
+    const outcome = await waitFor(async () => {
+      if (child.exitCode !== null) return 'exited';
+      const r = await fetch(BASE + 'api/version');
+      if (!r.ok) return false;
+      const j = await r.json();
+      return j && j.pid === child.pid ? 'up' : false;
+    }, 15000, 200);
+    if (outcome === 'up') {
+      PORT = port;
+      return;
+    }
+    lastLog = serverLog;
+    try { child.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
+    await sleep(300);
+  }
+  throw new Error('实例没起来（试过端口 ' + [...triedPorts].join('/') + '）：\n' + lastLog.slice(-1200));
 }
 
 function cleanup() {
@@ -180,9 +204,8 @@ let page = null;
     console.log('代码走读旅程（v2.14.0）浏览器级验证');
     console.log('· 准备隔离副本 + 起实例（首选端口 ' + WANT_PORT + '）…');
     prepareCopy();
-    await pickPort();
-    console.log('  · 实例端口：' + PORT);
     await startServer();
+    console.log('  · 实例端口：' + PORT);
     await http('POST', '/api/site/init', { dataDir: DATA });
 
     // ---------- HTTP 造数据：差异 → 旅程（无模型 → rule 降级，预期路径） ----------
