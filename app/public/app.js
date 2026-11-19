@@ -883,12 +883,37 @@
 
   // 分支下拉回填 + 重新看差异（历史恢复的最后一步，git/local 共用）
   async function finishRestoreFromHistory(it) {
-    const baseSel = $('baseBranch'), targetSel = $('targetBranch');
-    const hasOption = (sel, v) => Array.prototype.some.call(sel.options || [], o => o.value === v);
-    if (it.base && hasOption(baseSel, it.base)) baseSel.value = it.base;
-    if (it.target && hasOption(targetSel, it.target)) targetSel.value = it.target;
-    if (baseSel.value && targetSel.value) await loadDiff();
-    toast(`已恢复到 ${it.base} → ${it.target}`);
+    const baseEl = $('baseBranch'), targetEl = $('targetBranch');
+    // v2.9.5 起分支控件是 input + datalist（不再是 select）。原先这里用 sel.options 判断
+    // 「分支是否存在」，对 input 来说 options 恒为 undefined → 条件永远不成立 → 分支停在
+    // 仓库默认值（main → 当前分支），表现为「切了历史记录，分支和 diff 都不刷新」。
+    // 现在直接回填历史里的分支，再按各自 datalist 里的分支名给出「已不在仓库里」的提醒。
+    const listValues = listId => {
+      const list = $(listId);
+      return list ? [...list.querySelectorAll('option')].map(o => o.value) : [];
+    };
+    const baseList = listValues('baseBranchOpts'), targetList = listValues('targetBranchOpts');
+    const missing = [];
+    if (it.base) {
+      baseEl.value = it.base;
+      if (baseList.length && !baseList.includes(it.base)) missing.push(it.base);
+    }
+    if (it.target) {
+      targetEl.value = it.target;
+      if (targetList.length && !targetList.includes(it.target)) missing.push(it.target);
+    }
+    if (!baseEl.value || !targetEl.value) {
+      cfgError('这条历史记录没有记录完整的分支信息，无法恢复差异');
+      return;
+    }
+    if (baseEl.value === targetEl.value) {
+      cfgError('这条历史记录的基准分支与目标分支相同，没有可恢复的差异');
+      return;
+    }
+    await loadDiff();
+    toast(missing.length
+      ? `已恢复到 ${it.base} → ${it.target}（注意：${missing.join(' / ')} 已不在当前仓库分支里）`
+      : `已恢复到 ${it.base} → ${it.target}`);
   }
 
   // v2.5：从历史恢复 —— git 来源先更新代码（目录还在就 fetch，被删了就按原地址重新克隆），再看差异
