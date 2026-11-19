@@ -35,6 +35,8 @@ const ROUTE_PERMS = {
   'POST /api/journey/order': 'developer',
   'POST /api/journey/progress': 'developer',
   'GET /api/journey': 'viewer',
+  // v2.14.2：任务列表（刷新后恢复进度框）—— 只读，与 /api/job 同口径
+  'GET /api/jobs': 'viewer',
   // v2.6.30 安全修复：/api/diff 会把评审上下文落盘（reviews/<key>.json），不是纯读操作，不能再按缺省 viewer 放行
   'POST /api/diff': 'developer',
   'POST /api/findings/generate': 'reviewer',

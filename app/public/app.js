@@ -698,6 +698,7 @@
     saveState();
     maybePromptStale(r.stale);
     autoFoldConfig();   // 差异出来后把配置区收起来，把版面让给 diff
+    resumeJobs();       // v2.14.2：刷新/切换评审后把仍在跑的任务进度框接回来
     if (r.hasReview) toast(`已复用已有产物（${Object.keys(state.store.hunks).length} 处说明）`);
   }
 
@@ -2804,7 +2805,7 @@
       metaEl.appendChild(chip);
     } else {
       metaEl.textContent = meta
-        ? `产物：${meta.model} · ${meta.generatedAt.slice(0, 16).replace('T', ' ')} · 已覆盖 ${n}/${total} 处` +
+        ? `产物：${meta.model || '未记录模型'} · ${meta.generatedAt ? String(meta.generatedAt).slice(0, 16).replace('T', ' ') : '时间未知'} · 已覆盖 ${n}/${total} 处` +
           (meta.kbUsed ? ` · 知识库命中 ${meta.kbUsed} 段` : '') +
           (meta.findingsModel ? ` · 发现模型 ${meta.findingsModel}` : '')
         : `尚未生成说明（共 ${total} 处改动可解读）`;
@@ -3336,6 +3337,9 @@
     const boxId = jobBoxId(jobId);
     let box = document.getElementById(boxId);
     if (!box) {
+      // v2.14.2：新一轮任务开始前，先把上一轮「已结束」的进度框清掉 ——
+      // 否则「停止后重跑」会同时挂两个框，旧的一直赖在页面上。
+      document.querySelectorAll('#jobBar .progress[data-finished="1"]').forEach(el => el.remove());
       box = document.createElement('div'); box.id = boxId;
       box.className = 'progress';
       box.dataset.jobId = String(jobId);
@@ -3352,6 +3356,8 @@
     box.title = '';
     const linesEl = box.querySelector('.progress-lines');
     const stopBtn = box.querySelector('.progress-head button');
+    // 只读角色不该看到「停止」：点了必然 403，徒增困惑（v2.14.2）
+    if (stopBtn && typeof roleAllows === 'function' && !roleAllows('POST /api/job/cancel')) stopBtn.remove();
     let stopRequested = false;
     stopBtn.addEventListener('click', async () => {
       if (stopRequested) return;
@@ -3362,6 +3368,8 @@
         await api('/api/job/cancel', { id: jobId });
         toast('已请求停止：当前文件跑完后即停，已生成的部分会保留');
       } catch (e) {
+        // 任务已经结束（服务端 404「任务不存在或已结束」）→ 这个框没有存在的意义，直接收掉
+        if (/不存在|已结束/.test(e.message || '')) { box.remove(); toast('该任务已结束'); return; }
         stopRequested = false; stopBtn.disabled = false; stopBtn.textContent = '停止';
         toast(e.message);
       }
@@ -3390,7 +3398,8 @@
               ? esc(what) + '已停止：已生成的部分已保留，可用「只补缺失」继续'
               : esc(what) + '完成并已保存');
           }
-          setTimeout(() => box.remove(), isCanceled ? 10000 : 6000);
+          box.dataset.finished = '1';
+          setTimeout(() => box.remove(), isCanceled ? 1500 : 5000);
         }
       } catch (e) {
         // v2.7.0：断网 / 超时不许静默：保留进度框，告诉用户任务可能还在跑，并给重连入口
@@ -3398,6 +3407,21 @@
         renderJobDisconnected(box, what, jobId, e);
       }
     }, 1200);
+  }
+
+  // v2.14.2：刷新页面后把「还在跑」的任务接回来。
+  // 进度框原本只由 pollJob 在提交时创建、只活在内存里，刷新即丢 —— 用户既看不到进度，
+  // 也没有「停止 / 重跑」的入口，只能重启服务。现在按 key 拉一次 pending/running 的任务重建。
+  const JOB_TYPE_LABEL = { generate: 'AI 说明', findings: 'AI 检查', journey: '走读旅程', critic: '审稿' };
+  async function resumeJobs() {
+    if (!state.key) return 0;
+    let r;
+    try { r = await api('/api/jobs?key=' + encodeURIComponent(state.key) + '&active=1'); }
+    catch (e) { return 0; }        // 旧版服务端没有该接口 → 静默跳过，不影响主流程
+    const jobs = (r && r.jobs) || [];
+    jobs.forEach(j => pollJob(j.id, JOB_TYPE_LABEL[j.type] || j.label || '任务'));
+    if (jobs.length) toast(`已恢复 ${jobs.length} 个进行中的任务（可继续看进度或停止）`);
+    return jobs.length;
   }
 
   // ---------- 知识库 ----------

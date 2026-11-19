@@ -1646,6 +1646,20 @@ function createApi(deps) {
       if (job.partial !== undefined && job.partial !== null) out.partial = job.partial;
       return json(res, 200, out);
     }
+    // v2.14.2：按评审 key 列任务 —— 刷新页面后前端凭它恢复进度框与「停止」按钮。
+    // 只回该 key 的任务、且不带 payload（payload 里有用户填的改动背景等输入）。
+    if (req.method === 'GET' && pathname === '/api/jobs') {
+      const key = String(q.get('key') || '');
+      if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: 'key 不合法' });
+      if (typeof queue.listByKey !== 'function') return json(res, 200, { jobs: [] });
+      const rows = await queue.listByKey(key, { activeOnly: q.get('active') === '1' });
+      return json(res, 200, {
+        jobs: (rows || []).map(j => ({
+          id: j.id, type: j.type, label: j.label, status: j.status,
+          createdAt: j.createdAt, progress: (j.progress || []).slice(-20)
+        }))
+      });
+    }
     if (req.method === 'POST' && pathname === '/api/job/cancel') {
       const ok = queue.cancel(body.id);
       return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '任务不存在或已结束' });

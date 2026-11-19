@@ -61,6 +61,19 @@ class InProcessQueue {
     try { return await this.meta.get('jobs', id); } catch (e) { return null; }
   }
 
+  // v2.14.2：按评审 key 列任务 —— 前端刷新后凭它把「还在跑的」进度框与停止按钮恢复出来。
+  // 只读元数据集合，不改任务状态；activeOnly 时只回 pending/running。
+  async listByKey(key, opts) {
+    const activeOnly = !!(opts && opts.activeOnly);
+    let rows = [];
+    try { rows = await this.meta.list('jobs'); } catch (e) { rows = []; }
+    const k = String(key || '');
+    return (rows || [])
+      .filter(j => j && j.payload && String(j.payload.key || '') === k)
+      .filter(j => !activeOnly || ['pending', 'running'].includes(j.status))
+      .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  }
+
   report(job, line) {
     const p = Array.isArray(job.progress) ? job.progress : (job.progress = []);
     p.push(line);
