@@ -1025,12 +1025,25 @@
     const before = coveredHunkIds().size;
     state.coveredIds = new Set(ids);
     const after = coveredHunkIds().size;
-    if (after !== before) {
+    if (after !== before) scheduleLiveUi();
+    return after - before;
+  }
+
+  // 合并刷新：每完成一个文件就全量重绘一次覆盖率，几千处的任务会把主线程拖住
+  // （updateCoverage 会遍历所有块与行）。这里最多 1.2s 刷一次，够快也不卡。
+  let liveUiTimer = null, liveUiAt = 0;
+  function scheduleLiveUi() {
+    if (liveUiTimer) return;
+    const run = () => {
+      liveUiTimer = null;
+      liveUiAt = Date.now();
       updateCoverage();      // 行右缘/文件标题的「x/y 处已有说明」
       renderFileList();      // 左侧文件树的计数
       updateReviewBar({});   // 顶部「已覆盖 N 处」
-    }
-    return after - before;
+    };
+    // 距上次刷新够久就立刻刷（第一处完成要立刻可见），否则排到 1.2s 后再刷（合并高频变化）
+    const wait = Math.max(0, 1200 - (Date.now() - liveUiAt));
+    liveUiTimer = setTimeout(run, wait);
   }
 
   // 悬停时按需取单条说明（生成进行中还没整份刷新时用）
