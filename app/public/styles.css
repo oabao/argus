@@ -347,12 +347,33 @@ main { display: flex; align-items: flex-start; flex: 1 1 auto; min-height: 0; ov
 .file-ph button.mini { margin-left: auto; }
 .file-ph.loading .ph-hint { color: var(--primary); }
 
+/* v2.14.4：文件树工具条 —— 状态独占一行、按钮独占一行。
+   之前是单行 flex + #loadStat{flex:1}：状态文案一变长（加「另有 N 个已排除」），
+   剩余宽度被压到几十像素，中文就逐字换行，按钮还盖在文字上（用户截图里的样子）。
+   现在：状态行 flex-basis 100% 强制换行，按钮行自己 wrap，谁也不会挤谁。 */
 .file-tips {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   padding: 4px 8px 6px; font-size: 12px; color: var(--faint);
 }
-.file-tips #loadStat { flex: 1; }
-.file-tips button.mini { padding: 2px 8px; font-size: 12px; }
+.file-tips #loadStat {
+  flex: 1 0 100%;          /* 独占一整行 */
+  min-width: 0;
+  display: block;
+  line-height: 1.5;
+  overflow-wrap: anywhere; /* 极端窄栏下按词换行，不再逐字竖排 */
+}
+.file-tips button.mini {
+  padding: 2px 8px; font-size: 12px;
+  flex: 0 0 auto;          /* 按钮不参与压缩 */
+  white-space: nowrap;     /* 标签永不拆字 */
+}
+/* v2.14.4：文件树底部「已隐藏 N 个文件」脚注 —— 左对齐单行 + 省略号，不再两行居中 */
+.ft-note {
+  margin: 4px 0 0; padding: 4px 6px;
+  font-size: 12px; color: var(--faint);
+  background: var(--bg); border: 1px dashed var(--border); border-radius: 6px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 table.diff { width: 100%; border-collapse: collapse; font-family: Menlo, Consolas, monospace; font-size: 12px; }
 .diff-wrap { overflow-x: auto; }
 table.diff td { vertical-align: top; }

@@ -291,6 +291,37 @@ async function pickerDone() {
     const stat = await page.textContent('#loadStat');
     check('#loadStat 说明还有文件被排除', /另有 1 个已排除/.test(stat || ''), stat);
 
+    // a2) 排版（v2.14.4：用户截图里状态文案被压成一字一行、按钮盖在文字上）
+    //     判据用几何量，不看具体文案：状态行 ≤2 行、不横向溢出、与按钮纵向不重叠、按钮文字不折行。
+    const measureTips = () => page.evaluate(() => {
+      const tips = document.getElementById('fileTips');
+      const statEl = document.getElementById('loadStat');
+      const sb = statEl.getBoundingClientRect();
+      const lh = parseFloat(getComputedStyle(statEl).lineHeight) || 18;
+      const btns = [...tips.querySelectorAll('button')].map(b => b.getBoundingClientRect());
+      return {
+        statLines: Math.round(sb.height / lh),
+        clippedX: tips.scrollWidth > tips.clientWidth + 1,
+        overlap: btns.some(b => b.left < sb.right - 1 && b.top < sb.bottom - 1 && b.bottom > sb.top + 1),
+        btnTaller: btns.some(b => b.height > sb.height + 8),   // 按钮被挤成多行会明显变高
+        statH: Math.round(sb.height)
+      };
+    });
+    const layout = await measureTips();
+    check('工具条排版：状态行 ≤2 行、不横向溢出、按钮不压字',
+      layout.statLines <= 2 && !layout.clippedX && !layout.overlap && !layout.btnTaller,
+      JSON.stringify(layout));
+
+    // 侧栏压到 240px（用户截图里就是窄栏）也得一样干净
+    const narrowTag = await page.addStyleTag({ content: '#sidebar{width:240px !important}' });
+    await page.waitForTimeout(150);
+    const narrow = await measureTips();
+    check('侧栏 240px 下状态仍不竖排、按钮仍不压字',
+      narrow.statLines <= 2 && !narrow.clippedX && !narrow.overlap && !narrow.btnTaller,
+      JSON.stringify(narrow));
+    await narrowTag.evaluate(n => n.remove());
+    await page.waitForTimeout(100);
+
     // b) 选择器里必须能勾到「根目录下的单个文件」（问题②：以前列表只有目录）
     console.log('· 清空后从「文件树选…」勾 CLAUDE.md …');
     await page.evaluate(k => localStorage.removeItem('crv_skipdirs:' + k), REPO);

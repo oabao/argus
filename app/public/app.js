@@ -1101,11 +1101,16 @@
     const b = $('btnEyeSkip');
     if (!b) return;
     b.classList.toggle('active', !!state.showExcluded);
+    // v2.14.4：带上数量 —— 「有几个被排除」是这排按钮里最该一眼看到的信息，
+    // 放在状态文案里会把那一行撑成两行，挂在按钮上既省地方又挨着动作。
+    const n = (state.files || []).filter(f => isExcludedFile(f.path)).length;
     // v2.9.9：按钮上带文字，说明「点了会发生什么」——之前只有一个图标，谁也不知道是啥
-    b.textContent = state.showExcluded ? '🙈 隐藏已排除' : '👁 显示已排除';
-    b.title = state.showExcluded
+    b.textContent = (state.showExcluded ? '🙈 隐藏已排除' : '👁 显示已排除') + (n ? ` (${n})` : '');
+    b.title = (state.showExcluded
       ? '当前正在显示「已排除目录」里的文件（点击隐藏它们）'
-      : '当前隐藏了「已排除目录」里的文件（点击显示；排除目录在生成/检查确认窗或设置里配置）';
+      : '当前隐藏了「排除清单」里的文件（点击显示）')
+      + (n ? `\n当前有 ${n} 个文件落在排除清单里` : '\n当前没有文件被排除')
+      + '\n排除清单在生成/检查确认窗或设置里配置';
   }
   function syncExpandBtn() {
     const b = $('btnExpandAll');
@@ -1165,8 +1170,9 @@
     // v2.9.8：默认隐藏「已排除目录」里的文件；👁 打开时显示（半透明 + 「已排除」徽章）
     const excluded = matched.filter(e => isExcludedFile(e.path));
     const entries = state.showExcluded ? matched : matched.filter(e => !isExcludedFile(e.path));
+    // v2.14.4：脚注改成左对齐单行 —— 原来借 .empty 的居中样式，在窄栏里被折成两行居中，很散
     const note = excluded.length && !state.showExcluded
-      ? `<div class="empty" style="padding:6px 8px">已隐藏 ${excluded.length} 个文件（落在排除目录，点右上 👁 显示）</div>`
+      ? `<div class="ft-note" title="这些文件落在排除清单里，已从文件树与右侧 diff 隐藏；点上方「👁 显示已排除」可临时查看">已隐藏 ${excluded.length} 个文件 · 点上方 👁 显示</div>`
       : '';
     if (!entries.length) {
       // v2.6.30：区分两种「空」——筛选把文件筛没了 vs 本次比对本来就没有差异（后者 diff 区有完整空状态）
@@ -1832,11 +1838,17 @@
     const total = vis.length;
     const loaded = vis.filter(f => state.fileCache.has(f.path)).length;
     const hiddenN = state.files.length - total;
+    // v2.14.4：文案收短（窄侧栏里放得下），完整解释挪到 title —— 用户截图里这一行被撑成了竖排
     el.textContent = total
-      ? `已加载 ${loaded}/${total} 个文件` + (hiddenN ? `（另有 ${hiddenN} 个已排除，未加载）` : '')
+      ? `已加载 ${loaded}/${total} 个文件` + (hiddenN ? ` · 另有 ${hiddenN} 个已排除` : '')
       : '';
+    el.title = hiddenN
+      ? `共 ${state.files.length} 个文件，其中 ${hiddenN} 个落在排除清单里（未加载它们的差异）。` +
+        '点「👁 显示已排除」可以临时查看。'
+      : (total ? `共 ${total} 个文件，已加载 ${loaded} 个的差异` : '');
     const btn = $('btnLoadAll');
     if (btn) btn.disabled = !total || loaded >= total;
+    syncEyeBtn();          // 排除数量挂在 👁 按钮上，状态一变就要跟着变
   }
 
   $('btnLoadAll').addEventListener('click', () => {
