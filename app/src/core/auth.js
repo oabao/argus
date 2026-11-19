@@ -105,8 +105,15 @@ const LOGIN_MAX_FAILS = 5;
 const LOGIN_LOCK_MS = 10 * 60 * 1000;
 const LOGIN_LOCK_MSG = '尝试次数过多，请 10 分钟后再试';
 
+// v2.15.6：会话 cookie 的默认名**带端口**。
+// 起因：浏览器 cookie 不区分端口（RFC 6265 只按 host 隔离），同一台机器跑两个实例
+// （8799 / 8899）会共用同一个 crv_token：谁后登录就把对方的覆盖掉，表现为「一个登录成功，
+// 另一个就要重新登录」。cookie 名里带端口即可天然隔离；反向代理场景（Host 无端口）不受影响，
+// 因为那种情况本来就该用不同域名（域名已经隔离了 cookie）。
+const LEGACY_COOKIE = 'crv_token';
+
 class Auth {
-  constructor(dataDir, cfg, metaRepo) {
+  constructor(dataDir, cfg, metaRepo, opts) {
     this.dataDir = dataDir;
     this.usersFile = path.join(dataDir, 'users.json');
     this.meta = metaRepo;
@@ -122,6 +129,8 @@ class Auth {
       ? null
       : asBool(authCfg.allowSignup, true);
     this.ownerCfg = authCfg.owner || null; // {username, password}（可选：脚本化预置所有者）
+    // cookie 名：config 里显式配了就用配置（多实例部署可各配一个），否则用调用方给的（server.js 传端口）
+    this.cookieName = String(authCfg.cookieName || (opts && opts.cookieName) || LEGACY_COOKIE);
     this.sessions = new Map(); // token -> {userId, createdAt, expiresAt}
     this.loginFails = new Map(); // 'ip|username' -> { count, until }（加固 10：登录限流，内存级）
     this._ensureUsers();
@@ -287,13 +296,18 @@ class Auth {
 
   logout(token) { if (token) this._dropSession(token); }
 
-  // 从请求头解析令牌（Cookie: crv_token=...，或 Authorization: Bearer ...）
+  // 从请求头解析令牌（Cookie: <cookieName>=...，或 Authorization: Bearer ...）
+  // 兼容：升级前写下的 crv_token 仍然认（只读），避免老用户被迫重新登录一次。
   tokenOf(req) {
     const auth = req.headers && req.headers.authorization;
     if (auth && /^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
     const cookie = (req.headers && req.headers.cookie) || '';
-    const m = /(?:^|;\s*)crv_token=([a-f0-9]+)/.exec(cookie);
-    return m ? m[1] : null;
+    const pick = name => {
+      const re = new RegExp('(?:^|;\\s*)' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '=([a-f0-9]+)');
+      const m = re.exec(cookie);
+      return m ? m[1] : null;
+    };
+    return pick(this.cookieName) || (this.cookieName === LEGACY_COOKIE ? null : pick(LEGACY_COOKIE));
   }
 
   userOf(req) {

@@ -74,7 +74,8 @@ const agent = createAgent({ llm, dataDir: DATA_DIR, config });
 const rules = createRules(DATA_DIR);
 const gitlab = createGitlab(config);
 const archive = createArchive(DATA_DIR, meta, buildReportHtml);
-const auth = new Auth(DATA_DIR, config, meta);
+// v2.15.6：cookie 名默认带端口 —— 浏览器 cookie 不区分端口，同机多实例会互相顶掉登录态
+const auth = new Auth(DATA_DIR, config, meta, { cookieName: 'crv_token_' + PORT });
 const appTitle = config.title || '智鉴 Argus';
 // v2.4：把 git 地址拉到用户指定的工作目录（只写空目录，已存在由 api 层提前 409 拦住）
 const { cloneRepo, fetchRepo, listBranches } = require('./src/core/git');

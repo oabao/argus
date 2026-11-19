@@ -43,6 +43,9 @@ queue:
 #   owner:                 # 可选：脚本化预置所有者（配了它就跳过「创建所有者账号」引导）
 #     username: admin
 #     password: change-me-now
+#   cookieName: crv_token_8799   # v2.15.6：会话 cookie 的名字。不写时自动带上端口（crv_token_<端口>）——
+#                           # 浏览器 cookie 不区分端口，同一台机器跑两个实例（8799 / 8899）会共用一个 cookie，
+#                           # 谁后登录就把对方顶下线。带端口即可天然隔离；多实例部署也可以各自显式配一个名字。
 
 # security:
 #   # 团队模式（auth 开启）下的仓库路径白名单：收 repo 绝对路径的接口（/api/repo、/api/files、/api/diff、

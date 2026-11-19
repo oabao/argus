@@ -290,6 +290,12 @@ function createApi(deps) {
   const saveStore = (key, store) => artifacts.saveReview(key, store);
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
 
+  // v2.15.6：会话 cookie 名跟随实例（默认带端口），避免同机多实例互相顶掉登录态
+  function setSessionCookie(res, token) {
+    const name = (auth && auth.cookieName) || 'crv_token';
+    res.setHeader('Set-Cookie', `${name}=${token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax`);
+  }
+
   const currentUser = (req) => {
     if (auth && auth.userOf) {
       const u = auth.userOf(req);
@@ -541,7 +547,7 @@ function createApi(deps) {
       const ip = (req.socket && req.socket.remoteAddress) || '';
       const r = auth.login(body.username, body.password, ip);
       if (!r.ok) return json(res, 401, { error: r.error });
-      res.setHeader('Set-Cookie', `crv_token=${r.token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax`);
+      setSessionCookie(res, r.token);
       return json(res, 200, { ok: true, user: r.user, ...authFlags() });
     }
     if (req.method === 'POST' && pathname === '/api/auth/register') {
@@ -549,12 +555,12 @@ function createApi(deps) {
       if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: '当前为免登录模式，无需注册' });
       const r = auth.register({ username: body.username, password: body.password, displayName: body.displayName });
       if (!r.ok) return json(res, 400, { ok: false, error: r.error, code: r.code || null });
-      res.setHeader('Set-Cookie', `crv_token=${r.token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax`);
+      setSessionCookie(res, r.token);
       return json(res, 200, { ok: true, token: r.token, user: r.user, ...authFlags() });
     }
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
       if (auth && auth.enabled) auth.logout(auth.tokenOf(req));
-      res.setHeader('Set-Cookie', 'crv_token=; HttpOnly; Path=/; Max-Age=0');
+      res.setHeader('Set-Cookie', (auth && auth.cookieName ? auth.cookieName : 'crv_token') + '=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax');
       return json(res, 200, { ok: true });
     }
     if (req.method === 'GET' && pathname === '/api/auth/me') {
