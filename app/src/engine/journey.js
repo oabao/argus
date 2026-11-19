@@ -1,0 +1,810 @@
+// engine/journey.js —— v2.14.0「代码走读旅程」生成任务
+// 契约：docs/走读旅程-契约.md（§2 store 结构 / §3 kind 判定 / §4 生成流程 / §5 提示词约束）
+//
+// 设计要点：
+//   1. 严格 1:1：节点集合 === 过滤后的 hunk 集合。缺的补、多的丢，**由服务端保证，不信模型**。
+//      （normalizeJourney 是唯一的收口点，纯函数、可单测、不依赖网络）
+//   2. 三段编排：① 清单（0 成本）→ ② 骨架（1 次调用：order/modules/knowledge）→ ③ 填肉（分批 ≤12）
+//   3. 无模型可用（llm 未配 apiKey 且本地 agent 未开启）→ 确定性降级：按「文件路径 + 行号」出顺序，
+//      stats.degraded = 'no-llm'。这条路径必须永远能跑通（QA 用它做端到端验证）。
+//   4. 落盘一律「重新 load 最新 store → 只改 journey 字段 → 写回」，不覆盖 hunks/threads/findings，
+//      并保留 store.journey.manual（人工顺序独立存在，重新生成不静默覆盖）。
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { runGit, isSafeRef } = require('../core/git');
+const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
+const { normalizeHeader } = require('../core/anchor');
+const { filterFiles, skipNote } = require('../core/pathfilter');
+const { ensureStoreShape } = require('../core/contract');
+
+// ---- 契约常量（与 doc §2/§4 对齐；不新增「看起来合理」的阈值） ----
+const JOURNEY_VERSION = 1;
+const GAP_LINES = 40;          // 同文件行号差 > 40 视为「跳过了一段」
+const BATCH_SIZE = 12;         // ③ 填肉每批 hunk 上限
+const KNOWLEDGE_MAX = 6;       // 基础知识点上限
+const MODULE_MAX = 40;         // 改动简介条目上限（防模型回一堆碎片模块）
+const T_MAX = 36;              // 节点标题字数上限
+const WHY_MAX = 80;            // 节点「为什么现在读」字数上限
+const EDGE_MAX = 80;           // 跳过说明字数上限
+const FULL_SECTION_MAX = 150;  // knowledge.full 每节字数上限
+const KINDS = ['test', 'doc', 'style', 'config', 'comment', 'biz'];
+const LEVELS = ['概念', '组件', '协议'];
+const SKELETON_IN_TOKENS = 2000; // 估价用（骨架一次调用约 2000 输入）
+const PER_HUNK_IN_TOKENS = 60;   // 估价用（填肉每处约 60 输入）
+const PER_HUNK_OUT_TOKENS = 200; // 估价用（填肉每处约 200 输出）
+
+// ---- §3 节点类型判定（确定性规则，零 token；模型无权参与） ----
+const TEST_DIR_RE = /(^|\/)(__tests__|tests?|specs?|fixtures?|mocks?)\//i;
+const TEST_FILE_RE = /\.(test|spec)\.[a-z0-9]+$|(^|\/)test_[^/]*\.py$|_test\.go$/i;
+const DOC_RE = /\.(md|mdx|markdown|rst|adoc|txt)$/i;
+const STYLE_RE = /\.(css|scss|less|sass|styl)$/i;
+const CONFIG_RE = /\.(json|jsonc|ya?ml|toml|ini|env|conf|properties)$/i;
+const CONFIG_NAME_RE = /(^|\/)(dockerfile|makefile|gnumakefile|version|cmakelists\.txt|jenkinsfile|procfile)$/i;
+const CI_PATH_RE = /(^|\/)(\.github|\.gitlab|\.circleci|\.buildkite)\/|(^|\/)\.(gitlab-ci|travis)\.ya?ml$/i;
+const COMMENT_PREFIX_RE = /^(\/\/|#|\/\*|\*|--|<!--)/;
+
+function cut(s, n) {
+  const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  return t.length > n ? t.slice(0, n) : t;
+}
+
+// 一个 hunk 所有「变更行」的正文（去掉 diff 的首字符 +/-，再按普通代码看）
+function changedLinesOf(hunk) {
+  const lines = (hunk && hunk.lines) || [];
+  const out = [];
+  for (const l of lines) {
+    if (!l) continue;
+    if (l[0] === '+' || l[0] === '-') out.push(l.slice(1));
+  }
+  if (!out.length && hunk && hunk.diffText) {
+    for (const l of String(hunk.diffText).split('\n')) {
+      if (l[0] === '+' || l[0] === '-') out.push(l.slice(1));
+    }
+  }
+  return out;
+}
+
+// 该 hunk 是否「纯注释改动」：全部变更行去前导空白后都以注释符号开头
+function isCommentOnly(hunk) {
+  const lines = changedLinesOf(hunk);
+  if (!lines.length) return false;
+  return lines.every(l => {
+    const t = String(l).replace(/^\s+/, '');
+    if (!t) return true;                 // 空行不影响判定（去掉前导空白后为空）
+    return COMMENT_PREFIX_RE.test(t);
+  }) && lines.some(l => String(l).trim());
+}
+
+// 文件路径 → kind（按契约表的优先级取第一个命中；注释类需要 hunk 才能判）
+function classifyKind(filePath, hunk) {
+  const p = String(filePath == null ? '' : filePath).replace(/\\/g, '/');
+  if (!p) return 'biz';
+  if (TEST_DIR_RE.test(p) || TEST_FILE_RE.test(p)) return 'test';
+  if (DOC_RE.test(p)) return 'doc';
+  if (STYLE_RE.test(p)) return 'style';
+  if (CONFIG_RE.test(p) || CONFIG_NAME_RE.test(p) || CI_PATH_RE.test(p)) return 'config';
+  if (isCommentOnly(hunk)) return 'comment';
+  return 'biz';
+}
+
+// 新文件起始行（`@@ -a,b +c,d @@` 里的 c）——页面上「文件:行」的锚点
+function hunkAt(header) {
+  const m = /^\s*@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(String(header || ''));
+  if (!m) return 0;
+  return Number(m[3]) || 0;
+}
+
+// 由 hunk header 提炼一句话（降级/补齐共用；模型没给 t 时也用它）
+function headerSummary(hunk, totalLines) {
+  const header = String((hunk && hunk.header) || '');
+  const m = /^\s*@@[^@]*@@\s*(.*)$/.exec(header);
+  const ctx = m ? m[1].trim() : '';
+  if (ctx) return cut(ctx, T_MAX);
+  const at = hunkAt(header);
+  const n = Number(totalLines) > 0 ? Number(totalLines) : changedLinesOf(hunk).length;
+  // at=0 的典型是「文件被删除」（@@ -1 +0,0 @@）：不编造行号，只描述行数
+  if (at > 0) return cut(`第 ${at} 行起共 ${n} 行改动`, T_MAX);
+  return cut(`本处共 ${n} 行改动`, T_MAX);
+}
+
+// 一级目录 = 模块名（降级路径用；根目录文件归到「根目录」）
+function moduleOf(filePath) {
+  const p = String(filePath == null ? '' : filePath).replace(/\\/g, '/').replace(/^\.?\//, '');
+  const idx = p.indexOf('/');
+  if (idx < 0) return '根目录';
+  const top = p.slice(0, idx);
+  return top || '根目录';
+}
+
+// normalizeJourney / handler 共用：把「hunk 清单」统一成数组形式
+function hunkListOf(hunks) {
+  if (Array.isArray(hunks)) {
+    return hunks.filter(h => h && h.id).map(h => ({
+      id: String(h.id),
+      file: String(h.file || h.path || ''),
+      at: Number(h.at) || 0,
+      header: String(h.header || ''),
+      diffText: String(h.diffText || ''),
+      lines: Array.isArray(h.lines) ? h.lines : [],
+      k: h.k || ''
+    }));
+  }
+  if (hunks && typeof hunks === 'object') {
+    return Object.keys(hunks).map(id => {
+      const h = hunks[id] || {};
+      return {
+        id: String(id),
+        file: String(h.file || h.path || ''),
+        at: Number(h.at) || 0,
+        header: String(h.header || ''),
+        diffText: String(h.diffText || ''),
+        lines: Array.isArray(h.lines) ? h.lines : [],
+        k: h.k || ''
+      };
+    });
+  }
+  return [];
+}
+
+// 确定性排序：文件路径 → 行号（降级路径与「补齐缺失 id」都用它，保证可复现）
+function sortByPath(hunkList) {
+  return hunkList.slice().sort((a, b) => {
+    const af = a.file, bf = b.file;
+    if (af !== bf) return af < bf ? -1 : 1;
+    const aa = Number(a.at) || 0, ba = Number(b.at) || 0;
+    if (aa !== ba) return aa - ba;
+    return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+  });
+}
+
+// 合法排列：元素集合与 hunkIds 完全一致、无重复、无越界
+function validateOrder(order, hunkIds) {
+  const ids = (Array.isArray(hunkIds) ? hunkIds : []).map(String);
+  if (!Array.isArray(order) || order.length !== ids.length) return false;
+  const set = new Set(ids);
+  const seen = new Set();
+  for (const raw of order) {
+    const id = String(raw);
+    if (!set.has(id) || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return seen.size === set.size;
+}
+
+// gap 判定（契约 §4）：与前一节点比较 —— 跨文件，或同文件新文件行号差 > 40 → 需要一句跳过说明
+function gapInfo(prevHunk, curHunk) {
+  if (!prevHunk || !curHunk) return { crossFile: false, lineGap: 0, need: false };
+  const pf = String(prevHunk.file || '');
+  const cf = String(curHunk.file || '');
+  const crossFile = pf !== cf;
+  const lineGap = Math.abs((Number(curHunk.at) || 0) - (Number(prevHunk.at) || 0));
+  return { crossFile, lineGap, need: crossFile || lineGap > GAP_LINES };
+}
+
+// ---- knowledge 归一化（§2 字段 + §4/§5 上限） ----
+function normalizeKnowledge(raw) {
+  const out = [];
+  for (const it of Array.isArray(raw) ? raw : []) {
+    if (!it || typeof it !== 'object') continue;
+    const t = cut(it.t, 60);
+    if (!t) continue;
+    const lv = LEVELS.includes(String(it.lv || '')) ? String(it.lv) : '概念';
+    const full = (Array.isArray(it.full) ? it.full : [])
+      .filter(pair => Array.isArray(pair) && pair[0])
+      .slice(0, 6)
+      .map(pair => [cut(pair[0], 20), cut(pair[1], FULL_SECTION_MAX)]);
+    const arch = (Array.isArray(it.arch) ? it.arch : [])
+      .map(x => cut(x, 100)).filter(Boolean).slice(0, 4);
+    out.push({
+      lv, t,
+      short: cut(it.short, 40),
+      full,
+      ...(lv === '组件' ? { arch } : {}),
+      why: cut(it.why, WHY_MAX),
+      where: cut(it.where, 120),
+      link: cut(it.link, 60)
+    });
+    if (out.length >= KNOWLEDGE_MAX) break;
+  }
+  return out;
+}
+
+// ---- modules 归一化：只保留「有节点引用」的模块；summary 必须是完整句子 ----
+function normalizeModules(raw, nodes) {
+  const used = new Set(Object.values(nodes || {}).map(n => String((n && n.m) || '')));
+  const out = [];
+  for (const m of Array.isArray(raw) ? raw : []) {
+    if (!m || typeof m !== 'object') continue;
+    const n = cut(m.n, 24);
+    if (!n || !used.has(n)) continue;
+    if (out.some(x => x.n === n)) continue;
+    let summary = String(m.summary == null ? '' : m.summary).replace(/\s+/g, ' ').trim();
+    summary = summary.length > 200 ? summary.slice(0, 200) : summary;
+    if (summary && !/[。！？.!?）」』"]$/.test(summary)) summary += '。';
+    if (!summary) summary = n + '：本次改动涉及该模块的若干处代码。';
+    out.push({ n, summary });
+    if (out.length >= MODULE_MAX) break;
+  }
+  return out;
+}
+
+// ---- 契约收口：模型产出 → 可落盘的 journey ----
+// raw: {order, nodes, edges, modules, knowledge}；hunks: 清单（数组或 id->hunk）；
+// meta: {mode:'agent'|'model', model, degraded, at}
+// 服务端保证：order 是 hunk 集合的排列（多余的丢、缺失的按「文件路径+行号」补到末尾）、
+// 节点缺失补「未归类」、edges 只留 order 内的 key、modules 只留被引用的、stats.patched 记账。
+function normalizeJourney(raw, hunks, meta) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const m = meta && typeof meta === 'object' ? meta : {};
+  const hunkList = hunkListOf(hunks);
+  const byId = {};
+  for (const h of hunkList) byId[h.id] = h;
+  const ids = hunkList.map(h => h.id);
+  const idSet = new Set(ids);
+
+  // ① order：只保留合法 id 且去重；缺失的按「文件路径 + 行号」补到末尾
+  const order = [];
+  const inOrder = new Set();
+  for (const rawId of Array.isArray(r.order) ? r.order : []) {
+    const id = String(rawId);
+    if (!idSet.has(id) || inOrder.has(id)) continue;
+    order.push(id); inOrder.add(id);
+  }
+  // 模型「原本给了顺序」的 id（用于 stats.patched 记账：order 漏项与节点漏项都算补齐）
+  const orderedByModel = new Set(inOrder);
+  const missing = sortByPath(hunkList.filter(h => !inOrder.has(h.id)));
+  for (const h of missing) { order.push(h.id); inOrder.add(h.id); }
+
+  // ② nodes：缺失的补 {t: header 一句话, m:'未归类', k: classifyKind}；k 一律服务端判定
+  const rawNodes = (r.nodes && typeof r.nodes === 'object') ? r.nodes : {};
+  const nodes = {};
+  let patched = 0;
+  for (const id of order) {
+    const h = byId[id];
+    const rn = rawNodes[id];
+    const given = rn && typeof rn === 'object';
+    // 模型既没排进 order、也没给节点文案 → 这个节点是服务端补出来的，要记账
+    if (!given || !orderedByModel.has(id)) patched++;
+    const t = cut(given ? rn.t : '', T_MAX) || headerSummary(h, (h.lines || []).length);
+    const why = given ? cut(rn.why, WHY_MAX) : '';
+    const mod = given ? cut(rn.m, 24) : '';
+    nodes[id] = {
+      t,
+      ...(why ? { why } : {}),
+      m: mod || '未归类',
+      k: classifyKind(h ? h.file : '', h)
+    };
+  }
+
+  // ③ edges：只保留 key 属于 order 的项（从前一节点跳到本节点时被跳过的逻辑）
+  const rawEdges = (r.edges && typeof r.edges === 'object') ? r.edges : {};
+  const edges = {};
+  for (const [k, v] of Object.entries(rawEdges)) {
+    const id = String(k);
+    if (!inOrder.has(id)) continue;
+    // 第一个节点没有「前一节点」，跳过说明无意义
+    if (order[0] === id) continue;
+    const s = cut(v, EDGE_MAX);
+    if (s) edges[id] = s;
+  }
+
+  // ④ modules / knowledge
+  const modules = normalizeModules(r.modules, nodes);
+  const knowledge = normalizeKnowledge(r.knowledge);
+
+  const coversAll = order.length === ids.length && inOrder.size === ids.length;
+  return {
+    v: JOURNEY_VERSION,
+    at: m.at || new Date().toISOString(),
+    // v2.14.0：mode 允许 agent | model | rule。
+    // rule = 没有可用模型/agent 时的确定性降级（按「文件路径 + 行号」出顺序），
+    // 此时**绝不能**标成 model —— 前端把 mode 当来源展示会谎称「由模型生成」（来源必须真实）。
+    mode: ['agent', 'rule'].includes(m.mode) ? m.mode : 'model',
+    model: cut(m.model, 80),
+    order,
+    nodes,
+    edges,
+    modules,
+    knowledge,
+    stats: {
+      hunks: ids.length,
+      modules: modules.length,
+      knowledge: knowledge.length,
+      coversAll,
+      patched,
+      degraded: m.degraded || null
+    }
+  };
+}
+
+// ---- §5 提示词（逐条落在这里，别只写在文档里） ----
+const SKELETON_SYSTEM =
+  '你是资深代码走读向导，负责把一次代码评审的改动排成「人类读代码的顺序」。\n' +
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
+
+const SKELETON_RULES = [
+  '1. order 必须包含我给的**每一个** hunkId，且只包含这些 id（漏一个都算失败）。',
+  '2. 排序依据是**逻辑顺序**：入口（路由/命令/消息消费）→ 数据层 → 领域逻辑 → 输出/UI → 配置/文档/测试；' +
+    '同一调用链内的改动必须相邻。',
+  '3. modules 是按模块聚合的改动简介，summary 必须是完整句子（说清这次改了什么，不要写「优化了代码」这种空话）。',
+  '4. knowledge 只写**读懂这次改动必须知道**的理论/组件（最多 6 条），不写本次改动的实现理由（那是节点 why）。',
+  '5. 组件介绍必须与官方文档一致；拿不准就不写 arch，不要编造模块名，抓不到出处就不写 link。'
+].join('\n');
+
+const SKELETON_SHAPE =
+  '输出格式（严格 JSON）：\n' +
+  '{"order":["8位id","…"],\n' +
+  ' "modules":[{"n":"模块名","summary":"完整句子"}],\n' +
+  ' "knowledge":[{"lv":"概念|组件|协议","t":"名称","short":"≤40字","full":[["定义","…"],["关键机制","…"]],' +
+  '"arch":["仅组件类：分层，≤4 层"],"why":"≤80字","where":"路径:行","link":"官方文档 · 某节"}]}';
+
+const MEAT_SYSTEM =
+  '你是资深代码走读向导，正在为「走读顺序」里的每一处改动写节点文案。\n' +
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
+
+const MEAT_RULES = [
+  '1. t 写「做了什么」（≤36 字），不要写「优化了代码」这种空话。',
+  '2. why 写「为什么在这个位置读它」（≤80 字）：它在链路里的角色、读它之前应该已经看懂什么。',
+  '3. m 写所属模块名，尽量沿用骨架里已有的模块名，不要新造碎片模块。',
+  '4. edges 只对我列出的「跳过说明」项输出：说明从前一节点跳到本节点时中间被跳过的逻辑（≤80 字），' +
+    '只能依据我给的区间信息写，禁止编造具体代码。'
+].join('\n');
+
+const MEAT_SHAPE =
+  '输出格式（严格 JSON）：\n' +
+  '{"nodes":{"hunkId":{"t":"…","why":"…","m":"…"}}' +
+  (', "edges":{"hunkId":"被跳过的逻辑一句话"}' ) + '}';
+
+// 骨架输入：只给「文件路径 + 行号 + header + 每个 hunk 前 3 行变更」（省 token，全局视野够用）
+function skeletonLine(h) {
+  const preview = changedLinesOf(h).slice(0, 3)
+    .map(l => String(l).replace(/^\s+/, '').slice(0, 100));
+  return `[HUNK_ID] ${h.id}  ${h.file}:${h.at || '?'}  ${normalizeHeader(h.header) || ''}` +
+    (preview.length ? `\n    前几行变更：${preview.join(' / ')}` : '');
+}
+
+// 填肉输入：这些 hunk 的完整 diffText
+function meatBlock(list) {
+  return list.map(h => {
+    const block = `[HUNK_ID] ${h.id}\n[FILE] ${h.file}:${h.at || '?'}\n[HUNK_HEADER] ${normalizeHeader(h.header)}\n` +
+      '```diff\n' + String(h.diffText || '') + '\n```';
+    const total = Number(h.truncated) || 0;
+    return total > 0 ? `${block}\n…（此处改动共 ${total} 行，已截断）` : block;
+  }).join('\n\n');
+}
+
+// 惰性 require：detector 间接依赖 explainer，journey 直接顶层 require 会形成多余耦合
+function extractJson(content) {
+  const { extractJson: ej } = require('./detector');
+  return ej(content);
+}
+
+// ---- 组件知识缓存：data/kb/<repoHash>/tech/<slug>.md（最小版：先落文件，下次生成时读回拼进提示词） ----
+function slugOf(name) {
+  return String(name == null ? '' : name).trim().toLowerCase()
+    .replace(/[^0-9a-z\u4e00-\u9fa5]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60) || 'item';
+}
+
+function createJourney(deps) {
+  const { artifacts, llm, agent, queue } = deps || {};
+
+  // ---- 组件知识缓存：data/kb/<repoHash>/tech/<slug>.md ----
+  // v2.14.0：**按仓库隔离**（与 loadKb 同口径的 repoHash）——团队模式下 A 仓库的组件描述
+  // 不能喂给 B 仓库（既会串味，也可能把内部信息泄漏到别的评审里）。
+  // 最小版语义：先落文件 → 下次同仓库生成时读回拼进骨架提示词「请沿用」。
+  function repoSlot(repo) {
+    const r = String(repo || '');
+    if (!r) return '_shared';
+    try {
+      if (artifacts && typeof artifacts.repoHash === 'function') return String(artifacts.repoHash(r)) || '_shared';
+    } catch (e) { /* 落到下面的兜底哈希 */ }
+    // 与 storage/artifactStore.repoHash 同算法（非本地存储/上游未提供时口径一致）
+    return crypto.createHash('sha1').update(path.resolve(r), 'utf8').digest('hex').slice(0, 12);
+  }
+
+  // 组件知识缓存目录（仓库维度）。返回 '' 表示缓存不可用（不影响生成本身）
+  function techDir(repo) {
+    try {
+      let kbDir = '';
+      if (artifacts && artifacts.kbDir) kbDir = String(artifacts.kbDir);
+      else if (deps && typeof deps.getDataDir === 'function') kbDir = path.join(deps.getDataDir(), 'kb');
+      if (!kbDir) return '';
+      const d = path.join(kbDir, repoSlot(repo), 'tech');
+      fs.mkdirSync(d, { recursive: true });
+      return d;
+    } catch (e) { return ''; }
+  }
+
+  // 读「本仓库」已缓存的组件描述（最多 20 篇）：拼进骨架提示词，让模型「沿用」而不是重新编
+  function readTechCache(repo) {
+    const dir = techDir(repo);
+    if (!dir) return [];
+    const out = [];
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.endsWith('.md') || out.length >= 20) continue;
+        const text = fs.readFileSync(path.join(dir, f), 'utf8');
+        const nameM = /^name:\s*(.+)$/m.exec(text);
+        const atM = /^at:\s*(.+)$/m.exec(text);
+        const body = text.split(/^---$/m).slice(2).join('---').trim();
+        if (!body) continue;
+        out.push({
+          slug: f.slice(0, -3),
+          name: nameM ? nameM[1].trim() : f.slice(0, -3),
+          at: atM ? atM[1].trim() : '',
+          short: body.split('\n')[0].trim().slice(0, 200)
+        });
+      }
+    } catch (e) { return []; }
+    return out;
+  }
+
+  // 落盘本轮知识里的组件描述（同仓库同组件复用旧文件：不覆盖已缓存版本，只补缺）
+  function writeTechCache(repo, knowledge, meta) {
+    const dir = techDir(repo);
+    if (!dir) return 0;
+    let n = 0;
+    const at = (meta && meta.at) || new Date().toISOString();
+    for (const k of Array.isArray(knowledge) ? knowledge : []) {
+      if (!k || k.lv !== '组件' || !k.t) continue;
+      const slug = slugOf(k.t);
+      const file = path.join(dir, slug + '.md');
+      try {
+        if (fs.existsSync(file)) continue;      // 已有缓存 → 复用，不覆盖
+        const body = [
+          '---',
+          'at: ' + at,
+          'version: ' + JOURNEY_VERSION,
+          'source: journey',
+          'repo: ' + String(repo || ''),
+          'name: ' + k.t,
+          '---',
+          (k.short || k.t),
+          (k.arch && k.arch.length ? 'arch: ' + k.arch.join(' › ') : ''),
+          (k.link ? 'link: ' + k.link : '')
+        ].filter(Boolean).join('\n');
+        fs.writeFileSync(file, body + '\n', 'utf8');
+        n++;
+      } catch (e) { /* 单篇失败忽略 */ }
+    }
+    return n;
+  }
+
+  // 清单（0 成本）：与说明/检查同口径取 hunk（ref 安全校验 + 同一套过滤规则）
+  function collectHunks(payload, ctx) {
+    for (const ref of [payload.base, payload.target]) {
+      if (!isSafeRef(payload.repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
+    }
+    let files = decorateHunks(parseUnifiedDiff(runGit(payload.repo, ['diff', `${payload.base}...${payload.target}`])));
+    if (payload.paths && payload.paths.length) files = files.filter(f => payload.paths.includes(f.path));
+    // 过滤口径与生成说明一致：被过滤掉的文件不产生节点（分母 = 过滤后）
+    if (payload.skipNonCode || (payload.skipDirs && payload.skipDirs.length)) {
+      const fr = filterFiles(files, payload);
+      files = fr.files;
+      if (fr.skipped.length && ctx && typeof ctx.report === 'function') ctx.report(skipNote(fr.skipped));
+    }
+    const skipped = files.filter(f => !(f.hunks || []).length);
+    if (skipped.length && ctx && typeof ctx.report === 'function') {
+      ctx.report(`跳过 ${skipped.length} 个二进制/纯模式变更文件（无可走读的代码改动）`);
+    }
+    files = files.filter(f => (f.hunks || []).length);
+    if (payload.hunkIds && payload.hunkIds.length) {
+      const want = new Set(payload.hunkIds);
+      files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
+        .filter(f => f.hunks.length);
+    }
+    const out = [];
+    for (const f of files) {
+      for (const h of f.hunks) {
+        out.push({
+          id: h.id,
+          file: f.path,
+          at: hunkAt(h.header),
+          header: h.header,
+          diffText: h.diffText || '',
+          lines: h.lines || [],
+          truncated: Number(h.truncated) || 0,
+          k: classifyKind(f.path, h)
+        });
+      }
+    }
+    out.skippedCount = skipped.length;
+    return out;
+  }
+
+  function modelReady() {
+    try { if (!llm || typeof llm.resolveLLM !== 'function') return { ok: false, label: '' }; }
+    catch (e) { return { ok: false, label: '' }; }
+    try {
+      const r = llm.resolveLLM();
+      return { ok: !!r, label: (r && r.model) || '' };
+    } catch (e) { return { ok: false, label: '' }; }
+  }
+
+  function agentReady() {
+    try {
+      if (!agent || typeof agent.agentConfig !== 'function') return false;
+      const cfg = agent.agentConfig();
+      return !!(cfg && cfg.enabled);
+    } catch (e) { return false; }
+  }
+
+  // 一次结构化 JSON 调用：本地 agent 优先（能深读仓库），失败/未开启退回模型直连
+  async function askJson({ system, user, repoPath, filePath, ctx }) {
+    if (agentReady()) {
+      const r = await agent.agentExplain({
+        kind: 'journey', repoPath, filePath: filePath || '', header: '', diffText: user, question: system
+      });
+      return { json: extractJson(r.answer), via: 'agent', model: r.agent || r.model || 'agent' };
+    }
+    const content = await llm.llmChat([{ role: 'system', content: system }, { role: 'user', content: user }]);
+    return { json: extractJson(content), via: 'model', model: modelReady().label || 'model' };
+  }
+
+  // 确定性降级：order 按「文件路径 + 行号」，t 用 header 提炼，m 用一级目录，knowledge 空
+  function degrade(hunks, meta, ctx, reason) {
+    const sorted = sortByPath(hunks);
+    const rawNodes = {};
+    for (const h of sorted) {
+      rawNodes[h.id] = { t: headerSummary(h, (h.lines || []).length), why: '', m: moduleOf(h.file) };
+    }
+    const modules = [];
+    for (const h of sorted) {
+      const n = moduleOf(h.file);
+      if (!modules.some(m => m.n === n)) {
+        const count = sorted.filter(x => moduleOf(x.file) === n).length;
+        modules.push({ n, summary: `${n}：本次改动涉及 ${count} 处代码，已按文件与行号顺序排列。` });
+      }
+    }
+    if (ctx && typeof ctx.report === 'function') {
+      ctx.report(reason === 'order-by-path'
+        ? '逻辑顺序生成失败：本次按「文件路径 + 行号」排序（顺序仍完整，可手动拖动调整）'
+        : '未检测到可用模型/本地 agent：按「文件路径 + 行号」生成代码顺序（逻辑顺序降级）');
+    }
+    // mode:'rule' —— 本次没有任何模型/agent 参与，来源必须如实标成规则生成
+    const j = normalizeJourney({ order: sorted.map(h => h.id), nodes: rawNodes, edges: {}, modules, knowledge: [] },
+      hunks, { mode: 'rule', model: '', degraded: reason || 'no-llm', at: meta && meta.at });
+    j.stats.patched = 0; // 降级路径的节点是服务端自己生成的，不算「模型漏了」
+    return j;
+  }
+
+  // ② 骨架：一次调用拿 order + modules + knowledge
+  async function buildSkeleton(hunks, payload, ctx, cacheDocs) {
+    const cacheBlock = cacheDocs.length
+      ? '\n\n【已有组件描述（上次生成时写入缓存，请沿用其口径，不要改写）】\n' +
+        cacheDocs.map(d => `- ${d.name}：${d.short}`).join('\n')
+      : '';
+    const user = [
+      `共 ${hunks.length} 处改动（hunkId 唯一，必须全部出现在 order 里）：`,
+      hunks.map(skeletonLine).join('\n'),
+      '',
+      SKELETON_RULES,
+      '',
+      cacheBlock,
+      SKELETON_SHAPE
+    ].filter(Boolean).join('\n');
+    const r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: payload.repo, ctx });
+    return r;
+  }
+
+  // ③ 填肉：每批 ≤12 个 hunk；edges 只对 gapInfo().need===true 的相邻对索要
+  async function buildMeat(ordered, pairs, payload, ctx) {
+    const nodes = {};
+    const edges = {};
+    let agentName = '';
+    let got = 0;
+    const total = Math.max(1, Math.ceil(ordered.length / BATCH_SIZE));
+    for (let bi = 0; bi < total; bi++) {
+      if (ctx && typeof ctx.isCanceled === 'function' && ctx.isCanceled()) {
+        ctx.report(`已取消：剩余 ${total - bi} 批未处理（已产出的节点仍会保存）`);
+        break;
+      }
+      const batch = ordered.slice(bi * BATCH_SIZE, (bi + 1) * BATCH_SIZE);
+      if (!batch.length) break;
+      const batchIds = new Set(batch.map(h => h.id));
+      const batchPairs = pairs.filter(p => batchIds.has(p.cur.id));
+      const pairBlock = batchPairs.length ? [
+        '',
+        '【跳过说明】只对下面这些相邻节点输出 edges（说明从前一节点跳到本节点时被跳过的逻辑）：',
+        ...batchPairs.map(p => `- 本节点 ${p.cur.id}（${p.cur.file}:${p.cur.at || '?'}）的前一节点是 ${p.prev.id}` +
+          `（${p.prev.file}:${p.prev.at || '?'}）；` +
+          (p.gap.crossFile
+            ? `跨文件（从 ${p.prev.file} 换到 ${p.cur.file}）。`
+            : `同一文件，行号间隔 ${p.gap.lineGap} 行（这段没有改动）。`))
+      ].join('\n') : '';
+      const user = [
+        `本批 ${batch.length} 处改动（每处都要有 nodes 条目，一个都不能漏）：`,
+        meatBlock(batch),
+        '',
+        MEAT_RULES,
+        pairBlock,
+        '',
+        MEAT_SHAPE
+      ].filter(Boolean).join('\n');
+      let r = null;
+      try {
+        r = await askJson({ system: MEAT_SYSTEM, user, repoPath: payload.repo, ctx });
+      } catch (e) {
+        if (ctx) ctx.report(`  ⚠ 第 ${bi + 1}/${total} 批生成失败（${String(e.message).slice(0, 120)}），该批回退为 header 摘要`);
+        continue;
+      }
+      let parsed = r.json;
+      const countNodes = (p) => (p && p.nodes && typeof p.nodes === 'object' ? Object.keys(p.nodes).filter(id => batchIds.has(id)).length : 0);
+      if (!parsed || countNodes(parsed) < batch.length) {
+        try {
+          const r2 = await askJson({
+            system: MEAT_SYSTEM,
+            user: user + '\n\n注意：上一次输出不是合法 JSON 或漏了部分 hunkId。请只输出一个 JSON 对象，本批每个 hunkId 都必须出现在 nodes 里，不要输出其他文字。',
+            repoPath: payload.repo, ctx
+          });
+          if (r2 && r2.json && countNodes(r2.json) >= countNodes(parsed)) { parsed = r2.json; r = r2; }
+        } catch (e) { /* 重试失败保留首轮结果 */ }
+      }
+      agentName = agentName || (r && r.model) || '';
+      let n = 0;
+      for (const [id, node] of Object.entries((parsed && parsed.nodes) || {})) {
+        if (!batchIds.has(id) || !node || typeof node !== 'object') continue;
+        nodes[id] = { t: node.t, why: node.why, m: node.m };
+        n++;
+      }
+      for (const [id, text] of Object.entries((parsed && parsed.edges) || {})) {
+        if (!batchIds.has(id)) continue;
+        edges[id] = text;
+      }
+      got += n;
+      if (ctx) ctx.report(`  ③ 填肉 第 ${bi + 1}/${total} 批：${n}/${batch.length} 处`);
+    }
+    return { nodes, edges, got, agentName };
+  }
+
+  async function runHandler(job, ctx) {
+    const payload = job.payload || {};
+    const { repo, base, target, key } = payload;
+    const at = new Date().toISOString();
+    for (const ref of [base, target]) {
+      if (!isSafeRef(repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
+    }
+    // 人工顺序独立保存：本次不覆盖时先明确播报一句（前端靠它区分「顺序被重排了」）
+    let latest = null;
+    try { latest = await artifacts.loadReview(key); } catch (e) { latest = null; }
+    const prevManual = latest && latest.journey && latest.journey.manual;
+    if (prevManual && !payload.overwriteManual) {
+      ctx.report('已保留人工顺序（store.journey.manual 未被覆盖，可在前端继续拖动调整）');
+    }
+
+    const hunks = collectHunks(payload, ctx);
+    if (!hunks.length) {
+      ctx.report(hunks.skippedCount
+        ? `这些改动只有二进制/纯模式变更（${hunks.skippedCount} 个文件），没有可走读的代码内容`
+        : '这些改动已经不存在了（或已被过滤规则全部跳过），无需生成走读旅程');
+      return;
+    }
+    ctx.touch();
+    ctx.report(`已收集 ${hunks.length} 处改动（${new Set(hunks.map(h => h.file)).size} 个文件），开始生成走读顺序`);
+
+    const modelOk = modelReady().ok;
+    const agentOk = agentReady();
+    let journey = null;
+    if (!modelOk && !agentOk) {
+      journey = degrade(hunks, { at }, ctx, 'no-llm');
+    } else {
+      const cacheDocs = readTechCache(payload.repo);
+      if (cacheDocs.length) ctx.report(`命中本仓库 ${cacheDocs.length} 篇组件知识缓存（本次沿用，不重复生成）`);
+      let skeleton = null;
+      try {
+        skeleton = await buildSkeleton(hunks, payload, ctx, cacheDocs);
+      } catch (e) {
+        ctx.report(`  ⚠ 骨架生成失败（${String(e.message).slice(0, 120)}）`);
+        skeleton = null;
+      }
+      const sk = skeleton && skeleton.json;
+      if (!sk || !Array.isArray(sk.order)) {
+        // §4：②失败 → 降级为按路径排序（顺序仍完整），degraded='order-by-path'
+        journey = degrade(hunks, { at }, ctx, 'order-by-path');
+        if (skeleton && skeleton.model) journey.model = cut(skeleton.model, 80);
+      } else {
+        const byId = {};
+        for (const h of hunks) byId[h.id] = h;
+        // 先按模型顺序（非法/重复项由 normalizeJourney 收口），用于算相邻 gap 对
+        const preOrder = [];
+        const seen = new Set();
+        for (const rawId of sk.order) {
+          const id = String(rawId);
+          if (!byId[id] || seen.has(id)) continue;
+          preOrder.push(id); seen.add(id);
+        }
+        for (const h of sortByPath(hunks.filter(x => !seen.has(x.id)))) { preOrder.push(h.id); seen.add(h.id); }
+        const ordered = preOrder.map(id => byId[id]);
+        const missingCount = hunks.length - new Set(sk.order.map(String).filter(id => byId[id])).size;
+        if (missingCount > 0) {
+          ctx.report(`骨架漏了 ${missingCount} 个 id，已按「文件路径 + 行号」补到末尾`);
+        }
+        // gaps：相邻对里「跳过了一段」的才需要模型写一句
+        const pairs = [];
+        for (let i = 1; i < ordered.length; i++) {
+          const prev = ordered[i - 1], cur = ordered[i];
+          const gap = gapInfo(prev, cur);
+          if (!gap.need) continue;                 // 相邻且同文件连号 → 不需要跳过说明
+          pairs.push({ prev, cur, gap });
+        }
+        ctx.report(`② 骨架完成：逻辑顺序 ${ordered.length} 步、模块 ${(sk.modules || []).length} 个、` +
+          `知识点 ${(sk.knowledge || []).length} 条；需写跳过说明 ${pairs.length} 处`);
+        const meat = await buildMeat(ordered, pairs, payload, ctx);
+        journey = normalizeJourney({
+          order: sk.order, nodes: meat.nodes, edges: meat.edges,
+          modules: sk.modules, knowledge: sk.knowledge
+        }, hunks, {
+          mode: skeleton.via === 'agent' ? 'agent' : 'model',
+          model: meat.agentName || skeleton.model || '',
+          at
+        });
+        if (journey.stats.patched) ctx.report(`③ 校验补齐 ${journey.stats.patched} 个节点（模型漏给的按 header 摘要补全）`);
+        if (journey.stats.coversAll === false) {
+          ctx.report(`⚠ 顺序未覆盖全部改动（${journey.order.length}/${journey.stats.hunks}），请重新生成`);
+        }
+        const wrote = writeTechCache(payload.repo, journey.knowledge, { at });
+        if (wrote) ctx.report(`已缓存 ${wrote} 篇组件知识（data/kb/<repoHash>/tech/，下次同仓库生成直接复用）`);
+      }
+    }
+
+    // 落盘：重新 load 最新 store，只改 journey 字段（不回滚并发生成的说明/评论/发现）
+    const fresh = ensureStoreShape((await artifacts.loadReview(key)) || {
+      repo: repo || '', base: base || null, target: target || null,
+      hunks: {}, contexts: {}, threads: {}, md: '', meta: null
+    });
+    const oldJourney = fresh.journey || {};
+    if (oldJourney.manual && !payload.overwriteManual) journey.manual = oldJourney.manual;
+    fresh.journey = journey;
+    await artifacts.saveReview(key, fresh);
+
+    const modes = { agent: '本地 agent', model: '模型直连', rule: '本地规则（无模型）' };
+    // 降级时来源必须如实写「本地规则」，不能声称是模型产出的（INV-7 来源真实）
+    const source = journey.stats.degraded
+      ? (modes[journey.mode] || '本地规则') + (journey.stats.degraded === 'order-by-path' ? '（逻辑顺序失败，按代码顺序）' : '')
+      : (journey.mode === 'agent' ? modes.agent : modes.model);
+    ctx.report(`完成：${journey.order.length} 步走读顺序（${journey.stats.modules} 个模块、` +
+      `${journey.stats.knowledge} 条知识点，来源：${source}` +
+      (journey.model ? ` ${journey.model}` : '') + '）' +
+      (journey.stats.degraded ? `；本次降级：${journey.stats.degraded}` : '') + '，已保存');
+  }
+
+  async function handler(job, ctx) {
+    try {
+      await runHandler(job, ctx);
+    } catch (e) {
+      // 任务失败要留可见原因（前端进度区直接展示），同时把 job.error 交给队列记录
+      if (ctx && typeof ctx.report === 'function') ctx.report('走读旅程生成失败：' + String(e.message).slice(0, 200));
+      throw e;
+    }
+  }
+
+  if (queue && typeof queue.on === 'function') queue.on('journey', handler);
+  return { handler, collectHunks, SKELETON_RULES, MEAT_RULES };
+}
+
+module.exports = {
+  createJourney,
+  classifyKind,
+  normalizeJourney,
+  gapInfo,
+  validateOrder,
+  // 便于单测/复用的纯工具
+  hunkListOf,
+  sortByPath,
+  headerSummary,
+  hunkAt,
+  moduleOf,
+  isCommentOnly,
+  changedLinesOf,
+  normalizeKnowledge,
+  normalizeModules,
+  slugOf,
+  KINDS, LEVELS, GAP_LINES, BATCH_SIZE, KNOWLEDGE_MAX,
+  JOURNEY_VERSION,
+  SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS,
+  SKELETON_SYSTEM, SKELETON_RULES, SKELETON_SHAPE, MEAT_SYSTEM, MEAT_RULES, MEAT_SHAPE
+};

@@ -134,6 +134,8 @@
     <span class="spacer"></span>
     <span id="genEstimate" class="estimate"></span>
     <button id="btnGenerate" class="primary" title="为差异生成 AI 改动说明（可先查看成本评估）">生成 AI 说明</button>
+    <!-- v2.14.0：只生成走读旅程（不生成逐处说明）—— 右侧抽屉就是它的产物 -->
+    <button id="btnJourney" class="secondary" title="只生成「代码走读旅程」：基础知识点 + 改动简介 + 全量走读顺序（不生成逐处说明），产物在右侧抽屉里看">只生成旅程</button>
     <button id="btnFindings" class="secondary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是待处置（草稿），人守门">运行 AI 检查</button>
     <button id="btnCritic" class="secondary" title="审稿：检查 AI 说明是否「人能看懂、不偷懒」（机械复述 / 空话 / 歧义 / 遗漏），给出意见并可一键重写">审稿<span id="criticBadge" class="cnt-chip"></span></button>
     <button id="btnCriticFix" class="secondary hidden" title="把审稿判为「建议改进」的说明按意见重写，改完自动复审；只有变好才写回">修正待改进</button>
@@ -172,6 +174,69 @@
     </div>
   </aside>
   <section id="diffView"></section>
+
+  <!-- v2.14.0：代码走读旅程抽屉（默认收起，收起时右侧只留一个竖排标签）
+       —— 它与 #diffView 是兄弟节点，绝不往 diff 区域插任何元素。
+       收起态宽度 = 竖排标签宽度，展开态 440px，均为 main 的 flex 子项（sticky 吸顶，不随 diff 滚走）。 -->
+  <div id="jrRail" class="jr-rail">
+    <button id="jrTab" class="jr-tab" type="button" title="展开代码走读旅程（回到上次的步数与滚动位置）">走读旅程<span id="jrTabDot" class="jr-dot hidden" aria-hidden="true"></span></button>
+    <aside id="jrDrawer" class="jr-drawer hidden" role="complementary" aria-label="代码走读旅程">
+      <div class="jr-head">
+        <div class="jr-head-row">
+          <h3>代码走读旅程</h3>
+          <span id="jrCoverChip" class="jr-chip ok">—</span>
+          <!-- 服务端补齐的节点数（stats.patched > 0 才显示）：来源必须诚实，别让用户以为是模型给的 -->
+          <span id="jrPatchChip" class="jr-chip warn hidden" title="模型输出漏了节点，服务端按文件与行号补齐并标为未归类">已补齐 0 处</span>
+          <span id="jrManualChip" class="jr-chip warn hidden" title="你拖动过节点顺序，重新生成时会先问是否覆盖">顺序已手动调整</span>
+          <span class="jr-head-acts">
+            <button id="jrRegen" class="mini" type="button" title="重新生成走读旅程（已有人工顺序时会先问是否覆盖）">重新生成</button>
+            <button id="jrClose" class="mini" type="button" title="收起抽屉（Esc）">收起</button>
+          </span>
+        </div>
+        <div id="jrSub" class="jr-sub"></div>
+        <!-- 降级提示条（stats.degraded）：来源与降级是两件事，降级单独占一条，别混进 sub -->
+        <div id="jrDegraded" class="jr-notice hidden" role="status"></div>
+      </div>
+
+      <div id="jrBody" class="jr-body">
+        <details class="jr-sect" id="jrKnowSect" open>
+          <summary><span class="jr-tw">▾</span>基础知识点<span id="jrKnowCount" class="jr-num"></span></summary>
+          <div class="jr-tip">读懂这次改动要先补的理论与组件背景（概念 / 协议 / 组件）</div>
+          <div id="jrKnows"></div>
+        </details>
+
+        <details class="jr-sect" id="jrModSect" open>
+          <summary><span class="jr-tw">▾</span>改动简介<span id="jrModCount" class="jr-num"></span></summary>
+          <div id="jrModules"></div>
+        </details>
+
+        <details class="jr-sect" id="jrFlowSect" open>
+          <summary><span class="jr-tw">▾</span>走读顺序<span id="jrStepCount" class="jr-num"></span></summary>
+          <div id="jrKindChips" class="jr-chips" role="group" aria-label="按改动类型筛选（只改视图，不改数据）"></div>
+          <div class="jr-zoombar">
+            <button id="jrZoomOut" class="jr-zbtn" type="button" title="缩小一档（更紧凑）" aria-label="缩小一档">−</button>
+            <span id="jrZoomLab" class="jr-zlab">100% 标准</span>
+            <button id="jrZoomIn" class="jr-zbtn" type="button" title="放大一档（更详细）" aria-label="放大一档">＋</button>
+            <button id="jrZoomFit" class="mini" type="button" title="点阵概览：每个点 = 一处改动，描边色=类型、填充色=状态，点一下跳过去">概览</button>
+          </div>
+          <div id="jrZoomStat" class="jr-stat"></div>
+          <div class="jr-tip" id="jrFlowTip">悬停节点看「为什么现在读这里」· 拖 ⋮⋮ 调整顺序 · 点上方标签只看某一类</div>
+          <div id="jrFlow" class="jr-flow" role="tree" aria-label="走读顺序（全量节点）"></div>
+        </details>
+
+        <!-- 空态 / 失败态：未生成、读取失败都在这里给可读文案与按钮 -->
+        <div id="jrEmpty" class="jr-empty hidden"></div>
+      </div>
+
+      <div class="jr-foot">
+        <span class="jr-prog">第 <b id="jrCurNo">0</b> / <span id="jrTotalNo">0</span> 步</span>
+        <span id="jrDoneChip" class="jr-chip dim">已确认 0/0</span>
+        <span class="spacer"></span>
+        <button id="jrPrev" class="mini" type="button" title="上一步（↑）">上一步</button>
+        <button id="jrNext" class="mini primary" type="button" title="下一步（↓）">下一步</button>
+      </div>
+    </aside>
+  </div>
 </main>
 
 <!-- v2.5：首次启动引导 —— 站点工作目录只选一次，之后不再询问 -->
@@ -597,6 +662,12 @@
       <label class="hint">附加产物</label>
       <label id="lblGenFc"><input type="checkbox" id="chkFlowchart"> 同时生成流程图（代码调用链 + 业务链路，每处非测试改动一份 HTML）</label>
     </div>
+    <!-- v2.14.0：走读旅程 —— 勾上后说明任务完成会自动入队同 key 的 journey 任务（串行） -->
+    <div class="scope-row" id="jrGenGroup">
+      <label class="hint">附加产物</label>
+      <label id="lblChkJourney"><input type="checkbox" id="chkJourney" checked> 同时生成代码走读旅程（知识点 + 改动简介 + 全量走读顺序，右侧抽屉里看）</label>
+      <div class="hint" id="jrGenNote">只想要旅程、不想要逐处说明？关掉本窗后点评审栏的「只生成旅程」。被文件过滤跳过的文件不产生节点。</div>
+    </div>
     <!-- v2.9.0：本次生成的文件过滤（预填设置默认，只影响本次；固定文件/改动时隐藏） -->
     <div class="scope-row" id="skipGroup">
       <label class="hint">文件过滤</label>
@@ -649,6 +720,61 @@
 </div>
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+<!-- ============ v2.14.0：代码走读旅程用到的弹窗（复用 .mask / .modal 与 openModal/closeModal） ============ -->
+<!-- 基础知识点详情：按 full 各节 / arch 分层条 / why / where / link 渲染 -->
+<div id="jrKnowMask" class="mask hidden">
+  <div class="modal jr-modal">
+    <div class="jr-mhead">
+      <span id="jrKnowTag" class="jr-lv"></span>
+      <h3 id="jrKnowTitle">—</h3>
+    </div>
+    <div id="jrKnowBody" class="jr-mbody"></div>
+    <div class="modal-actions">
+      <button id="jrKnowClose" class="ghost" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 改动简介详情：列出该模块每个节点，每条可点 → 关弹窗并跳到该处改动 -->
+<div id="jrModMask" class="mask hidden">
+  <div class="modal jr-modal">
+    <div class="jr-mhead">
+      <span class="jr-lv">模块</span>
+      <h3 id="jrModTitle">—</h3>
+    </div>
+    <div id="jrModBody" class="jr-mbody"></div>
+    <div class="modal-actions">
+      <button id="jrModClose" class="ghost" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- 已有人工顺序时的覆盖确认（重新生成 / 只生成旅程都会先问） -->
+<div id="jrOverMask" class="mask hidden">
+  <div class="modal">
+    <h3>已有人工调整的走读顺序</h3>
+    <p class="hint">重新生成会覆盖你手工拖动过的顺序，也可能改写节点标题与跳过说明。选「不覆盖」则本次不生成。</p>
+    <div class="modal-actions">
+      <button id="jrOverNo" class="ghost" type="button">不覆盖（不生成）</button>
+      <button id="jrOverYes" class="primary" type="button">覆盖并重新生成</button>
+    </div>
+  </div>
+</div>
+
+<!-- 只生成旅程的成本确认（服务端返回 needConfirm 时） -->
+<div id="jrCostMask" class="mask hidden">
+  <div class="modal">
+    <h3>生成走读旅程</h3>
+    <p class="hint">只生成走读旅程，不生成逐处 AI 说明。成本按改动处数估算，量级参考：</p>
+    <div id="jrCostBody" class="cost-body"></div>
+    <div class="hint">生成流程：① 清单（0 成本）→ ② 骨架（1 次调用，排顺序 + 模块简介 + 知识点）→ ③ 填肉（按批补节点标题与跳过说明）。</div>
+    <div class="modal-actions">
+      <button id="jrCostNo" class="ghost" type="button">取消</button>
+      <button id="jrCostYes" class="primary" type="button">确认生成</button>
+    </div>
+  </div>
+</div>
 
 <!-- v2：AI 发现的清单面板（原「AI 评审发现」） -->
 <div id="findingsMask" class="mask hidden">
@@ -872,7 +998,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.13.0"></script>
-<script src="/app.js?v=2.13.0"></script>
+<script src="/preview.js?v=2.14.0"></script>
+<script src="/app.js?v=2.14.0"></script>
 </body>
 </html>

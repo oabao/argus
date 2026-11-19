@@ -28,6 +28,13 @@ const ROUTE_PERMS = {
   'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
   'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
   'POST /api/generate': 'developer', 'POST /api/estimate': 'developer',
+  // v2.14.0：代码走读旅程 —— 生成会消耗模型额度、写盘，按 developer；
+  // 人工顺序与阅读进度都是「改动本次评审产物」的写操作，同样 developer（避免 viewer 改写别人的顺序）。
+  // GET /api/journey 是评审产物的只读视图，与 /api/store 同口径 → viewer 可看。
+  'POST /api/journey/generate': 'developer',
+  'POST /api/journey/order': 'developer',
+  'POST /api/journey/progress': 'developer',
+  'GET /api/journey': 'viewer',
   // v2.6.30 安全修复：/api/diff 会把评审上下文落盘（reviews/<key>.json），不是纯读操作，不能再按缺省 viewer 放行
   'POST /api/diff': 'developer',
   'POST /api/findings/generate': 'reviewer',

@@ -1,0 +1,227 @@
+{
+  "_note": "v2.14.0 走读旅程前端自测夹具（GET /api/journey 的形状）。仅本地自测用：app.js 里 location.search 含 journeyFixture=1 时才读它，生产路径不受影响。节点上的 f / at / c 是夹具专有的便利字段（真实数据里文件与行号由当前差异的 hunk header 推导），用于在「没有真 diff」的环境里也能验抽屉。",
+  "journey": {
+    "v": 1,
+    "at": "2026-11-19T08:00:00.000Z",
+    "mode": "model",
+    "model": "claude-sonnet-4",
+    "order": [
+      "a1b2c3d4", "b2c3d4e5", "c3d4e5f6", "d4e5f6a7", "e5f6a7b8",
+      "f6a7b8c9", "a7b8c9d0", "b8c9d0e1", "c9d0e1f2", "f2a3b4c5",
+      "d0e1f2a3", "e1f2a3b4"
+    ],
+    "nodes": {
+      "a1b2c3d4": {
+        "t": "给文件树立契约：tabindex / role=tree / aria-label",
+        "why": "先定「树是什么」：可聚焦、有语义、有说明。后面所有脚本都建立在这个契约上。",
+        "m": "容器契约",
+        "k": "biz",
+        "f": "app/public/index.html",
+        "at": 167,
+        "c": 0
+      },
+      "b2c3d4e5": {
+        "t": "加一个状态：记住键盘停在哪一行",
+        "why": "焦点不能挂在 DOM 上（行会被重绘），所以要有个路径级的状态来恢复。",
+        "m": "交互逻辑",
+        "k": "biz",
+        "f": "app/public/app.js",
+        "at": 57,
+        "c": 0
+      },
+      "c3d4e5f6": {
+        "t": "目录行与文件行升级成真正的树节点",
+        "why": "这是「能选、能念、能展开」的基础：tkey（回找焦点）、role、aria-level、aria-expanded。",
+        "m": "交互逻辑",
+        "k": "biz",
+        "f": "app/public/app.js",
+        "at": 1180,
+        "c": 2
+      },
+      "d4e5f6a7": {
+        "t": "键盘导航主体：找行 → 移行 → 激活 → 按键映射",
+        "why": "核心一段。重绘后按 treeFocusKey 找回焦点行；移动只改 .kb 不切文件；回车才激活。",
+        "m": "交互逻辑",
+        "k": "biz",
+        "f": "app/public/app.js",
+        "at": 1219,
+        "c": 3
+      },
+      "e5f6a7b8": {
+        "t": "全局 j/k 让路：焦点在树里就不跳改动处",
+        "why": "两套快捷键不能同时响应；这一行是「树内选文件、树外跳 hunk」的开关。",
+        "m": "交互逻辑",
+        "k": "biz",
+        "f": "app/public/app.js",
+        "at": 5042,
+        "c": 1
+      },
+      "f2a3b4c5": {
+        "t": "空树也要清掉 aria-activedescendant",
+        "why": "没有行的时候属性必须摘掉，否则读屏会指着一个已经不存在的 id。",
+        "m": "交互逻辑",
+        "k": "comment",
+        "f": "app/public/app.js",
+        "at": 1110,
+        "c": 0
+      },
+      "f6a7b8c9": {
+        "t": "焦点行描边：让「停在哪」和「打开了哪个」一眼可分",
+        "why": "蓝描边（焦点）vs 浅蓝底（已打开）；两者叠加时不互相盖住。",
+        "m": "样式",
+        "k": "style",
+        "f": "app/public/styles.css",
+        "at": 318,
+        "c": 0
+      },
+      "a7b8c9d0": {
+        "t": "写进文档：键盘操作表 + 五条细节",
+        "why": "这类「隐藏快捷键」最容易被写成文档没提的功能；先补文档再补测试。",
+        "m": "文档",
+        "k": "doc",
+        "f": "app/public/docs/02-仓库接入与走读.md",
+        "at": 41,
+        "c": 0
+      },
+      "b8c9d0e1": {
+        "t": "把「文档必须提到它」变成断言",
+        "why": "文档会漂，关键词断言是防漂的最低成本办法。",
+        "m": "测试",
+        "k": "test",
+        "f": "app/test/docs_check.js",
+        "at": 112,
+        "c": 0
+      },
+      "c9d0e1f2": {
+        "t": "浏览器级用例：22 项，真跑一遍键盘",
+        "why": "单测测不到「焦点有没有真的移动」，只能靠真浏览器。",
+        "m": "测试",
+        "k": "test",
+        "f": "app/test/ui_tree_kbd.js",
+        "at": 1,
+        "c": 0
+      },
+      "d0e1f2a3": {
+        "t": "缓存破坏参数跟着版本走",
+        "why": "不换 ?v=，用户的浏览器会继续用旧 app.js，功能「上线了但没生效」。",
+        "m": "发布",
+        "k": "config",
+        "f": "app/public/index.html",
+        "at": 872,
+        "c": 0
+      },
+      "e1f2a3b4": {
+        "t": "版本号 2.14.0",
+        "why": "前端靠 /api/version 判断「页面是不是旧版」，两处版本必须同时改。",
+        "m": "发布",
+        "k": "config",
+        "f": "VERSION",
+        "at": 1,
+        "c": 0
+      }
+    },
+    "edges": {
+      "e5f6a7b8": "从键盘导航主体跳到全局快捷键：中间是文件树渲染的其余约 70 行未改动代码（buildTree / aggCounts / 徽章渲染），读了第 4、5 步就够，这段可以不看。",
+      "d0e1f2a3": "跨文件到版本号：与逻辑无关，收尾扫一眼即可。它和第 12 步是同一件事的两处，必须一致。"
+    },
+    "modules": [
+      {
+        "n": "交互逻辑",
+        "summary": "给文件树加键盘导航：先定 Tab 停靠点与树节点语义，再实现「选行 / 展开 / 激活」的按键映射，最后让全局 j/k 在树内让路。"
+      },
+      {
+        "n": "容器契约",
+        "summary": "只改一处：给 #fileTree 加 tabindex、role=tree 与 aria-label，让整棵树成为可聚焦、有语义的单一 Tab 停靠点。"
+      },
+      {
+        "n": "样式",
+        "summary": "新增 .kb 焦点行描边，与「已打开文件」的浅蓝底分开；两态叠加时不互相覆盖。"
+      },
+      {
+        "n": "文档",
+        "summary": "把键盘操作写进 02 文档（快捷键表 + 五条细节），并在 README 测试清单与审计记录里各补一条。"
+      },
+      {
+        "n": "测试",
+        "summary": "补两层防线：docs_check 断言「文档必须提到它」，ui_tree_kbd 用真浏览器跑 22 项键盘行为。"
+      },
+      {
+        "n": "发布",
+        "summary": "版本号升到 2.14.0，并同步 index.html 的 ?v= 缓存破坏参数，避免用户继续跑旧 app.js。"
+      }
+    ],
+    "knowledge": [
+      {
+        "lv": "概念",
+        "t": "单一 Tab 停靠点（roving tabindex）",
+        "short": "一组可交互项里只让容器进 Tab 序列，「当前项」用脚本状态表示。",
+        "full": [
+          ["定义", "键盘用户按 Tab 会依次停在每个「可聚焦元素」上。如果树的每一行都能聚焦，几百行就是几百次 Tab；roving tabindex 的做法是：只有容器有 tabindex=0，行本身 tabindex=-1，靠脚本维护哪一行是「当前项」。"],
+          ["关键机制", "Tab 进入容器 → 脚本把焦点语义指向某一行；按上下键改的是这个「当前项」，而不是真的把 DOM 焦点挪来挪去。"],
+          ["常见误区", "以为 tabindex=0 加在行上更简单。行数量随筛选 / 展开变化时，Tab 顺序会碎成一堆，键盘用户直接被劝退。"]
+        ],
+        "why": "文件树有几百行，如果每行都能 Tab 聚焦，键盘用户要按几百次才轮到 diff 区。",
+        "where": "index.html:167（#fileTree）+ app.js:1219（按键映射）"
+      },
+      {
+        "lv": "概念",
+        "t": "aria-activedescendant",
+        "short": "焦点留在容器上，用属性指向「当前项」的 DOM id，读屏据此播报。",
+        "full": [
+          ["定义", "aria-activedescendant 是容器的属性，值是一个元素的 id。容器持有真实焦点，读屏读这个属性判断「用户现在停在哪一项」。"],
+          ["关键机制", "真实焦点不进入子元素，所以子元素被重绘、替换都不会导致焦点丢失；重绘后只要把属性重指到新 id 即可。"],
+          ["和 aria-selected 的区别", "activedescendant 描述「键盘位置」，aria-selected / aria-current 描述「选中 / 当前」。两者可以指向不同元素，这也是本改动把 .kb 与 .active 分开的原因。"]
+        ],
+        "why": "筛选、展开目录都会重建整棵树，「焦点挂在行上」必然丢；改成容器持焦点后只需重建映射。",
+        "where": "app.js:1219 · syncTreeFocus()"
+      },
+      {
+        "lv": "协议",
+        "t": "ARIA tree 模式",
+        "short": "W3C 对树形控件的语义约定：容器 role=tree，条目 role=treeitem，配 level / expanded / current。",
+        "full": [
+          ["定义", "WAI-ARIA 规定了树形控件的语义契约：容器 role=tree；每个条目 role=treeitem；aria-level 表示层级；aria-expanded 表示可展开项的状态；aria-current 表示「当前项」。"],
+          ["为什么不能只用 div", "div 对读屏来说只是一段文本。没有这些属性，用户听不出「这是第 2 层、这是文件夹、这是已展开」，等于把结构信息全丢了。"],
+          ["本改动的落点", "目录行写 aria-level 与 aria-expanded，打开的文件行写 aria-current，容器写 role=tree 与 aria-label。"]
+        ],
+        "why": "不写这些属性，读屏只会念一串文本，用户不知道自己在第几层、这一行能不能展开。",
+        "where": "app.js:1180（目录行与文件行）"
+      },
+      {
+        "lv": "组件",
+        "t": "StarRocks",
+        "arch": [
+          "FE：元数据、查询规划、事务与导入协调",
+          "BE：存储、执行、Compaction（版本合并）",
+          "存储：本地盘或对象存储上的明细与物化视图"
+        ],
+        "short": "MPP 架构的 OLAP 数据库，兼容 MySQL 协议，主打实时分析与高并发点查。",
+        "full": [
+          ["它解决什么问题", "面向分析场景（OLAP）：大宽表关联、聚合、实时写入后立刻可查。相比把明细塞进 MySQL 再抽数，它把聚合与索引下推到存储层。"],
+          ["怎么用", "兼容 MySQL 协议，客户端用 MySQL 驱动即可连；建表时选表模型（明细 / 聚合 / 主键），导入走 Stream Load / Broker Load / Routine Load，查询直接写 SQL。"],
+          ["和一般改动的关系", "导入方式换成 Stream Load 后，靠业务侧生成的 label 做幂等——同名 label 重复提交会被 BE 拒绝，这就是「重试安全」的来源。"]
+        ],
+        "why": "组件类知识卡用来演示 arch 分层条：抽屉里只显示 short，点「查看更多」才展开完整架构与背景。",
+        "where": "conf/starrocks/be.conf:12",
+        "link": "官方文档 · 架构概述"
+      },
+      {
+        "lv": "概念",
+        "t": "焦点（focus）≠ 选中（selected）",
+        "short": "焦点是键盘停在哪，选中 / 打开是内容切到哪个；桌面软件里这两件事天然分开。",
+        "full": [
+          ["定义", "焦点（focus）是输入的去向；选中 / 打开（selection / active）是被查看的对象。文件管理器里用方向键移动高亮、回车才打开文件，就是这个模型。"],
+          ["合并会怎样", "如果把「移动焦点」直接实现成「切换文件」，按 j 浏览列表时右侧 diff 会跟着跳，读者刚建立的阅读位置就没了。"],
+          ["本改动的落点", "新增 treeFocusKey 记键盘位置，activePath 仍记已打开文件；视觉上 .kb（描边）与 .active（浅蓝底）分开。"]
+        ],
+        "why": "合并成一套以后，按 j/k 移动就会顺手把右侧文件切走，diff 跟着跳，读者失去位置感。",
+        "where": "app.js:57（treeFocusKey 与 activePath 分开存）"
+      }
+    ],
+    "stats": { "hunks": 12, "modules": 6, "knowledge": 5, "coversAll": true, "degraded": null }
+  },
+  "progress": {
+    "visited": ["a1b2c3d4", "b2c3d4e5", "c3d4e5f6"],
+    "confirmed": ["a1b2c3d4"]
+  }
+}

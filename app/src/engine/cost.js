@@ -9,8 +9,9 @@ const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 
 // 粗略单价（人民币 / 每百万 token）：输入 2、输出 8，仅用于量级判断
 const PRICE = { inPerM: 2, outPerM: 8 };
-// 输出 token 粗估：说明 450/hunk（v1 口径），发现 300/hunk
-const OUT_PER_HUNK = { explain: 450, findings: 300 };
+// 输出 token 粗估：说明 450/hunk（v1 口径），发现 300/hunk，
+// v2.14.0：走读旅程 200/hunk（每处节点文案 t + why + 少量 edges，比说明短）
+const OUT_PER_HUNK = { explain: 450, findings: 300, journey: 200 };
 // 超长 hunk 被截断时的补充说明（追加在 priceNote 末尾）
 const TRUNC_NOTE = '；含超长改动，实际内容比估算所用文本更长';
 
@@ -99,4 +100,6 @@ function estimateFromFiles(files, kind) {
   };
 }
 
-module.exports = { estimateGeneration, estimateFromFiles, PRICE, TRUNC_NOTE, priceNoteOf, billableFiles, hasTruncatedHunk };
+module.exports = {
+  estimateGeneration, estimateFromFiles, PRICE, TRUNC_NOTE, priceNoteOf, billableFiles, hasTruncatedHunk, OUT_PER_HUNK
+};

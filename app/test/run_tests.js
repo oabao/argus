@@ -842,6 +842,39 @@ async function okAsync(name, fn) {
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
+  // ---------- v2.14.0：代码走读旅程（契约 docs/走读旅程-契约.md）----------
+  // 完整用例在 test/journey_test.js（node test/journey_test.js）；这里只把「服务端必须保证」
+  // 的三条不变量挂进主套件，防止改动 journey.js 时静默退化。
+  const { classifyKind, normalizeJourney, gapInfo, validateOrder } = require(path.join(APP, 'src/engine/journey'));
+  const jHunks = [
+    { id: '11111111', file: 'src/a.js', at: 10, header: '@@ -8,3 +10,4 @@', lines: ['+run();'], diffText: '+run();' },
+    { id: '22222222', file: 'src/a.js', at: 90, header: '@@ -88,3 +90,4 @@', lines: ['+// 注释'], diffText: '+// 注释' },
+    { id: '33333333', file: 'VERSION', at: 1, header: '@@ -1 +1 @@', lines: ['+2.14.0'], diffText: '+2.14.0' }
+  ];
+  ok('journey：kind 判定（契约 §3 优先级）', () => {
+    assert.strictEqual(classifyKind('tests/a.js', null), 'test');
+    assert.strictEqual(classifyKind('docs/a.md', null), 'doc');
+    assert.strictEqual(classifyKind('a.scss', null), 'style');
+    assert.strictEqual(classifyKind('VERSION', null), 'config');
+    assert.strictEqual(classifyKind('src/a.js', jHunks[1]), 'comment');
+    assert.strictEqual(classifyKind('src/a.js', jHunks[0]), 'biz');
+  });
+  ok('journey：模型漏/多/重复 id 都由服务端收口（严格 1:1）', () => {
+    const j = normalizeJourney({ order: ['11111111', '11111111', '99999999'], nodes: {}, edges: {}, modules: [], knowledge: [] }, jHunks, {});
+    assert.strictEqual(j.order.length, 3);
+    assert.strictEqual(new Set(j.order).size, 3, 'order 不能有重复');
+    assert.deepStrictEqual(j.order.slice().sort(), ['11111111', '22222222', '33333333'], '越界 id 必须丢弃');
+    assert.strictEqual(j.stats.coversAll, true);
+    assert.strictEqual(j.stats.patched, 3, '三个节点都没给文案 → 全部属补齐');
+  });
+  ok('journey：gap 阈值与顺序排列校验', () => {
+    assert.strictEqual(gapInfo({ file: 'a.js', at: 1 }, { file: 'a.js', at: 42 }).need, true);
+    assert.strictEqual(gapInfo({ file: 'a.js', at: 1 }, { file: 'a.js', at: 40 }).need, false);
+    assert.strictEqual(gapInfo({ file: 'a.js', at: 1 }, { file: 'b.js', at: 2 }).need, true);
+    assert.strictEqual(validateOrder(['22222222', '11111111', '33333333'], ['11111111', '22222222', '33333333']), true);
+    assert.strictEqual(validateOrder(['11111111', '22222222'], ['11111111', '22222222', '33333333']), false);
+  });
+
   console.log(`\n结果：${passed} 通过，${failed} 失败`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

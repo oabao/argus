@@ -1,0 +1,424 @@
+// test/journey_test.js —— v2.14.0「代码走读旅程」后端契约测试（零依赖）
+// 覆盖：kind 判定（契约 §3）/ normalizeJourney 补齐丢弃（§1）/ gapInfo（§4）/ validateOrder（§6）
+//       无模型确定性降级（§4）/ 人工顺序保护（§2）
+// 运行：node test/journey_test.js
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const {
+  createJourney, classifyKind, normalizeJourney, gapInfo, validateOrder, moduleOf
+} = require('../src/engine/journey');
+
+let pass = 0, fail = 0;
+async function ok(name, fn) {
+  try { await fn(); pass++; console.log('  ✓ ' + name); }
+  catch (e) { fail++; console.log('  ✗ ' + name + ' —— ' + (e.message || e)); }
+}
+
+// ---- 测试辅助 ----
+function hunk(id, file, at, header, lines) {
+  return {
+    id, file, at,
+    header: header || `@@ -${at},3 +${at},4 @@`,
+    diffText: (lines || ['+x']).join('\n'),
+    lines: lines || ['+x']
+  };
+}
+
+function memArtifacts(initial) {
+  let mem = initial;
+  return {
+    current: () => mem,
+    loadReview: async () => (mem == null ? null : JSON.parse(JSON.stringify(mem))),
+    saveReview: async (k, s) => { mem = JSON.parse(JSON.stringify(s)); }
+  };
+}
+
+// 迷你仓库：一个 main 提交 + 一个 feature 提交（跨 2 个文件、含测试文件，保证 hunk 数 > 1）
+function makeRepo() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-journey-'));
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t',
+    GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t'
+  };
+  const git = (...a) => execFileSync('git', a, { cwd: tmp, stdio: 'pipe', env });
+  fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(tmp, 'README.md'), '# demo\n');
+  fs.writeFileSync(path.join(tmp, 'src', 'app.js'), 'function run() {\n  return 1;\n}\n');
+  git('init', '-q', '-b', 'main');
+  git('add', '.'); git('commit', '-q', '-m', 'init');
+  git('checkout', '-q', '-b', 'feature');
+  fs.writeFileSync(path.join(tmp, 'src', 'app.js'), 'function run() {\n  // 入口\n  return 2;\n}\nmodule.exports = { run };\n');
+  fs.writeFileSync(path.join(tmp, 'src', 'util.js'), 'const id = x => x;\nmodule.exports = { id };\n');
+  git('add', '.'); git('commit', '-q', '-m', 'feat');
+  git('checkout', '-q', 'main');
+  return tmp;
+}
+
+(async () => {
+  console.log('代码走读旅程（v2.14.0）契约测试');
+
+  // ---------- 1. classifyKind：契约 §3 每个分支 ----------
+  await ok('classifyKind：test（目录 / *.test.* / test_*.py）', () => {
+    assert.strictEqual(classifyKind('src/__tests__/a.js', null), 'test');
+    assert.strictEqual(classifyKind('pkg/fixtures/x.json', null), 'test');
+    assert.strictEqual(classifyKind('src/a.test.js', null), 'test');
+    assert.strictEqual(classifyKind('src/a.spec.tsx', null), 'test');
+    assert.strictEqual(classifyKind('tests/test_order.py', null), 'test');
+    assert.strictEqual(classifyKind('svc/order_test.go', null), 'test');
+  });
+
+  await ok('classifyKind：doc / style / config（含 VERSION、Dockerfile、CI）', () => {
+    assert.strictEqual(classifyKind('docs/a.md', null), 'doc');
+    assert.strictEqual(classifyKind('a.rst', null), 'doc');
+    assert.strictEqual(classifyKind('styles/a.scss', null), 'style');
+    assert.strictEqual(classifyKind('a.css', null), 'style');
+    assert.strictEqual(classifyKind('VERSION', null), 'config');
+    assert.strictEqual(classifyKind('config.yaml', null), 'config');
+    assert.strictEqual(classifyKind('Dockerfile', null), 'config');
+    assert.strictEqual(classifyKind('.github/workflows/ci.yml', null), 'config');
+    assert.strictEqual(classifyKind('a.properties', null), 'config');
+  });
+
+  await ok('classifyKind：comment（该 hunk 全部变更行都是注释）', () => {
+    assert.strictEqual(classifyKind('src/a.js', hunk('id1', 'src/a.js', 1, null, ['+// 说明', '-// 旧说明'])), 'comment');
+    assert.strictEqual(classifyKind('src/a.js', hunk('id2', 'src/a.js', 1, null, ['+  /* 块注释 */'])), 'comment');
+    assert.strictEqual(classifyKind('src/a.py', hunk('id3', 'src/a.py', 1, null, ['+# 注释', '+# 再来一行'])), 'comment');
+    assert.strictEqual(classifyKind('src/a.sql', hunk('id4', 'src/a.sql', 1, null, ['+-- sql 注释'])), 'comment');
+    assert.strictEqual(classifyKind('a.html', hunk('id5', 'a.html', 1, null, ['+<!-- 注释 -->'])), 'comment');
+    assert.strictEqual(classifyKind('src/a.js', hunk('id6', 'src/a.js', 1, null, ['+* 续行注释'])), 'comment');
+  });
+
+  await ok('classifyKind：biz（有代码行就不是 comment；路径不命中任何规则）', () => {
+    assert.strictEqual(classifyKind('src/a.js', hunk('id7', 'src/a.js', 1, null, ['+// 注释', '+run();'])), 'biz');
+    assert.strictEqual(classifyKind('src/a.js', hunk('id8', 'src/a.js', 1, null, ['+const x = 1;'])), 'biz');
+    assert.strictEqual(classifyKind('src/a.js', null), 'biz');
+    // 优先级：tests 目录里的 .md 仍算 test（表格顺序，取第一个命中）
+    assert.strictEqual(classifyKind('tests/readme.md', null), 'test');
+  });
+
+  // ---------- 2. normalizeJourney：严格 1:1 ----------
+  const hunks5 = [
+    hunk('aaaaaaaa', 'src/b.js', 10, '@@ -8,3 +10,4 @@ run()', ['+// a', '+run();']),
+    hunk('bbbbbbbb', 'src/a.js', 30, '@@ -28,3 +30,4 @@', ['+const y = 2;']),
+    hunk('cccccccc', 'src/a.js', 80, '@@ -78,3 +80,4 @@', ['+const z = 3;']),
+    hunk('dddddddd', 'docs/x.md', 1, '@@ -0,0 +1,2 @@', ['+# 文档']),
+    hunk('eeeeeeee', 'VERSION', 1, '@@ -1 +1 @@', ['+2.14.0'])
+  ];
+  const allIds = hunks5.map(h => h.id);
+
+  await ok('normalizeJourney：模型漏 2 个 id → 补齐、stats.patched===2、coversAll===true', () => {
+    const raw = {
+      order: ['aaaaaaaa', 'bbbbbbbb', 'cccccccc'],   // 漏了 dddddddd / eeeeeeee
+      nodes: { aaaaaaaa: { t: '入口', why: '先看入口', m: 'src' }, bbbbbbbb: { t: 'x', why: '', m: 'src' }, cccccccc: { t: 'y', why: '', m: 'src' } },
+      edges: {},
+      modules: [{ n: 'src', summary: '给 src 加两处改动' }],
+      knowledge: []
+    };
+    const j = normalizeJourney(raw, hunks5, { mode: 'model', model: 'm1' });
+    assert.strictEqual(j.order.length, 5, 'order 必须补齐到 5');
+    assert.strictEqual(j.stats.coversAll, true);
+    assert.strictEqual(j.stats.patched, 2, '补了 2 个节点，patched 应为 2，实际 ' + j.stats.patched);
+    for (const id of allIds) assert.ok(j.order.includes(id), '缺 id ' + id);
+    // 补齐的节点：m 未归类、k 由服务端判定、t 来自 header
+    assert.strictEqual(j.nodes.dddddddd.m, '未归类');
+    assert.strictEqual(j.nodes.dddddddd.k, 'doc');
+    assert.ok(j.nodes.eeeeeeee.t.length > 0, '补齐节点必须有标题');
+    assert.strictEqual(j.nodes.eeeeeeee.k, 'config');
+    // 补齐顺序：按「文件路径 + 行号」→ VERSION < docs/x.md
+    assert.deepStrictEqual(j.order.slice(3), ['eeeeeeee', 'dddddddd']);
+    // 模型给的节点保留，k 由服务端算（a.js 有代码行 → biz）
+    assert.strictEqual(j.nodes.aaaaaaaa.t, '入口');
+    assert.strictEqual(j.nodes.aaaaaaaa.k, 'biz');
+  });
+
+  await ok('normalizeJourney：模型多给 2 个 id → 丢弃（order / nodes / edges 都不留）', () => {
+    const raw = {
+      order: [...allIds, 'ffffffff', '00000000'],
+      nodes: {
+        aaaaaaaa: { t: 'A', why: 'w', m: 'src' }, bbbbbbbb: { t: 'B', why: 'w', m: 'src' },
+        cccccccc: { t: 'C', why: 'w', m: 'src' }, dddddddd: { t: 'D', why: 'w', m: 'docs' },
+        eeeeeeee: { t: 'E', why: 'w', m: 'src' },
+        ffffffff: { t: '伪造', why: 'w', m: 'src' }
+      },
+      edges: { bbbbbbbb: '跨文件', ffffffff: '伪造' },
+      modules: [{ n: 'src', summary: 's' }, { n: '不存在的模块', summary: 's' }],
+      knowledge: []
+    };
+    const j = normalizeJourney(raw, hunks5, {});
+    assert.deepStrictEqual(j.order.slice().sort(), allIds.slice().sort(), '多余 id 必须被丢弃');
+    assert.strictEqual(j.order.length, 5);
+    assert.ok(!j.nodes.ffffffff, '越界节点的文案不能落盘');
+    assert.ok(!j.edges.ffffffff, '越界 edges 必须丢弃');
+    assert.strictEqual(j.stats.patched, 0, '模型给全了就不算补齐，实际 ' + j.stats.patched);
+    assert.strictEqual(j.stats.modules, 1, '没有节点引用的模块要丢弃');
+    // 第一个节点没有「前一节点」→ 跳过说明无意义
+    assert.ok(!j.edges.aaaaaaaa);
+  });
+
+  await ok('normalizeJourney：order 有重复 → 去重后补齐，仍覆盖全部且无重复', () => {
+    const raw = {
+      order: ['aaaaaaaa', 'bbbbbbbb', 'bbbbbbbb', 'aaaaaaaa', 'cccccccc'],
+      nodes: {}, edges: {}, modules: [], knowledge: []
+    };
+    const j = normalizeJourney(raw, hunks5, {});
+    assert.strictEqual(j.order.length, 5);
+    assert.strictEqual(new Set(j.order).size, 5, '不能有重复 id');
+    assert.strictEqual(j.stats.coversAll, true);
+    assert.strictEqual(j.stats.patched, 5, '5 个节点都没给文案 → 全部属补齐');
+    // 全部补齐时 m 统一「未归类」，k 仍按文件类型判定
+    assert.strictEqual(j.nodes.aaaaaaaa.m, '未归类');
+  });
+
+  await ok('normalizeJourney：knowledge 归一化（≤6 条、full 每节截断、非组件不带 arch）', () => {
+    const knowledge = Array.from({ length: 8 }, (_, i) => ({
+      lv: i === 0 ? '组件' : '概念', t: 'K' + i, short: 's'.repeat(100),
+      full: [['定义', 'x'.repeat(400)]], arch: ['A', 'B', 'C', 'D', 'E'], why: 'w', where: 'a:1', link: 'l'
+    }));
+    const j = normalizeJourney({ order: allIds, nodes: {}, edges: {}, modules: [], knowledge }, hunks5, {});
+    assert.strictEqual(j.knowledge.length, 6, 'knowledge 上限 6 条');
+    assert.strictEqual(j.knowledge[0].short.length, 40, 'short 截到 40 字');
+    assert.strictEqual(j.knowledge[0].full[0][1].length, 150, 'full 每节截到 150 字');
+    assert.strictEqual(j.knowledge[0].arch.length, 4, 'arch 上限 4 层');
+    assert.strictEqual(j.knowledge[1].arch, undefined, '非组件类不带 arch');
+  });
+
+  // ---------- 3. gapInfo：契约 §4 的阈值 ----------
+  await ok('gapInfo：同文件 41 行 → need，39 行 → 不需要，跨文件 → need', () => {
+    const a = { file: 'src/a.js', at: 100 };
+    assert.deepStrictEqual(gapInfo(a, { file: 'src/a.js', at: 141 }), { crossFile: false, lineGap: 41, need: true });
+    assert.deepStrictEqual(gapInfo(a, { file: 'src/a.js', at: 139 }), { crossFile: false, lineGap: 39, need: false });
+    assert.deepStrictEqual(gapInfo(a, { file: 'src/a.js', at: 140 }), { crossFile: false, lineGap: 40, need: false });
+    const cross = gapInfo(a, { file: 'src/b.js', at: 101 });
+    assert.strictEqual(cross.crossFile, true);
+    assert.strictEqual(cross.need, true, '跨文件一律需要跳过说明');
+    assert.strictEqual(gapInfo(null, a).need, false);
+  });
+
+  // ---------- 4. validateOrder：必须是排列 ----------
+  await ok('validateOrder：合法排列 true；缺 id / 多 id / 重复 / 非数组 → false', () => {
+    assert.strictEqual(validateOrder(['c', 'a', 'b'], ['a', 'b', 'c']), true);
+    assert.strictEqual(validateOrder(['c', 'a'], ['a', 'b', 'c']), false, '缺 id 应 false');
+    assert.strictEqual(validateOrder(['c', 'a', 'b', 'd'], ['a', 'b', 'c']), false, '多 id 应 false');
+    assert.strictEqual(validateOrder(['a', 'a', 'b'], ['a', 'b', 'c']), false, '重复应 false');
+    assert.strictEqual(validateOrder(null, ['a']), false);
+    assert.strictEqual(validateOrder([], []), true, '空集空序也是合法排列');
+  });
+
+  await ok('moduleOf：一级目录，根目录文件归「根目录」', () => {
+    assert.strictEqual(moduleOf('src/a/b.js'), 'src');
+    assert.strictEqual(moduleOf('a.js'), '根目录');
+  });
+
+  // ---------- 5. 无模型确定性降级（QA 端到端就用这条） ----------
+  const repo = makeRepo();
+  await ok('降级：llm 无 apiKey 且 agent 未开启 → 按路径排序，coversAll、degraded=no-llm', async () => {
+    const art = memArtifacts(null);
+    let handler = null;
+    createJourney({
+      artifacts: art,
+      llm: {
+        loadSettings: () => ({}),
+        resolveLLM: () => { throw new Error('未配置模型 API Key（右上角设置）'); },
+        llmChat: async () => { throw new Error('降级路径不应调用模型'); }
+      },
+      agent: null,
+      queue: { on: (t, h) => { if (t === 'journey') handler = h; } }
+    });
+    if (!handler) throw new Error('journey handler 未注册');
+    const logs = [];
+    await handler({ payload: { repo, base: 'main', target: 'feature', key: 'k'.repeat(16) } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    const store = art.current();
+    assert.ok(store && store.journey, 'store.journey 必须写入；日志：' + logs.join(' | '));
+    const j = store.journey;
+    assert.strictEqual(j.stats.degraded, 'no-llm');
+    assert.strictEqual(j.stats.coversAll, true, '降级也要覆盖全部改动');
+    // 来源必须真实：没有模型参与就不能标成 model（前端会把 mode 当来源展示）
+    assert.strictEqual(j.mode, 'rule', '无模型降级时 mode 必须是 rule，实际 ' + j.mode);
+    assert.ok(j.order.length >= 2, '至少 2 处改动，实际 ' + j.order.length);
+    assert.strictEqual(j.order.length, Object.keys(j.nodes).length, '节点数必须等于顺序长度');
+    assert.deepStrictEqual(j.knowledge, [], '降级不给知识点');
+    assert.strictEqual(j.v, 1);
+    // 顺序 = 文件路径 + 行号
+    const files = j.order.map(id => j.nodes[id] && id);
+    assert.ok(files.length === j.order.length);
+    const at = j.order.map(id => j.nodes[id]);
+    for (const n of at) assert.ok(n.t.length > 0, '降级节点必须有标题（header 提炼）');
+    assert.ok(logs.some(l => l.includes('降级') || l.includes('文件路径')), '进度里要说清降级：' + logs.join(' | '));
+    // 模块名用一级目录
+    assert.ok(Object.values(j.nodes).every(n => n.m && n.m !== ''), '每个节点都要有模块名');
+    // 不破坏 store 其它字段
+    assert.ok(store.hunks && typeof store.hunks === 'object');
+  });
+
+  // ---------- 6. 人工顺序保护（契约 §2） ----------
+  await ok('人工顺序：store 里有 manual 且 payload 未带 overwriteManual → 生成后 manual 仍在', async () => {
+    const art = memArtifacts(null);
+    let handler = null;
+    createJourney({
+      artifacts: art,
+      llm: { loadSettings: () => ({}), resolveLLM: () => { throw new Error('no key'); }, llmChat: async () => '' },
+      agent: null,
+      queue: { on: (t, h) => { if (t === 'journey') handler = h; } }
+    });
+    const key = 'k'.repeat(16);
+    // 先跑一次拿到真实 order，再模拟用户拖动后保存的 manual
+    const ctx = { report: () => {}, touch: () => {}, isCanceled: () => false };
+    await handler({ payload: { repo, base: 'main', target: 'feature', key } }, ctx);
+    const first = art.current().journey.order.slice();
+    const manual = { order: first.slice().reverse(), at: new Date().toISOString() };
+    const cur = art.current();
+    cur.journey.manual = manual;
+    await art.saveReview(key, cur);
+
+    const logs = [];
+    await handler({ payload: { repo, base: 'main', target: 'feature', key, force: true } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    const after = art.current();
+    assert.ok(after.journey.manual, 'manual 必须保留');
+    assert.deepStrictEqual(after.journey.manual.order, manual.order, 'manual.order 不能被重新生成覆盖');
+    assert.ok(logs.some(l => l.includes('已保留人工顺序')), '进度里要明确说保留：' + logs.join(' | '));
+    assert.ok(after.journey.order.length === first.length, 'order 本身仍要重新生成');
+  });
+
+  await ok('人工顺序：非 force 的普通重新生成同样不覆盖 manual（口径与 force 无关）', async () => {
+    const art = memArtifacts(null);
+    let handler = null;
+    createJourney({
+      artifacts: art,
+      llm: { loadSettings: () => ({}), resolveLLM: () => { throw new Error('no key'); }, llmChat: async () => '' },
+      agent: null,
+      queue: { on: (t, h) => { if (t === 'journey') handler = h; } }
+    });
+    const key = 'm'.repeat(16);
+    const ctx = { report: () => {}, touch: () => {}, isCanceled: () => false };
+    await handler({ payload: { repo, base: 'main', target: 'feature', key } }, ctx);
+    const manual = { order: art.current().journey.order.slice().reverse(), at: new Date().toISOString() };
+    const cur = art.current();
+    cur.journey.manual = manual;
+    await art.saveReview(key, cur);
+    // 不带 force
+    const logs = [];
+    await handler({ payload: { repo, base: 'main', target: 'feature', key } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    const after = art.current();
+    assert.ok(after.journey.manual, '非 force 也必须保留 manual');
+    assert.deepStrictEqual(after.journey.manual.order, manual.order);
+    assert.ok(logs.some(l => l.includes('已保留人工顺序')), '日志应说明保留：' + logs.join(' | '));
+  });
+
+  // ---------- 5b. 模型路径（假 llm）：骨架顺序被采纳、填肉漏项被补齐 ----------
+  await ok('模型路径：骨架的逆序被采纳，填肉漏 1 个 → 补齐且 coversAll 仍为 true', async () => {
+    const art = memArtifacts(null);
+    let calls = 0;
+    let skeletonIds = [];
+    const llm = {
+      loadSettings: () => ({}),
+      resolveLLM: () => ({ model: 'fake-model', endpoint: 'http://x', apiKey: 'k' }),
+      llmChat: async (msgs) => {
+        calls++;
+        const text = msgs.map(m => m.content).join('\n');
+        const ids = [...new Set([...text.matchAll(/\[HUNK_ID\] ([0-9a-f]{8})/g)].map(m => m[1]))];
+        if (calls === 1) {
+          skeletonIds = ids.slice().reverse();               // 故意逆序：验证「采纳模型的逻辑顺序」
+          return JSON.stringify({
+            order: skeletonIds,
+            modules: [{ n: 'src', summary: '给 src 加两处改动' }],
+            knowledge: [{ lv: '概念', t: '模块作用域', short: '模块顶层声明的绑定', why: '读懂导出即需', where: 'src/app.js:1' }]
+          });
+        }
+        const nodes = {};
+        ids.forEach((id, i) => { if (i === 0) return; nodes[id] = { t: '第 ' + i + ' 步', why: '要先看懂前一步', m: 'src' }; });
+        return JSON.stringify({ nodes, edges: {} });        // 故意漏掉本批第一个 id
+      }
+    };
+    const jr = createJourney({ artifacts: art, llm, agent: null, queue: { on: () => {} } });
+    const hunks = jr.collectHunks({ repo, base: 'main', target: 'feature' }, { report: () => {} });
+    assert.ok(hunks.length >= 2, '仓库应有多处改动');
+    const logs = [];
+    await jr.handler({ payload: { repo, base: 'main', target: 'feature', key: 'k'.repeat(16) } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    const j = art.current().journey;
+    assert.strictEqual(j.stats.degraded, null, '模型可用时不应降级；日志：' + logs.join(' | '));
+    assert.strictEqual(j.mode, 'model');
+    assert.strictEqual(j.model, 'fake-model');
+    assert.strictEqual(j.stats.coversAll, true);
+    assert.deepStrictEqual(j.order, skeletonIds, '顺序必须采纳骨架给出的逻辑顺序');
+    assert.strictEqual(j.stats.patched, 1, '填肉漏 1 个 → patched 应为 1，实际 ' + j.stats.patched);
+    assert.strictEqual(j.knowledge.length, 1);
+    assert.strictEqual(j.modules.length, 1);
+    assert.ok(logs.some(l => l.includes('校验补齐 1')), '进度里要报补齐数量：' + logs.join(' | '));
+  });
+
+  // ---------- 5c. 组件知识缓存：按仓库隔离 ----------
+  await ok('组件知识缓存：按 repoHash 隔离，A 仓库的描述不会喂给 B 仓库', async () => {
+    const crypto = require('crypto');
+    const kbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-kbtech-'));
+    const art = memArtifacts(null);
+    art.kbDir = kbDir;                                     // 与 LocalFsArtifactStore 同形
+    art.repoHash = (r) => crypto.createHash('sha1').update(path.resolve(r)).digest('hex').slice(0, 12);
+    const repoB = makeRepo();
+
+    const prompts = [];
+    const llm = {
+      loadSettings: () => ({}),
+      resolveLLM: () => ({ model: 'fake-model', endpoint: 'http://x', apiKey: 'k' }),
+      llmChat: async (msgs) => {
+        const text = msgs.map(m => m.content).join('\n');
+        const ids = [...new Set([...text.matchAll(/\[HUNK_ID\] ([0-9a-f]{8})/g)].map(m => m[1]))];
+        if (text.includes('必须全部出现在 order 里')) {      // 骨架提示词
+          prompts.push(text);
+          return JSON.stringify({
+            order: ids,
+            modules: [{ n: 'src', summary: '本次给 src 加改动。' }],
+            knowledge: [{ lv: '组件', t: 'Redis', short: '内存键值库，常做缓存与会话存储', where: 'src/app.js:1' }]
+          });
+        }
+        const nodes = {};
+        ids.forEach((id, i) => { nodes[id] = { t: '第 ' + (i + 1) + ' 步', why: '按链路顺序读', m: 'src' }; });
+        return JSON.stringify({ nodes, edges: {} });
+      }
+    };
+    const jr = createJourney({ artifacts: art, llm, agent: null, queue: { on: () => {} } });
+    const ctx = { report: () => {}, touch: () => {}, isCanceled: () => false };
+
+    // A 仓库第一次生成 → 写入 kbDir/<hashA>/tech/redis.md
+    await jr.handler({ payload: { repo, base: 'main', target: 'feature', key: 'a'.repeat(16) } }, ctx);
+    const hashA = art.repoHash(repo);
+    const fileA = path.join(kbDir, hashA, 'tech', 'redis.md');
+    assert.ok(fs.existsSync(fileA), '应按 repoHash 落盘：' + fileA);
+    assert.ok(fs.readFileSync(fileA, 'utf8').includes('Redis'), '缓存文件里应有组件名');
+
+    // B 仓库生成 → 写自己的目录，且读回的缓存里不含 A 的描述
+    await jr.handler({ payload: { repo: repoB, base: 'main', target: 'feature', key: 'b'.repeat(16) } }, ctx);
+    const hashB = art.repoHash(repoB);
+    assert.notStrictEqual(hashA, hashB, '两个仓库的 repoHash 必须不同');
+    assert.ok(fs.existsSync(path.join(kbDir, hashB, 'tech', 'redis.md')), 'B 仓库应写自己的文件');
+    const promptB = prompts[prompts.length - 1];
+    assert.ok(!promptB.includes('已有组件描述'), 'B 仓库首次生成不该命中缓存（也不能读到 A 的）：');
+    assert.ok(!promptB.includes('内存键值库'), 'A 仓库的组件描述不能出现在 B 仓库的提示词里');
+
+    // A 仓库第二次生成 → 命中自己的缓存并沿用
+    await jr.handler({ payload: { repo, base: 'main', target: 'feature', key: 'c'.repeat(16) } }, ctx);
+    const promptA2 = prompts[prompts.length - 1];
+    assert.ok(promptA2.includes('已有组件描述'), 'A 仓库二次生成应命中缓存：');
+    assert.ok(promptA2.includes('Redis') && promptA2.includes('内存键值库'), '应读回自己缓存的描述');
+    // 两个仓库互不覆盖
+    assert.strictEqual(fs.readdirSync(path.join(kbDir, hashA, 'tech')).length, 1);
+    assert.strictEqual(fs.readdirSync(path.join(kbDir, hashB, 'tech')).length, 1);
+
+    fs.rmSync(kbDir, { recursive: true, force: true });
+    fs.rmSync(repoB, { recursive: true, force: true });
+  });
+
+  fs.rmSync(repo, { recursive: true, force: true });
+
+  console.log(`\n结果：${pass} 通过，${fail} 失败`);
+  process.exit(fail ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });

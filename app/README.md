@@ -136,6 +136,9 @@ MR merge 的 webhook 事件会自动把该 MR 的评审结论归档进报告中�
 
 ## v2 相对 v1 的新能力
 
+### 代码走读旅程（v2.14.0）
+- 把「按什么顺序读这次改动」变成产物：基础知识点（概念/协议/组件，可展开看定义与架构）+ 改动简介（每个模块一句完整的话）+ 走读节点（每处改动 1:1 一个节点，按逻辑顺序排），支持拖拽改顺序、已读/已确认三态、按类型筛选与概览点阵缩放；说明见 `public/docs/13-走读旅程.md`。
+
 ### AI 评审发现（Findings，Detector 引擎）
 - 评审栏「**AI 评审发现**」：AI 按评审维度（bug / 安全 / 并发 / 性能 / 设计 / 缺测试）逐文件检查，输出**结构化发现**：严重度（blocker/major/minor/info）+ 类别 + 置信度 + 依据 + 建议修法
 - 输出必须过 JSON Schema 契约校验（`src/core/contract.js`），非法输出一律拒收并针对性重试一次
@@ -223,7 +226,8 @@ app/
     report/report.js     报告（HTML 自包含 / MD / v1 兼容 AI_REVIEW.md；讨论纪要 + 模型透明度附录）
     report/archive.js    报告中心（归档快照 + 索引 + webhook merge 自动归档）
     http/api.js          路由（v1 全接口 + auth/users/comments/rules/gitlab/webhook/reports）
-  test/run_tests.js      契约与模块测试（41 项，含注册/引导/邀请制）
+  test/run_tests.js      契约与模块测试（48 项，含注册/引导/邀请制/走读旅程不变量）
+  test/journey_test.js   走读旅程单测（16 项：类型判定/完整性补齐/边注 gap/降级/人工顺序）
   test/e2e_smoke.js      端到端冒烟（11 项，对运行中的服务；默认登录模式会先注册/登录取会话）
   test/e2e_team.js       团队模式 RBAC 端到端（10 项，隔离副本自包含）
   data/                  产物（reviews/*.json，兼容 v1）/ 知识库 / 设置 / 任务 / 用户 / 报告归档
@@ -236,7 +240,8 @@ app/
 ```bash
 cd app
 node server.js 8799 &            # e2e 需要服务在跑
-node test/run_tests.js            # 45 项：锚点/契约/存储(含 S3 SigV4)/队列(含 Redis RESP)/RBAC/注册与引导/评论/规则/多模型与多 agent 合并/仲裁/文件状态/SQLite 元数据/GitLab mock/归档/会话复用
+node test/run_tests.js            # 48 项：锚点/契约/存储(含 S3 SigV4)/队列(含 Redis RESP)/RBAC/注册与引导/评论/规则/多模型与多 agent 合并/仲裁/文件状态/SQLite 元数据/GitLab mock/归档/会话复用/走读旅程不变量
+node test/journey_test.js         # 16 项：走读旅程 —— 类型判定 / 节点补齐与丢弃 / gap 边注 / 无模型降级 / 人工顺序保护 / 知识缓存隔离
 node test/e2e_smoke.js            # 16 项：登录取会话 → 成员列表 → 评论全链路（规则/多模型设置/报告归档/代码取用）
 node test/e2e_team.js             # 15 项：团队模式（401/403/角色矩阵/会话/登出/注册开关/并发同名/登录限流/停用账号），自包含隔离
 

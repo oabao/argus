@@ -20,6 +20,10 @@ const {
   validateComment, validateFindings
 } = require('../core/contract');
 const { estimateFromFiles, PRICE } = require('../engine/cost');
+// v2.14.0：走读旅程 —— 路由层只用到「顺序排列校验」与估算口径常量（纯函数，无副作用）
+const {
+  validateOrder, SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS
+} = require('../engine/journey');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
@@ -142,6 +146,22 @@ async function estimateCached(repo, base, target, { paths, hunkIds, useKb, kind,
   // 阈值与 engine/cost.js 保持同值（高成本二次确认）
   est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
   return est;
+}
+
+// v2.14.0：走读旅程的估价口径（契约 §6）—— 骨架固定约 2000 输入 + 每处 60 输入 / 200 输出。
+// 与说明/检查的「按 diff 字符数折算」不同：旅程骨架只送 header+前 3 行，填肉才送全文，
+// 所以按 hunk 数计价更接近真实消耗。价格常量仍取自 cost.js（PRICE），单价口径全项目一致。
+function journeyEstimateOf(est) {
+  const base = est && typeof est === 'object' ? est : {};
+  const n = Number(base.totalHunks) || 0;
+  const totalIn = SKELETON_IN_TOKENS + n * PER_HUNK_IN_TOKENS;
+  const totalOut = n * PER_HUNK_OUT_TOKENS;
+  const out = Object.assign({}, base, { totalIn, totalOut });
+  out.estCost = +(totalIn / 1e6 * PRICE.inPerM + totalOut / 1e6 * PRICE.outPerM).toFixed(2);
+  out.confirmNeeded = out.estCost > 2 || totalIn > 120000;
+  out.priceNote = `走读旅程：骨架 1 次（约 ${SKELETON_IN_TOKENS} 输入）+ 每处改动约 ` +
+    `${PER_HUNK_IN_TOKENS} 输入、${PER_HUNK_OUT_TOKENS} 输出；` + (base.priceNote || '');
+  return out;
 }
 
 // ---- 安全（v2.6.30）：设置回显脱敏 ----
@@ -1254,12 +1274,14 @@ function createApi(deps) {
           est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入估算）`;
         }
       }
+      // v2.14.0：走读旅程按「骨架 + 每 hunk」的固定口径换算（覆盖上面的按字符折算）
+      if (kind === 'journey') est = journeyEstimateOf(est);
       return json(res, 200, est);
     }
 
     // ================= AI 说明生成（队列化，断点续跑） =================
     if (req.method === 'POST' && pathname === '/api/generate') {
-      const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart } = body;
+      const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart, journey } = body;
       // v2.10.0：作者填的「本次改动背景」；v2.11.0 起超长会先提炼并落盘（见 engine/intent.js）
       const intentPrep = await intentPreparer.prepare(body.intent, key || '');
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
@@ -1316,11 +1338,116 @@ function createApi(deps) {
       const job = queue.enqueue('generate', {
         repo, base, target, key, paths: paths || null, hunkIds: hunkIds || null,
         useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+        // v2.14.0：勾选走读旅程 → 说明任务收尾时自动串行入队同 key 的 journey 任务
+        journey: !!journey,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
         intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
         remaining: null
-      }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}${flowchart && viaAgent ? '（含流程图）' : ''}`);
+      }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}${flowchart && viaAgent ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}`);
       return json(res, 200, { jobId: job.id, key });
+    }
+
+    // ================= v2.14.0：代码走读旅程（契约 docs/走读旅程-契约.md §6） =================
+    // 生成：校验口径与 /api/generate 完全一致（repo 白名单 / ref 安全 / key 与比对绑定 / 过滤同源），
+    // 二次确认用的是 journey 自己的计价口径（骨架 + 每 hunk）。
+    if (req.method === 'POST' && pathname === '/api/journey/generate') {
+      const { repo, base, target, key, confirmCost, force, overwriteManual, paths, hunkIds } = body;
+      if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      for (const ref of [base, target]) {
+        if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
+      }
+      // 安全：key 必须与 (repo, base, target) 绑定（服务端重算，防拿别的评审的 key 写盘）
+      const expectKey = storeKey(repo, base, target);
+      if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
+      const jkey = expectKey;
+      // 估算与执行同口径：过滤后的文件集（跳过目录 / 跳过非代码文档）
+      const skip = resolveSkip(body);
+      let files = diffFilesCached(repo, base, target);
+      if (paths && paths.length) files = files.filter(f => paths.includes(f.path));
+      const fr = filterFiles(files, skip);
+      files = fr.files.filter(f => (f.hunks || []).length);
+      if (!files.length) {
+        return json(res, 400, {
+          error: (fr.skipped.length ? skipNote(fr.skipped) + '，' : '') + '两个分支没有可走读的代码差异'
+        });
+      }
+      let est = await estimateCached(repo, base, target, {
+        paths: files.map(f => f.path), hunkIds: hunkIds || null, kind: 'journey'
+      });
+      est = journeyEstimateOf(est);
+      if (fr.skipped.length) est.skipNote = skipNote(fr.skipped);
+      if (est.confirmNeeded && !confirmCost) return json(res, 200, { needConfirm: true, estimate: est });
+      // 人工顺序受保护：**只要**存在 manual 且请求没带 overwriteManual，就要求前端确认
+      // （产品口径：重新生成一律先问，与 force 无关；选「不覆盖」时前端不发任务）
+      const store0 = await loadStore(jkey);
+      const manual = store0 && store0.journey && store0.journey.manual;
+      if (manual && !overwriteManual) return json(res, 200, { needOverwriteConfirm: true });
+      const steps = est.totalHunks || files.reduce((s, f) => s + f.hunks.length, 0);
+      const job = queue.enqueue('journey', {
+        repo, base, target, key: jkey, paths: paths || null, hunkIds: hunkIds || null,
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
+        force: !!force, overwriteManual: !!overwriteManual,
+        intent: String(body.intent || '').slice(0, 2000)
+      }, `走读旅程：${steps} 步`);
+      return json(res, 200, { jobId: job.id, key: jkey });
+    }
+    // 读取：journey 不存在时给 {journey:null}（前端据此显示「还没有旅程，点这里生成」）
+    if (req.method === 'GET' && pathname === '/api/journey') {
+      const key = String(q.get('key') || '');
+      if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: 'key 不合法' });
+      const store = await loadStore(key);
+      const j = (store && store.journey) || null;
+      const p = (store && store.journeyProgress) || {};
+      return json(res, 200, {
+        journey: j,
+        progress: {
+          visited: Array.isArray(p.visited) ? p.visited : [],
+          confirmed: Array.isArray(p.confirmed) ? p.confirmed : [],
+          at: p.at || null
+        }
+      });
+    }
+    // 人工顺序：必须是当前 order 的排列（不能多、不能少、不能重复），独立存进 journey.manual
+    if (req.method === 'POST' && pathname === '/api/journey/order') {
+      const { key, order } = body;
+      if (!/^[0-9a-f]{16}$/.test(String(key || ''))) return json(res, 400, { error: 'key 不合法' });
+      const store = ensureStoreShape(await loadStore(key) || {});
+      const j = store.journey;
+      if (!j || !Array.isArray(j.order) || !j.order.length) {
+        return json(res, 400, { error: '还没有走读旅程，先生成一次再调整顺序' });
+      }
+      if (!validateOrder(order, j.order)) {
+        return json(res, 400, { error: '顺序必须是当前旅程全部节点的排列（不能多、不能少、不能重复）' });
+      }
+      j.manual = { order: order.map(String), at: new Date().toISOString() };
+      store.journey = j;
+      await saveStore(key, store);
+      return json(res, 200, { ok: true, manual: j.manual });
+    }
+    // 阅读进度（多人共享）：visited / confirmed 与已有值求并集，永不回退
+    if (req.method === 'POST' && pathname === '/api/journey/progress') {
+      const { key, visited, confirmed } = body;
+      if (!/^[0-9a-f]{16}$/.test(String(key || ''))) return json(res, 400, { error: 'key 不合法' });
+      const store = ensureStoreShape(await loadStore(key) || {});
+      const prev = store.journeyProgress || {};
+      const mergeIds = (a, b) => {
+        const out = [];
+        for (const raw of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+          const id = String(raw || '').toLowerCase();
+          if (!/^[0-9a-f]{8}$/.test(id) || out.includes(id)) continue;
+          out.push(id);
+        }
+        return out;
+      };
+      const merged = {
+        visited: mergeIds(prev.visited, visited),
+        confirmed: mergeIds(prev.confirmed, confirmed),
+        at: new Date().toISOString()
+      };
+      store.journeyProgress = merged;
+      await saveStore(key, store);
+      return json(res, 200, { ok: true, visited: merged.visited, confirmed: merged.confirmed, at: merged.at });
     }
 
     // ================= v2.9.5：审稿人（Critic）—— 检查 AI 说明是否「人能看懂、不偷懒」 =================

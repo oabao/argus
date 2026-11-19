@@ -590,6 +590,21 @@ function createExplainer(deps) {
     } else if (failCount > 0) {
       job.partial = { failed: failCount, total: files.length };
     }
+    // v2.14.0：勾选「代码走读旅程」时，说明任务收尾自动串行入队同 key 的 journey 任务
+    // （队列并发默认 1，天然串行；payload 带同一套过滤口径，保证旅程分母 === 说明覆盖面）
+    if (payload.journey && !job.error) {
+      try {
+        queue.enqueue('journey', {
+          repo, base, target, key,
+          paths: payload.paths || null, hunkIds: payload.hunkIds || null,
+          skipDirs: payload.skipDirs || [], skipNonCode: !!payload.skipNonCode,
+          intent, overwriteManual: false
+        }, `走读旅程：${totalHunks} 步`);
+        ctx.report('已入队「代码走读旅程」，说明完成后自动生成（逻辑顺序 + 逐处一句为什么）');
+      } catch (e) {
+        ctx.report('⚠ 走读旅程入队失败：' + String(e.message).slice(0, 80));
+      }
+    }
     ctx.report(`完成：共 ${Object.keys(finalStore.hunks).length} 处说明` +
       (wantFc ? `，本轮新产出 ${fcTotal} 份流程图（当前共 ${Object.keys(finalStore.flowcharts || {}).length} 份）` : '') +
       (failCount ? `；${failCount}/${files.length} 个文件失败，可重试` : '') +

@@ -958,6 +958,8 @@
     }
     state.threads = (state.store && state.store.threads) || {};
     loadSelThreads();
+    // v2.14.0：产物刷新后同步刷新走读旅程（生成任务跑完 → pollJob → refreshStore，抽屉内容自动到位）
+    jrOnStoreReady();
   }
 
   // 产物读取失败后的重试：重新拉取并全量刷新依赖产物的 UI
@@ -3263,6 +3265,8 @@
         force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
         viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
         intent: intentText,
+        // v2.14.0：成本确认窗里的「同时生成代码走读旅程」（说明任务完成后服务端串行入队同 key 的 journey 任务）
+        journey: !!(($('chkJourney') || {}).checked),
         ...(skip ? { skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode } : {})
       });
       if (r.reused) { await loadDiff(); toast('已有产物可直接复用'); return; }
@@ -4421,6 +4425,9 @@
   const ROUTE_PERMS = {
     'POST /api/diff': 'developer',
     'POST /api/generate': 'developer',
+    // v2.14.0：走读旅程三个写接口，权限与 /api/generate 同级（服务于 src/core/auth.js 的 ROUTE_PERMS）
+    'POST /api/journey/generate': 'developer', 'POST /api/journey/order': 'developer',
+    'POST /api/journey/progress': 'developer',
     'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
     'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
     'POST /api/comments/add': 'developer',
@@ -4493,6 +4500,7 @@
     setActionAvail('btnModelTest', true, 'POST /api/llm/test');
     setActionAvail('btnAgentTest', true, 'POST /api/agent/status');
     setActionAvail('btnUserCreate', true, 'POST /api/users/create');
+    jrSyncAvailability();   // v2.14.0：走读旅程入口（只生成旅程 / 重新生成 / 空态里的生成）
   }
 
   // ---------- 认证（本地/团队模式通用：v2.3 起默认登录） ----------
@@ -5649,6 +5657,1173 @@
       toast(`前端资源 v${fe} 与服务端 v${srvVer} 不一致，请强制刷新（Ctrl/Cmd+Shift+R）`);
     }
   }
+
+  // ==================================================================================
+  // ---------- v2.14.0：代码走读旅程 ----------
+  // 契约：docs/走读旅程-契约.md（§2 store 结构 / §6 HTTP 接口 / §7 前端交互契约）
+  // 视觉与行为依据：walkthrough-demo.html（已与产品逐条确认，实现与原型保持同构）
+  //
+  // 三条铁律：
+  //   1. 只往 #jrRail 里画东西，**绝不**往 #diffView 插任何元素（看板零新增）；
+  //   2. 全量渲染：筛选只改视图不改数据、缩放只改密度不改数据，永不截断 / 分页；
+  //   3. 未生成（journey === null）时绝不打 /api/journey/progress|order 写请求。
+  //
+  // 四个接口的调用点（便于后续排查）：
+  //   GET  /api/journey            → jrLoad()
+  //   POST /api/journey/generate   → jrGenerate()（含 needConfirm / needOverwriteConfirm 两段确认）
+  //   POST /api/journey/order      → jrFlushOrder()（拖动排序后立即写）
+  //   POST /api/journey/progress   → jrFlushProgress()（本地乐观更新，400ms 去抖，失败回滚）
+  // ==================================================================================
+
+  // 缩放四档：只改呈现密度，不改数据（100% → 80% → 55% → 概览点阵）
+  const JR_TIERS = [
+    { s: 1, name: '标准' },     // 完整卡
+    { s: 0.8, name: '紧凑' },   // 隐藏位置行
+    { s: 0.55, name: '精简' },  // 单行标题 + 序号
+    { s: 0, name: '概览' }      // 点阵：每 hunk 一点
+  ];
+  // 节点类型六色（服务端按路径/内容确定性判定，见契约 §3）；stroke 同时用于概览点阵的描边
+  const JR_KINDS = {
+    biz: { label: '业务代码', cls: 'jr-k-biz', stroke: '#A5D8FF' },
+    test: { label: '测试代码', cls: 'jr-k-test', stroke: '#96E6C6' },
+    doc: { label: '文档', cls: 'jr-k-doc', stroke: '#DEE2E6' },
+    comment: { label: '注释', cls: 'jr-k-comment', stroke: '#F0D98C' },
+    config: { label: '配置', cls: 'jr-k-config', stroke: '#C3CCE6' },
+    style: { label: '样式', cls: 'jr-k-style', stroke: '#D8CCF7' }
+  };
+  const JR_KIND_ORDER = ['all', 'biz', 'test', 'doc', 'comment', 'config', 'style'];
+  // 知识点等级三色（概念 / 组件 / 协议）
+  const JR_LV_CLS = { '概念': 'lv-c', '组件': 'lv-a', '协议': 'lv-p' };
+  // 产出者来源文案（与 src/engine/journey.js 的 modes 表同义）：rule = 没有任何模型参与，来源必须如实说
+  const JR_MODE_TEXT = { agent: '本地 agent 深读', model: '模型直连', rule: '本地规则（无模型）' };
+  // 降级文案（stats.degraded）：说清「为什么这次不是逻辑顺序 / 为什么没有模型」，并给出可行动的一步
+  const JR_DEGRADED_TEXT = {
+    'no-llm': '本次未配置模型（也没开本地 agent），已按代码顺序生成；配置模型后点「重新生成」即可补上逻辑顺序、知识点与逐节点说明。',
+    'order-by-path': '逻辑顺序生成失败，本次按代码顺序排列（节点标题已回退为改动摘要）；稍后点「重新生成」可再试一次。'
+  };
+
+  // 仅本地自测：?journeyFixture=1 时用夹具渲染（test/fixtures/journey-demo.json），生产路径完全不受影响
+  const JR_FIXTURE = location.search.indexOf('journeyFixture=1') >= 0;
+
+  const jr = {
+    loaded: false,          // 是否已成功读到过一次（含 journey:null）
+    loading: false,
+    error: null,            // 读取失败（给可读文案 + 重试）
+    journey: null,          // store.journey（null = 未生成）
+    progress: { visited: [], confirmed: [] },
+    acked: { visited: [], confirmed: [] },  // 服务端已确认过的进度（写失败时回滚到这）
+    order: [],              // 生效顺序（有 manual.order 时优先）
+    manual: false,          // 是否用过人工顺序
+    cur: null,              // 当前步骤（hunkId）
+    tier: 0,                // 缩放档位
+    kind: 'all',            // 筛选（只改视图）
+    open: false,
+    scrollTop: 0,
+    reopenOnCardHide: false, // 因「打开说明卡」而收起 → 关卡片后自动回来
+    autoTried: false,        // 自动展开只做一次（避免每次刷新都抢版面）
+    restoringUntil: 0        // 正在恢复滚动位置的时间窗（期间不把 reflow 的中间值写回记忆）
+  };
+  let jrSeq = 0;             // 请求版本号：并发返回乱序时丢弃旧结果
+  let jrProgSeq = 0;
+  let jrOrderSeq = 0;
+  let jrProgTimer = null;
+  let jrCardTimer = null;
+  let jrSaveTimer = null;
+  let jrDragId = null;
+  let jrOverflowBody = null; // 覆盖确认时暂存的请求体（needOverwriteConfirm → 重发）
+  let jrCostBody = null;     // 成本确认时暂存的请求体（needConfirm → 重发）
+
+  // ---------- 位置记忆（键含 storeKey，换一次比对就是另一份记忆） ----------
+  function jrStoreKey() {
+    return 'crv_jr_' + (state.key || 'nokey');
+  }
+  function jrReadPos() {
+    try {
+      const o = JSON.parse(localStorage.getItem(jrStoreKey()) || 'null');
+      return o && typeof o === 'object' ? o : {};
+    } catch (e) { return {}; }
+  }
+  function jrSavePos() {
+    const body = $('jrBody');
+    const restoring = Date.now() < jr.restoringUntil;
+    // 只在展开时读实时滚动位置（收起时读会拿到 0），恢复窗口内保留记忆里的值
+    if (jr.open && body && !restoring) jr.scrollTop = body.scrollTop;
+    try {
+      localStorage.setItem(jrStoreKey(), JSON.stringify({
+        open: jr.open,
+        cur: jr.cur,
+        tier: jr.tier,
+        kind: jr.kind,
+        scrollTop: jr.scrollTop || 0,
+        sections: {
+          know: !!($('jrKnowSect') && $('jrKnowSect').open),
+          mod: !!($('jrModSect') && $('jrModSect').open),
+          flow: !!($('jrFlowSect') && $('jrFlowSect').open)
+        }
+      }));
+    } catch (e) { /* 隐私模式下写不进去就算了 */ }
+  }
+  function jrSavePosSoon() {
+    clearTimeout(jrSaveTimer);
+    jrSaveTimer = setTimeout(jrSavePos, 300);
+  }
+  function jrApplyPos() {
+    const saved = jrReadPos();
+    if (typeof saved.tier === 'number' && saved.tier >= 0 && saved.tier < JR_TIERS.length) jr.tier = saved.tier;
+    if (JR_KIND_ORDER.indexOf(saved.kind) >= 0) jr.kind = saved.kind;
+    const sec = saved.sections || {};
+    if ($('jrKnowSect') && typeof sec.know === 'boolean') $('jrKnowSect').open = sec.know;
+    if ($('jrModSect') && typeof sec.mod === 'boolean') $('jrModSect').open = sec.mod;
+    if ($('jrFlowSect') && typeof sec.flow === 'boolean') $('jrFlowSect').open = sec.flow;
+    jr.scrollTop = Number(saved.scrollTop) || 0;
+    return saved;
+  }
+  function jrRestoreScroll() {
+    const body = $('jrBody');
+    if (!body) return;
+    const y = jr.scrollTop || 0;
+    jr.restoringUntil = Date.now() + 460;      // 恢复窗口：期间不把中间值写回记忆
+    const apply = () => { const b = $('jrBody'); if (b) b.scrollTop = y; };
+    apply();
+    requestAnimationFrame(() => { apply(); requestAnimationFrame(apply); });
+    // 轨道宽度有 0.18s 过渡，宽度变化会让卡片重排、把刚恢复的位置顶掉：过渡结束后再对齐两次
+    setTimeout(apply, 220);
+    setTimeout(() => { apply(); }, 380);
+  }
+
+  // ---------- 节点元信息：文件:行 来自当前差异里的 hunk（header 解析），评论数来自 products ----------
+  function jrMeta(id) {
+    const ctx = findHunk(id);
+    let file = '';
+    let line = '';
+    if (ctx) {
+      file = ctx.file || '';
+      const r = parseHeader((ctx.hunk && ctx.hunk.header) || '');
+      line = r && r.ns ? String(r.ns) : '';
+    }
+    const node = (jr.journey && jr.journey.nodes && jr.journey.nodes[id]) || {};
+    if (!file && node.f) file = String(node.f);       // 夹具自测：节点可自带 f / at
+    if (!line && node.at != null && node.at !== '') line = String(node.at);
+    const comments = commentsOf(id).length || (typeof node.c === 'number' ? node.c : 0);
+    const k = JR_KINDS[node.k] ? node.k : 'biz';
+    return {
+      t: node.t || (ctx && ctx.hunk && ctx.hunk.header) || '（未归类改动）',
+      why: node.why || '',
+      m: node.m || '未归类',
+      k,
+      file,
+      line,
+      comments
+    };
+  }
+  // 只读角色（viewer）不能写进度 / 顺序 / 生成：按钮置灰、拖拽关掉，别让人点了才吃 403
+  // （GET /api/journey 是 viewer 可读，所以抽屉本身照常能看）
+  function jrWritable() {
+    return roleAllows('POST /api/journey/progress');
+  }
+
+  function jrStateOf(id) {
+    if (jr.progress.confirmed.indexOf(id) >= 0) return 'confirmed';
+    if (jr.progress.visited.indexOf(id) >= 0) return 'visited';
+    return '';
+  }
+  function jrPosOf(id) {
+    return jr.order.indexOf(id);
+  }
+  function jrEdges() {
+    return (jr.journey && jr.journey.edges) || {};
+  }
+  function jrModules() {
+    return (jr.journey && Array.isArray(jr.journey.modules)) ? jr.journey.modules : [];
+  }
+  function jrKnowledge() {
+    return (jr.journey && Array.isArray(jr.journey.knowledge)) ? jr.journey.knowledge : [];
+  }
+
+  // 是否有「可比对对象」：夹具自测模式没有 storeKey 也要能渲染（写请求仍被 !JR_FIXTURE 挡住）
+  function jrHasKey() {
+    return !!state.key || JR_FIXTURE;
+  }
+
+  // ---------- 读取（GET /api/journey?key=） ----------
+  async function jrLoad(opts) {
+    const o = opts || {};
+    if (!jrHasKey()) {
+      jr.journey = null;
+      jr.order = [];
+      jr.cur = null;
+      jr.loaded = true;
+      jrRenderAll();
+      return;
+    }
+    const seq = ++jrSeq;
+    jr.loading = true;
+    jr.error = null;
+    if (!o.quiet) jrRenderAll();
+    try {
+      const data = JR_FIXTURE ? await jrLoadFixture() : await api('/api/journey?key=' + encodeURIComponent(state.key));
+      if (seq !== jrSeq) return;                 // 已有更新的请求，丢掉这次的结果
+      jrApply(data);
+      jr.loaded = true;
+    } catch (e) {
+      if (seq !== jrSeq) return;
+      jr.error = e;
+      jr.journey = null;
+      jr.order = [];
+      jr.loaded = true;
+    } finally {
+      if (seq === jrSeq) {
+        jr.loading = false;
+        jrRenderAll();
+        jrMaybeAutoOpen();
+      }
+    }
+  }
+
+  function jrApply(data) {
+    const j = (data && data.journey) || null;
+    jr.journey = j;
+    const p = (data && data.progress) || {};
+    const visited = Array.isArray(p.visited) ? p.visited.slice() : [];
+    const confirmed = Array.isArray(p.confirmed) ? p.confirmed.slice() : [];
+    jr.progress = { visited, confirmed };
+    jr.acked = { visited: visited.slice(), confirmed: confirmed.slice() };
+    const prevCur = jr.cur;
+    if (!j) { jr.order = []; jr.manual = false; jr.cur = null; return; }
+    const baseOrder = Array.isArray(j.order) ? j.order.slice() : [];
+    const manualOrder = (j.manual && Array.isArray(j.manual.order)) ? j.manual.order.slice() : null;
+    // 契约：manual.order 存在时前端优先用它渲染（且必须是同一批 id 的排列）
+    jr.order = (manualOrder && manualOrder.length === baseOrder.length) ? manualOrder : baseOrder;
+    jr.manual = !!manualOrder;
+    const ids = new Set(jr.order);
+    const saved = jrReadPos();
+    if (prevCur && ids.has(prevCur)) jr.cur = prevCur;
+    else if (saved.cur && ids.has(saved.cur)) jr.cur = saved.cur;
+    else jr.cur = jr.order[0] || null;
+  }
+
+  // 仅本地自测（?journeyFixture=1）：app/test/fixtures/journey-demo.json
+  // 静态目录只有 public/ 对外，自测时把夹具复制成 public/journey-demo.json；两个地址都试一下。
+  async function jrLoadFixture() {
+    const candidates = ['/journey-demo.json', '/test/fixtures/journey-demo.json'];
+    let lastErr = null;
+    for (const url of candidates) {
+      try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) { lastErr = new Error('HTTP ' + res.status + ' ' + url); continue; }
+        const data = await res.json();
+        if (data && data.journey !== undefined) return data;
+        return { journey: data, progress: { visited: [], confirmed: [] } };
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('夹具读取失败');
+  }
+
+  // ---------- 渲染：总入口 ----------
+  function jrRenderAll() {
+    if (!$('jrDrawer')) return;
+    jrRenderHeader();
+    const hasJourney = !!(jr.journey && jr.order.length);
+    ['jrKnowSect', 'jrModSect', 'jrFlowSect'].forEach(id => {
+      const el = $(id);
+      if (el) el.classList.toggle('hidden', !hasJourney);
+    });
+    if (!hasJourney) {
+      $('jrKnows').innerHTML = '';
+      $('jrModules').innerHTML = '';
+      $('jrKindChips').innerHTML = '';
+      $('jrFlow').innerHTML = '';
+      $('jrZoomStat').textContent = '';
+      $('jrKnowCount').textContent = '';
+      $('jrModCount').textContent = '';
+      $('jrStepCount').textContent = '';
+      jrRenderEmpty();
+    } else {
+      jrRenderEmpty();
+      jrRenderKnows();
+      jrRenderModules();
+      jrRenderChips();
+      jrRenderFlow();
+    }
+    jrRenderFooter();
+    jrRenderTab();
+    jrSyncAvailability();
+  }
+
+  function jrRenderTab() {
+    const tab = $('jrTab');
+    const dot = $('jrTabDot');
+    if (!tab || !dot) return;
+    const hasJourney = !!(jr.journey && jr.order.length);
+    const noKey = !jrHasKey();
+    // 入口可用性：连差异都没加载 → 置灰并说明；有差异但还没生成 → 可点（点开是空态 + 生成按钮）
+    tab.disabled = noKey;
+    tab.title = noKey
+      ? '先加载差异并生成旅程'
+      : hasJourney
+        ? '展开代码走读旅程（回到上次的步数与滚动位置）'
+        : '还没有走读旅程 · 点开可以生成，或先加载差异';
+    // 小黄点 = 有未读（还有没确认的节点），且抽屉是收起状态
+    const unread = hasJourney && jr.progress.confirmed.length < jr.order.length && !jr.open;
+    dot.classList.toggle('hidden', !unread);
+  }
+
+  // 来源如实展示：agent（带 agent 名）/ model（带模型名）/ rule（无模型，绝不谎称模型生成）
+  function jrSourceText(j) {
+    if (!j || !j.mode) return '';
+    const mode = JR_MODE_TEXT[j.mode] ? j.mode : 'rule';
+    if (mode === 'rule') return JR_MODE_TEXT.rule;
+    const name = String(j.model || '').trim();
+    return name ? `${JR_MODE_TEXT[mode]}（${name}）` : JR_MODE_TEXT[mode];
+  }
+
+  function jrRenderHeader() {
+    const st = (jr.journey && jr.journey.stats) || {};
+    const total = jr.order.length;
+    const declared = Number(st.hunks) || total;
+    const coversAll = st.coversAll !== false;
+    const chip = $('jrCoverChip');
+    if (chip) {
+      chip.textContent = total ? (coversAll ? `${total}/${total} 全覆盖` : `${total}/${declared} 未全覆盖`) : '—';
+      chip.className = 'jr-chip ' + (total && coversAll ? 'ok' : 'dim');
+      chip.title = total
+        ? `过滤后 ${declared} 处改动，旅程覆盖 ${total} 处（严格 1:1，缺的补、多的丢）`
+        : '还没有旅程数据';
+    }
+    // 补齐节点：模型漏给的 id 由服务端按文件与行号补成「未归类」节点，必须如实告诉用户
+    const patchChip = $('jrPatchChip');
+    if (patchChip) {
+      const patched = Number(st.patched) || 0;
+      patchChip.classList.toggle('hidden', !(total && patched > 0));
+      if (total && patched > 0) {
+        patchChip.textContent = `已补齐 ${patched} 处`;
+        patchChip.title = `模型输出漏了 ${patched} 个节点，服务端按文件与行号补齐并标为未归类`;
+      }
+    }
+    const manualChip = $('jrManualChip');
+    if (manualChip) manualChip.classList.toggle('hidden', !jr.manual);
+    const sub = $('jrSub');
+    if (sub) {
+      if (jr.error) sub.textContent = '读取失败，可重试';
+      else if (!total) sub.textContent = '还没有生成走读旅程';
+      else {
+        const parts = [`过滤后 ${total} 处改动 = ${total} 个节点，全量渲染，按逻辑顺序串起来`];
+        const src = jrSourceText(jr.journey);
+        if (src) parts.push(src);
+        sub.textContent = parts.join(' · ');
+      }
+    }
+    // 降级提示条：来源（mode）与降级（degraded）是两件事，各占一行，绝不合并成一句
+    const deg = $('jrDegraded');
+    if (deg) {
+      const code = total && st.degraded ? String(st.degraded) : '';
+      deg.classList.toggle('hidden', !code);
+      if (code) {
+        deg.innerHTML = '<b>降级</b><span>' + esc(JR_DEGRADED_TEXT[code] || `本次为降级生成（${code}）`) + '</span>';
+        deg.title = 'stats.degraded = ' + code;
+      } else {
+        deg.innerHTML = '';
+        deg.title = '';
+      }
+    }
+  }
+
+  function jrRenderEmpty() {
+    const el = $('jrEmpty');
+    if (!el) return;
+    const hasJourney = !!(jr.journey && jr.order.length);
+    if (!jrHasKey()) {
+      el.className = 'jr-empty';
+      el.innerHTML = '<h4>还没有可比对的差异</h4>' +
+        '<div>先在上面选择仓库与分支、点「查看差异」，再生成走读旅程。</div>';
+      el.classList.remove('hidden');
+      return;
+    }
+    if (jr.error) {
+      el.className = 'jr-empty err';
+      el.innerHTML = '<h4>走读旅程读取失败</h4>' +
+        `<div>${esc(jr.error.message || String(jr.error))}</div>` +
+        '<div class="jr-empty-acts"><button id="jrRetry" class="mini" type="button">重试</button></div>';
+      el.classList.remove('hidden');
+      const btn = $('jrRetry');
+      if (btn) btn.addEventListener('click', () => jrLoad());
+      return;
+    }
+    if (hasJourney) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    el.className = 'jr-empty';
+    el.innerHTML = jr.loading
+      ? '<h4>正在读取走读旅程…</h4><div>若刚提交生成任务，任务跑完会自动出现在这里。</div>'
+      : '<h4>还没有走读旅程</h4>' +
+        '<div>生成 AI 说明时勾选「同时生成代码走读旅程」，或直接点下面的「只生成旅程」' +
+        '（不生成逐处说明，只产知识点 + 改动简介 + 全量走读顺序）。</div>' +
+        '<div class="jr-empty-acts">' +
+        '<button id="jrEmptyGen" class="primary" type="button">只生成旅程</button>' +
+        '<button id="jrEmptyReload" class="ghost" type="button">刷新</button></div>';
+    el.classList.remove('hidden');
+    const genBtn = $('jrEmptyGen');
+    if (genBtn) genBtn.addEventListener('click', () => jrGenerate({}));
+    const reBtn = $('jrEmptyReload');
+    if (reBtn) reBtn.addEventListener('click', () => jrLoad());
+  }
+
+  // ---------- 基础知识点 ----------
+  function jrRenderKnows() {
+    const list = jrKnowledge();
+    const countEl = $('jrKnowCount');
+    if (countEl) countEl.textContent = list.length ? `${list.length} 条` : '0 条';
+    const box = $('jrKnows');
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = '<div class="jr-sect-empty">本次没有产出基础知识点（没有必须补的组件 / 协议背景）。</div>';
+      return;
+    }
+    box.innerHTML = list.map((k, i) => {
+      const lv = k && k.lv ? k.lv : '概念';
+      const where = String((k && k.where) || '');
+      return `<div class="jr-kcard">` +
+        `<div class="jr-kcard-t"><span class="jr-lv ${JR_LV_CLS[lv] || 'lv-c'}">${esc(lv)}</span>` +
+        `<span>${esc((k && k.t) || '')}</span></div>` +
+        `<p class="jr-short" title="${esc((k && k.short) || '')}">${esc((k && k.short) || '')}</p>` +
+        `<div class="jr-kfoot"><span class="jr-where" title="${esc(where)}">${esc(where)}</span>` +
+        `<button class="mini" type="button" data-jr-know="${i}" title="查看这条知识点的完整说明">查看更多</button></div>` +
+        `</div>`;
+    }).join('');
+  }
+
+  function jrOpenKnowledge(i) {
+    const k = jrKnowledge()[i];
+    if (!k) return;
+    const lv = k.lv || '概念';
+    const tag = $('jrKnowTag');
+    if (tag) { tag.textContent = lv; tag.className = 'jr-lv ' + (JR_LV_CLS[lv] || 'lv-c'); }
+    if ($('jrKnowTitle')) $('jrKnowTitle').textContent = k.t || '';
+    const secs = (Array.isArray(k.full) ? k.full : []).map(pair => {
+      const h = Array.isArray(pair) ? pair[0] : '';
+      const p = Array.isArray(pair) ? pair[1] : '';
+      return `<div class="jr-isec"><h4>${esc(h)}</h4><p>${esc(p)}</p></div>`;
+    }).join('');
+    // arch 只对组件类有：分层条（FE / BE / 存储…），最多 4 层
+    const arch = (Array.isArray(k.arch) && k.arch.length)
+      ? `<div class="jr-isec"><h4>大致架构</h4>` +
+        k.arch.slice(0, 4).map((a, j) => `<span class="jr-lay">${j + 1}. ${esc(a)}</span>`).join('') + '</div>'
+      : '';
+    const why = k.why ? `<div class="jr-isec"><h4>这次为什么需要它</h4><p>${esc(k.why)}</p></div>` : '';
+    const where = k.where ? `<div class="jr-isec"><h4>在代码里</h4><p><code>${esc(k.where)}</code></p></div>` : '';
+    const link = k.link ? `<div class="jr-isec"><h4>深入了解</h4><p>${esc(k.link)}</p></div>` : '';
+    const body = $('jrKnowBody');
+    if (body) { body.innerHTML = secs + arch + why + where + link; body.scrollTop = 0; }
+    openModal($('jrKnowMask'));
+  }
+
+  // ---------- 改动简介 ----------
+  function jrModuleCounts() {
+    const map = new Map();
+    jr.order.forEach(id => {
+      const m = jrMeta(id).m;
+      map.set(m, (map.get(m) || 0) + 1);
+    });
+    return map;
+  }
+  function jrModuleSummary(name) {
+    const hit = jrModules().find(x => x && x.n === name);
+    return (hit && hit.summary) || '（这次没有为这个模块产出简介）';
+  }
+  function jrRenderModules() {
+    const counts = jrModuleCounts();
+    const countEl = $('jrModCount');
+    if (countEl) countEl.textContent = counts.size ? `${counts.size} 个模块` : '0 个模块';
+    const box = $('jrModules');
+    if (!box) return;
+    if (!counts.size) {
+      box.innerHTML = '<div class="jr-sect-empty">还没有模块简介（重新生成走读旅程后会出现）。</div>';
+      return;
+    }
+    const parts = [];
+    for (const [name, c] of counts.entries()) {
+      const summary = jrModuleSummary(name);
+      parts.push(`<div class="jr-mrow" data-jr-mod="${esc(name)}">` +
+        `<div class="jr-mtop"><span class="jr-cnt">${c}</span><span class="jr-nm">${esc(name)}</span>` +
+        `<button class="mini" type="button" data-jr-modbtn="${esc(name)}" title="看这个模块的每一处改动，点一条可直接跳过去">查看更多</button></div>` +
+        `<div class="jr-dc" title="${esc(summary)}">${esc(summary)}</div></div>`);
+    }
+    box.innerHTML = parts.join('');
+  }
+
+  function jrOpenModule(name) {
+    const items = [];
+    jr.order.forEach((id, pos) => {
+      const meta = jrMeta(id);
+      if (meta.m === name) items.push({ id, pos, meta });
+    });
+    if ($('jrModTitle')) $('jrModTitle').textContent = name;
+    const head = `<div class="jr-isec"><h4>这个模块改了什么</h4><p>${esc(jrModuleSummary(name))}</p></div>`;
+    const list = `<div class="jr-isec"><h4>这个模块包含 ${items.length} 处改动（点一条直接跳过去）</h4>` +
+      items.map(it => `<button class="jr-ipoint" type="button" data-jr-jump="${esc(it.id)}">` +
+        `<b>${it.pos + 1}. ${esc(it.meta.t)}</b>` +
+        `<span>${esc(it.meta.file)}${it.meta.line ? ':' + esc(it.meta.line) : ''}</span></button>`).join('') +
+      `</div>`;
+    const body = $('jrModBody');
+    if (body) { body.innerHTML = head + list; body.scrollTop = 0; }
+    openModal($('jrModMask'));
+  }
+
+  // ---------- 筛选条（计数来自数据，为 0 的类目不出按钮） ----------
+  function jrKindCounts() {
+    const c = {};
+    jr.order.forEach(id => {
+      const k = jrMeta(id).k;
+      c[k] = (c[k] || 0) + 1;
+    });
+    return c;
+  }
+  function jrRenderChips() {
+    const box = $('jrKindChips');
+    if (!box) return;
+    const counts = jrKindCounts();
+    const html = JR_KIND_ORDER.filter(k => k === 'all' || counts[k]).map(k => {
+      const label = k === 'all' ? '全部' : JR_KINDS[k].label;
+      const n = k === 'all' ? jr.order.length : counts[k];
+      const on = jr.kind === k ? ' on' : '';
+      return `<button type="button" class="${on.trim()}" data-jr-kind="${k}" aria-pressed="${jr.kind === k ? 'true' : 'false'}" title="只看${label}（只改视图，不改数据）">${label} ${n}</button>`;
+    }).join('');
+    box.innerHTML = html;
+  }
+
+  // ---------- 走读顺序（全量渲染） ----------
+  function jrRenderFlow() {
+    const flow = $('jrFlow');
+    if (!flow) return;
+    const total = jr.order.length;
+    const shown = [];
+    for (let i = 0; i < total; i++) {
+      const id = jr.order[i];
+      const meta = jrMeta(id);
+      if (jr.kind !== 'all' && meta.k !== jr.kind) continue;
+      shown.push({ id, pos: i, meta });
+    }
+    // 档位类：t1 = 80%（隐藏位置行）、t2 = 55%（单行标题）、jr-dots = 概览
+    flow.className = 'jr-flow' + (jr.tier === 1 ? ' t1' : jr.tier === 2 ? ' t2' : jr.tier === 3 ? ' jr-dots' : '');
+    // 无障碍：列表档是 tree（子项 treeitem），点阵档是一组按钮（group）
+    flow.setAttribute('role', jr.tier === 3 ? 'group' : 'tree');
+    flow.setAttribute('aria-label', jr.tier === 3
+      ? `走读顺序概览（${total} 个点，每个点一处改动）`
+      : `走读顺序（全量 ${total} 步）`);
+    const lab = $('jrZoomLab');
+    if (lab) {
+      lab.textContent = jr.tier === 3
+        ? '概览（点阵）'
+        : `${Math.round(JR_TIERS[jr.tier].s * 100)}% ${JR_TIERS[jr.tier].name}`;
+    }
+    const stat = $('jrZoomStat');
+    if (stat) {
+      stat.textContent = jr.kind === 'all'
+        ? `全量渲染 ${total} 个节点 · 无截断`
+        : `视图：${JR_KINDS[jr.kind].label} ${shown.length}/${total} · 数据仍全量`;
+    }
+    flow.innerHTML = jr.tier === 3 ? jrDotsHTML(shown) : shown.map(jrNodeHTML).join('');
+  }
+
+  function jrNodeHTML(item) {
+    const { id, pos, meta } = item;
+    const st = jrStateOf(id);
+    const k = JR_KINDS[meta.k];
+    const edges = jrEdges();
+    const gapText = edges[id];
+    let gap = '';
+    if (pos > 0 && gapText) {
+      gap = `<div class="jr-link skip" role="note"><div class="jr-skipnote"><span aria-hidden="true">⤳</span>` +
+        `<span><b>跳过：</b>${esc(gapText)}` +
+        (jr.manual ? '<span class="jr-stale">顺序已改，说明可能过期</span>' : '') +
+        `</span></div></div>`;
+    } else if (pos > 0) {
+      gap = '<div class="jr-link" aria-hidden="true"></div>';
+    }
+    const loc = meta.file
+      ? `${esc(meta.file)}${meta.line ? ':' + esc(meta.line) : ''}`
+      : '（不在当前差异里）';
+    const on = id === jr.cur;
+    const canWrite = jrWritable();   // 只读角色：不许拖、不许点 ✓（写了也是 403）
+    return gap +
+      `<div class="jr-node ${st}${on ? ' on' : ''}" data-jr-id="${esc(id)}" draggable="${canWrite ? 'true' : 'false'}"` +
+      ` role="treeitem" aria-level="1" aria-selected="${on ? 'true' : 'false'}" title="${esc(meta.t)}">` +
+      `<span class="jr-grip${canWrite ? '' : ' locked'}" title="${canWrite ? '拖拽调整走读顺序' : '只读：调整顺序需要开发者权限'}" aria-hidden="true">⋮⋮</span>` +
+      `<span class="jr-idx">${pos + 1}</span>` +
+      `<div class="jr-node-body">` +
+      `<div class="jr-ttl">${esc(meta.t)}</div>` +
+      `<div class="jr-loc"><span class="jr-k ${k.cls}">${k.label}</span><span class="jr-path">${loc}</span></div>` +
+      `</div>` +
+      `<div class="jr-tail">` +
+      (meta.comments ? `<span class="jr-cbadge" title="关联评论 ${meta.comments} 条">💬 ${meta.comments}</span>` : '') +
+      `<button class="jr-ok" type="button"${canWrite ? '' : ' disabled aria-disabled="true"'}` +
+      ` title="${canWrite ? (st === 'confirmed' ? '取消确认' : '标记已确认') : '只读：标记确认需要开发者权限'}"` +
+      ` aria-label="${st === 'confirmed' ? '取消确认' : '标记已确认'}">✓</button>` +
+      `</div></div>`;
+  }
+
+  function jrDotsHTML(shown) {
+    const parts = [];
+    let lastMod = null;
+    for (const it of shown) {
+      const m = it.meta.m;
+      if (m !== lastMod) {
+        if (lastMod !== null) parts.push('</div></div>');
+        parts.push(`<div class="jr-dgroup"><span class="jr-gname">${esc(m)}</span><div class="jr-dgrid">`);
+        lastMod = m;
+      }
+      const st = jrStateOf(it.id);
+      const k = JR_KINDS[it.meta.k];
+      const where = it.meta.file ? `${it.meta.file}${it.meta.line ? ':' + it.meta.line : ''}` : '（不在当前差异里）';
+      parts.push(`<button type="button" class="jr-hdot ${st}${it.id === jr.cur ? ' on' : ''}"` +
+        ` data-jr-id="${esc(it.id)}" style="border-color:${k.stroke}"` +
+        ` title="${it.pos + 1}. ${esc(it.meta.t)} · ${esc(where)}"` +
+        ` aria-label="第 ${it.pos + 1} 步：${esc(it.meta.t)}"></button>`);
+    }
+    if (lastMod !== null) parts.push('</div></div>');
+    return parts.join('');
+  }
+
+  function jrRenderFooter() {
+    const total = jr.order.length;
+    const pos = jr.cur ? jrPosOf(jr.cur) : -1;
+    if ($('jrCurNo')) $('jrCurNo').textContent = String(pos >= 0 ? pos + 1 : 0);
+    if ($('jrTotalNo')) $('jrTotalNo').textContent = String(total);
+    const done = jr.order.filter(id => jr.progress.confirmed.indexOf(id) >= 0).length;
+    const doneChip = $('jrDoneChip');
+    if (doneChip) {
+      doneChip.textContent = `已确认 ${done}/${total}`;
+      doneChip.className = 'jr-chip ' + (total && done === total ? 'ok' : 'dim');
+    }
+    if ($('jrStepCount')) $('jrStepCount').textContent = total ? `${total} 步` : '';
+    const prev = $('jrPrev');
+    if (prev) prev.disabled = pos <= 0;
+    const next = $('jrNext');
+    if (next) next.disabled = pos < 0 || pos >= total - 1;
+  }
+
+  // ---------- 打开 / 收起 ----------
+  function jrOpen(opts) {
+    const o = opts || {};
+    if (!$('jrRail') || !$('jrDrawer')) return;
+    if (!jr.open) {
+      const saved = jrApplyPos();
+      jr.open = true;
+      $('jrRail').classList.add('open');
+      $('jrDrawer').classList.remove('hidden');
+      jrRenderAll();
+      // 恢复上次的滚动位置（不再对当前节点做 scrollIntoView：那会把刚恢复的位置顶掉）
+      jrRestoreScroll();
+      jrSavePos();
+    } else if (o.silent !== true) {
+      jrRenderAll();
+    }
+    if (!jr.loaded && !jr.loading) jrLoad({ quiet: true });
+  }
+
+  function jrClose(reason) {
+    if (!jr.open) return;
+    const body = $('jrBody');
+    if (body) jr.scrollTop = body.scrollTop;
+    jr.open = false;
+    if ($('jrRail')) $('jrRail').classList.remove('open');
+    if ($('jrDrawer')) $('jrDrawer').classList.add('hidden');
+    jrHideTip();
+    jrSavePos();
+    jrRenderTab();
+    if (reason === 'outside') {
+      const pos = jr.cur ? jrPosOf(jr.cur) : -1;
+      toast(pos >= 0
+        ? `旅程已收起 · 点右侧「走读旅程」回到第 ${pos + 1} 步`
+        : '旅程已收起 · 点右侧「走读旅程」再展开');
+    }
+  }
+
+  function jrMaybeAutoOpen() {
+    if (jr.autoTried || !jr.loaded) return;
+    jr.autoTried = true;
+    const saved = jrReadPos();
+    if (saved.open === true && jrHasKey()) jrOpen({ silent: true });
+  }
+
+  function jrHighlightCur() {
+    const flow = $('jrFlow');
+    if (!flow || !jr.cur) return;
+    const els = flow.querySelectorAll('[data-jr-id]');
+    for (const el of els) {
+      if (el.dataset.jrId === jr.cur) {
+        try { el.scrollIntoView({ block: 'nearest' }); } catch (e) { /* 老浏览器忽略 */ }
+        return;
+      }
+    }
+  }
+
+  // ---------- 走到某一步：跳 diff（不弹说明卡）+ 记 visited ----------
+  function jrGo(id, opts) {
+    const o = opts || {};
+    if (!id) return;
+    jr.cur = id;
+    if (jrWritable() && jr.progress.visited.indexOf(id) < 0) jr.progress.visited.push(id);
+    jrRenderHeader();
+    jrRenderFlow();
+    jrRenderFooter();
+    jrRenderTab();
+    jrSavePos();
+    jrHighlightCur();
+    if (!o.silent && !JR_FIXTURE) {
+      // openCard:false —— 说明卡一开抽屉就得让位，从旅程跳转不该把抽屉顶掉
+      jumpToHunk(id, { openCard: false });
+    }
+    jrSyncProgress();
+  }
+
+  function jrStep(delta) {
+    if (!jr.order.length) return;
+    const i = jrPosOf(jr.cur);
+    const from = i < 0 ? (delta > 0 ? -1 : jr.order.length) : i;
+    const idx = Math.min(jr.order.length - 1, Math.max(0, from + delta));
+    const next = jr.order[idx];
+    if (!next) return;
+    if (next === jr.cur) {
+      toast(delta > 0 ? '已经是最后一处改动' : '已经是第一处改动');
+      return;
+    }
+    jrGo(next);
+  }
+
+  // ---------- 三态：本地先改，再同步（写 /api/journey/progress） ----------
+  function jrSyncProgress() {
+    if (!jr.journey || !state.key || JR_FIXTURE) return;   // 未生成 / 自测模式：不发写请求
+    if (!jrWritable()) return;                              // 只读角色：不写进度
+    clearTimeout(jrProgTimer);
+    jrProgTimer = setTimeout(jrFlushProgress, 400);
+  }
+  async function jrFlushProgress() {
+    if (!jr.journey || !state.key || JR_FIXTURE) return;
+    const visited = jr.progress.visited.slice();
+    const confirmed = jr.progress.confirmed.slice();
+    const seq = ++jrProgSeq;
+    try {
+      await api('/api/journey/progress', { key: state.key, visited, confirmed });
+      if (seq === jrProgSeq) jr.acked = { visited, confirmed };
+    } catch (e) {
+      if (seq !== jrProgSeq) return;                       // 已有更新的请求在飞，这次的失败不重要
+      jr.progress = { visited: jr.acked.visited.slice(), confirmed: jr.acked.confirmed.slice() };
+      jrRenderAll();
+      toast('走读进度同步失败，已回滚：' + e.message);
+    }
+  }
+
+  function jrToggleConfirm(id) {
+    if (!jr.journey) return;
+    if (!jrWritable()) { toast('需要开发者权限才能标记确认'); return; }
+    const i = jr.progress.confirmed.indexOf(id);
+    if (i >= 0) jr.progress.confirmed.splice(i, 1);
+    else {
+      jr.progress.confirmed.push(id);
+      if (jr.progress.visited.indexOf(id) < 0) jr.progress.visited.push(id);
+    }
+    jrRenderFlow();
+    jrRenderFooter();
+    jrRenderTab();
+    jrSavePos();
+    jrSyncProgress();
+  }
+
+  // ---------- 拖拽排序（写 /api/journey/order，拖动后立即提交） ----------
+  function jrMoveNode(fromId, toId) {
+    if (!jrWritable()) { toast('需要开发者权限才能调整走读顺序'); return false; }
+    const from = jrPosOf(fromId);
+    const to = jrPosOf(toId);
+    if (from < 0 || to < 0 || from === to) return false;
+    const prevOrder = jr.order.slice();
+    const prevManual = jr.manual;
+    jr.order.splice(from, 1);
+    jr.order.splice(jrPosOf(toId), 0, fromId);   // 摘掉之后重新定位目标下标（与原型一致）
+    jr.manual = true;
+    jrRenderAll();
+    jrFlushOrder(prevOrder, prevManual);
+    toast('顺序已手动调整 · 之后再重新生成会先问是否覆盖');
+    return true;
+  }
+
+  async function jrFlushOrder(prevOrder, prevManual) {
+    if (!jr.journey || !state.key || JR_FIXTURE) return;
+    const order = jr.order.slice();
+    const seq = ++jrOrderSeq;
+    try {
+      await api('/api/journey/order', { key: state.key, order });
+    } catch (e) {
+      if (seq !== jrOrderSeq) return;
+      jr.order = prevOrder || jr.order.slice();
+      jr.manual = !!prevManual;
+      jrRenderAll();
+      toast('走读顺序保存失败，已回滚：' + e.message);
+    }
+  }
+
+  // ---------- 生成（POST /api/journey/generate） ----------
+  async function jrGenerate(opts) {
+    const o = opts || {};
+    if (!state.key) { toast('先加载差异，再生成走读旅程'); return; }
+    if (!roleAllows('POST /api/journey/generate')) { toast('需要开发者权限才能生成走读旅程'); return; }
+    const body = {
+      repo: state.repo, base: state.base, target: state.target, key: state.key,
+      confirmCost: !!o.confirmCost,
+      // force：用户点「只生成旅程 / 重新生成」就是要重做一遍。服务端只在「force 且已存在人工顺序」时
+      // 返回 needOverwriteConfirm（契约 §6），所以这里必须如实带上 force，覆盖保护才有机会触发。
+      force: o.force !== false
+    };
+    if (o.overwriteManual) body.overwriteManual = true;
+    try {
+      const r = await api('/api/journey/generate', body);
+      // 已有人工顺序：先问「覆盖 / 不覆盖」，覆盖时带 overwriteManual:true 重发
+      if (r && r.needOverwriteConfirm) {
+        jrOverflowBody = Object.assign({}, body);
+        openModal($('jrOverMask'));
+        return;
+      }
+      // 首次生成需要成本确认（由服务端返回 needConfirm，前端给出确认窗）
+      if (r && r.needConfirm) {
+        jrCostBody = Object.assign({}, body);
+        const box = $('jrCostBody');
+        if (box) {
+          const e = r.estimate || {};
+          box.innerHTML = e.fileCount
+            ? `<div>改动处：<b>${e.fileCount}</b> 个文件 / <b>${e.totalHunks}</b> 处</div>` +
+              `<div>预估输入 <b>${fmtTok(e.totalIn || 0)}</b> token · 预估输出 <b>${fmtTok(e.totalOut || 0)}</b> token</div>` +
+              (e.priceNote ? `<div class="hint">${esc(e.priceNote)}</div>` : '')
+            : '<div>按改动处数估算：骨架固定 2k 输入 + 每处约 200 输出。</div>';
+        }
+        openModal($('jrCostMask'));
+        return;
+      }
+      if (r && r.jobId) {
+        // 覆盖成功后服务端会清掉 manual（GET 里 journey.manual 变 undefined）：这里先摘标记，别等下一次拉取
+        if (body.overwriteManual && jr.manual) { jr.manual = false; jrRenderHeader(); }
+        toast('已提交：正在生成走读旅程（产物在右侧抽屉里看）');
+        if (!jr.open) jrOpen({ silent: true });
+        pollJob(r.jobId, '走读旅程');
+        return;
+      }
+      toast('走读旅程任务已提交');
+    } catch (e) {
+      toast('生成走读旅程失败：' + e.message);
+    }
+  }
+
+  // ---------- 说明卡互斥（打开说明卡 → 抽屉收起；关掉 → 回到原位置） ----------
+  function jrOnCardShown() {
+    if (!jr.open) return;
+    clearTimeout(jrCardTimer);
+    // 悬停扫过 diff 也会短暂弹卡：等一会儿还开着才算「用户真在读说明」，避免抽屉跟着闪
+    jrCardTimer = setTimeout(() => {
+      const cardEl = $('card');
+      if (!cardEl || cardEl.classList.contains('hidden') || !jr.open) return;
+      jr.reopenOnCardHide = true;
+      jrClose('card');
+    }, state.pinned ? 0 : 350);
+  }
+  function jrOnCardHidden() {
+    clearTimeout(jrCardTimer);
+    if (!jr.reopenOnCardHide) return;
+    setTimeout(() => {
+      const cardEl = $('card');
+      if (cardEl && !cardEl.classList.contains('hidden')) return;   // 又打开了：保持互斥状态
+      jr.reopenOnCardHide = false;
+      if (!jr.open) jrOpen({ silent: true });
+    }, 120);
+  }
+  function jrWatchCard() {
+    const cardEl = $('card');
+    if (!cardEl || typeof MutationObserver !== 'function') return;
+    let wasHidden = cardEl.classList.contains('hidden');
+    const obs = new MutationObserver(() => {
+      const hidden = cardEl.classList.contains('hidden');
+      if (hidden === wasHidden) return;
+      wasHidden = hidden;
+      if (hidden) jrOnCardHidden();
+      else jrOnCardShown();
+    });
+    obs.observe(cardEl, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  // ---------- 悬停浮层：为什么现在读这里（fixed 定位，不进 diff） ----------
+  function jrTipEl() {
+    let tip = $('jrTip');
+    if (!tip) {
+      tip = document.createElement('div');
+      tip.id = 'jrTip';
+      tip.className = 'hidden';
+      tip.setAttribute('role', 'tooltip');
+      document.body.appendChild(tip);
+    }
+    return tip;
+  }
+  function jrShowTip(el) {
+    const id = el && el.dataset ? el.dataset.jrId : '';
+    if (!id) return;
+    const meta = jrMeta(id);
+    // 降级 / 补齐的节点 why 为空：宁可不弹，也不要编一句「为什么现在读这里」
+    if (!meta.why) { jrHideTip(); return; }
+    const tip = jrTipEl();
+    tip.innerHTML = `<b>为什么现在读这里 · ${esc(meta.m)}</b>${esc(meta.why)}`;
+    tip.classList.remove('hidden');
+    const r = el.getBoundingClientRect();
+    const w = tip.offsetWidth || 280;
+    const h = tip.offsetHeight || 60;
+    let left = r.left - w - 10;                       // 抽屉在右侧：浮层出现在节点左边
+    if (left < 8) left = Math.min(window.innerWidth - w - 8, r.left + 8);
+    let top = r.top + r.height / 2 - h / 2;
+    top = Math.max(8, Math.min(window.innerHeight - h - 8, top));
+    tip.style.left = left + 'px';
+    tip.style.top = top + 'px';
+  }
+  function jrHideTip() {
+    const tip = $('jrTip');
+    if (tip) tip.classList.add('hidden');
+  }
+
+  // ---------- 入口可用性（走既有 syncActionAvailability：viewer 不可点） ----------
+  function jrSyncAvailability() {
+    const hasKey = !!state.key;
+    setActionAvail('btnJourney', hasKey && !state.mr, 'POST /api/journey/generate');
+    setActionAvail('jrRegen', hasKey, 'POST /api/journey/generate');
+    const emptyGen = $('jrEmptyGen');
+    if (emptyGen) setActionAvail('jrEmptyGen', hasKey && !state.mr, 'POST /api/journey/generate');
+    const prev = $('jrPrev');
+    const next = $('jrNext');
+    if (prev) prev.disabled = jrPosOf(jr.cur) <= 0 || !jr.order.length;
+    if (next) next.disabled = !jr.order.length || jrPosOf(jr.cur) >= jr.order.length - 1;
+  }
+
+  // ---------- 事件绑定 ----------
+  function jrBind() {
+    if (!$('jrDrawer')) return;
+
+    // 入口标签 / 收起 / 上一步下一步 / 缩放
+    $('jrTab').addEventListener('click', () => jrOpen());
+    $('jrClose').addEventListener('click', () => jrClose());
+    $('jrPrev').addEventListener('click', () => jrStep(-1));
+    $('jrNext').addEventListener('click', () => jrStep(1));
+    $('jrZoomIn').addEventListener('click', () => { jr.tier = Math.max(0, jr.tier - 1); jrRenderFlow(); jrSavePos(); });
+    $('jrZoomOut').addEventListener('click', () => { jr.tier = Math.min(3, jr.tier + 1); jrRenderFlow(); jrSavePos(); });
+    $('jrZoomFit').addEventListener('click', () => {
+      jr.tier = 3;
+      jrRenderFlow();
+      jrSavePos();
+      toast('已切到概览：每个点 = 一处改动，点一下跳过去');
+    });
+    $('jrRegen').addEventListener('click', () => jrGenerate({}));
+    $('jrBody').addEventListener('scroll', () => {
+      if (Date.now() < jr.restoringUntil) return;   // 恢复位置的中间帧不记
+      const body = $('jrBody');
+      if (body) jr.scrollTop = body.scrollTop;
+      jrSavePosSoon();
+    }, { passive: true });
+    ['jrKnowSect', 'jrModSect', 'jrFlowSect'].forEach(id => {
+      const el = $(id);
+      if (el) el.addEventListener('toggle', jrSavePosSoon);
+    });
+
+    // 抽屉内统一委托：节点 / 点阵 / 确认 / 知识点 / 模块 / 筛选
+    $('jrDrawer').addEventListener('click', e => {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const okBtn = t.closest('.jr-ok');
+      if (okBtn) {
+        e.stopPropagation();
+        const node = okBtn.closest('.jr-node');
+        if (node) jrToggleConfirm(node.dataset.jrId);
+        return;
+      }
+      const know = t.closest('[data-jr-know]');
+      if (know) { jrOpenKnowledge(Number(know.dataset.jrKnow)); return; }
+      const modBtn = t.closest('[data-jr-modbtn]');
+      if (modBtn) { jrOpenModule(modBtn.dataset.jrModbtn); return; }
+      const modRow = t.closest('[data-jr-mod]');
+      if (modRow) { jrOpenModule(modRow.dataset.jrMod); return; }
+      const chip = t.closest('#jrKindChips button');
+      if (chip) {
+        jr.kind = chip.dataset.jrKind || 'all';
+        jrRenderChips();
+        jrRenderFlow();
+        jrSavePos();
+        return;
+      }
+      const dot = t.closest('.jr-hdot');
+      if (dot) { jrGo(dot.dataset.jrId); return; }
+      const node = t.closest('.jr-node');
+      if (node) { jrGo(node.dataset.jrId); return; }
+    });
+
+    // 悬停浮层（只在走读顺序区里）
+    const flow = $('jrFlow');
+    flow.addEventListener('mouseover', e => {
+      const el = e.target.closest ? (e.target.closest('.jr-node') || e.target.closest('.jr-hdot')) : null;
+      if (el) jrShowTip(el);
+    });
+    flow.addEventListener('mouseout', e => {
+      const el = e.target.closest ? (e.target.closest('.jr-node') || e.target.closest('.jr-hdot')) : null;
+      if (el) jrHideTip();
+    });
+    flow.addEventListener('focusin', e => {
+      const el = e.target.closest ? (e.target.closest('.jr-node') || e.target.closest('.jr-hdot')) : null;
+      if (el) jrShowTip(el);
+    });
+    flow.addEventListener('focusout', jrHideTip);
+
+    // 拖拽排序（HTML5 draggable，440px 宽下也够用）
+    flow.addEventListener('dragstart', e => {
+      const node = e.target.closest ? e.target.closest('.jr-node') : null;
+      if (!node) return;
+      if (!jrWritable()) { e.preventDefault(); return; }   // 只读角色不发起拖拽
+      jrDragId = node.dataset.jrId || null;
+      node.classList.add('dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        try { e.dataTransfer.setData('text/plain', jrDragId || ''); } catch (err) { /* 某些浏览器限制，忽略 */ }
+      }
+    });
+    flow.addEventListener('dragend', () => {
+      jrDragId = null;
+      flow.querySelectorAll('.jr-node').forEach(n => n.classList.remove('dragging', 'dropt'));
+    });
+    flow.addEventListener('dragover', e => {
+      const node = e.target.closest ? e.target.closest('.jr-node') : null;
+      if (!node || !jrDragId) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      flow.querySelectorAll('.jr-node').forEach(n => {
+        n.classList.toggle('dropt', n === node && n.dataset.jrId !== jrDragId);
+      });
+    });
+    flow.addEventListener('dragleave', e => {
+      const node = e.target.closest ? e.target.closest('.jr-node') : null;
+      if (node) node.classList.remove('dropt');
+    });
+    flow.addEventListener('drop', e => {
+      const node = e.target.closest ? e.target.closest('.jr-node') : null;
+      if (!node || !jrDragId) return;
+      e.preventDefault();
+      const fromId = jrDragId;
+      const toId = node.dataset.jrId;
+      flow.querySelectorAll('.jr-node').forEach(n => n.classList.remove('dropt'));
+      jrDragId = null;
+      if (fromId && toId && fromId !== toId) jrMoveNode(fromId, toId);
+    });
+
+    // 两个内容弹窗的关闭与跳转
+    $('jrKnowClose').addEventListener('click', () => closeModal($('jrKnowMask')));
+    $('jrModClose').addEventListener('click', () => closeModal($('jrModMask')));
+    $('jrModBody').addEventListener('click', e => {
+      const point = e.target.closest ? e.target.closest('[data-jr-jump]') : null;
+      if (!point) return;
+      const id = point.dataset.jrJump;
+      closeModal($('jrModMask'));
+      jrGo(id);
+    });
+
+    // 覆盖确认 / 成本确认
+    $('jrOverYes').addEventListener('click', () => {
+      closeModal($('jrOverMask'));
+      const body = jrOverflowBody || {};
+      jrOverflowBody = null;
+      jrGenerate({ overwriteManual: true, force: true, confirmCost: !!body.confirmCost });
+    });
+    $('jrOverNo').addEventListener('click', () => {
+      closeModal($('jrOverMask'));
+      jrOverflowBody = null;
+      toast('已取消：不覆盖则本次不生成');
+    });
+    $('jrCostYes').addEventListener('click', () => {
+      closeModal($('jrCostMask'));
+      jrCostBody = null;
+      jrGenerate({ confirmCost: true, force: true });
+    });
+    $('jrCostNo').addEventListener('click', () => {
+      closeModal($('jrCostMask'));
+      jrCostBody = null;
+    });
+
+    // 评审栏「只生成旅程」
+    $('btnJourney').addEventListener('click', () => jrGenerate({}));
+
+    // 点 diff 空白处收起抽屉（改动行 / 按钮 / 链接上的点击不算空白，它们有自己的语义）
+    document.addEventListener('click', e => {
+      if (!jr.open) return;
+      const t = e.target;
+      if (!t || !t.closest) return;
+      if (t.closest('#jrRail')) return;
+      if (t.closest('#diffView')) {
+        // 改动行 / 按钮 / 链接 / 文件标题都有各自的语义，不算「空白」；其余（块的留白、块间距、区域边距）都收起
+        if (t.closest('tr[data-hunk-id], tr.expand-row, button, a, input, textarea, select, summary, .file-title')) return;
+        jrClose('outside');
+      }
+    });
+
+    // 键盘：Esc 收起抽屉；↑/↓ 换步；Enter 打开当前节点。
+    // 用 capture 抢在既有「Esc 关最上层浮层」之前判断上层是否还有弹窗 / 说明卡，避免一次 Esc 连关两层。
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        if (!jr.open) return;
+        if (jrLayerAbove()) return;      // 先关上层
+        jrClose('esc');
+        return;
+      }
+      if (!jr.open) return;
+      if (modalStack.length) return;     // 有弹窗时方向键留给弹窗
+      if (isTypingTarget(e.target)) return;
+      // 焦点在文件树里时方向键归树用（选行 / 展开目录），抽屉不抢（与 v2.13.0 的 j/k 让路同一个道理）
+      if (e.target && e.target.closest && e.target.closest('#fileTree')) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+      if (e.key === 'Enter') {
+        const ae = document.activeElement;
+        const inDrawer = !!(ae && ae.closest && ae.closest('#jrDrawer'));
+        if (!inDrawer) return;           // 焦点不在抽屉里就不抢回车（别干扰 diff 区）
+        if (!jr.cur) return;
+        e.preventDefault();
+        jrGo(jr.cur);
+        return;
+      }
+      e.preventDefault();                // 注意：不用 j/k（已被 diff 与文件树占用）
+      jrStep(e.key === 'ArrowDown' ? 1 : -1);
+    }, true);
+
+    jrWatchCard();
+    jrRenderTab();
+  }
+
+  // 上层是否还有该先关的东西（弹窗 / 说明卡 / 划词卡 / 行内评论）
+  function jrLayerAbove() {
+    if (document.querySelector('.mask:not(.hidden)')) return true;
+    const cardEl = $('card');
+    if (cardEl && !cardEl.classList.contains('hidden')) return true;
+    const ic = $('icBox');
+    if (ic && !ic.classList.contains('hidden')) return true;
+    const sel = $('selCard');
+    if (sel && !sel.classList.contains('hidden')) return true;
+    return false;
+  }
+
+  // 产物刷新后重新读一次旅程：生成任务跑完（pollJob → refreshStore）抽屉内容自动更新
+  function jrOnStoreReady() {
+    if (!jrHasKey()) {
+      jr.journey = null;
+      jr.order = [];
+      jr.cur = null;
+      jrRenderAll();
+      return;
+    }
+    jrLoad({ quiet: true });
+  }
+
+  jrBind();
+  // 首屏先恢复一次位置记忆（刷新后抽屉如果上次是展开的，会在数据到位后自动展开）
+  jrApplyPos();
+  jrRenderAll();
+  if (JR_FIXTURE) jrLoad({ quiet: true });
 
   // ---------- 启动 ----------
   // v2.5：最前面先问 /api/site/config —— 站点工作目录没定时强制引导，且必须发生在登录（账号表在 dataDir 里）之前。

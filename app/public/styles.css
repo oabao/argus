@@ -1074,3 +1074,322 @@ tr.err-row button.expander { color: var(--sev-major); }
   .modal-narrow { width: min(340px, calc(100vw - 32px)); }
   .rb-repo-ctx { max-width: 82vw; }
 }
+
+/* ================= v2.14.0：代码走读旅程（右侧抽屉） =================
+   设计要点（与 docs/走读旅程-契约.md §7 对应）：
+   1. 抽屉是 main 的 flex 子项（sticky 吸顶），收起态只占竖排标签那一列，绝不覆盖 / 插入 diff 区域；
+   2. 颜色全部走既有 CSS 变量，明暗两套主题自动跟随；
+   3. 三档密度（100% / 80% / 55%）靠 .jr-flow.t1 / .t2 切换，概览点阵用 .jr-dots；
+      无论哪档都是全量渲染（数据不变，只变呈现密度）。 */
+
+/* ---- 轨道：收起 = 竖排标签列（30px），展开 = 440px ---- */
+.jr-rail {
+  position: sticky; top: 0; align-self: flex-start;
+  flex: 0 0 auto; width: 30px; height: 100%;
+  background: var(--panel); border-left: 1px solid var(--border);
+  transition: width 0.18s ease;
+  overflow: hidden;
+}
+.jr-rail.open { width: 440px; }
+
+/* 收起态的竖排标签（小黄点 = 有未读节点） */
+.jr-tab {
+  position: absolute; top: 104px; left: 0; width: 30px;
+  padding: 12px 0; writing-mode: vertical-rl; letter-spacing: 2px;
+  font-size: 12px; text-align: center;
+  background: var(--ai); color: #fff; border: 0; border-radius: 8px 0 0 8px;
+  box-shadow: -2px 4px 14px rgba(112, 72, 232, 0.24); cursor: pointer;
+}
+.jr-tab:hover { background: var(--ai-dark); }
+.jr-rail.open .jr-tab { display: none; }
+.jr-dot {
+  display: block; width: 6px; height: 6px; border-radius: 50%;
+  background: #FFD43B; margin: 8px auto 0;
+}
+
+/* ---- 抽屉本体 ---- */
+.jr-drawer {
+  flex: 1 1 auto; min-width: 0; height: 100%; min-height: 0;
+  display: flex; flex-direction: column;
+  background: var(--panel);
+  box-shadow: -6px 0 24px rgba(20, 24, 40, 0.06);
+}
+.jr-head { padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.jr-head-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.jr-head-row h3 { margin: 0; font-size: 14px; }
+.jr-head-acts { margin-left: auto; display: flex; gap: 6px; }
+.jr-sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+.jr-body { flex: 1 1 auto; overflow: auto; padding: var(--sp-2) var(--sp-3) var(--sp-4); min-height: 0; }
+
+/* 小纸片（统计 / 状态） */
+.jr-chip {
+  font-size: 11px; line-height: 1.7; border-radius: 999px; padding: 0 8px; white-space: nowrap;
+  background: var(--ai-soft); color: var(--ai); border: 1px solid var(--border);
+}
+.jr-chip.ok { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok); }
+.jr-chip.warn { background: var(--sev-minor-soft); color: var(--sev-minor); border-color: var(--sev-minor); }
+.jr-chip.dim { background: var(--bg); color: var(--faint); border-color: var(--border); }
+
+/* ---- 三个可折叠分区 ---- */
+.jr-sect { margin-bottom: var(--sp-3); }
+.jr-sect > summary {
+  cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px;
+  font-weight: 600; font-size: 12.5px; padding: 3px 0; color: var(--text);
+}
+.jr-sect > summary::-webkit-details-marker { display: none; }
+.jr-sect > summary .jr-tw { color: var(--faint); font-size: 11px; }
+.jr-sect > summary .jr-num { margin-left: auto; color: var(--faint); font-weight: 400; font-size: 11.5px; }
+.jr-sect[open] > summary .jr-tw { transform: rotate(0deg); }
+.jr-tip { color: var(--faint); font-size: 11.5px; margin: 0 0 6px; }
+
+/* ---- 基础知识点卡 ---- */
+.jr-kcard {
+  border: 1px solid var(--border); border-radius: 8px; padding: var(--sp-2) 10px;
+  margin: 6px 0; background: var(--panel-2);
+}
+.jr-kcard .jr-kcard-t { font-weight: 600; font-size: 12.5px; display: flex; gap: 6px; align-items: flex-start; }
+.jr-lv { flex-shrink: 0; font-size: 10px; line-height: 1.7; border-radius: 4px; padding: 0 5px; background: var(--ai-soft); color: var(--ai); border: 1px solid var(--border); }
+.jr-lv.lv-组件 { background: var(--ai-soft); color: var(--ai); }
+.jr-lv.lv-协议 { background: var(--sev-info-soft); color: var(--sev-info); }
+.jr-lv.lv-概念 { background: var(--bg); color: var(--muted); }
+.jr-kcard p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+.jr-kcard p.jr-short {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  color: var(--text);
+}
+.jr-kfoot { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.jr-kfoot .jr-where {
+  flex: 1; min-width: 0; margin: 0; color: var(--faint); font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.jr-kfoot button.mini { flex-shrink: 0; white-space: nowrap; }
+
+/* ---- 改动简介行 ---- */
+.jr-mrow { display: block; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 12.5px; }
+.jr-mrow:hover { background: var(--bg); }
+.jr-mrow .jr-mtop { display: flex; align-items: center; gap: 8px; }
+.jr-mrow .jr-mtop .jr-cnt {
+  flex-shrink: 0; font-size: 11px; line-height: 1.6; background: var(--bg);
+  border-radius: 999px; padding: 0 7px; color: var(--faint); border: 1px solid var(--border);
+}
+.jr-mrow .jr-mtop .jr-nm { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jr-mrow .jr-mtop button.mini { flex-shrink: 0; padding: 1px 9px; }
+.jr-mrow .jr-dc {
+  margin-top: 2px; color: var(--muted); font-size: 11.5px; line-height: 1.55;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+
+/* ---- 筛选条（只改视图，不改数据） ---- */
+.jr-chips { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; margin: 0 0 var(--sp-2); }
+.jr-chips button {
+  font-size: 11.5px; line-height: 1.6; border-radius: 999px; padding: 1px 9px;
+  background: var(--panel); border: 1px solid var(--border-2); color: var(--muted);
+}
+.jr-chips button.on { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+
+/* ---- 缩放条 ---- */
+.jr-zoombar { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; flex-wrap: wrap; }
+.jr-zoombar .jr-zbtn { width: 26px; height: 22px; padding: 0; font-size: 13px; line-height: 18px; }
+.jr-zoombar .jr-zlab {
+  font-size: 11.5px; color: var(--muted); min-width: 78px; text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.jr-stat { display: block; color: var(--faint); font-size: 11px; margin: 0 0 6px; }
+
+/* ---- 节点卡（100% 档） ---- */
+.jr-node {
+  position: relative; display: flex; gap: 7px; align-items: flex-start;
+  padding: 7px 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel); cursor: pointer;
+  transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
+}
+.jr-node:hover { border-color: var(--border-2); }
+.jr-node.on { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-soft); }
+.jr-node.visited { background: var(--sev-minor-soft); border-color: var(--sev-minor); }
+.jr-node.confirmed { background: var(--ok-soft); border-color: var(--ok); }
+.jr-node.dragging { opacity: 0.4; }
+.jr-node.dropt { box-shadow: inset 0 2px 0 var(--primary); }
+.jr-node .jr-grip {
+  flex-shrink: 0; color: var(--border-2); cursor: grab; font-size: 12px; line-height: 20px;
+  user-select: none; padding: 0 1px;
+}
+.jr-node .jr-idx {
+  flex-shrink: 0; width: 20px; height: 20px; border-radius: 50%;
+  background: var(--bg); color: var(--muted); border: 1px solid var(--border);
+  font-weight: 600; font-size: 11px; line-height: 18px; text-align: center;
+}
+.jr-node.on .jr-idx { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.jr-node.confirmed .jr-idx { background: var(--ok); border-color: var(--ok); color: var(--on-primary); }
+.jr-node.visited .jr-idx { background: var(--sev-minor); border-color: var(--sev-minor); color: var(--on-primary); }
+.jr-node .jr-node-body { min-width: 0; flex: 1; }
+.jr-node .jr-ttl { font-size: 12.5px; font-weight: 600; line-height: 1.45; word-break: break-word; }
+.jr-node .jr-loc {
+  font: 11px/1.7 Menlo, Consolas, monospace; color: var(--faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: flex; gap: 4px; align-items: center; min-width: 0;
+}
+.jr-node .jr-loc .jr-path { overflow: hidden; text-overflow: ellipsis; }
+.jr-node .jr-tail { flex-shrink: 0; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.jr-cbadge {
+  display: inline-flex; align-items: center; gap: 3px; font-size: 10px; line-height: 1.6;
+  background: var(--sev-info-soft); color: var(--sev-info); border: 1px solid var(--border);
+  border-radius: 999px; padding: 0 5px;
+}
+.jr-ok {
+  width: 22px; height: 22px; padding: 0; border-radius: 50%;
+  border: 1px solid var(--border-2); background: var(--panel); color: var(--faint);
+  font-size: 11px; line-height: 20px; cursor: pointer;
+}
+.jr-ok:hover { border-color: var(--ok); color: var(--ok); }
+.jr-node.confirmed .jr-ok { background: var(--ok); border-color: var(--ok); color: var(--on-primary); }
+
+/* 类型标签（六色；描边色同时用于概览点阵） */
+.jr-k {
+  flex-shrink: 0; font-size: 10px; line-height: 1.7; border-radius: 4px; padding: 0 5px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--muted); font-weight: 600;
+}
+.jr-k-biz { background: #E7F5FF; color: #1864AB; border-color: #A5D8FF; }
+.jr-k-test { background: #E6FCF5; color: #08744D; border-color: #96E6C6; }
+.jr-k-doc { background: #F1F3F5; color: #495057; border-color: #DEE2E6; }
+.jr-k-comment { background: #FFF9DB; color: #8A6400; border-color: #F0D98C; }
+.jr-k-config { background: #EEF1F8; color: #38456B; border-color: #C3CCE6; }
+.jr-k-style { background: #F4F0FE; color: #5F3DC4; border-color: #D8CCF7; }
+[data-theme="dark"] .jr-k-biz { background: #14324A; color: #8FD3FF; border-color: #255C7F; }
+[data-theme="dark"] .jr-k-test { background: #12302A; color: #7EE2B8; border-color: #28614C; }
+[data-theme="dark"] .jr-k-doc { background: #2A2D31; color: #C3C7CC; border-color: #454A50; }
+[data-theme="dark"] .jr-k-comment { background: #332B12; color: #F0D98C; border-color: #5C4E22; }
+[data-theme="dark"] .jr-k-config { background: #22293B; color: #AEBEE0; border-color: #3D4A6B; }
+[data-theme="dark"] .jr-k-style { background: #2B2540; color: #C7B4FF; border-color: #4C4170; }
+
+/* 步与步之间的连线 / 跳过说明（gap 边注） */
+.jr-link { height: 12px; margin-left: 18px; border-left: 2px solid var(--border-2); }
+.jr-link.skip { height: auto; margin: 4px 0 4px 18px; border-left: 2px dashed var(--border-2); padding: 5px 0 5px 10px; }
+.jr-skipnote {
+  background: var(--sev-minor-soft); border: 1px solid var(--sev-minor); border-radius: 6px;
+  padding: 5px 8px; font-size: 11.5px; color: var(--text);
+  display: flex; gap: 6px; align-items: flex-start; line-height: 1.55;
+}
+.jr-skipnote b { color: var(--sev-minor); }
+.jr-skipnote .jr-stale {
+  font-size: 10px; line-height: 1.6; color: var(--sev-minor); border: 1px solid var(--sev-minor);
+  border-radius: 4px; padding: 0 4px; margin-left: 4px; white-space: nowrap;
+}
+
+/* 80% 档：隐藏位置行 */
+.jr-flow.t1 .jr-node { padding: 5px 7px; gap: 5px; }
+.jr-flow.t1 .jr-loc { display: none; }
+/* 55% 档：单行标题 + 序号 */
+.jr-flow.t2 .jr-node { padding: 2px 6px; gap: 5px; border-radius: 6px; }
+.jr-flow.t2 .jr-ttl { font-size: 12px; font-weight: 400; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jr-flow.t2 .jr-loc, .jr-flow.t2 .jr-cbadge { display: none; }
+.jr-flow.t2 .jr-ok { width: 16px; height: 16px; font-size: 9px; line-height: 14px; }
+.jr-flow.t2 .jr-idx { width: 16px; height: 16px; font-size: 10px; line-height: 14px; }
+.jr-flow.t2 .jr-link { height: 6px; }
+.jr-flow.t2 .jr-link.skip { padding: 3px 0 3px 8px; }
+.jr-flow.t2 .jr-skipnote { font-size: 10.5px; padding: 3px 6px; }
+
+/* 概览（点阵）：每 hunk 一点，描边色=类型、填充色=三态，按模块分组 */
+.jr-dgroup { margin: 0 0 6px; }
+.jr-dgroup .jr-gname { display: block; font-size: 11px; color: var(--faint); margin: 2px 0 3px; }
+.jr-dgrid { display: flex; flex-wrap: wrap; gap: 2px; }
+.jr-hdot {
+  width: 9px; height: 9px; border-radius: 2px; padding: 0;
+  background: var(--panel); border: 1px solid var(--border-2); cursor: pointer;
+}
+.jr-hdot.visited { background: var(--sev-minor); }
+.jr-hdot.confirmed { background: var(--ok); }
+.jr-hdot.on { outline: 2px solid var(--primary); outline-offset: 1px; }
+
+/* ---- 底部进度条 ---- */
+.jr-foot {
+  border-top: 1px solid var(--border); padding: var(--sp-2) var(--sp-3);
+  display: flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap;
+  background: var(--panel);
+}
+.jr-foot .jr-prog { color: var(--muted); font-size: 12px; }
+.jr-foot .jr-prog b { color: var(--text); }
+
+/* ---- 空态 / 失败态 ---- */
+.jr-empty {
+  border: 1px dashed var(--border-2); border-radius: 8px; padding: var(--sp-3);
+  background: var(--panel-2); color: var(--muted); font-size: 12.5px; line-height: 1.7;
+}
+.jr-empty h4 { margin: 0 0 6px; font-size: 13px; color: var(--text); }
+.jr-empty .jr-empty-acts { display: flex; gap: 8px; margin-top: var(--sp-2); flex-wrap: wrap; }
+.jr-empty.err { border-style: solid; border-color: var(--sev-blocker); background: var(--sev-blocker-soft); }
+.jr-empty.err h4 { color: var(--sev-blocker); }
+
+/* ---- 弹窗（知识点详情 / 改动简介详情） ---- */
+.modal.jr-modal {
+  width: min(680px, 94vw); max-height: 84vh; padding: 0; display: flex; flex-direction: column; overflow: hidden;
+}
+.jr-mhead {
+  display: flex; align-items: center; gap: 8px; padding: 12px 16px;
+  border-bottom: 1px solid var(--border); flex-shrink: 0;
+}
+.jr-mhead h3 { margin: 0; font-size: 14px; }
+.jr-mbody { overflow: auto; padding: 12px 16px 8px; flex: 1 1 auto; min-height: 0; }
+.jr-isec { margin-bottom: var(--sp-3); }
+.jr-isec h4 {
+  margin: 0 0 4px; font-size: 12px; color: var(--muted); font-weight: 600; letter-spacing: 0.3px;
+}
+.jr-isec p { margin: 0; color: var(--text); font-size: 12.5px; line-height: 1.8; }
+.jr-isec .jr-lay {
+  display: block; margin: 3px 0; font-size: 12px; color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 2px 8px;
+}
+.jr-isec code, .jr-kcard code {
+  font-family: Menlo, Consolas, monospace; background: var(--code-bg);
+  border: 1px solid var(--border); border-radius: 3px; padding: 1px 4px; font-size: 11.5px;
+}
+.jr-ipoint {
+  display: flex; flex-direction: column; gap: 1px; padding: 6px 8px; width: 100%;
+  border: 1px solid transparent; border-bottom: 1px dashed var(--border);
+  background: transparent; text-align: left; border-radius: 6px; cursor: pointer;
+}
+.jr-ipoint:hover { background: var(--primary-soft); border-color: var(--primary); }
+.jr-ipoint b { font-size: 12px; font-weight: 600; color: var(--text); }
+.jr-ipoint span { font: 11px/1.6 Menlo, Consolas, monospace; color: var(--faint); }
+.jr-ipoint:last-child { border-bottom: 0; }
+.modal.jr-modal .modal-actions { padding: 0 16px 14px; margin-top: 0; }
+
+/* ---- 悬停浮层：为什么现在读这里（固定定位，绝不插进 diff） ---- */
+#jrTip {
+  position: fixed; z-index: 2500; max-width: 330px;
+  background: var(--header-bg); color: #fff; border-radius: 8px; padding: 9px 11px;
+  font-size: 12px; line-height: 1.7; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+}
+#jrTip b { display: block; margin-bottom: 3px; font-size: 11.5px; color: #C0B2FF; }
+
+/* 窄屏：抽屉改为整宽区块（main 已是纵向布局） */
+@media (max-width: 720px) {
+  .jr-rail { width: 100%; height: auto; position: static; }
+  .jr-rail.open { width: 100%; }
+  .jr-drawer { width: 100%; height: auto; max-height: 72vh; }
+  .jr-tab {
+    position: static; width: 100%; writing-mode: horizontal-tb; letter-spacing: normal;
+    border-radius: 0; padding: 8px 0; box-shadow: none;
+  }
+  .jr-dot { display: inline-block; margin: 0 0 0 6px; vertical-align: middle; }
+  .modal.jr-modal { width: calc(100vw - 32px); }
+}
+
+/* 分区内的空态小条（本次没产出知识点 / 模块简介时，别留一块空白） */
+.jr-sect-empty {
+  border: 1px dashed var(--border-2); border-radius: 6px; padding: 6px 9px;
+  color: var(--faint); font-size: 11.5px; background: var(--panel-2);
+}
+
+/* 降级提示条（stats.degraded = no-llm / order-by-path …）：来源说来源，降级说降级 */
+.jr-notice {
+  margin-top: 6px; border: 1px solid var(--sev-minor); background: var(--sev-minor-soft);
+  color: var(--text); border-radius: 6px; padding: 5px 8px; font-size: 11.5px; line-height: 1.55;
+  display: flex; gap: 6px; align-items: flex-start;
+}
+.jr-notice b { color: var(--sev-minor); flex-shrink: 0; font-weight: 600; }
+
+/* 只读角色（viewer）：✓ 与拖拽手柄置灰，别让人点了才吃 403 */
+.jr-node .jr-grip.locked { cursor: default; opacity: 0.45; }
+.jr-ok:disabled { opacity: 0.4; cursor: not-allowed; }
+.jr-ok:disabled:hover { border-color: var(--border-2); color: var(--faint); }

@@ -101,6 +101,10 @@ queue.on('fetch', async (job, ctx) => {
 
 const explainer = createExplainer({ artifacts, llm, kb, agent, queue });
 const detector = createDetector({ artifacts, llm, kb, queue, rules, agent });
+// v2.14.0：代码走读旅程（逻辑顺序 + 逐处节点文案；无模型时确定性降级）
+// getDataDir 延迟取值：组件知识缓存 data/kb/tech/ 要跟随站点工作目录热切换
+const { createJourney } = require('./src/engine/journey');
+const journey = createJourney({ artifacts, llm, agent, queue, getDataDir: () => currentDataDir });
 // v2.8.1：评测台（bench）—— 「比较器」语义：不做生成，勾选已有报告（含组合信息）→
 // 发起时快照 → AI 评委（模型或本地 agent）逐处打分 → 可归档对比报告。
 // getDataDir 延迟取值以兼容站点工作目录热切换。
