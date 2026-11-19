@@ -157,7 +157,6 @@
   <aside id="sidebar">
     <div class="side-head">
       <span class="side-title">文件</span>
-      <button id="btnEyeSkip" class="mini" title="显示/隐藏「已排除目录」里的文件（跳过目录在生成确认窗或设置里配置）">👁</button>
       <button id="btnSideFold" class="mini" title="收起/展开文件树（选择会被记住）">收起</button>
     </div>
     <div id="sideBody">
@@ -165,6 +164,8 @@
       <div id="fileTips" class="file-tips">
         <span id="loadStat">按需加载</span>
         <button id="btnLoadAll" class="mini" title="一次加载全部文件的差异（大 diff 会卡，谨慎点）">全部加载</button>
+        <button id="btnExpandAll" class="mini" title="一键展开/折叠文件树里的所有目录">全部展开</button>
+        <button id="btnEyeSkip" class="mini" title="显示/隐藏「已排除目录」里的文件（排除目录在生成/检查确认窗或设置里配置）">👁 显示已排除</button>
       </div>
       <div id="fileTree"></div>
     </div>
@@ -828,7 +829,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.9.8"></script>
-<script src="/app.js?v=2.9.8"></script>
+<script src="/preview.js?v=2.9.9"></script>
+<script src="/app.js?v=2.9.9"></script>
 </body>
 </html>

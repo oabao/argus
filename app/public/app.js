@@ -49,6 +49,8 @@
     filter: '',
     // v2.9.8：文件树是否显示「已排除目录」里的文件（👁 开关，默认隐藏）
     showExcluded: localStorage.getItem('crv_show_excluded') === '1',
+    // v2.9.9：文件树「全部展开」状态（个人习惯，记住）
+    openAll: localStorage.getItem('crv_open_all') === '1',
     estimate: null,
     estimateError: null,      // v2.6.30：预估读取失败留痕（genEstimate 显示「点击重试」），不再静默当成无预估
     stale: null,           // 当前 diff 与已生成说明的差异（变更提示 + 增量重建）
@@ -245,7 +247,8 @@
     fold.cfgManual = lsGet(FOLD_KEYS.cfgManual);
     fold.barManual = lsGet(FOLD_KEYS.barManual);
     applyFold();
-    syncEyeBtn();   // v2.9.8：文件树「显示已排除文件」开关的初始状态
+    syncEyeBtn();     // v2.9.8：文件树「显示已排除文件」开关的初始状态
+    syncExpandBtn();  // v2.9.9：全部展开 / 折叠全部 的初始文案
     $('btnCfgFold').addEventListener('click', () => setFold('cfg', !fold.cfg, { manual: true }));
     $('btnBarFold').addEventListener('click', () => setFold('bar', !fold.bar, { manual: true }));
     $('btnSideFold').addEventListener('click', () => setFold('side', !fold.side));
@@ -1057,11 +1060,26 @@
     const b = $('btnEyeSkip');
     if (!b) return;
     b.classList.toggle('active', !!state.showExcluded);
-    b.textContent = state.showExcluded ? '👁' : '🚫';
+    // v2.9.9：按钮上带文字，说明「点了会发生什么」——之前只有一个图标，谁也不知道是啥
+    b.textContent = state.showExcluded ? '🙈 隐藏已排除' : '👁 显示已排除';
     b.title = state.showExcluded
-      ? '当前显示「已排除目录」里的文件（点击隐藏）'
-      : '当前隐藏「已排除目录」里的文件（点击显示；排除目录在生成/检查确认窗或设置里配置）';
+      ? '当前正在显示「已排除目录」里的文件（点击隐藏它们）'
+      : '当前隐藏了「已排除目录」里的文件（点击显示；排除目录在生成/检查确认窗或设置里配置）';
   }
+  function syncExpandBtn() {
+    const b = $('btnExpandAll');
+    if (!b) return;
+    b.classList.toggle('active', !!state.openAll);
+    b.textContent = state.openAll ? '折叠全部' : '全部展开';
+    b.title = state.openAll ? '折叠文件树里的所有目录' : '一键展开文件树里的所有目录';
+  }
+  $('btnExpandAll').addEventListener('click', () => {
+    state.openAll = !state.openAll;
+    try { localStorage.setItem('crv_open_all', state.openAll ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
+    if (!state.openAll) state.openFolders.clear();
+    syncExpandBtn();
+    renderFileList();
+  });
   $('btnEyeSkip').addEventListener('click', () => {
     state.showExcluded = !state.showExcluded;
     try { localStorage.setItem('crv_show_excluded', state.showExcluded ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
@@ -1092,7 +1110,8 @@
       return;
     }
     const tree = buildTree(entries);
-    renderTreeNode(tree, 0, listEl, '', covered, !!q);
+    // v2.9.9：q（搜索）或「全部展开」都强制展开所有目录
+    renderTreeNode(tree, 0, listEl, '', covered, !!q || !!state.openAll);
     if (note) listEl.insertAdjacentHTML('beforeend', note);
     if (keepTop) requestAnimationFrame(() => { listEl.scrollTop = keepTop; });
   }
