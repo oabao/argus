@@ -514,6 +514,10 @@
     <h3>选择要排除的目录</h3>
     <p class="hint">勾选目录 = 「生成 AI 说明 / 运行 AI 检查」时整体跳过它（含子目录）。勾父目录后再单独取消某子目录，会自动改成勾子目录的兄弟层级。可在上方搜索过滤。</p>
     <input id="treeSearch" type="text" placeholder="搜索目录（如 tenant、docs、test）…" autocomplete="off">
+    <label class="agent-switch" style="margin-top:6px">
+      <input type="checkbox" id="chkTreeAll">
+      <span>显示仓库<b>全部</b>目录（默认只列本次比对里有变更的目录，找起来更快）</span>
+    </label>
     <div id="treeList" class="tree-list"></div>
     <div id="treeMsg" class="hint"></div>
     <div class="modal-actions">
@@ -811,6 +815,6 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/app.js?v=2.9.6"></script>
+<script src="/app.js?v=2.9.7"></script>
 </body>
 </html>

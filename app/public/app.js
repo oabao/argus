@@ -2771,7 +2771,8 @@
     // v2.9.0：过滤对「用户已显式圈定文件」无意义，隐藏；否则预填设置默认值
     $('skipGroup').classList.toggle('hidden', fixedOnly);
     $('chkSkipNonCode').checked = !!(settingsCache && settingsCache.genSkipNonCode);
-    $('txtSkipDirs').value = (settingsCache && settingsCache.genSkipDirs) || '';
+    // v2.9.7：优先用「这个仓库上次的排除目录」（重跑不用重选），其次才是设置默认
+    $('txtSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
     $('skipNote').textContent = '';
     if (!fixedOnly) {
       document.querySelector('input[name="genScope"][value="' + (scopeAll ? 'all' : 'missing') + '"]').checked = true;
@@ -2811,7 +2812,11 @@
     return { skipDirs: $('txtSkipDirs').value.trim(), skipNonCode: $('chkSkipNonCode').checked };
   }
   $('chkSkipNonCode').addEventListener('change', () => { refreshCostEstimate(); updateFcNote(); });
-  $('txtSkipDirs').addEventListener('change', () => { refreshCostEstimate(); updateFcNote(); });
+  $('txtSkipDirs').addEventListener('change', () => {
+    // v2.9.7：手输也记住（下次同仓库自动带出）
+    writeSkipMem(state.repo, parseDirText($('txtSkipDirs').value));
+    refreshCostEstimate(); updateFcNote();
+  });
 
   // 按当前「范围 + 方式」拉一次估算（切换范围时也用它重算）
   function refreshCostEstimate(render) {
@@ -3160,34 +3165,93 @@
     refreshEstimate();
   });
 
-  // ---------- v2.9.5：目录树选择（排除目录，免手输） ----------
-  const TREE = { dirs: [], sel: new Set(), open: new Set(), target: null, q: '' };
+  // ---------- v2.9.5 起：目录树选择（排除目录，免手输）；v2.9.7 增强 ----------
+  // ① 默认只列「本次比对里有变更的目录」（不再一次性铺全仓库）；
+  // ② 选择结果记到 localStorage（按仓库），下次重跑自动带出；
+  // ③ 弹窗层级由 openModal 按打开顺序递增，不再被底下的确认窗盖住。
+  const TREE = { dirs: [], allDirs: null, sel: new Set(), open: new Set(), target: null, q: '', repo: '' };
 
   function parseDirText(v) {
     return String(v || '').split(/[,;\s\n]+/).map(x => x.replace(/^\/+|\/+$/g, '')).filter(Boolean);
+  }
+  // 目录记忆：同一仓库上次排除了哪些目录（换任务重跑也能沿用）
+  function skipMemKey(repo) { return 'crv_skipdirs:' + String(repo || ''); }
+  function readSkipMem(repo) {
+    try { return parseDirText(localStorage.getItem(skipMemKey(repo)) || ''); } catch (e) { return []; }
+  }
+  function writeSkipMem(repo, list) {
+    try {
+      if (list && list.length) localStorage.setItem(skipMemKey(repo), list.join(', '));
+      else localStorage.removeItem(skipMemKey(repo));
+    } catch (e) { /* 隐私模式忽略 */ }
+  }
+  // 本次变更文件 → 它们所在的目录（含各级父目录）
+  function dirsOfFiles(files) {
+    const set = new Set();
+    for (const f of files || []) {
+      const parts = String(f.path || '').split('/').filter(Boolean);
+      for (let i = 1; i < parts.length; i++) set.add(parts.slice(0, i).join('/'));
+    }
+    return [...set];
+  }
+
+  async function loadAllDirs() {
+    if (TREE.allDirs) return TREE.allDirs;
+    const ref = state.target || state.base || 'HEAD';
+    const r = await api('/api/tree?repo=' + encodeURIComponent(state.repo) + '&ref=' + encodeURIComponent(ref));
+    TREE.allDirs = r.dirs || [];
+    TREE.allTruncated = r.truncated ? { total: r.total } : null;
+    return TREE.allDirs;
   }
 
   async function openTreePicker(targetId) {
     if (!state.repo) { toast('先加载仓库并查看差异，再来挑目录'); return; }
     TREE.target = targetId;
+    TREE.repo = state.repo;
+    // 输入框为空时用「上次这个仓库的选择」预填（重跑任务不用重选）
+    if (!$(targetId).value.trim()) {
+      const mem = readSkipMem(state.repo);
+      if (mem.length) $(targetId).value = mem.join(', ');
+    }
     TREE.sel = new Set(parseDirText($(targetId).value));
     TREE.open = new Set();
     TREE.q = '';
     $('treeSearch').value = '';
     $('treeMsg').textContent = '';
     $('treeCount').textContent = '';
-    $('treeList').innerHTML = '<div class="empty">读取目录…</div>';
+    // 默认：只看本次有变更的目录
+    const diffDirs = dirsOfFiles(state.files);
+    // 只要当前有比对结果就默认「只看变更目录」（哪怕改动都在仓库根、没有任何子目录）
+    const canDiff = !!(state.files && state.files.length);
+    $('chkTreeAll').checked = !canDiff;
+    $('chkTreeAll').disabled = !canDiff;
+    $('treeList').innerHTML = canDiff ? '' : '<div class="empty">读取目录…</div>';
     openModal($('treeMask'));
     try {
-      const ref = state.target || state.base || 'HEAD';
-      const r = await api('/api/tree?repo=' + encodeURIComponent(state.repo) + '&ref=' + encodeURIComponent(ref));
-      TREE.dirs = r.dirs || [];
-      // 默认展开第一层（可折叠）
+      TREE.dirs = canDiff ? diffDirs : await loadAllDirs();
       TREE.open = new Set(TREE.dirs.filter(d => !d.includes('/')));
-      if (r.truncated) $('treeMsg').textContent = `目录较多，仅显示前 ${TREE.dirs.length} 个（共 ${r.total}）`;
+      updateTreeScopeNote();
       renderTree();
     } catch (e) { $('treeList').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   }
+
+  function updateTreeScopeNote() {
+    const all = $('chkTreeAll').checked;
+    const n = TREE.dirs.length;
+    $('treeMsg').textContent = all
+      ? `仓库全部目录：${n} 个${TREE.allTruncated ? `（共 ${TREE.allTruncated.total}，仅显示前 ${n}）` : ''}`
+      : `只看本次比对有变更的目录：${n} 个（勾选会跳过该目录下所有改动）`;
+  }
+
+  $('chkTreeAll').addEventListener('change', async () => {
+    $('treeList').innerHTML = '<div class="empty">读取目录…</div>';
+    try {
+      TREE.dirs = $('chkTreeAll').checked ? await loadAllDirs() : dirsOfFiles(state.files);
+      TREE.open = new Set(TREE.dirs.filter(d => !d.includes('/')));
+      updateTreeScopeNote();
+      renderTree();
+    } catch (e) { $('treeList').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  });
 
   function buildDirTree(dirs) {
     const root = { name: '', path: '', kids: new Map() };
@@ -3246,7 +3310,11 @@
     };
     walk(root, 0);
     const list = $('treeList');
-    list.innerHTML = rows.join('') || '<div class="empty">没有匹配的目录</div>';
+    list.innerHTML = rows.join('') || (q
+      ? '<div class="empty">没有匹配的目录</div>'
+      : (!$('chkTreeAll').checked
+        ? '<div class="empty">本次改动都在仓库根目录，没有可排除的子目录（可勾选上方「显示仓库全部目录」）</div>'
+        : '<div class="empty">仓库里没有子目录</div>'));
     list.querySelectorAll('input[data-partial]').forEach(cb => { cb.indeterminate = true; });
     list.querySelectorAll('[data-ck]').forEach(cb => cb.addEventListener('change', () => {
       toggleDirNode(cb.dataset.ck, cb.checked); renderTree();
@@ -3263,13 +3331,16 @@
   $('btnTreeCancel').addEventListener('click', () => closeModal($('treeMask')));
   $('btnTreeClear').addEventListener('click', () => { TREE.sel.clear(); renderTree(); });
   $('btnTreeOk').addEventListener('click', () => {
+    const list = [...TREE.sel].sort();
     const el = $(TREE.target);
-    if (el) {
-      el.value = [...TREE.sel].sort().join(', ');
-      el.dispatchEvent(new Event('change'));   // 让成本估算/提示立即刷新
-    }
+    if (!el) { toast('找不到目标输入框，请重开确认窗再试'); closeModal($('treeMask')); return; }
+    el.value = list.join(', ');
+    // 记忆：同一仓库下次（含重跑任务）自动带出
+    writeSkipMem(TREE.repo || state.repo, list);
+    // 触发 change：成本估算/检查估算立即按新过滤重算
+    try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) { /* 老浏览器 */ }
     closeModal($('treeMask'));
-    toast(TREE.sel.size ? `已排除 ${TREE.sel.size} 个目录` : '已清空排除目录');
+    toast(list.length ? `已排除 ${list.length} 个目录（已记住，下次自动带出）` : '已清空排除目录');
   });
   $('btnSetTree').addEventListener('click', () => openTreePicker('setSkipDirs'));
   $('btnCostTree').addEventListener('click', () => openTreePicker('txtSkipDirs'));
@@ -3669,7 +3740,10 @@
     } catch (e) { $('fndGoBody').innerHTML = `<div>${esc(e.message)}</div>`; $('btnFndGo').disabled = true; }
   }
   $('chkFndSkipNonCode').addEventListener('change', refreshFndEstimate);
-  $('txtFndSkipDirs').addEventListener('change', refreshFndEstimate);
+  $('txtFndSkipDirs').addEventListener('change', () => {
+    writeSkipMem(state.repo, parseDirText($('txtFndSkipDirs').value));
+    refreshFndEstimate();
+  });
   $('btnFndCancel').addEventListener('click', () => closeModal($('fndGoMask')));
   $('btnFndGo').addEventListener('click', async () => {
     const mode = currentFindingsMode();
@@ -3691,7 +3765,8 @@
     if (!state.key) return;
     // 预填设置默认，再拉估算开确认窗（过滤控件变更会实时重估）
     $('chkFndSkipNonCode').checked = !!(settingsCache && settingsCache.genSkipNonCode);
-    $('txtFndSkipDirs').value = (settingsCache && settingsCache.genSkipDirs) || '';
+    // v2.9.7：记住这个仓库上次的排除目录
+    $('txtFndSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
     $('fndSkipNote').textContent = '';
     $('fndGoBody').innerHTML = '<div>估算中…</div>';
     $('btnFndGo').disabled = false;
@@ -4517,8 +4592,14 @@
       if (h) modal.setAttribute('aria-label', (h.textContent || '').trim());
     }
     mask.classList.remove('hidden');
-    if (already) return;
+    // v2.9.7：后打开的一定在上层 —— 所有 .mask 原本都是 z-index:2000，
+    // 从成本确认窗里再开目录树时，树在 DOM 里更靠前就会被盖住。
+    if (already) {
+      mask.style.zIndex = String(2000 + modalStack.findIndex(x => x.mask === mask) * 10);
+      return;
+    }
     modalStack.push({ mask, prevFocus: document.activeElement });
+    mask.style.zIndex = String(2000 + (modalStack.length - 1) * 10);
     // 聚焦首个可交互元素：优先主操作按钮（= 用户最可能做的事），否则第一个输入框 / 链接
     const list = focusablesIn(modal);
     const target = list.find(el => el.classList.contains('primary')) || list[0] || modal;
