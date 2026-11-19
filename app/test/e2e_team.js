@@ -170,6 +170,44 @@ async function api(pathname, body, cookie) {
       assert.strictEqual(x.status, 400);
       assert.ok(x.data.error.includes('所有者'));
     });
+    // ---- 审计「测试缺口 #13」：自助注册开关 / 并发同名 / 登录限流 / 停用账号 ----
+    await step('自助注册默认关闭（站点已有账号）→ 明确拒绝而非静默成功', async () => {
+      const r = await api('/api/auth/register', { username: 'selfsignup', password: 'signup-pass-1' });
+      assert.strictEqual(r.status, 400);
+      assert.ok(r.data.error.includes('注册已关闭'), '应提示注册已关闭，实际：' + r.data.error);
+    });
+    await step('并发创建同名成员：只落一个账号', async () => {
+      const rs = await Promise.all([1, 2, 3].map(i => api('/api/users/create', { username: 'race_user', password: 'race-pass-' + i, role: 'developer' }, rootCookie)));
+      assert.strictEqual(rs.filter(r => r.status === 200).length, 1, '并发同名应只成功 1 个：' + rs.map(r => r.status).join(','));
+      assert.ok(rs.filter(r => r.status !== 200).every(r => r.data.error.includes('已存在')), '其余应明确报「已存在」');
+      const list = await api('/api/users/list', undefined, rootCookie);
+      assert.strictEqual(list.data.users.filter(u => u.username === 'race_user').length, 1);
+    });
+    await step('登录限流：连续失败后锁定，锁定期间正确密码也不放行', async () => {
+      const c = await api('/api/users/create', { username: 'brute', password: 'brute-pass-1', role: 'developer' }, rootCookie);
+      assert.strictEqual(c.data.ok, true);
+      let last;
+      for (let i = 0; i < 6; i++) last = await api('/api/auth/login', { username: 'brute', password: 'wrong-' + i });
+      assert.strictEqual(last.status, 401);
+      assert.ok(/锁|稍后|过多/.test(last.data.error || ''), '锁定文案应可读，实际：' + last.data.error);
+      const right = await api('/api/auth/login', { username: 'brute', password: 'brute-pass-1' });
+      assert.strictEqual(right.status, 401, '锁定期间即使密码正确也不应放行');
+    });
+    await step('停用账号：旧会话立刻 401，且无法再次登录', async () => {
+      await api('/api/users/create', { username: 'tobedisabled', password: 'dis-pass-1', role: 'developer' }, rootCookie);
+      const login = await api('/api/auth/login', { username: 'tobedisabled', password: 'dis-pass-1' });
+      assert.strictEqual(login.status, 200);
+      const before = await api('/api/history', undefined, login.cookie);
+      assert.strictEqual(before.status, 200, '停用前旧会话应可用');
+      const list = await api('/api/users/list', undefined, rootCookie);
+      const u = list.data.users.find(x => x.username === 'tobedisabled');
+      const off = await api('/api/users/update', { id: u.id, disabled: true }, rootCookie);
+      assert.strictEqual(off.data.ok, true);
+      const after = await api('/api/history', undefined, login.cookie);
+      assert.strictEqual(after.status, 401, '停用后旧会话必须立刻失效，实际 ' + after.status);
+      const relogin = await api('/api/auth/login', { username: 'tobedisabled', password: 'dis-pass-1' });
+      assert.strictEqual(relogin.status, 401, '停用账号不应再能登录');
+    });
     await step('退出后会话失效 → 401', async () => {
       await api('/api/auth/logout', {}, viewerCookie);
       const r = await api('/api/history', undefined, viewerCookie);

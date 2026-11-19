@@ -236,12 +236,13 @@ app/
 ```bash
 cd app
 node server.js 8799 &            # e2e 需要服务在跑
-node test/run_tests.js            # 42 项：锚点/契约/存储(含 S3 SigV4)/队列(含 Redis RESP)/RBAC/注册与引导/评论/规则/多模型与多 agent 合并/仲裁/文件状态/SQLite 元数据/GitLab mock/归档
-node test/e2e_smoke.js            # 11 项：登录取会话 → 成员列表 → 评论全链路（规则/多模型设置/报告归档）
-node test/e2e_team.js             # 11 项：团队模式（401/403/角色矩阵/会话/登出），自包含隔离
+node test/run_tests.js            # 45 项：锚点/契约/存储(含 S3 SigV4)/队列(含 Redis RESP)/RBAC/注册与引导/评论/规则/多模型与多 agent 合并/仲裁/文件状态/SQLite 元数据/GitLab mock/归档/会话复用
+node test/e2e_smoke.js            # 16 项：登录取会话 → 成员列表 → 评论全链路（规则/多模型设置/报告归档/代码取用）
+node test/e2e_team.js             # 15 项：团队模式（401/403/角色矩阵/会话/登出/注册开关/并发同名/登录限流/停用账号），自包含隔离
 
-# 可选：浏览器级 UI 验证（需 playwright-core + 本地 chromium；BASE 指向免登录个人模式实例）
-BASE=http://127.0.0.1:8798 REPO=/path/to/repo node test/ui_intent_warn.js   # 未填背景的二次确认
+# 可选：浏览器级 UI 验证（需 playwright-core + 本地 chromium；BASE 指向已初始化的隔离实例）
+BASE=http://127.0.0.1:8798 REPO=/path/to/repo node test/ui_intent_warn.js   # 未填背景的二次确认（个人模式实例）
+BASE=http://127.0.0.1:8820 node test/ui_auth.js                            # 登录/注册全流程（登录开启且尚无账号的实例）
 ```
 
 ## 新增 API
