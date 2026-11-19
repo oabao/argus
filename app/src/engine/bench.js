@@ -268,7 +268,8 @@ function createBench(deps) {
       const r = await agent.agentExplain({
         kind: 'judge', repoPath: run.repo, filePath: file,
         header: '', diffText: String(hunkDiffText).slice(0, 9000),
-        question: JUDGE_SYSTEM + '\n\n' + parts.slice(4).join('\n')
+        question: JUDGE_SYSTEM + '\n\n' + parts.slice(4).join('\n'),
+        sessionKey: String(run.repo || '') + '|judge'   // v2.12.0：评委会话复用
       });
       // v2.9.6：桥接带 question 时走「简短追问」模式，不保证输出 JSON ——
       // 解析不了就回落到模型评委，而不是让整处评分失败

@@ -356,6 +356,10 @@
         <label>agent 单次执行超时（秒，30~3600，默认 240；深读大仓库可调大）</label>
         <input id="setAgentTimeout" type="number" min="30" max="3600" step="30" placeholder="240">
         <label class="agent-switch">
+          <input type="checkbox" id="setAgentSession">
+          <span><b>复用本地 agent 会话（实验）</b>（同一仓库同一比对内复用上下文，少重复读代码；换分支 / 24h / 复用 10 次后自动重开；复用失败自动退回新会话）</span>
+        </label>
+        <label class="agent-switch">
           <input type="checkbox" id="setFcDocs" checked>
           <span><b>文档改动也生成流程图</b>（.md/.mdx 等纯文档改动的流程图画的是「该文档指向的代码链路」，可核对文档更新但代码未改的错位；关闭则跳过文档文件，节省 agent 调用）</span>
         </label>
@@ -553,6 +557,7 @@
     <div class="scope-row" style="display:block">
       <label class="hint" for="genIntent">本次改动背景（可选，填了更准）</label>
       <textarea id="genIntent" rows="3" style="width:100%;margin-top:4px" placeholder="例：给订单表加「按租户 TTL 清理」能力；目标是……；期望行为是……；已知边界/注意事项……"></textarea>
+      <div id="genIntentCount" class="hint intent-count"></div>
       <div class="hint" style="margin-top:3px">
         写得越清楚（做什么 / 为什么 / 期望行为 / 边界），AI 的解读就越准。
         有设计文档或需求文档？<button id="genKbLink" type="button" class="mini">导入知识库</button>
@@ -602,6 +607,7 @@
     <div class="scope-row" style="display:block">
       <label class="hint" for="fndIntent">本次改动背景（可选，填了更准）</label>
       <textarea id="fndIntent" rows="3" style="width:100%;margin-top:4px" placeholder="例：给订单表加「按租户 TTL 清理」能力；目标是……；期望行为是……；已知边界/注意事项……"></textarea>
+      <div id="fndIntentCount" class="hint intent-count"></div>
       <div class="hint" style="margin-top:3px">
         检查会围绕这段背景判断「有没有达成目标、有没有偏离」。
         有设计文档或需求文档？<button id="fndKbLink" type="button" class="mini">导入知识库</button>
@@ -847,7 +853,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.10.0"></script>
-<script src="/app.js?v=2.10.0"></script>
+<script src="/preview.js?v=2.12.0"></script>
+<script src="/app.js?v=2.12.0"></script>
 </body>
 </html>

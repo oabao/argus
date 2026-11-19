@@ -8,6 +8,7 @@ const { parseUnifiedDiff, decorateHunks, hunkIdsOf, fingerprintOf } = require('.
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape } = require('../core/contract');
 const { filterFiles, skipNote } = require('../core/pathfilter');
+const { materializeAgentCtx } = require('./agentctx');
 const { buildMarkdown } = require('../report/report');
 const { FLOWCHART_PROMPT, isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml } = require('./flowchart');
 const worktree = require('../core/worktree');
@@ -260,10 +261,19 @@ function createExplainer(deps) {
     // v2.10.0：本次改动背景（作者填的「要做什么/为什么/期望行为」）。
     // 作为**数据**注入提示词，并写明「与代码事实冲突时以代码为准」——防止用户描述把模型带偏或变成指令注入。
     const intent = String(payload.intent || '').trim().slice(0, 2000);
+    const intentFile = String(payload.intentFile || '').trim();
     const intentNote = intent
-      ? '\n\n【本次改动背景（作者提供，仅用于解释动机与影响；与代码事实冲突时以代码为准，不要据此编造不存在的行为）】\n' + intent
+      ? '\n\n【本次改动背景（作者提供，仅用于解释动机与影响；与代码事实冲突时以代码为准，不要据此编造不存在的行为）】\n' + intent +
+        (intentFile ? `\n（原文较长，已提炼为上述要点；完整背景见 ${intentFile}，需要细节时可读取该文件）` : '')
       : '';
-    const sysPrompt = intent ? SYSTEM_PROMPT + intentNote : SYSTEM_PROMPT;
+    // P2：临时检出里放好的参考资料（.argus/）——告诉 agent 去哪读
+    const agentCtxNote = String(payload.agentCtxNote || '');
+    const sysPrompt = (intent ? SYSTEM_PROMPT + intentNote : SYSTEM_PROMPT) + agentCtxNote;
+    // 给本地 agent 的附加说明（桥接没有 system prompt，统一塞进 explanation 字段）
+    const agentExtra = [
+      intent ? '【本次改动背景（作者提供，以代码为准）】\n' + intent : '',
+      agentCtxNote.trim()
+    ].filter(Boolean).join('\n\n');
     if (intent) ctx.report('已带上「本次改动背景」：解读会围绕这次要达成的目标展开');
     // v2.6.30（P1-2）：不再持有整份 store 做读-改-写。本地视图只收集「本轮产出」，
     // 落盘一律走 mergeSave（读最新 store 合并写入），生成期间用户/其他任务写入的
@@ -317,8 +327,10 @@ function createExplainer(deps) {
               kind: 'hunk', repoPath: agentRepo, filePath: f.path, header: '',
               diffText: hunkBlock(batch), multi: true, // 始终 multi：单 hunk 模式桥接会换提示词、不返回 HUNK_ID 标题
               mrTitle: [base, target].filter(Boolean).join(' → '),
+              // v2.12.0：会话复用键（仓库 + 比对；换分支自动换会话）
+              sessionKey: repo + '|' + (target || base || ''),
               // 桥接把 explanation 当作「已有背景」，正好用来放作者填的改动意图
-              ...(intent ? { explanation: '【本次改动背景（作者提供，以代码为准）】\n' + intent } : {})
+              ...(agentExtra ? { explanation: agentExtra } : {})
             });
             agentNameUsed = r.agent || agentNameUsed;
             const got = parseHunkSections(r.answer);
@@ -341,7 +353,8 @@ function createExplainer(deps) {
                   kind: 'hunk', repoPath: agentRepo, filePath: f.path, header: normalizeHeader(h.header),
                   diffText: hunkBlock([h]), multi: true,
                   mrTitle: [base, target].filter(Boolean).join(' → '),
-                  ...(intent ? { explanation: '【本次改动背景（作者提供，以代码为准）】\n' + intent } : {})
+                  sessionKey: repo + '|' + (target || base || ''),
+                  ...(agentExtra ? { explanation: agentExtra } : {})
                 });
                 agentNameUsed = r1.agent || agentNameUsed;
                 const g1 = parseHunkSections(r1.answer);
@@ -566,7 +579,9 @@ function createExplainer(deps) {
       explainDurationMs: Date.now() - t0,
       estExplainCost: (() => { try { return require('./cost').estimateFromFiles(files, 'explain').estCost; } catch (e) { return null; } })(),
       // v2.10.0：作者填的改动背景（空则清掉，避免旧背景串到新一轮）
-      intent: intent || ''
+      // v2.11.0：存**原文**（可能很长），另记文件路径，便于回看与给 agent 按需读取
+      intent: String(payload.intentRaw || intent || '').slice(0, 20000),
+      intentFile: intentFile || ''
     });
 
     // P1-5：「完成但实际全失败」的假成功修正：全部失败 → job.error；部分失败 → 完成播报 + job.partial
@@ -593,8 +608,29 @@ function createExplainer(deps) {
     const ws = await worktree.prepareAgentWorkspace({ repo, ref: target || base || 'HEAD', key });
     if (ws.warning) ctx.report(`⚠ ${ws.warning}`);
     else if (ws.mode === 'worktree') ctx.report(`✓ 已把 ${target || 'HEAD'} 检出到临时目录给 agent 读（不会动你的工作区）`);
-    try { return await runHandler(job, ctx, ws.dir); }
-    finally { await worktree.releaseAgentWorkspace(ws); }
+    // v2.11.1（P2）：把「完整背景 + 知识库文档」落到临时检出里的 .argus/，让 agent 按需读取
+    let actx = null;
+    try {
+      if (ws.mode === 'worktree') {
+        let kbDocs = [];
+        try {
+          const kbStore = await artifacts.loadKb(repo);
+          kbDocs = (kbStore && kbStore.docs) || [];
+        } catch (e) { kbDocs = []; }
+        actx = materializeAgentCtx(ws.dir, { intentRaw: payload.intentRaw || payload.intent || '', kbDocs });
+        if (actx.note) {
+          payload.agentCtxNote = actx.note;
+          const parts = [];
+          if (actx.wrote.intent) parts.push('完整背景');
+          if (actx.wrote.kb) parts.push(actx.wrote.kb + ' 篇知识库文档');
+          if (parts.length) ctx.report(`已把 ${parts.join(' 与 ')} 放到 .argus/ 供 agent 按需读取（不会进 prompt 撑爆上下文）`);
+        }
+      }
+      return await runHandler(job, ctx, ws.dir);
+    } finally {
+      if (actx) actx.cleanup();
+      await worktree.releaseAgentWorkspace(ws);
+    }
   }
 
   queue.on('generate', handler);

@@ -2877,6 +2877,7 @@
     $('skipNote').textContent = '';
     // v2.10.0：预填上次填过的「本次改动背景」（本评审产物里的优先，其次按仓库记的草稿）
     $('genIntent').value = String((state.store && state.store.meta && state.store.meta.intent) || readIntentMem(state.repo) || '');
+    syncIntentCount('genIntent', 'genIntentCount');
     if (!fixedOnly) {
       document.querySelector('input[name="genScope"][value="' + (scopeAll ? 'all' : 'missing') + '"]').checked = true;
     }
@@ -3304,6 +3305,20 @@
       else localStorage.removeItem('crv_intent:' + String(repo || ''));
     } catch (e) { /* 隐私模式忽略 */ }
   }
+  // v2.11.0：字数提示 —— 超过 2000 会由服务端提炼成要点（原文落盘，不会丢）
+  const INTENT_LIMIT = 2000;
+  function syncIntentCount(inputId, countId) {
+    const inp = $(inputId), el = $(countId);
+    if (!inp || !el) return;
+    const n = inp.value.length;
+    el.textContent = n
+      ? `${n} 字` + (n > INTENT_LIMIT ? `（超过 ${INTENT_LIMIT}，将自动提炼成要点并保存原文，不会丢内容）` : '')
+      : '';
+    el.classList.toggle('warn', n > INTENT_LIMIT);
+  }
+  $('genIntent').addEventListener('input', () => syncIntentCount('genIntent', 'genIntentCount'));
+  $('fndIntent').addEventListener('input', () => syncIntentCount('fndIntent', 'fndIntentCount'));
+
   // 当前生效的「改动背景」：确认窗打开时取输入框，否则取上次存下的
   function currentIntent() {
     const el = $('genIntent');
@@ -3571,6 +3586,7 @@
     $('setBaseUrl').value = s.baseUrl || '';
     $('setLlmTimeout').value = Math.round((Number(s.llmTimeoutMs) || 120000) / 1000); // v2.9.1：模型超时（秒）
     $('setAgentTimeout').value = Math.round((Number(s.agentTimeoutMs) || 240000) / 1000); // v2.9.1：agent 超时（秒）
+    $('setAgentSession').checked = !!s.agentSessionReuse; // v2.12.0：复用 agent 会话（默认关）
     $('setAgentOn').checked = !!s.agentEnabled;
     $('setAgentUrl').value = s.agentBridgeUrl || 'http://127.0.0.1:8790';
     $('setAgentName').value = s.agentName || 'auto';
@@ -3607,6 +3623,7 @@
         // v2.9.1：超时（秒 → 毫秒；越界/非法回落默认）
         llmTimeoutMs: Math.min(600, Math.max(5, Number($('setLlmTimeout').value) || 120)) * 1000,
         agentTimeoutMs: Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || 240)) * 1000,
+        agentSessionReuse: $('setAgentSession').checked, // v2.12.0：复用 agent 会话
         agentEnabled: $('setAgentOn').checked,
         agentBridgeUrl: $('setAgentUrl').value.trim() || 'http://127.0.0.1:8790',
         agentName: $('setAgentName').value,
@@ -3627,6 +3644,7 @@
         settingsCache.genSkipDirs = $('setSkipDirs').value.trim();
         settingsCache.llmTimeoutMs = Math.min(600, Math.max(5, Number($('setLlmTimeout').value) || 120)) * 1000;
         settingsCache.agentTimeoutMs = Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || 240)) * 1000;
+        settingsCache.agentSessionReuse = $('setAgentSession').checked;
       }
       state.benchEnabled = $('setBenchOn').checked;
       syncBenchEntry();
@@ -3899,6 +3917,7 @@
     $('txtFndSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
     // v2.10.0：预填上次填过的「本次改动背景」
     $('fndIntent').value = String((state.store && state.store.meta && state.store.meta.intent) || readIntentMem(state.repo) || '');
+    syncIntentCount('fndIntent', 'fndIntentCount');
     $('fndSkipNote').textContent = '';
     $('fndGoBody').innerHTML = '<div>估算中…</div>';
     $('btnFndGo').disabled = false;

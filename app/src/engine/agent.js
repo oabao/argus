@@ -137,6 +137,46 @@ function createAgent(deps) {
     }
   }
 
+  // ---------- v2.12.0（P3）：会话复用 ----------
+  // 目的：同一「仓库+目标提交+agent」的连续调用复用 CLI 的会话上下文，避免每次全量重读代码。
+  // 安全边界：① 默认关闭（设置里开）；② 同一会话加锁，并发时自动新开，避免两个进程抢同一会话；
+  //          ③ 24h / 复用 10 次后重建；④ 复用失败自动退回新会话（桥接侧也有兜底）。
+  const SESSION_TTL_MS = 24 * 3600 * 1000;
+  const SESSION_MAX_USES = 10;
+  const sessionLocks = new Map();   // key -> true（正在跑）
+  const sessionsFile = () => path.join(dataDir, 'agent-sessions.json');
+  function loadSessions() {
+    try { return JSON.parse(fs.readFileSync(sessionsFile(), 'utf8')) || {}; } catch (e) { return {}; }
+  }
+  function saveSessions(all) {
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const tmp = sessionsFile() + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(all, null, 2), 'utf8');
+      fs.renameSync(tmp, sessionsFile());
+    } catch (e) { /* 存档失败不影响主流程 */ }
+  }
+  // 取可复用的会话（过期/超次/上锁 → 不复用）
+  function pickSession(key) {
+    if (!key || sessionLocks.has(key)) return null;
+    const rec = loadSessions()[key];
+    if (!rec || !rec.id) return null;
+    if (Date.now() - (Number(rec.at) || 0) > SESSION_TTL_MS) return null;
+    if ((Number(rec.uses) || 0) >= SESSION_MAX_USES) return null;
+    return rec.id;
+  }
+  function recordSession(key, id) {
+    if (!key || !id) return;
+    const all = loadSessions();
+    const prev = all[key] || {};
+    all[key] = { id, at: Date.now(), uses: (Number(prev.uses) || 0) + 1 };
+    saveSessions(all);
+  }
+  function dropSession(key) {
+    const all = loadSessions();
+    if (all[key]) { delete all[key]; saveSessions(all); }
+  }
+
   // 调桥接的 /explain（SSE），把流拼成完整回答
   // v2.2：agentExplainWith(cfg, payload) 支持传入自定义配置（多本地 agent 并行评审用，各自独立 agent/模型/env）；
   //      agentExplain(payload) = 用全局设置调 agentExplainWith。
@@ -144,56 +184,78 @@ function createAgent(deps) {
     const boot = await ensureBridge(cfg);
     if (!boot.ok) throw new Error(boot.error);
     const started = Date.now();
-    const res = await bridgeFetch(cfg, '/explain', Object.assign({}, payload, {
-      projectPath: payload.repoPath || payload.repo,
-      agentOptions: cfg.options
-    }), resolveAgentTimeoutMs(cfg));
+    // v2.12.0：会话复用（默认关；payload.sessionKey 由引擎给：repo|base...target）
+    const reuseOn = !!llm.loadSettings().agentSessionReuse;
+    const skey = reuseOn ? String(payload.sessionKey || payload.repoPath || payload.repo || '') : '';
+    const reuseId = skey ? pickSession(skey) : null;
+    if (skey) sessionLocks.set(skey, true);
+    const opts = reuseId ? Object.assign({}, cfg.options, { sessionId: reuseId }) : cfg.options;
+    let res;
+    try {
+      res = await bridgeFetch(cfg, '/explain', Object.assign({}, payload, {
+        projectPath: payload.repoPath || payload.repo,
+        agentOptions: opts
+      }), resolveAgentTimeoutMs(cfg));
+    } catch (e) {
+      if (skey) sessionLocks.delete(skey);
+      throw e;
+    }
     if (!res.ok) {
       const t = await res.text().catch(() => '');
       let msg = t;
       try { msg = JSON.parse(t).error || t; } catch (e) { /* 原样保留 */ }
+      if (skey) sessionLocks.delete(skey);
       throw new Error('桥接拒绝请求 HTTP ' + res.status + '：' + String(msg).slice(0, 300));
     }
-    if (!res.body) throw new Error('桥接未返回流式内容');
+    if (!res.body) { if (skey) sessionLocks.delete(skey); throw new Error('桥接未返回流式内容'); }
 
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = '';
-    let text = '';
-    let agent = '', model = '', repo = '';
-    let steps = 0;
-    let failure = null;
+    try {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let text = '';
+      let agent = '', model = '', repo = '';
+      let steps = 0;
+      let failure = null;
+      let sessionId = reuseId || '';
 
-    const handle = (ev, data) => {
-      if (ev === 'meta') { agent = data.agent || ''; model = data.model || ''; repo = data.repo || ''; }
-      else if (ev === 'delta') text += data.text || '';
-      else if (ev === 'step') steps++;
-      else if (ev === 'error') failure = data.message || 'agent 失败';
-    };
+      const handle = (ev, data) => {
+        if (ev === 'meta') { agent = data.agent || ''; model = data.model || ''; repo = data.repo || ''; }
+        else if (ev === 'delta') text += data.text || '';
+        else if (ev === 'step') steps++;
+        else if (ev === 'session') { if (data.sessionId) sessionId = data.sessionId; }
+        else if (ev === 'done') { if (data && data.sessionId) sessionId = data.sessionId; }
+        else if (ev === 'error') failure = data.message || 'agent 失败';
+      };
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf('\n\n')) >= 0) {
-        const chunk = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        let ev = '', data = [];
-        chunk.split('\n').forEach((line) => {
-          if (line.startsWith('event:')) ev = line.slice(6).trim();
-          else if (line.startsWith('data:')) data.push(line.slice(5).trim());
-        });
-        if (!data.length) continue;
-        let payloadObj = {};
-        try { payloadObj = JSON.parse(data.join('\n')); } catch (e) { payloadObj = { text: data.join('\n') }; }
-        handle(ev, payloadObj);
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let ev = '', data = [];
+          chunk.split('\n').forEach((line) => {
+            if (line.startsWith('event:')) ev = line.slice(6).trim();
+            else if (line.startsWith('data:')) data.push(line.slice(5).trim());
+          });
+          if (!data.length) continue;
+          let payloadObj = {};
+          try { payloadObj = JSON.parse(data.join('\n')); } catch (e) { payloadObj = { text: data.join('\n') }; }
+          handle(ev, payloadObj);
+        }
       }
-    }
 
-    if (failure) throw new Error(failure);
-    if (!text.trim()) throw new Error('本地 agent 没有返回内容');
-    return { answer: text.trim(), agent, model, repo, steps, ms: Date.now() - started };
+      if (failure) throw new Error(failure);
+      if (!text.trim()) throw new Error('本地 agent 没有返回内容');
+      // 会话存档：下次同 key 的调用可复用它（新会话或复用的会话都记）
+      if (skey && sessionId) recordSession(skey, sessionId);
+      return { answer: text.trim(), agent, model, repo, steps, ms: Date.now() - started, sessionId, sessionReused: !!reuseId };
+    } finally {
+      if (skey) sessionLocks.delete(skey);
+    }
   }
 
   async function agentExplain(payload) {
@@ -250,7 +312,12 @@ function createAgent(deps) {
     return { answer: await llm.llmChat(messages), via: 'model' };
   }
 
-  return { agentConfig, agentStatus, agentExplain, agentExplainWith, agentRunnerOf, reviewAgentsInUse, mainRunner, aiAnswer, stopBridgeChild, setRoot, resolveAgentTimeoutMs };
+  return {
+    agentConfig, agentStatus, agentExplain, agentExplainWith, agentRunnerOf, reviewAgentsInUse,
+    mainRunner, aiAnswer, stopBridgeChild, setRoot, resolveAgentTimeoutMs,
+    // v2.12.0：会话复用（便于测试/运维排查）
+    pickSession, recordSession, dropSession, SESSION_TTL_MS, SESSION_MAX_USES
+  };
 }
 
 module.exports = { createAgent };

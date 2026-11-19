@@ -9,6 +9,7 @@ const { execFileSync } = require('child_process');
 
 const { createExplainer } = require('../src/engine/explainer');
 const { createDetector } = require('../src/engine/detector');
+const { createIntentPreparer, INTENT_LIMIT } = require('../src/engine/intent');
 
 let pass = 0, fail = 0;
 async function ok(name, fn) {
@@ -85,6 +86,48 @@ function findingsJson(text) {
     const job = { payload: { repo: null, base: 'b', target: 't', key: 'k', useKb: false, mode: 'single', diffText: DIFF } };
     await handler(job, { report: () => {}, touch: () => {}, isCanceled: () => false });
     assert.ok(!seen.includes('本次改动背景'), '未填背景时不应注入');
+  });
+
+  await ok('长度治理：≤2000 字原样通过，不落盘、不调模型', async () => {
+    let calls = 0;
+    const prep = createIntentPreparer({ llm: { llmChat: async () => { calls++; return 'x'; } }, getDataDir: () => os.tmpdir() });
+    const r = await prep.prepare('短背景：加 TTL 清理', 'k');
+    assert.strictEqual(r.intent, '短背景：加 TTL 清理');
+    assert.strictEqual(r.intentFile, '');
+    assert.strictEqual(r.condensed, false);
+    assert.strictEqual(calls, 0);
+    assert.strictEqual(INTENT_LIMIT, 2000);
+  });
+
+  await ok('长度治理：超 2000 字 → 原文落盘 + 模型提炼稿注入', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'intentp-'));
+    let seenUser = '';
+    const prep = createIntentPreparer({
+      llm: { llmChat: async (msgs) => { seenUser = msgs[1].content; return '目标：加 TTL 清理\n改动内容：改 A/B\n期望行为：到期清理\n边界与风险：时区'; } },
+      getDataDir: () => tmp
+    });
+    const raw = '背景'.repeat(1500); // 3000 字
+    const r = await prep.prepare(raw, '0123456789abcdef');
+    assert.strictEqual(r.condensed, true);
+    assert.ok(r.intent.includes('目标：加 TTL 清理'), '应注入提炼稿');
+    assert.strictEqual(r.intentRaw, raw, '原文应完整保留');
+    assert.ok(r.intentFile && fs.existsSync(r.intentFile), '原文应落盘');
+    assert.ok(fs.readFileSync(r.intentFile, 'utf8').includes(raw.slice(0, 50)), '落盘内容应是原文');
+    assert.ok(seenUser.includes(raw.slice(0, 20)), '提炼时应把原文给模型');
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  await ok('长度治理：提炼失败 → 截断兜底且仍指向落盘文件', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'intentf-'));
+    const prep = createIntentPreparer({
+      llm: { llmChat: async () => { throw new Error('模型挂了'); } },
+      getDataDir: () => tmp
+    });
+    const r = await prep.prepare('x'.repeat(2500), 'k');
+    assert.ok(r.intent.length <= INTENT_LIMIT + 40, '兜底应截断到限制附近');
+    assert.ok(r.intent.includes('已截断'));
+    assert.ok(r.intentFile && fs.existsSync(r.intentFile));
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
 
   await ok('说明：intent 进入系统提示词，并写入 meta', async () => {

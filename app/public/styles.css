@@ -490,6 +490,10 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 .modal input[type="checkbox"], .modal input[type="radio"] { width: auto; margin: 0; }
 .modal-actions { display: flex; gap: 10px; margin-top: 16px; }
 
+/* ---------- v2.11.0：改动背景字数提示 ---------- */
+.intent-count { min-height: 16px; }
+.intent-count.warn { color: var(--sev-minor); }
+
 /* ---------- v2.9.8：文件树「已排除」视觉 + 预览弹窗 ---------- */
 .titem.file.excluded { opacity: .5; }
 .titem.file.excluded:hover { opacity: .8; }

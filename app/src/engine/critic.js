@@ -62,7 +62,8 @@ function createCritic(deps) {
         const r = await agent.agentExplain({
           kind: 'critic', repoPath: (/^gitlab-mr:/.test(repo || '') ? null : repo), filePath: file || '',
           header: header || '', diffText: String(diffText || '').slice(0, 6000),
-          question: CRITIC_SYSTEM + '\n\n' + user
+          question: CRITIC_SYSTEM + '\n\n' + user,
+          sessionKey: String(repo || '') + '|critic'   // v2.12.0：会话复用（同一仓库审稿复用上下文）
         });
         const p0 = extractJson(r.answer);
         if (p0) { text = r.answer; by = 'agent:' + (r.agent || 'agent'); }
@@ -105,7 +106,8 @@ function createCritic(deps) {
           diffText: String(diffText || '').slice(0, 24000),
           mrTitle: [base, target].filter(Boolean).join(' → '),
           // 桥接把 explanation 当作「已有的浅层说明（可直接纠错补充）」，正合适
-          explanation: [String(body || '').slice(0, 6000), '', '【审稿意见（必须逐条落实）】', hint].filter(Boolean).join('\n')
+          explanation: [String(body || '').slice(0, 6000), '', '【审稿意见（必须逐条落实）】', hint].filter(Boolean).join('\n'),
+          sessionKey: String(repo || '') + '|critic'
         });
         const text = String((r && r.answer) || '').trim();
         if (text) return { body: text, by: 'agent:' + (r.agent || 'agent') };

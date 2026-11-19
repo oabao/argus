@@ -21,6 +21,7 @@ const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape, validateFindings, findingsSummary } = require('../core/contract');
 const { filterFiles, skipNote } = require('../core/pathfilter');
+const { materializeAgentCtx } = require('./agentctx');
 const { hunkBlock, mergeSave } = require('./explainer');
 const worktree = require('../core/worktree');
 
@@ -127,8 +128,10 @@ function createDetector(deps) {
     const rulesBlock = rules ? rules.buildRulesBlock() : '';
     const prompt = [`文件路径：${f.path}`];
     if (intent) {
-      prompt.push('【本次改动背景（作者提供，仅用于判断改动是否达成目标；与代码事实冲突时以代码为准，不要据此编造不存在的行为）】\n' + intent);
+      prompt.push('【本次改动背景（作者提供，仅用于判断改动是否达成目标；与代码事实冲突时以代码为准，不要据此编造不存在的行为）】\n' + intent +
+        (f.intentFile ? `\n（原文较长，已提炼为上述要点；完整背景见 ${f.intentFile}，需要细节时可读取该文件）` : ''));
     }
+    if (f.agentCtxNote) prompt.push(String(f.agentCtxNote).trim());
     if (kbRes.block) prompt.push(kbRes.block);
     prompt.push(hunkBlock(f.hunks));
     if (rulesBlock) prompt.push(rulesBlock);
@@ -201,7 +204,7 @@ function createDetector(deps) {
       const r = await agent.agentExplainWith(runner.cfg, {
         kind: 'findings',
         repoPath: /^gitlab-mr:/.test(agentRepo || '') ? null : agentRepo,
-        filePath: f.path, header, diffText: diffAll, question
+        filePath: f.path, header, diffText: diffAll, question, sessionKey: f.sessionKey
       });
       return r.answer;
     };
@@ -289,7 +292,8 @@ function createDetector(deps) {
     const t0 = Date.now(); // v2.8.1：检查耗时/成本估算记入 meta（评测台对比报告展示用）
     // v2.10.0：作者填的改动背景 —— 检查会先看「有没有达成这个目标/有没有偏离」
     const intent = String(payload.intent || '').trim().slice(0, 2000);
-    if (intent) ctx.report('已带上「本次改动背景」：检查会围绕这次的目标判断是否达成/是否偏离');
+    const intentFile = String(payload.intentFile || '').trim();
+    if (intent) ctx.report('已带上「本次改动背景」：检查会围绕这次的目标判断是否达成/是否偏离' + (intentFile ? '（原文已落盘，必要时可读）' : ''));
     // v2.6.30（P1-1/P1-2）：不再整份读-改-写 store。本地视图只保留「本轮产出」+
     // 旧发现的副本（用于收尾清理与汇总）；落盘一律走 explainer.mergeSave（读最新 store 合并），
     // 逐文件保存 + 结尾保存都不会回滚生成期间用户/其他任务写入的 threads/comments/findings 处置。
@@ -330,6 +334,24 @@ function createDetector(deps) {
       if (ws.warning) ctx.report(`⚠ ${ws.warning}`);
       else if (ws.mode === 'worktree') ctx.report(`✓ 已把 ${target || 'HEAD'} 检出到临时目录给 agent 读（不会动你的工作区）`);
     }
+    // v2.11.1（P2）：把「完整背景 + 知识库文档」落到临时检出的 .argus/ 供 agent 按需读
+    let agentCtxNote = '';
+    if (agentRunners.length && state.ws && state.ws.mode === 'worktree') {
+      let kbDocs = [];
+      try {
+        const k = await artifacts.loadKb(repo);
+        kbDocs = (k && k.docs) || [];
+      } catch (e) { kbDocs = []; }
+      const actx = materializeAgentCtx(state.ws.dir, { intentRaw: payload.intentRaw || intent, kbDocs });
+      if (actx.note) {
+        agentCtxNote = actx.note;
+        state.actx = actx;
+        const parts = [];
+        if (actx.wrote.intent) parts.push('完整背景');
+        if (actx.wrote.kb) parts.push(actx.wrote.kb + ' 篇知识库文档');
+        if (parts.length) ctx.report(`已把 ${parts.join(' 与 ')} 放到 .argus/ 供 agent 按需读取`);
+      }
+    }
     if ((parallel || agentOnly) && runners.length) {
       const mNames = models.map(m => m.name).join('、') || '（无模型）';
       const aNames = agentRunners.map(r => r.label).join('、') || '（无 agent）';
@@ -349,7 +371,10 @@ function createDetector(deps) {
       return;
     }
     // v2.10.0：把意图挂到每个文件对象上（buildPrompt 读取；detectBatched 的浅拷贝会一起带上）
-    if (intent) files.forEach(f => { f.intent = intent; });
+    if (intent) files.forEach(f => { f.intent = intent; f.intentFile = intentFile; });
+    if (agentCtxNote) files.forEach(f => { f.agentCtxNote = agentCtxNote; });
+    // v2.12.0：会话复用键（仓库 + 比对）
+    files.forEach(f => { f.sessionKey = String(repo || '') + '|' + String(target || base || ''); });
     payload.remaining = files.map(f => f.path);
     ctx.touch();
 
@@ -449,7 +474,9 @@ function createDetector(deps) {
       findingsModels: detectorNames,
       findingsMode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'),
       // v2.10.0：留存作者填的改动背景（空则清掉，避免旧背景串到新一轮检查）
-      intent: intent || '',
+      // v2.11.0：存原文，并记落盘路径
+      intent: String(payload.intentRaw || intent || '').slice(0, 20000),
+      intentFile: intentFile || '',
       findingsAt: new Date().toISOString(),
       // v2.8.1：供评测台对比报告展示（并行按评审器数量折算估算成本）
       findingsDurationMs: Date.now() - t0,
@@ -480,9 +507,12 @@ function createDetector(deps) {
 
   // 生命周期收口：runHandler 里有多个提前 return，临时检出必须在所有路径上都被清理
   async function handler(job, ctx) {
-    const state = { ws: null };
+    const state = { ws: null, actx: null };
     try { return await runHandler(job, ctx, state); }
-    finally { if (state.ws) await worktree.releaseAgentWorkspace(state.ws); }
+    finally {
+      if (state.actx) state.actx.cleanup();   // v2.11.1：清掉 .argus/ 参考资料
+      if (state.ws) await worktree.releaseAgentWorkspace(state.ws);
+    }
   }
 
   queue.on('findings', handler);
