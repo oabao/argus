@@ -549,6 +549,15 @@
     <h3>生成成本确认</h3>
     <p class="hint">本次生成会调用大模型，预估如下（量级参考）：</p>
     <div id="costBody" class="cost-body"></div>
+    <!-- v2.10.0：本次改动背景（作者填的意图）—— 解读会围绕它展开 -->
+    <div class="scope-row" style="display:block">
+      <label class="hint" for="genIntent">本次改动背景（可选，填了更准）</label>
+      <textarea id="genIntent" rows="3" style="width:100%;margin-top:4px" placeholder="例：给订单表加「按租户 TTL 清理」能力；目标是……；期望行为是……；已知边界/注意事项……"></textarea>
+      <div class="hint" style="margin-top:3px">
+        写得越清楚（做什么 / 为什么 / 期望行为 / 边界），AI 的解读就越准。
+        有设计文档或需求文档？<button id="genKbLink" type="button" class="mini">导入知识库</button>
+      </div>
+    </div>
     <div class="scope-row" id="scopeGroup">
       <label class="hint">生成范围</label>
       <label><input type="radio" name="genScope" value="missing" checked> 仅生成暂无说明的部分（省钱）</label>
@@ -589,6 +598,15 @@
   <div class="modal">
     <h3>运行 AI 检查</h3>
     <div id="fndGoBody" class="cost-body"></div>
+    <!-- v2.10.0：本次改动背景 —— 检查会判断「是否达成目标 / 是否偏离需求」 -->
+    <div class="scope-row" style="display:block">
+      <label class="hint" for="fndIntent">本次改动背景（可选，填了更准）</label>
+      <textarea id="fndIntent" rows="3" style="width:100%;margin-top:4px" placeholder="例：给订单表加「按租户 TTL 清理」能力；目标是……；期望行为是……；已知边界/注意事项……"></textarea>
+      <div class="hint" style="margin-top:3px">
+        检查会围绕这段背景判断「有没有达成目标、有没有偏离」。
+        有设计文档或需求文档？<button id="fndKbLink" type="button" class="mini">导入知识库</button>
+      </div>
+    </div>
     <div class="scope-row">
       <label class="hint">文件过滤</label>
       <label><input type="checkbox" id="chkFndSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
@@ -829,7 +847,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.9.9"></script>
-<script src="/app.js?v=2.9.9"></script>
+<script src="/preview.js?v=2.10.0"></script>
+<script src="/app.js?v=2.10.0"></script>
 </body>
 </html>

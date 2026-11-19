@@ -119,9 +119,16 @@ function createDetector(deps) {
   // 组装评审提示词（模型与 agent 共用同一份内容，保证口径一致）
   async function buildPrompt(f, useKb, repo, extra) {
     const diffAll = f.hunks.map(h => h.diffText).join('\n');
-    const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo) ? await kb.buildBlock(repo, f.path + '\n' + diffAll, 3) : { block: '', used: 0 };
+    // v2.10.0：本次改动背景（作者填的意图）——检查时据此判断「是否达成目标/是否偏离需求」
+    const intent = String(f.intent || '').trim();
+    const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo)
+      ? await kb.buildBlock(repo, (intent ? intent + '\n' : '') + f.path + '\n' + diffAll, 3)
+      : { block: '', used: 0 };
     const rulesBlock = rules ? rules.buildRulesBlock() : '';
     const prompt = [`文件路径：${f.path}`];
+    if (intent) {
+      prompt.push('【本次改动背景（作者提供，仅用于判断改动是否达成目标；与代码事实冲突时以代码为准，不要据此编造不存在的行为）】\n' + intent);
+    }
     if (kbRes.block) prompt.push(kbRes.block);
     prompt.push(hunkBlock(f.hunks));
     if (rulesBlock) prompt.push(rulesBlock);
@@ -280,6 +287,9 @@ function createDetector(deps) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, mode } = payload;
     const t0 = Date.now(); // v2.8.1：检查耗时/成本估算记入 meta（评测台对比报告展示用）
+    // v2.10.0：作者填的改动背景 —— 检查会先看「有没有达成这个目标/有没有偏离」
+    const intent = String(payload.intent || '').trim().slice(0, 2000);
+    if (intent) ctx.report('已带上「本次改动背景」：检查会围绕这次的目标判断是否达成/是否偏离');
     // v2.6.30（P1-1/P1-2）：不再整份读-改-写 store。本地视图只保留「本轮产出」+
     // 旧发现的副本（用于收尾清理与汇总）；落盘一律走 explainer.mergeSave（读最新 store 合并），
     // 逐文件保存 + 结尾保存都不会回滚生成期间用户/其他任务写入的 threads/comments/findings 处置。
@@ -338,6 +348,8 @@ function createDetector(deps) {
         : '这些改动已经不存在了（或已全部完成），无需检查');
       return;
     }
+    // v2.10.0：把意图挂到每个文件对象上（buildPrompt 读取；detectBatched 的浅拷贝会一起带上）
+    if (intent) files.forEach(f => { f.intent = intent; });
     payload.remaining = files.map(f => f.path);
     ctx.touch();
 
@@ -436,6 +448,8 @@ function createDetector(deps) {
       findingsModel: detectorNames.join(' + '),
       findingsModels: detectorNames,
       findingsMode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'),
+      // v2.10.0：留存作者填的改动背景（空则清掉，避免旧背景串到新一轮检查）
+      intent: intent || '',
       findingsAt: new Date().toISOString(),
       // v2.8.1：供评测台对比报告展示（并行按评审器数量折算估算成本）
       findingsDurationMs: Date.now() - t0,

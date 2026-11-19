@@ -1252,6 +1252,8 @@ function createApi(deps) {
     // ================= AI 说明生成（队列化，断点续跑） =================
     if (req.method === 'POST' && pathname === '/api/generate') {
       const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart } = body;
+      // v2.10.0：作者填的「本次改动背景」——只作为解释依据，长度封顶 2000 字
+      const intent = String(body.intent || '').trim().slice(0, 2000);
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // 安全（v2.6.30）：base/target 会拼进 git diff —— 必须是真实 ref 且不得以 - 开头（防选项注入）
       for (const ref of [base, target]) {
@@ -1306,7 +1308,7 @@ function createApi(deps) {
       const job = queue.enqueue('generate', {
         repo, base, target, key, paths: paths || null, hunkIds: hunkIds || null,
         useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
-        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, remaining: null
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent, remaining: null
       }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}${flowchart && viaAgent ? '（含流程图）' : ''}`);
       return json(res, 200, { jobId: job.id, key });
     }
@@ -1390,6 +1392,8 @@ function createApi(deps) {
     // ================= v2：AI 评审发现（Findings）生成（+ 多模型并行 + MR 模式） =================
     if (req.method === 'POST' && pathname === '/api/findings/generate') {
       const { repo, base, target, key, paths, useKb, confirmCost, mode, mr: mrParam } = body;
+      // v2.10.0：作者填的「本次改动背景」——检查时据此判断是否达成目标/偏离需求
+      const intent = String(body.intent || '').trim().slice(0, 2000);
       // v2.9.3：mode 三态 —— single（主模型）/ parallel（模型+agent）/ agent（只用本地 agent）
       const agentOnly = mode === 'agent';
       const parallel = mode === 'parallel';
@@ -1453,7 +1457,7 @@ function createApi(deps) {
       const job = queue.enqueue('findings', {
         repo: repo || null, base, target, key, paths: paths || null, useKb: !!useKb,
         mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
-        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, remaining: null
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent, remaining: null
       }, `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
         (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : '')));
       return json(res, 200, { jobId: job.id, key });

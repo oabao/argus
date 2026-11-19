@@ -2875,6 +2875,8 @@
     // v2.9.7：优先用「这个仓库上次的排除目录」（重跑不用重选），其次才是设置默认
     $('txtSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
     $('skipNote').textContent = '';
+    // v2.10.0：预填上次填过的「本次改动背景」（本评审产物里的优先，其次按仓库记的草稿）
+    $('genIntent').value = String((state.store && state.store.meta && state.store.meta.intent) || readIntentMem(state.repo) || '');
     if (!fixedOnly) {
       document.querySelector('input[name="genScope"][value="' + (scopeAll ? 'all' : 'missing') + '"]').checked = true;
     }
@@ -3065,32 +3067,38 @@
     const fixed = $('costMask').dataset.fixedPaths;
     const fixedHunks = $('costMask').dataset.fixedHunks;
     const skip = costSkipParams(); // v2.9.0：本次过滤（只影响本次，不回写设置）
+    // v2.10.0：关窗前取走「本次改动背景」（关了就取不到了）
+    const intent = ($('genIntent').value || '').trim();
+    writeIntentMem(state.repo, intent);
     closeModal($('costMask'));
     if (fixedHunks && fixedHunks !== 'undefined' && fixedHunks !== '') {
       doGenerate(fixed && fixed !== 'undefined' && fixed !== '' ? JSON.parse(fixed) : null,
-        true, JSON.parse(fixedHunks), viaAgent, wantFc);
+        true, JSON.parse(fixedHunks), viaAgent, wantFc, null, intent);
       return;
     }
     if (fixed && fixed !== 'undefined' && fixed !== '') {
-      doGenerate(JSON.parse(fixed), true, null, viaAgent, wantFc);
+      doGenerate(JSON.parse(fixed), true, null, viaAgent, wantFc, null, intent);
       return;
     }
-    if (scope === 'all') { doGenerate(null, true, null, viaAgent, wantFc, skip); return; }
+    if (scope === 'all') { doGenerate(null, true, null, viaAgent, wantFc, skip, intent); return; }
     const missing = filesMissingCoverage();
     if (!missing.length) { toast('所有改动都已有 AI 说明，想重做请选「全部重新生成」'); return; }
-    doGenerate(missing, true, null, viaAgent, wantFc, skip);
+    doGenerate(missing, true, null, viaAgent, wantFc, skip, intent);
   });
 
   // hunkIds：增量重建，只处理这批改动（内容变过 = 新锚点）
   // viaAgent：true = 用本地 agent 逐文件深读生成（方案 2 全量 agent）
   // flowchart：true = 同时生成流程图（仅 agent 模式生效，v2.6）
   // skip：v2.9.0 本次文件过滤 {skipDirs, skipNonCode}（缺省 = 服务端用设置默认）
-  async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart, skip) {
+  // intent：v2.10.0 本次改动背景（缺省 = 取上次存下的）
+  async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart, skip, intent) {
     try {
+      const intentText = (intent != null ? String(intent) : currentIntent()).trim();
       const r = await api('/api/generate', {
         repo: state.repo, base: state.base, target: state.target, key: state.key,
         force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
         viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+        intent: intentText,
         ...(skip ? { skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode } : {})
       });
       if (r.reused) { await loadDiff(); toast('已有产物可直接复用'); return; }
@@ -3286,6 +3294,22 @@
       else localStorage.removeItem(skipMemKey(repo));
     } catch (e) { /* 隐私模式忽略 */ }
   }
+  // v2.10.0：本次改动背景（意图）——按仓库记住草稿；生成后还会存进产物 meta 长期保留
+  function readIntentMem(repo) {
+    try { return localStorage.getItem('crv_intent:' + String(repo || '')) || ''; } catch (e) { return ''; }
+  }
+  function writeIntentMem(repo, text) {
+    try {
+      if (text) localStorage.setItem('crv_intent:' + String(repo || ''), text);
+      else localStorage.removeItem('crv_intent:' + String(repo || ''));
+    } catch (e) { /* 隐私模式忽略 */ }
+  }
+  // 当前生效的「改动背景」：确认窗打开时取输入框，否则取上次存下的
+  function currentIntent() {
+    const el = $('genIntent');
+    if (el && !$('costMask').classList.contains('hidden')) return el.value.trim();
+    return String((state.store && state.store.meta && state.store.meta.intent) || readIntentMem(state.repo) || '').trim();
+  }
   // 本次变更文件 → 它们所在的目录（含各级父目录）
   function dirsOfFiles(files) {
     const set = new Set();
@@ -3446,6 +3470,9 @@
   $('btnSetTree').addEventListener('click', () => openTreePicker('setSkipDirs'));
   $('btnCostTree').addEventListener('click', () => openTreePicker('txtSkipDirs'));
   $('btnFndTree').addEventListener('click', () => openTreePicker('txtFndSkipDirs'));
+  // v2.10.0：确认窗里的「导入知识库」——直接打开知识库弹窗（已按 z-index 叠在上层）
+  $('genKbLink').addEventListener('click', () => $('btnKb').click());
+  $('fndKbLink').addEventListener('click', () => $('btnKb').click());
 
   // ---------- 设置（模型 + 本地 agent） ----------
   let settingsCache = null;
@@ -3850,12 +3877,14 @@
     const mode = currentFindingsMode();
     const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
     const skip = fndSkipParams();
+    const intent = ($('fndIntent').value || '').trim();   // v2.10.0：关窗前取走
+    writeIntentMem(state.repo, intent);
     closeModal($('fndGoMask'));
     try {
       const r = await api('/api/findings/generate', {
         repo: state.repo, base: state.base, target: state.target, key: state.key,
         useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
-        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent
       });
       if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
       pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
@@ -3868,6 +3897,8 @@
     $('chkFndSkipNonCode').checked = !!(settingsCache && settingsCache.genSkipNonCode);
     // v2.9.7：记住这个仓库上次的排除目录
     $('txtFndSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
+    // v2.10.0：预填上次填过的「本次改动背景」
+    $('fndIntent').value = String((state.store && state.store.meta && state.store.meta.intent) || readIntentMem(state.repo) || '');
     $('fndSkipNote').textContent = '';
     $('fndGoBody').innerHTML = '<div>估算中…</div>';
     $('btnFndGo').disabled = false;
