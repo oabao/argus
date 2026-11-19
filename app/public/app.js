@@ -682,6 +682,7 @@
     pendingLoads.clear();
     state.gapCount.clear();
     state.openFolders.clear();
+    state.coveredIds = null;      // v2.15.3：换了评审，实时覆盖集合作废
     hideSelHint(); closeSelCard();
     state.filter = ''; $('fileFilter').value = '';
     if (r.files.length <= 60) {
@@ -1004,7 +1005,49 @@
   }
 
   function coveredHunkIds() {
-    return state.store && state.store.hunks ? new Set(Object.keys(state.store.hunks)) : new Set();
+    const fromStore = state.store && state.store.hunks ? Object.keys(state.store.hunks) : [];
+    // v2.15.3：任务进行中，服务端已逐文件落盘但 state.store 还是旧的 —— 用轮询到的实时集合补上，
+    // 否则「进度条说这个文件生成了，鼠标放上去却没有说明」。
+    const live = state.coveredIds ? [...state.coveredIds] : [];
+    return new Set([...fromStore, ...live]);
+  }
+
+  // v2.15.3：边跑边点亮 —— 只拉「哪些 id 有说明了」（几 KB），正文悬停时再按需取
+  let liveCovAt = 0;
+  async function syncLiveCoverage(force) {
+    if (!state.key) return 0;
+    const now = Date.now();
+    if (!force && now - liveCovAt < 1500) return 0;   // 在 1.2s 的轮询里节流，别把接口打爆
+    liveCovAt = now;
+    let r;
+    try { r = await api('/api/store/covered?key=' + state.key); } catch (e) { return 0; }
+    const ids = (r && r.ids) || [];
+    const before = coveredHunkIds().size;
+    state.coveredIds = new Set(ids);
+    const after = coveredHunkIds().size;
+    if (after !== before) {
+      updateCoverage();      // 行右缘/文件标题的「x/y 处已有说明」
+      renderFileList();      // 左侧文件树的计数
+      updateReviewBar({});   // 顶部「已覆盖 N 处」
+    }
+    return after - before;
+  }
+
+  // 悬停时按需取单条说明（生成进行中还没整份刷新时用）
+  async function ensureHunkPreview(id) {
+    if (state.store && state.store.hunks && state.store.hunks[id]) return true;
+    if (!state.store) {                        // 完全没产物：整份拉一次（之后就走单条）
+      await refreshStore();
+      if (state.store && state.store.hunks && state.store.hunks[id]) return true;
+    }
+    try {
+      const r = await api('/api/store/hunk?key=' + state.key + '&id=' + id);
+      if (!state.store.hunks) state.store.hunks = {};
+      if (r.hunk) state.store.hunks[id] = r.hunk;
+      if (r.context) { state.store.contexts = state.store.contexts || {}; state.store.contexts[id] = r.context; }
+      if (r.flowchart) { state.store.flowcharts = state.store.flowcharts || {}; state.store.flowcharts[id] = r.flowchart; }
+      return !!r.hunk;
+    } catch (e) { return false; }
   }
 
   // ---------- 成本评估 ----------
@@ -2203,7 +2246,7 @@
   card.addEventListener('mouseenter', () => clearTimeout(hideTimer));
   card.addEventListener('mouseleave', scheduleHide);
 
-  function showCard(file, hunk, id, anchorRow) {
+  async function showCard(file, hunk, id, anchorRow) {
     if (state.selecting) return;
     clearTimeout(hideTimer);
     state.currentHunkId = id;
@@ -2213,7 +2256,14 @@
     $('cardPos').textContent = hunkPosText(hunk);      // v2.7.0：位置优先，锚点 ID 不再挂在脸上
     $('cardPos').title = hunk.header || '';
     $('cardErr').textContent = '';
-    renderCardBody(id);
+    // v2.15.3：生成进行中，覆盖集合里已有这条但正文还没拉过 → 先按需取回来再渲染
+    if (!(state.store && state.store.hunks && state.store.hunks[id]) && state.coveredIds && state.coveredIds.has(id)) {
+      renderCardBody(id);                 // 先出骨架，别让卡片空着
+      const got = await ensureHunkPreview(id);
+      if (got && state.currentHunkId === id) renderCardBody(id);
+    } else {
+      renderCardBody(id);
+    }
     renderCritic(id);
     renderThread(id);
     updateKeepBtn();
@@ -2887,7 +2937,7 @@
     refreshRepoCtx();                 // v2.7.0：状态行首位是「repo 名 · base → target」，点一下展开配置区
     const metaEl = $('reviewMeta');
     const meta = state.store && state.store.meta;
-    const n = state.store && state.store.hunks ? Object.keys(state.store.hunks).length : 0;
+    const n = coveredHunkIds().size;   // v2.15.3：生成进行中也如实计数
     const total = state.files.reduce((s, f) => s + f.hunks.length, 0);
     if (state.storeError) {
       // v2.6.30：产物读取失败不再伪装成「没有产物」，如实展示并给重试入口
@@ -3489,6 +3539,8 @@
         const j = await api('/api/job?id=' + jobId);
         linesEl.innerHTML = j.progress.map(p => `<div>${esc(p)}</div>`).join('');
         box.scrollTop = box.scrollHeight;
+        // v2.15.3：任务还在跑 → 顺手把「已经落盘的那部分说明」点亮（只拉 id 列表，几 KB）
+        if (!j.done) syncLiveCoverage();
         // 任务被（本页或其他客户端）取消：状态为 canceled，或运行中已打取消标记
         const isCanceled = j.status === 'canceled' || !!j.canceled;
         if (j.canceled && !stopRequested) { stopBtn.disabled = true; stopBtn.textContent = '停止中…'; }
@@ -3497,6 +3549,7 @@
           stopBtn.disabled = true;
           if (j.error) toast(esc(what) + '失败：' + j.error);
           else {
+            state.coveredIds = null;      // 收尾：以完整产物为准（覆盖集合由 store 决定）
             await refreshStore();
             state.stale = null;
             updateCoverage(); renderFileList(); updateReviewBar({});

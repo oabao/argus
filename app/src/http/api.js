@@ -1735,6 +1735,35 @@ function createApi(deps) {
       if (!store) return json(res, 404, { error: '产物不存在' });
       return json(res, 200, store);
     }
+    // v2.15.3：生成过程中的增量可见。
+    // 说明是**逐文件落盘**的（explainer.mergeSave），任务跑到一半服务端已经有部分产物了，
+    // 但前端只在任务结束时才 refreshStore —— 表现为「进度条说某个文件生成了，鼠标放上去却没有说明」。
+    // 这里只回「哪些 hunkId 已经有说明」+ 产物时间戳（几 KB），让前端边跑边点亮；
+    // 单条正文由 /api/store/hunk 按需取（悬停时才拉，几十字节）。
+    if (req.method === 'GET' && pathname === '/api/store/covered') {
+      const key = String(q.get('key') || '');
+      if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: '参数不合法' });
+      const store = await loadStore(key);
+      if (!store) return json(res, 404, { error: '产物不存在' });
+      return json(res, 200, {
+        ids: Object.keys(store.hunks || {}),
+        generatedAt: (store.meta && store.meta.generatedAt) || null
+      });
+    }
+    if (req.method === 'GET' && pathname === '/api/store/hunk') {
+      const key = String(q.get('key') || '');
+      const id = String(q.get('id') || '');
+      if (!/^[0-9a-f]{16}$/.test(key) || !/^[0-9a-f]{8}$/.test(id)) return json(res, 400, { error: '参数不合法' });
+      const store = await loadStore(key);
+      const pre = store && store.hunks && store.hunks[id];
+      if (!pre) return json(res, 404, { error: '这一处还没有说明' });
+      return json(res, 200, {
+        id,
+        hunk: pre,
+        context: (store.contexts && store.contexts[id]) || null,
+        flowchart: (store.flowcharts && store.flowcharts[id]) || null
+      });
+    }
     if (req.method === 'POST' && pathname === '/api/store/clear') {
       await artifacts.deleteReview(body.key);
       if (typeof artifacts.deleteFlowcharts === 'function') {
