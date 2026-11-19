@@ -676,6 +676,7 @@
     const r = await api('/api/diff', { repo: state.repo, base, target, source: currentSource() });
     state.base = base; state.target = target;
     state.key = r.key; state.files = r.files; state.mr = r.mr || null;
+    clearForeignJobBoxes();     // v2.15.2：换了评审就先把上一个评审的进度框收掉
     state.blobs = {}; state.blobLoading.clear();
     state.fileCache.clear(); state.fileLoading.clear(); state.loadErrors.clear();
     pendingLoads.clear();
@@ -711,6 +712,7 @@
     const r = await api('/api/gitlab/open', { key });
     state.repo = r.repo; state.base = r.base; state.target = r.target;
     state.key = r.key; state.files = r.files; state.mr = r.mr;
+    clearForeignJobBoxes();     // v2.15.2：同上（MR 模式也走同一条渲染链路）
     state.branches = [];
     state.blobs = {}; state.blobLoading.clear();
     state.fileCache.clear(); state.fileLoading.clear(); state.loadErrors.clear();
@@ -3437,7 +3439,8 @@
     if (err && err.message) box.title = err.message;
   }
 
-  function pollJob(jobId, label) {
+  // scopeKey：这个进度框属于哪一次评审（= state.key）。切换仓库/分支后要按它收掉别人的框。
+  function pollJob(jobId, label, scopeKey) {
     const boxId = jobBoxId(jobId);
     let box = document.getElementById(boxId);
     if (!box) {
@@ -3447,6 +3450,7 @@
       box = document.createElement('div'); box.id = boxId;
       box.className = 'progress';
       box.dataset.jobId = String(jobId);
+      box.dataset.key = String(scopeKey || state.key || '');   // v2.15.2：归属哪次评审
       box.setAttribute('role', 'status');        // v2.6.30：进度区对读屏可感知（礼貌级播报）
       box.setAttribute('aria-live', 'polite');
       jobBarHost().appendChild(box);
@@ -3479,6 +3483,8 @@
       }
     });
     const timer = setInterval(async () => {
+      // 框已被移出文档（切评审 / 手动关闭）→ 停掉轮询，别继续打服务端
+      if (box.dataset.dead === '1' || !box.isConnected) { clearInterval(timer); return; }
       try {
         const j = await api('/api/job?id=' + jobId);
         linesEl.innerHTML = j.progress.map(p => `<div>${esc(p)}</div>`).join('');
@@ -3513,6 +3519,24 @@
     }, 1200);
   }
 
+  // v2.15.2：进度框只属于「它所属的那次评审」。
+  // 用户报的场景：复制一个标签页 → 换成另一个仓库 → 加载并查看差异，结果新仓库页面上还挂着
+  // 上一个仓库的进度（「(6/64) 解读 be/src/storage/...」），看着像这次仓库在跑。这里在切换评审时收掉。
+  function clearForeignJobBoxes() {
+    const bar = jobBarHost();
+    if (!bar) return 0;
+    const cur = String(state.key || '');
+    let n = 0;
+    [...bar.querySelectorAll('.progress')].forEach(box => {
+      if (String(box.dataset.key || '') === cur) return;
+      box.dataset.dead = '1';     // 让它的轮询下一拍自己停
+      box.remove();
+      n++;
+    });
+    if (n) toast('已切换到另一个评审：上一个任务的进度框已收起（任务仍在后台跑，切回去还能看到）');
+    return n;
+  }
+
   // v2.14.2：刷新页面后把「还在跑」的任务接回来。
   // 进度框原本只由 pollJob 在提交时创建、只活在内存里，刷新即丢 —— 用户既看不到进度，
   // 也没有「停止 / 重跑」的入口，只能重启服务。现在按 key 拉一次 pending/running 的任务重建。
@@ -3523,7 +3547,7 @@
     try { r = await api('/api/jobs?key=' + encodeURIComponent(state.key) + '&active=1'); }
     catch (e) { return 0; }        // 旧版服务端没有该接口 → 静默跳过，不影响主流程
     const jobs = (r && r.jobs) || [];
-    jobs.forEach(j => pollJob(j.id, JOB_TYPE_LABEL[j.type] || j.label || '任务'));
+    jobs.forEach(j => pollJob(j.id, JOB_TYPE_LABEL[j.type] || j.label || '任务', state.key));
     if (jobs.length) toast(`已恢复 ${jobs.length} 个进行中的任务（可继续看进度或停止）`);
     return jobs.length;
   }
