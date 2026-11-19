@@ -31,6 +31,7 @@ const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-busy-'));
 const APP = path.join(WORK, 'app');
 const DATA = path.join(WORK, 'data');
 const REPO = path.join(WORK, 'repo');
+const REPO2 = path.join(WORK, 'repo2');
 const WANT_PORT = Number(process.env.PORT || 8841);
 const EXE = process.env.CHROME_PATH || '/Users/zmb/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell';
 
@@ -38,15 +39,16 @@ const results = [];
 const check = (n, c, extra) => { results.push(!!c); console.log((c ? '  ✓ ' : '  ✗ ') + n + (!c && extra ? ' —— ' + extra : '')); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function buildRepo(dir) {
+function buildRepo(dir, files) {
+  const list = files || ['q1.js', 'q2.js', 'q3.js'];
   fs.mkdirSync(dir, { recursive: true });
   const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, stdio: 'pipe' });
   g('init', '-q', '-b', 'main');
-  for (const f of ['q1.js', 'q2.js', 'q3.js']) fs.writeFileSync(path.join(dir, f), 'export const v = 1;\n');
+  for (const f of list) fs.writeFileSync(path.join(dir, f), 'export const v = 1;\n');
   g('add', '.');
   g('commit', '-q', '-m', 'base');
   g('checkout', '-q', '-b', 'feature');
-  for (const f of ['q1.js', 'q2.js', 'q3.js']) fs.writeFileSync(path.join(dir, f), 'export const v = 2;\n');
+  for (const f of list) fs.writeFileSync(path.join(dir, f), 'export const v = 2;\n');
   g('commit', '-q', '-am', 'change');
 }
 
@@ -93,6 +95,7 @@ async function httpJson(port, method, pathname, body) {
   try {
     console.log('同一份评审不叠着跑（v2.15.4）浏览器级验证');
     buildRepo(REPO);
+    buildRepo(REPO2, ['w1.js']);      // 第二个仓库：用来「切走再切回来」
     fake = await startFakeModel(1600);
 
     fs.mkdirSync(APP, { recursive: true });
@@ -163,6 +166,25 @@ async function httpJson(port, method, pathname, body) {
       const r = await httpJson(port, 'GET', '/api/jobs?key=' + encodeURIComponent(key) + '&active=1');
       return { key, jobs: (r.json && r.json.jobs) || [] };
     };
+    // 载入某个仓库的差异（换仓库前先把自动折叠的配置区展开）
+    async function loadRepo(repo, wantFile) {
+      if (await page.evaluate(() => document.getElementById('cfgSection').classList.contains('folded'))) {
+        await page.click('#btnCfgFold');
+        await page.waitForTimeout(250);
+      }
+      await page.fill('#repoPath', repo);
+      await page.click('#btnLoadRepo');
+      await page.waitForTimeout(800);
+      await page.fill('#baseBranch', 'main');
+      await page.fill('#targetBranch', 'feature');
+      await page.click('#btnDiff');
+      await page.waitForFunction(name => {
+        const names = [...document.querySelectorAll('#fileTree .fname')].map(e => e.textContent);
+        return names.includes(name);
+      }, wantFile, { timeout: 30000 });
+      await page.waitForTimeout(300);
+    }
+
     // 点「生成 → 成本确认 → 背景二次确认」，把一次生成发起完
     async function clickGenerate() {
       await page.click('#btnGenerate');
@@ -225,6 +247,48 @@ async function httpJson(port, method, pathname, body) {
     check('页面上最终只有 1 个在跑的进度框，且是新任务',
       !!(liveBoxes && liveBoxes.length === 1 && liveBoxes[0].jobId !== firstId),
       JSON.stringify(liveBoxes));
+
+    // 4.5) 用户报的真实路径：任务在跑 → 切走 → 切回来 → 不该弹「代码有更新」
+    // 为了让这条断言有鉴别力，故意把产物里的指纹改成一个对不上的值（等价于「代码真的变了」）：
+    // 旧代码此时必然判 changed=true 并弹窗；新代码因为「任务进行中」必须压住。
+    console.log('· 任务进行中切走再切回来 …');
+    const jobBefore = (await activeJobs()).jobs.map(j => j.id);
+    const keyNow = (await activeJobs()).key;
+    const storeFile = path.join(DATA, 'reviews', keyNow + '.json');
+    {
+      let st = {};
+      try { st = JSON.parse(fs.readFileSync(storeFile, 'utf8')); } catch (e) { st = {}; }
+      st.hunks = st.hunks || {};
+      st.contexts = st.contexts || {};
+      st.meta = Object.assign({}, st.meta || {}, {
+        model: 'inflight-test', generatedAt: '2026-11-01T00:00:00.000Z',
+        diffFingerprint: 'deadbeefdeadbeef'      // 故意对不上
+      });
+      fs.writeFileSync(storeFile, JSON.stringify(st, null, 2), 'utf8');
+    }
+    // 直接打接口确认：任务进行中即使指纹对不上，也不许判「代码有更新」
+    const diffNow = await httpJson(port, 'POST', '/api/diff', { repo: REPO, base: 'main', target: 'feature' });
+    check('进行中 + 指纹对不上 → 接口返回 stale.running=true 且 changed=false',
+      !!(diffNow.json && diffNow.json.stale && diffNow.json.stale.running === true && diffNow.json.stale.changed === false),
+      JSON.stringify(diffNow.json && diffNow.json.stale));
+    await loadRepo(REPO2, 'w1.js');
+    check('切到另一个仓库正常加载（w1.js）',
+      await page.evaluate(() => [...document.querySelectorAll('#fileTree .fname')].map(e => e.textContent).join(',') === 'w1.js'),
+      await page.evaluate(() => [...document.querySelectorAll('#fileTree .fname')].map(e => e.textContent).join(',')));
+    await loadRepo(REPO, 'q1.js');
+    const backState = await page.evaluate(() => ({
+      staleMask: !document.getElementById('staleMask').classList.contains('hidden'),
+      cfgMsg: (document.getElementById('cfgMsg') || {}).textContent || '',
+      boxes: document.querySelectorAll('#jobBar .progress').length
+    }));
+    check('切回原来那份评审：没有弹「代码有更新」（进行中缺说明不算代码变了）',
+      backState.staleMask === false, JSON.stringify(backState));
+    const afterBack = await activeJobs();
+    check('切回来后活动任务数没有变多（没被误判鼓出一个新任务）',
+      afterBack.jobs.length === 1, JSON.stringify(afterBack.jobs.map(j => j.id)));
+    check('切回来接上的还是原来那次任务（id 未变）',
+      afterBack.jobs.length === 1 && jobBefore.includes(afterBack.jobs[0].id),
+      JSON.stringify({ before: jobBefore, after: afterBack.jobs.map(j => j.id) }));
 
     // 5) 服务端直连同样被拦（不看前端脸色）
     const key = (await activeJobs()).key;

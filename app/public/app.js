@@ -790,6 +790,9 @@
   function maybePromptStale(stale) {
     state.stale = stale || null;
     if (!stale || !stale.hasMeta || !stale.changed) return;
+    // v2.15.5：任务正在生成时不弹「代码有更新」——产物正被逐文件写，缺的那些是「还没生成」，
+    // 不是「代码变了」。服务端已把 changed 置 false，这里再兜一道（防旧服务端/缓存）。
+    if (stale.running) return;
     const missing = stale.missingCount || 0;
     const orphan = stale.orphanCount || 0;
     $('staleBody').innerHTML =

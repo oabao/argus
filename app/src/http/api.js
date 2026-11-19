@@ -952,8 +952,11 @@ function createApi(deps) {
       }
       store.mr = Object.assign({}, store.mr, mr);
       const stale = staleInfo(store, files);
-      store.stats = store.stats || {};
-      await saveStore(body.key, store);
+      // v2.15.5：与 /api/diff 同口径 —— 这份评审正在跑任务时，不判「代码有更新」、也不整份写回
+      const runningMr = await activeJobOf(body.key);
+      stale.running = !!runningMr;
+      if (runningMr) stale.changed = false;
+      else { store.stats = store.stats || {}; await saveStore(body.key, store); }
       const fsum = findingsSummary(store);
       const totalHunks = files.reduce((s, f) => s + f.hunks.length, 0);
       return json(res, 200, {
@@ -1205,8 +1208,17 @@ function createApi(deps) {
         }
       }
       const stale = staleInfo(store, files);
-      store.stats = { files: files.length, hunks: stale.total, covered: stale.covered, at: new Date().toISOString() };
-      await saveStore(key, store);
+      // v2.15.5：这份评审正在生成时——
+      //  ① 不要判「代码有更新」：产物正被逐文件写，覆盖数当然是缺的，判出来全是假阳性，
+      //     用户一点「重建」就叠出第二个任务（用户截图那件事的另一半原因）；
+      //  ② 也不要把整份 store 再写回去：任务正在逐文件 mergeSave，这里读写整份会互相覆盖（丢更新）。
+      const runningJob = await activeJobOf(key);
+      stale.running = !!runningJob;
+      if (runningJob) stale.changed = false;
+      if (!runningJob) {
+        store.stats = { files: files.length, hunks: stale.total, covered: stale.covered, at: new Date().toISOString() };
+        await saveStore(key, store);
+      }
 
       const hasReview = !!(store.meta && Object.keys(store.hunks).length);
       const totalHunks = files.reduce((s, f) => s + f.hunks.length, 0);

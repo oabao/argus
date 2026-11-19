@@ -118,10 +118,14 @@ function staleInfo(store, files) {
   const missing = currentIds.filter(id => !knownSet.has(id));
   const orphan = known.filter(id => !cur.has(id));
   const meta = store && store.meta;
-  const prevFp = meta && meta.diffFingerprint;
-  const changed = !!meta && (prevFp
-    ? prevFp !== fingerprintOf(currentIds)
-    : (missing.length > 0 || orphan.length > 0));
+  // v2.15.5：判「代码有没有更新」只能靠**指纹**。
+  // 之前没有指纹时拿 missing>0 当「变了」，于是「还没生成完」被误判成「代码有更新」——
+  // 生成进行中（或历史产物没指纹）会一直弹「代码有更新 / 重建」，用户一点就叠出第二个任务。
+  // 旧产物只存了 diffIds 数组，这里用它补算指纹，保持向后兼容。
+  const fp = fingerprintOf(currentIds);
+  const prevFp = (meta && (meta.diffFingerprint
+    || (Array.isArray(meta.diffIds) && meta.diffIds.length ? fingerprintOf(meta.diffIds) : ''))) || '';
+  const changed = !!meta && !!prevFp && prevFp !== fp;
   return {
     hasMeta: !!meta, changed,
     total: currentIds.length,
