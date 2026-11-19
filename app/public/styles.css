@@ -667,6 +667,40 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 .kb-add .row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .kb-add input[type="text"] { width: 100%; margin-bottom: 8px; }
 
+/* ---------- v2.15.0：知识库的 git 来源 ---------- */
+.kb-git-sec { border-top: 1px dashed var(--border-2); padding-top: 10px; margin-top: 12px; }
+.kb-git-title { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
+.kb-git-sec > .hint { margin: 0 0 8px; line-height: 1.6; }
+.kb-git-sec .row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+/* 地址占大头、目录窄一些；两者都能收缩，窄弹窗下不会把「添加」挤出去 */
+.kb-git-sec .row #kbGitUrl { flex: 3 1 0; min-width: 0; }
+.kb-git-sec .row #kbGitSubdir { flex: 1 1 90px; min-width: 90px; }
+.kb-git-sec .row button { flex: 0 0 auto; white-space: nowrap; }
+.kb-git-list { margin: 6px 0 0; }
+.kb-git-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 6px;
+  background: var(--panel);
+}
+.kb-git-name {
+  font-weight: 600; font-family: Menlo, monospace; font-size: 12.5px;
+  flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%;
+}
+.kb-git-meta { color: var(--faint); font-size: 12px; flex: 1 1 200px; min-width: 0; }
+.kb-git-row button { flex: 0 0 auto; }
+.kb-git-badge { flex: 0 0 auto; }
+.kb-git-note { margin: 0 0 8px; }
+
+/* 分支缺失弹窗：每条来源一组（仓库名 + 下拉），窄屏也按竖排走 */
+.kb-br-list { max-height: 46vh; overflow: auto; margin: 10px 0; }
+.kb-br-sec {
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.kb-br-lead { flex: 1 1 240px; min-width: 0; font-size: 13px; line-height: 1.6; }
+.kb-br-lead code { background: var(--bg); border-radius: 4px; padding: 0 4px; font-size: 12px; }
+.kb-br-sel { flex: 0 1 240px; min-width: 120px; }
+
 /* ---------- 历史记录 ---------- */
 .hist-list { margin: 10px 0; max-height: 52vh; overflow: auto; }
 .hist-item {

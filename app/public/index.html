@@ -553,6 +553,17 @@
         <button id="btnKbClose" class="ghost">关闭</button>
       </div>
     </div>
+    <!-- v2.15.0：Git 来源 —— 只取仓库里某个目录下的文档；每次生成前先同步到「本次评审的目标分支」 -->
+    <div id="kbGitSec" class="kb-git-sec">
+      <h4 class="kb-git-title">Git 来源</h4>
+      <p class="hint">填仓库地址 + 仓库里的目录（如 docs）。添加时浅克隆一次（可能需要几秒）；之后每次生成前会先把该来源同步到<b>本次评审的目标分支</b>，如果知识库仓库里没有这个分支，会让你选一个或本次不用它。私有仓库需要运行服务的机器已配好 SSH key / deploy key。</p>
+      <div class="row">
+        <input id="kbGitUrl" type="text" placeholder="git@host:org/kb.git 或 https://…" autocomplete="off">
+        <input id="kbGitSubdir" type="text" placeholder="docs" autocomplete="off">
+        <button id="btnKbGitAdd" class="primary" type="button">添加</button>
+      </div>
+      <div id="kbGitList" class="kb-git-list"></div>
+    </div>
     <div id="kbMsg" class="msg"></div>
   </div>
 </div>
@@ -683,9 +694,25 @@
     <div id="fcNote" class="hint"></div>
     <div id="scopeNote" class="hint"></div>
     <div id="costNote" class="hint"></div>
+    <!-- v2.15.0：当前仓库有 git 知识库来源时才显示（同步到目标分支，缺分支会让你选） -->
+    <div id="kbGitHint" class="hint hidden"></div>
     <div class="modal-actions">
       <button id="btnCostGo" class="primary">确认生成</button>
       <button id="btnCostCancel" class="ghost">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- v2.15.0：git 知识库缺本次目标分支 —— 由用户选分支或本次不用（契约 §6.2） -->
+<div id="kbBrMask" class="mask hidden">
+  <div class="modal">
+    <h3>知识库仓库里没有当前分支</h3>
+    <p class="hint">本次评审用的是 <b id="kbBrTarget"></b>。请选择本次用哪个分支的知识库，或本次完全不使用它（那就只用手工上传的文档）。</p>
+    <div id="kbBrList" class="kb-br-list"></div>
+    <p class="hint">选完会立刻重新发起同一次生成；这次不会再让你确认成本。</p>
+    <div class="modal-actions">
+      <button id="btnKbBrSkip" class="ghost" type="button">本次不使用 git 知识库</button>
+      <button id="btnKbBrUse" class="primary" type="button">使用所选分支并继续</button>
     </div>
   </div>
 </div>
@@ -1000,7 +1027,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.14.4"></script>
-<script src="/app.js?v=2.14.4"></script>
+<script src="/preview.js?v=2.15.0"></script>
+<script src="/app.js?v=2.15.0"></script>
 </body>
 </html>

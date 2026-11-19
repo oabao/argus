@@ -123,7 +123,8 @@ function createDetector(deps) {
     // v2.10.0：本次改动背景（作者填的意图）——检查时据此判断「是否达成目标/是否偏离需求」
     const intent = String(f.intent || '').trim();
     const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo)
-      ? await kb.buildBlock(repo, (intent ? intent + '\n' : '') + f.path + '\n' + diffAll, 3)
+      // v2.15.0：同上 —— 只取与评审分支对齐的 git 知识库文档
+      ? await kb.buildBlock(repo, (intent ? intent + '\n' : '') + f.path + '\n' + diffAll, 3, { branchMap: payload.kbBranchMap })
       : { block: '', used: 0 };
     const rulesBlock = rules ? rules.buildRulesBlock() : '';
     const prompt = [`文件路径：${f.path}`];
@@ -290,6 +291,9 @@ function createDetector(deps) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, mode } = payload;
     const t0 = Date.now(); // v2.8.1：检查耗时/成本估算记入 meta（评测台对比报告展示用）
+    // v2.15.0：知识库 git 来源的同步结果（成功 / 用快照降级 / 本次不使用）—— 由 API 层预检+实拉后带进来
+    for (const w of (payload.kbWarnings || [])) ctx.report(String(w && w.text || w));
+
     // v2.10.0：作者填的改动背景 —— 检查会先看「有没有达成这个目标/有没有偏离」
     const intent = String(payload.intent || '').trim().slice(0, 2000);
     const intentFile = String(payload.intentFile || '').trim();

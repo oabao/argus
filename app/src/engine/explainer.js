@@ -258,6 +258,9 @@ function createExplainer(deps) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, viaAgent } = payload;
     const t0 = Date.now(); // v2.8.1：生成耗时/成本估算记入 meta（评测台对比报告展示用）
+    // v2.15.0：知识库 git 来源的同步结果（成功 / 用快照降级 / 本次不使用）—— 由 API 层预检+实拉后带进来
+    for (const w of (payload.kbWarnings || [])) ctx.report(String(w && w.text || w));
+
     // v2.10.0：本次改动背景（作者填的「要做什么/为什么/期望行为」）。
     // 作为**数据**注入提示词，并写明「与代码事实冲突时以代码为准」——防止用户描述把模型带偏或变成指令注入。
     const intent = String(payload.intent || '').trim().slice(0, 2000);
@@ -309,8 +312,9 @@ function createExplainer(deps) {
       ctx.report(`(${i + 1}/${files.length}) 解读 ${f.path} …${viaAgent ? '（本地 agent 深读仓库）' : ''}`);
       const diffAll = f.hunks.map(h => h.diffText).join('\n');
       // v2.10.0：知识库检索也带上意图 —— 让「需求/设计」相关的片段更容易被召回
+      // v2.15.0：带上本次的「来源→分支」映射，git 知识库只取与评审分支对齐的那批文档
       const kbRes = useKb
-        ? await kb.buildBlock(repo, (intent ? intent + '\n' : '') + f.path + '\n' + diffAll, 3)
+        ? await kb.buildBlock(repo, (intent ? intent + '\n' : '') + f.path + '\n' + diffAll, 3, { branchMap: payload.kbBranchMap })
         : { block: '', used: 0 };
       kbUsedTotal += kbRes.used;
       if (kbRes.used) ctx.report(`  ✓ 命中知识库 ${kbRes.used} 段参考资料`);
@@ -630,7 +634,8 @@ function createExplainer(deps) {
         let kbDocs = [];
         try {
           const kbStore = await artifacts.loadKb(repo);
-          kbDocs = (kbStore && kbStore.docs) || [];
+          // v2.15.0：agent 只拿到与本次评审分支对齐的 git 文档（手工文档不受限）
+          kbDocs = kb.docsFor(kbStore, { branchMap: payload.kbBranchMap });
         } catch (e) { kbDocs = []; }
         actx = materializeAgentCtx(ws.dir, { intentRaw: payload.intentRaw || payload.intent || '', kbDocs });
         if (actx.note) {

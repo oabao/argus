@@ -665,6 +665,9 @@ function createJourney(deps) {
     const payload = job.payload || {};
     const { repo, base, target, key } = payload;
     const at = new Date().toISOString();
+    // v2.15.0：知识库 git 来源的同步结果（成功 / 用快照降级 / 本次不使用）—— 由 API 层预检+实拉后带进来
+    for (const w of (payload.kbWarnings || [])) ctx.report(String(w && w.text || w));
+
     for (const ref of [base, target]) {
       if (!isSafeRef(repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
     }

@@ -39,6 +39,9 @@
     wsState: null,          // v2.4：工作目录探针结果 missing|file|empty|nonempty|repo（null = 未探测）
     useKb: localStorage.getItem('dw_usekb') === '1',
     kbDocs: 0,
+    // v2.15.0：git 知识库来源缓存（确认窗提示「会先同步到目标分支」用，避免每次开窗都请求）
+    kbSources: null,           // null = 还没拉过；[] = 拉过且确实没有来源
+    kbSourcesRepo: null,       // 缓存对应的仓库（换仓库即视为失效）
     blobs: {},                 // path -> {baseLines, targetLines}
     blobLoading: new Set(),
     fileCache: new Map(),      // path -> 已加载的完整 hunks（懒加载）
@@ -3148,6 +3151,8 @@
     // v2.6.31：流程图勾选记忆上次选择；本评审已有流程图产物时默认重建（保持覆盖语义）
     if (currentMode() === 'agent') { $('chkFlowchart').checked = fcDefaultOn(); updateFcNote(); }
     syncScopeNote();
+    // v2.15.0：有 git 知识库来源时提示「会先同步到目标分支」（异步补上，不阻塞确认窗打开）
+    syncKbGitHint();
     // 估算
     const render = est => {
       const e = est || state.estimate;
@@ -3375,21 +3380,29 @@
   // skip：v2.9.0 本次文件过滤 {skipDirs, skipNonCode}（缺省 = 服务端用设置默认）
   // intent：v2.10.0 本次改动背景（缺省 = 取上次存下的）
   async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart, skip, intent) {
-    try {
-      const intentText = (intent != null ? String(intent) : currentIntent()).trim();
-      const r = await api('/api/generate', {
-        repo: state.repo, base: state.base, target: state.target, key: state.key,
-        force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
-        viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
-        intent: intentText,
-        // v2.14.0：成本确认窗里的「同时生成代码走读旅程」（说明任务完成后服务端串行入队同 key 的 journey 任务）
-        journey: !!(($('chkJourney') || {}).checked),
-        ...(skip ? { skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode } : {})
-      });
-      if (r.reused) { await loadDiff(); toast('已有产物可直接复用'); return; }
-      if (r.needConfirm) { openCostModal(paths ? 'missing' : 'all', paths, r.estimate, hunkIds, viaAgent); return; }
-      pollJob(r.jobId);
-    } catch (e) { toast(e.message); }
+    const intentText = (intent != null ? String(intent) : currentIntent()).trim();
+    const body = {
+      repo: state.repo, base: state.base, target: state.target, key: state.key,
+      force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
+      viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+      intent: intentText,
+      // v2.14.0：成本确认窗里的「同时生成代码走读旅程」（说明任务完成后服务端串行入队同 key 的 journey 任务）
+      journey: !!(($('chkJourney') || {}).checked),
+      ...(skip ? { skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode } : {})
+    };
+    // v2.15.0：kbBranchPlan 只在「分支缺失」重发时附加 —— 同一次生成，不重弹成本确认、不重复 toast
+    const submit = async (kbBranchPlan) => {
+      try {
+        const payload = kbBranchPlan ? Object.assign({}, body, { kbBranchPlan }) : body;
+        const r = await api('/api/generate', payload);
+        // needKbBranch 是 HTTP 200 的响应体，不是错误：让用户选完分支后原样重发这一次生成
+        if (r && r.needKbBranch) { openKbBranchModal(r.needKbBranch, submit); return; }
+        if (r.reused) { await loadDiff(); toast('已有产物可直接复用'); return; }
+        if (r.needConfirm) { openCostModal(paths ? 'missing' : 'all', paths, r.estimate, hunkIds, viaAgent); return; }
+        pollJob(r.jobId);
+      } catch (e) { toast(e.message); }
+    };
+    await submit(null);
   }
 
   // v2.6.30：进度框宿主 —— 评审工具条下方的独立容器（#jobBar）。
@@ -3532,13 +3545,29 @@
   }
 
   async function renderKbList() {
-    if (!state.repo) { $('kbList').innerHTML = '<div class="empty">请先加载仓库</div>'; return; }
+    if (!state.repo) {
+      $('kbList').innerHTML = '<div class="empty">请先加载仓库</div>';
+      renderKbGitList([]);
+      return;
+    }
     const r = await api('/api/kb/list?repo=' + encodeURIComponent(state.repo));
     state.kbDocs = r.docs.length;
+    // v2.15.0：同一次请求顺带把 sources 缓存下来（确认窗提示直接复用，不再单独拉一次）
+    state.kbSources = r.sources || [];
+    state.kbSourcesRepo = state.repo;
     updateKbCountLabel();
+    renderKbGitList(state.kbSources);
     const list = $('kbList');
-    if (!r.docs.length) { list.innerHTML = '<div class="empty">还没有文档。导入设计文档后，AI 解读会自动引用它们。</div>'; return; }
-    list.innerHTML = r.docs.map(d =>
+    // v2.15.0：git 来源的文档可能上百篇，全铺在「手工文档」列表里会把它淹掉 ——
+    // 这里只列手工文档，git 的数量单独一行说明（明细看上面的来源列表）
+    const manual = r.docs.filter(d => !d.sourceId);
+    const gitN = r.docs.length - manual.length;
+    if (!manual.length && !gitN) { list.innerHTML = '<div class="empty">还没有文档。导入设计文档后，AI 解读会自动引用它们。</div>'; return; }
+    const gitNote = gitN
+      ? `<div class="hint kb-git-note">另有 ${gitN} 篇来自上面的 git 来源（按本次评审分支自动同步，不用手工维护）</div>`
+      : '';
+    if (!manual.length) { list.innerHTML = gitNote; return; }
+    list.innerHTML = gitNote + manual.map(d =>
       `<div class="kb-doc"><span class="kb-name">${esc(d.name)}</span>` +
       `<span class="kb-meta">${d.chars} 字 · ${d.addedAt.slice(0, 10)}</span>` +
       `<button class="mini danger" data-kb-del="${d.id}">删除</button></div>`
@@ -3551,6 +3580,254 @@
       });
     });
   }
+
+  // ---------- v2.15.0：知识库 Git 来源 ----------
+  // 分支/目录/URL 都可能含奇怪字符，凡插入 DOM 的文案一律走 esc()。
+  const KB_TRUNC_TIP = '单分支上限 200 篇 / 2MB / 单篇 512KB，超出部分已按路径深度优先丢弃';
+
+  // 仓库名：git@host:org/kb.git、https://host/org/kb、/local/path/kb → kb
+  function kbRepoName(url) {
+    const s = String(url || '').replace(/[/\s]+$/, '').replace(/\.git$/i, '');
+    const tail = s.split(/[/:\\]/).filter(Boolean).pop();
+    return tail || String(url || '');
+  }
+
+  // 字符数 → 易读体积（单分支上限 2MB，用户看一眼就知道离上限多远）
+  function kbSizeText(chars) {
+    const n = Number(chars) || 0;
+    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + 'MB';
+    return Math.max(1, Math.round(n / 1024)) + 'KB';
+  }
+
+  // 相对时间：列表里「同步于 3 分钟前」比绝对时间好扫；超过一个月退回日期，别让人自己算
+  function kbRelTime(iso) {
+    if (!iso) return '未知';
+    const t = new Date(iso).getTime();
+    if (isNaN(t)) return String(iso);
+    const diff = Date.now() - t;
+    if (diff < 60000) return '刚刚';
+    const min = Math.floor(diff / 60000);
+    if (min < 60) return min + ' 分钟前';
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return hr + ' 小时前';
+    const day = Math.floor(hr / 24);
+    if (day < 30) return day + ' 天前';
+    return fmtTime(iso);
+  }
+
+  // 一个来源一行：仓库名 <subdir> · 分支 <> @<commit7> · N 文件/xxKB · 同步于 <> [同步][删除]
+  function kbGitRowHTML(src) {
+    const branch = src.activeBranch || '';
+    const snap = (src.branches && src.branches[branch]) || null;
+    const commit = snap && snap.commit ? String(snap.commit).slice(0, 7) : '—';
+    const files = snap ? (Number(snap.files) || 0) : 0;
+    const chars = snap ? (Number(snap.chars) || 0) : 0;
+    const syncedAt = snap ? snap.syncedAt : src.addedAt;
+    // 任一分支被截断都要标出来：否则用户会以为整份文档都喂给模型了
+    const truncated = Object.values(src.branches || {}).some(b => b && b.truncated);
+    return `<div class="kb-git-row" data-src-id="${esc(src.id)}">` +
+      `<span class="kb-git-name" title="${esc(src.url || '')}">${esc(kbRepoName(src.url))}</span>` +
+      `<span class="kb-git-meta">${esc(src.subdir || '')} · 分支 ${esc(branch || '—')} @${esc(commit)} · ${files} 文件/${kbSizeText(chars)} · 同步于 ${esc(kbRelTime(syncedAt))}</span>` +
+      (truncated ? `<span class="badge kb-git-badge" title="${esc(KB_TRUNC_TIP)}">已截断</span>` : '') +
+      `<button class="mini" type="button" data-kbgit-sync="${esc(src.id)}">同步</button>` +
+      `<button class="mini danger" type="button" data-kbgit-del="${esc(src.id)}">删除</button>` +
+      `</div>`;
+  }
+
+  function renderKbGitList(sources) {
+    const box = $('kbGitList');
+    if (!box) return;
+    const list = sources || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="hint">还没有 git 来源。填一个仓库地址 + 目录，点「添加」——私有仓库需要运行服务的机器已配好 SSH key。</div>';
+      return;
+    }
+    box.innerHTML = list.map(kbGitRowHTML).join('');
+    box.querySelectorAll('button[data-kbgit-sync]').forEach(btn => {
+      btn.addEventListener('click', () => kbGitSync(btn.dataset.kbgitSync, btn));
+    });
+    box.querySelectorAll('button[data-kbgit-del]').forEach(btn => {
+      btn.addEventListener('click', () => kbGitDelete(btn.dataset.kbgitDel, btn));
+    });
+    // 只读访客点了必然 403：直接禁用并说明原因，别让他白点
+    if (!roleAllows('POST /api/kb/source/sync')) {
+      box.querySelectorAll('button[data-kbgit-sync], button[data-kbgit-del]').forEach(b => {
+        b.disabled = true;
+        b.title = roleDenyTitle('POST /api/kb/source/sync');
+      });
+    }
+  }
+
+  // sources 缓存：同仓库只拉一次；增删同步后由 renderKbList 顺带刷新
+  async function loadKbSources() {
+    if (!state.repo) return [];
+    if (state.kbSources && state.kbSourcesRepo === state.repo) return state.kbSources;
+    const r = await api('/api/kb/list?repo=' + encodeURIComponent(state.repo));
+    state.kbSources = r.sources || [];
+    state.kbSourcesRepo = state.repo;
+    return state.kbSources;
+  }
+
+  async function kbGitAdd() {
+    const url = $('kbGitUrl').value.trim();
+    const subdir = $('kbGitSubdir').value.trim();
+    // 目录是必填项：不指定就只能整仓库扫，噪音太大（契约 §1.6）
+    if (!url) { $('kbMsg').textContent = '请先填写 git 仓库地址'; return; }
+    if (!subdir) { $('kbMsg').textContent = '请填写仓库里的目录（如 docs），目录必填'; return; }
+    if (!state.repo) { $('kbMsg').textContent = '请先加载仓库'; return; }
+    const btn = $('btnKbGitAdd');
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = '添加中…';   // 浅克隆可能要几秒，必须给反馈
+    $('kbMsg').textContent = '';
+    try {
+      const r = await api('/api/kb/source/add', { repo: state.repo, url, subdir });
+      $('kbGitUrl').value = '';
+      $('kbGitSubdir').value = '';
+      state.kbSources = null;                 // 缓存失效，列表重拉
+      await renderKbList();
+      refreshEstimate();
+      const st = (r && r.stats) || {};
+      toast('已添加 git 来源' + (st.branch ? '（默认分支 ' + st.branch + '）' : ''));
+    } catch (e) {
+      // 服务端文案已经写清了原因（不合法 / 无权限 / 没有这个目录），原样展示
+      $('kbMsg').textContent = e.message;
+    } finally {
+      btn.textContent = old;
+      // 角色不够时保持禁用（syncActionAvailability 会把只读访客的按钮锁上，别在这里又给解开）
+      if (roleAllows('POST /api/kb/source/add')) btn.disabled = false;
+    }
+  }
+
+  async function kbGitSync(id, btn) {
+    const src = (state.kbSources || []).find(s => s && s.id === id) || null;
+    // 同步必须指定分支：优先沿用「上次成功同步的分支」，没有就跟随本次评审的目标分支
+    const branch = (src && src.activeBranch) || state.target || '';
+    if (!branch) { $('kbMsg').textContent = '请先选择目标分支，再同步该来源'; return; }
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = '同步中…';
+    $('kbMsg').textContent = '';
+    try {
+      const r = await api('/api/kb/source/sync', { repo: state.repo, id, branch });
+      state.kbSources = null;
+      await renderKbList();
+      refreshEstimate();
+      const st = (r && r.stats) || {};
+      toast('已同步 ' + kbRepoName(src && src.url) + ' @' + branch +
+        (st.files != null ? '（' + st.files + ' 个文件）' : ''));
+    } catch (e) {
+      $('kbMsg').textContent = e.message;
+      // renderKbList 会重建列表（旧按钮已不在 DOM 里），所以只在按钮还在时兜底恢复
+      if (document.contains(btn)) { btn.disabled = false; btn.textContent = old; }
+    }
+  }
+
+  async function kbGitDelete(id, btn) {
+    const src = (state.kbSources || []).find(s => s && s.id === id) || null;
+    const name = kbRepoName(src && src.url) || id;
+    // 删来源会连它同步进来的文档一起删，属于不可逆操作，先问一句
+    if (!confirm(`删除 git 来源「${name}」？它同步进来的文档会一并删除。`)) return;
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = '删除中…';
+    $('kbMsg').textContent = '';
+    try {
+      await api('/api/kb/source/delete', { repo: state.repo, id });
+      state.kbSources = null;
+      await renderKbList();
+      refreshEstimate();
+      toast('已删除 git 来源「' + name + '」');
+    } catch (e) {
+      $('kbMsg').textContent = e.message;
+      if (document.contains(btn)) { btn.disabled = false; btn.textContent = old; }
+    }
+  }
+
+  $('btnKbGitAdd').addEventListener('click', kbGitAdd);
+  // 回车 = 点「添加」，避免填完还得去找按钮
+  ['kbGitUrl', 'kbGitSubdir'].forEach(id => {
+    $(id).addEventListener('keydown', e => { if (e.key === 'Enter') kbGitAdd(); });
+  });
+
+  // v2.15.0：生成确认窗的 git 提示 —— 只有当前仓库真有来源时才出现
+  async function syncKbGitHint() {
+    const el = $('kbGitHint');
+    if (!el) return;
+    el.classList.add('hidden');
+    el.textContent = '';
+    if (!state.repo) return;
+    let srcs = state.kbSources;
+    try {
+      if (!srcs || state.kbSourcesRepo !== state.repo) srcs = await loadKbSources();
+    } catch (e) {
+      return;   // 拉不到就静默不提示，别因为一句提示挡住生成
+    }
+    if (!srcs || !srcs.length) return;
+    el.textContent = '本次会先把 git 知识库同步到 ' + (state.target || '目标') + ' 分支；若该分支不存在会让你选。';
+    el.classList.remove('hidden');
+  }
+
+  // ---------- v2.15.0：生成前的分支缺失握手（契约 §5.1 / §6.2） ----------
+  // 目标分支在知识库仓库里不存在时，服务端返回的是 200 + needKbBranch（不是错误，别走 catch）。
+  // 用户在这里决定「换哪个分支」或「本次不用 git 知识库」，然后带着 kbBranchPlan 重发同一次生成。
+  let kbBrPending = null;   // { need: [{id,url,subdir,wanted,branches}], resend(plan), sent }
+
+  function openKbBranchModal(need, resend) {
+    const items = (need || []).filter(x => x && x.id);
+    if (!items.length) {
+      // 兜底：没有可选项就当作「全部不使用」，别把用户卡在死路上
+      if (typeof resend === 'function') resend({});
+      return;
+    }
+    kbBrPending = { need: items, resend, sent: false };
+    $('kbBrTarget').textContent = items[0].wanted || state.target || '目标分支';
+    $('kbBrList').innerHTML = items.map(it => {
+      const branches = it.branches || [];
+      // 每条来源一组：没有分支可选的只说明情况，不给下拉（点了也没有意义）
+      const picker = branches.length
+        ? `<select class="kb-br-sel" data-br-id="${esc(it.id)}">` +
+          branches.map((b, i) => `<option value="${esc(b)}"${i === 0 ? ' selected' : ''}>${esc(b)}</option>`).join('') +
+          `</select>`
+        : '<span class="hint">该仓库没有任何分支</span>';
+      return `<div class="kb-br-sec">` +
+        `<div class="kb-br-lead">知识库 <b>${esc(kbRepoName(it.url))}</b>（${esc(it.subdir || '')}）里没有 <code>${esc(it.wanted || '')}</code> 分支</div>` +
+        picker +
+        `</div>`;
+    }).join('');
+    // 一条能选的分支都没有时，「使用所选分支」必然是空 plan，直接禁用免得用户白点
+    $('btnKbBrUse').disabled = !items.some(it => (it.branches || []).length);
+    $('btnKbBrSkip').disabled = false;
+    openModal($('kbBrMask'));
+  }
+
+  // 带着用户的选择重发同一次生成。sent 保证同一次生成只重发一次（防双击 / 连点）
+  function kbBranchSend(plan) {
+    const p = kbBrPending;
+    if (!p || p.sent) return;
+    p.sent = true;
+    kbBrPending = null;
+    closeModal($('kbBrMask'));
+    if (typeof p.resend === 'function') p.resend(plan || {});
+  }
+
+  // 关掉弹窗（ESC / ✕ / 点遮罩）= 取消本次生成：不重发请求、不入队
+  function kbBranchCancel() {
+    if (!kbBrPending) return;
+    kbBrPending = null;
+    toast('已取消生成');
+  }
+
+  $('btnKbBrSkip').addEventListener('click', () => {
+    const need = (kbBrPending && kbBrPending.need) || [];
+    const plan = {};
+    need.forEach(it => { plan[it.id] = null; });   // null = 本次该源完全不参与检索
+    kbBranchSend(plan);
+  });
+  $('btnKbBrUse').addEventListener('click', () => {
+    const plan = {};
+    $('kbBrList').querySelectorAll('select[data-br-id]').forEach(sel => {
+      plan[sel.dataset.brId] = sel.value || null;
+    });
+    kbBranchSend(plan);
+  });
 
   $('kbFile').addEventListener('change', e => {
     const file = e.target.files[0];
@@ -4259,15 +4536,22 @@
       const intent = ($('fndIntent').value || '').trim();   // v2.10.0：关窗前取走
       writeIntentMem(state.repo, intent);
       closeModal($('fndGoMask'));
-      try {
-        const r = await api('/api/findings/generate', {
-          repo: state.repo, base: state.base, target: state.target, key: state.key,
-          useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
-          skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent
-        });
-        if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
-        pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
-      } catch (e) { toast(e.message); }
+      const body = {
+        repo: state.repo, base: state.base, target: state.target, key: state.key,
+        useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent
+      };
+      // v2.15.0：同上 —— 分支缺失时选完分支带着 kbBranchPlan 重发这一次检查
+      const submit = async (kbBranchPlan) => {
+        try {
+          const payload = kbBranchPlan ? Object.assign({}, body, { kbBranchPlan }) : body;
+          const r = await api('/api/findings/generate', payload);
+          if (r && r.needKbBranch) { openKbBranchModal(r.needKbBranch, submit); return; }
+          if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
+          pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
+        } catch (e) { toast(e.message); }
+      };
+      await submit(null);
     });
   });
 
@@ -4633,6 +4917,9 @@
     'POST /api/comments/act': 'reviewer', 'POST /api/hunk/keep': 'reviewer',
     'POST /api/store/clear': 'reviewer', 'POST /api/report/archive': 'reviewer',
     'POST /api/kb/add': 'reviewer', 'POST /api/kb/delete': 'reviewer',
+    // v2.15.0：git 来源增删同步（与服务端 core/auth.js 的 ROUTE_PERMS 同级：reviewer）
+    'POST /api/kb/source/add': 'reviewer', 'POST /api/kb/source/sync': 'reviewer',
+    'POST /api/kb/source/delete': 'reviewer',
     'POST /api/gitlab/push': 'reviewer',
     'POST /api/settings': 'admin', 'POST /api/rules/save': 'admin', 'POST /api/rules/delete': 'admin',
     'POST /api/reports/delete': 'admin',
@@ -4689,6 +4976,7 @@
     setActionAvail('btnKeepHunk', true, 'POST /api/hunk/keep');
     setActionAvail('btnGitlabPush', !!state.mr, 'POST /api/gitlab/push');
     setActionAvail('btnKbAdd', true, 'POST /api/kb/add');
+    setActionAvail('btnKbGitAdd', true, 'POST /api/kb/source/add');
     setActionAvail('btnSettingsSave', true, 'POST /api/settings');
     setActionAvail('btnRulesSave', true, 'POST /api/rules/save');
     setActionAvail('btnRuleAdd', true, 'POST /api/rules/save');
@@ -5078,6 +5366,8 @@
   function hideMask(m) {
     if (!m) return;
     if (m.id === 'loginMask' || m.id === 'siteMask') return;
+    // v2.15.0：分支选择窗被 ✕ / 点遮罩 / ESC 关掉 = 取消本次生成（不重发请求，只给一句提示）
+    if (m.id === 'kbBrMask') kbBranchCancel();
     closeModal(m);
   }
 
@@ -5927,6 +6217,7 @@
   let jrDragId = null;
   let jrOverflowBody = null; // 覆盖确认时暂存的请求体（needOverwriteConfirm → 重发）
   let jrCostBody = null;     // 成本确认时暂存的请求体（needConfirm → 重发）
+  let jrKbPlan = null;       // v2.15.0：分支缺失时选定的 kbBranchPlan（覆盖/成本确认重发时继续带上）
 
   // ---------- 位置记忆（键含 storeKey，换一次比对就是另一份记忆） ----------
   function jrStoreKey() {
@@ -6670,8 +6961,17 @@
       force: o.force !== false
     };
     if (o.overwriteManual) body.overwriteManual = true;
+    // v2.15.0：分支缺失时用户已选好的方案。旅程是「两次确认」流程（覆盖 → 成本），
+    // 后续那次重发必须把方案一起带上，否则会再问一遍分支。
+    if (jrKbPlan) body.kbBranchPlan = jrKbPlan;
     try {
       const r = await api('/api/journey/generate', body);
+      // v2.15.0：知识库缺本次目标分支 → 让用户选，选完带着 kbBranchPlan 重走一遍本函数
+      if (r && r.needKbBranch) {
+        jrKbPlan = null;                      // 旧方案作废，交给用户重选
+        openKbBranchModal(r.needKbBranch, plan => { jrKbPlan = plan; jrGenerate(opts); });
+        return;
+      }
       // 已有人工顺序：先问「覆盖 / 不覆盖」，覆盖时带 overwriteManual:true 重发
       if (r && r.needOverwriteConfirm) {
         jrOverflowBody = Object.assign({}, body);
@@ -6696,6 +6996,7 @@
       if (r && r.jobId) {
         // 覆盖成功后服务端会清掉 manual（GET 里 journey.manual 变 undefined）：这里先摘标记，别等下一次拉取
         if (body.overwriteManual && jr.manual) { jr.manual = false; jrRenderHeader(); }
+        jrKbPlan = null;                      // v2.15.0：已入队，分支方案不再沿用
         toast('已提交：正在生成走读旅程（产物在右侧抽屉里看）');
         if (!jr.open) jrOpen({ silent: true });
         pollJob(r.jobId, '走读旅程');
@@ -6703,6 +7004,8 @@
       }
       toast('走读旅程任务已提交');
     } catch (e) {
+      // v2.15.0：请求失败就丢掉已选分支方案 —— 下次重新点生成应当重新问一遍，而不是沿用旧选择
+      jrKbPlan = null;
       toast('生成走读旅程失败：' + e.message);
     }
   }
@@ -6929,6 +7232,7 @@
     $('jrOverNo').addEventListener('click', () => {
       closeModal($('jrOverMask'));
       jrOverflowBody = null;
+      jrKbPlan = null;   // v2.15.0：本次不生成，已选的分支方案一并作废
       toast('已取消：不覆盖则本次不生成');
     });
     $('jrCostYes').addEventListener('click', () => {
@@ -6939,6 +7243,7 @@
     $('jrCostNo').addEventListener('click', () => {
       closeModal($('jrCostMask'));
       jrCostBody = null;
+      jrKbPlan = null;   // v2.15.0：取消生成，别把这次的分支选择带到下一次
     });
 
     // 评审栏「只生成旅程」

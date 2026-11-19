@@ -33,6 +33,8 @@ function priceNoteOf(truncated) {
 async function estimateGeneration(repo, base, target, opts) {
   const { paths, hunkIds, useKb, kind } = opts;
   const kb = opts.kb; // createKb 实例（检索需要；v2.2 起为 async）
+  // v2.15.0：估算与执行同口径 —— git 知识库只算与评审分支对齐的那批文档
+  const kbOpts = { branchMap: opts.kbBranchMap };
   // 安全：base/target 会拼进 git diff —— 必须是真实存在的 ref，且不得以 - 开头（防选项注入）
   for (const ref of [base, target]) {
     if (!isSafeRef(repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
@@ -55,7 +57,7 @@ async function estimateGeneration(repo, base, target, opts) {
     for (const h of f.hunks) c += h.diffText.length + 40;
     let kbChars = 0;
     if (useKb && kb) {
-      const refs = await kb.retrieve(repo, f.path + '\n' + f.hunks.map(h => h.diffText).join('\n'), 3);
+      const refs = await kb.retrieve(repo, f.path + '\n' + f.hunks.map(h => h.diffText).join('\n'), 3, kbOpts);
       kbChars = refs.reduce((s, r) => s + r.chunk.length, 0) + 200;
     }
     inChars += c + kbChars;

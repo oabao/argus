@@ -53,6 +53,10 @@ const ROUTE_PERMS = {
   'POST /api/report/archive': 'reviewer', 'POST /api/reports/delete': 'admin',
   // 知识库维护 / 规则库 / 设置 / GitLab 配置
   'POST /api/kb/add': 'reviewer', 'POST /api/kb/delete': 'reviewer',
+  // v2.15.0：知识库 git 来源 —— 会出网（clone/fetch）且写盘、起本地目录，按 reviewer
+  'POST /api/kb/source/add': 'reviewer',
+  'POST /api/kb/source/sync': 'reviewer',
+  'POST /api/kb/source/delete': 'reviewer',
   // GitLab 写操作：导入 MR 会触发 AI 评审（消耗配额）/ 打开 MR 需 developer；回写评论对外可见 → reviewer
   'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'developer',
   'POST /api/gitlab/push': 'reviewer',

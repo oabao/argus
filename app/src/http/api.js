@@ -26,6 +26,7 @@ const {
 } = require('../engine/journey');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
+const { createKbSource } = require('../engine/kbsource');   // v2.15.0：知识库的 git 来源
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
 const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = require('../core/site');
 const worktree = require('../core/worktree');
@@ -124,7 +125,7 @@ function diffFilesCached(repo, base, target) {
 // v2.6.33（加固 4）：/api/estimate 与 /api/generate 的成本评估改用缓存 diff。
 // 口径与 engine/cost.js 的 estimateGeneration 完全一致（该文件不在本次改动范围），
 // 区别只在「取 diff」这一步走 diffFilesCached；KB 检索量同样计入输入 token。
-async function estimateCached(repo, base, target, { paths, hunkIds, useKb, kind, kb } = {}) {
+async function estimateCached(repo, base, target, { paths, hunkIds, useKb, kind, kb, kbBranchMap } = {}) {
   let files = diffFilesCached(repo, base, target);
   if (paths && paths.length) files = files.filter(f => paths.includes(f.path));
   if (hunkIds && hunkIds.length) {
@@ -137,7 +138,8 @@ async function estimateCached(repo, base, target, { paths, hunkIds, useKb, kind,
   for (const pf of est.files) {
     const f = files.find(x => x.path === pf.path);
     if (!f || !(f.hunks || []).length) continue;
-    const refs = await kb.retrieve(repo, f.path + '\n' + f.hunks.map(h => h.diffText).join('\n'), 3);
+    // v2.15.0：估算与执行同口径 —— 只算与评审分支对齐的 git 知识库文档
+    const refs = await kb.retrieve(repo, f.path + '\n' + f.hunks.map(h => h.diffText).join('\n'), 3, { branchMap: kbBranchMap });
     const kbChars = refs.reduce((s, r) => s + r.chunk.length, 0) + 200;
     pf.inputTokens += Math.ceil(kbChars / 3);
     est.totalIn += Math.ceil(kbChars / 3);
@@ -325,6 +327,26 @@ function createApi(deps) {
     // site 在个别测试/嵌入场景可能没有：兜底到系统临时目录，保证不炸
     getDataDir: () => (site && typeof site.getDataDir === 'function' ? site.getDataDir() : require('os').tmpdir())
   });
+
+  // v2.15.0：知识库 git 来源（克隆 / 按分支同步 / 预检）。
+  // 克隆放站点工作目录的 kbgit/ 下；落盘后清掉 kb 的检索缓存（否则同步完还会读到旧文档）。
+  const kbsource = createKbSource({
+    artifacts,
+    dataDir: () => (site && typeof site.getDataDir === 'function' ? site.getDataDir() : require('os').tmpdir()),
+    onSaved: () => { try { if (kb && typeof kb.bust === 'function') kb.bust(); } catch (e) { /* 忽略 */ } }
+  });
+
+  // 预检 + 实拉：返回 { need:[缺分支] } 或 { branchMap, warnings }
+  //  - 缺分支且用户还没选（没有 kbBranchPlan）→ 交给 HTTP 层回 needKbBranch，不入队；
+  //  - 否则按 plan 逐源同步（每次生成前强制先拉，契约 §5.2）。
+  async function prepareKb({ repo, target, body }) {
+    const plan = (body && body.kbBranchPlan && typeof body.kbBranchPlan === 'object') ? body.kbBranchPlan : null;
+    let pc;
+    try { pc = await kbsource.precheck({ repo, target, plan }); }
+    catch (e) { return { branchMap: {}, warnings: [{ level: 'warn', text: '⚠ 知识库预检失败：' + e.message }] }; }
+    if (pc.missing.length && !plan) return { need: pc.missing };
+    return await kbsource.applySync({ repo, branchMap: pc.branchMap });
+  }
 
   // v2.9.3：AI 检查的本地 agent 评审器 —— reviewAgents 清单 + 设置里开启的主 agent（去重）
   function agentRunnersForFindings() {
@@ -1293,6 +1315,10 @@ function createApi(deps) {
       // 防止拿别的评审的合法 key 触发对任意仓库/分支的生成与写盘
       const expectKey = storeKey(repo, base, target);
       if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
+      // v2.15.0：知识库 git 来源 —— 先预检分支（缺分支且用户还没选 → 回 needKbBranch，不入队），
+      // 再按本次 target 分支实拉同步（用户要求「每次生成前强制先拉」）
+      const kbPrep = await prepareKb({ repo, target, body });
+      if (kbPrep.need) return json(res, 200, { needKbBranch: kbPrep.need });
       // 加固 6：sha 锚定 —— rev-parse 结果写进 store.meta（只在已有 meta 时合并，语义同 /api/diff）
       const baseSha = revResolve(repo, base);
       const targetSha = revResolve(repo, target);
@@ -1329,7 +1355,8 @@ function createApi(deps) {
 
       // 高成本二次确认（服务端复核，防绕过前端，INV-5）；估算与执行同口径（过滤后的文件集）
       const est = await estimateCached(repo, base, target, {
-        paths: files.map(f => f.path), hunkIds: hunkIds || null, useKb: !!useKb, kind: 'explain', kb
+        paths: files.map(f => f.path), hunkIds: hunkIds || null, useKb: !!useKb, kind: 'explain', kb,
+        kbBranchMap: kbPrep.branchMap
       });
       if (est.confirmNeeded && !confirmCost) {
         return json(res, 200, { needConfirm: true, estimate: est });
@@ -1338,6 +1365,8 @@ function createApi(deps) {
       const job = queue.enqueue('generate', {
         repo, base, target, key, paths: paths || null, hunkIds: hunkIds || null,
         useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+        // v2.15.0：本次实际使用的「知识库来源 → 分支」映射与同步告警（进度里要说给用户看）
+        kbBranchMap: kbPrep.branchMap || {}, kbWarnings: kbPrep.warnings || [],
         // v2.14.0：勾选走读旅程 → 说明任务收尾时自动串行入队同 key 的 journey 任务
         journey: !!journey,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
@@ -1361,6 +1390,10 @@ function createApi(deps) {
       const expectKey = storeKey(repo, base, target);
       if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
       const jkey = expectKey;
+      // v2.15.0：知识库 git 来源（旅程本身不用知识库文档，但同一个仓库的评审口径要一致；
+      // 且「每次生成前强制先拉」对旅程同样成立 —— 否则旅程引用的术语解释会落后于文档）
+      const kbPrep = await prepareKb({ repo, target, body });
+      if (kbPrep.need) return json(res, 200, { needKbBranch: kbPrep.need });
       // 估算与执行同口径：过滤后的文件集（跳过目录 / 跳过非代码文档）
       const skip = resolveSkip(body);
       let files = diffFilesCached(repo, base, target);
@@ -1388,6 +1421,7 @@ function createApi(deps) {
         repo, base, target, key: jkey, paths: paths || null, hunkIds: hunkIds || null,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
         force: !!force, overwriteManual: !!overwriteManual,
+        kbBranchMap: kbPrep.branchMap || {}, kbWarnings: kbPrep.warnings || [],
         intent: String(body.intent || '').slice(0, 2000)
       }, `走读旅程：${steps} 步`);
       return json(res, 200, { jobId: job.id, key: jkey });
@@ -1546,6 +1580,7 @@ function createApi(deps) {
       }
 
       let files, diffText = null, mr = null;
+      let kbBranchMap = {}, kbWarnings = [];       // v2.15.0：知识库 git 来源的本次口径
       if (mrParam) {
         try {
           const r = await gitlab.getMRDiff(mrParam.projectId, mrParam.iid);
@@ -1563,6 +1598,10 @@ function createApi(deps) {
         }
         const expectKey = storeKey(repo, base, target);
         if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
+        // v2.15.0：知识库 git 来源的分支预检 + 按 target 实拉（MR 模式没有本地 target 分支，跳过）
+        const kbPrep = await prepareKb({ repo, target, body });
+        if (kbPrep.need) return json(res, 200, { needKbBranch: kbPrep.need });
+        kbBranchMap = kbPrep.branchMap;
         // 加固 4：diff 解析走模块级缓存（同一 repo|baseSha|targetSha 只算一次）
         files = diffFilesCached(repo, base, target);
       }
@@ -1594,6 +1633,7 @@ function createApi(deps) {
       const job = queue.enqueue('findings', {
         repo: repo || null, base, target, key, paths: paths || null, useKb: !!useKb,
         mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
+        kbBranchMap, kbWarnings,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
         intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
         remaining: null
@@ -1875,14 +1915,26 @@ function createApi(deps) {
     }
 
     // ================= 知识库（v1 行为不变，经 ArtifactStore） =================
+    // v2.15.0：多了「git 来源」这一类（见 engine/kbsource.js 与 docs/知识库-git来源-契约.md）
     if (req.method === 'GET' && pathname === '/api/kb/list') {
       const kbData = await artifacts.loadKb(q.get('repo') || '');
-      return json(res, 200, { docs: kbData.docs.map(d => ({ id: d.id, name: d.name, chars: d.content.length, addedAt: d.addedAt })) });
+      kbData.docs = kbData.docs || [];
+      return json(res, 200, {
+        docs: kbData.docs.map(d => ({
+          id: d.id, name: d.name, chars: d.content.length, addedAt: d.addedAt,
+          sourceId: d.sourceId || null, branch: d.branch || null
+        })),
+        sources: (kbData.sources || []).map(s => ({
+          id: s.id, url: s.url, subdir: s.subdir, addedAt: s.addedAt,
+          activeBranch: s.activeBranch || '', branches: s.branches || {}
+        }))
+      });
     }
     if (req.method === 'POST' && pathname === '/api/kb/add') {
       const { repo, name, content } = body;
       if (!repo || !content || !String(content).trim()) return json(res, 400, { error: '文档内容为空' });
       const kbData = await artifacts.loadKb(repo);
+      kbData.docs = kbData.docs || [];
       const doc = {
         id: crypto.randomBytes(5).toString('hex'),
         name: (name || '未命名文档').slice(0, 80),
@@ -1891,14 +1943,46 @@ function createApi(deps) {
       };
       kbData.docs.push(doc);
       await artifacts.saveKb(repo, kbData);
+      try { if (kb && kb.bust) kb.bust(); } catch (e) { /* 忽略 */ }
       return json(res, 200, { ok: true, id: doc.id, total: kbData.docs.length });
     }
     if (req.method === 'POST' && pathname === '/api/kb/delete') {
       const { repo, id } = body;
       const kbData = await artifacts.loadKb(repo);
-      kbData.docs = kbData.docs.filter(d => d.id !== id);
+      kbData.docs = (kbData.docs || []).filter(d => d.id !== id);
       await artifacts.saveKb(repo, kbData);
+      try { if (kb && kb.bust) kb.bust(); } catch (e) { /* 忽略 */ }
       return json(res, 200, { ok: true, total: kbData.docs.length });
+    }
+
+    // ---- v2.15.0：git 来源的增 / 同步 / 删 ----
+    // 三者都会出网（clone / fetch），且写盘，权限按 reviewer；错误文案由 engine 层人话化后原样返回。
+    if (req.method === 'POST' && pathname === '/api/kb/source/add') {
+      const { repo, url, subdir } = body;
+      if (!repo || !validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+      try {
+        const r = await kbsource.addSource({ repo, url, subdir });
+        return json(res, 200, { ok: true, source: r.source, stats: r.stats });
+      } catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    }
+    if (req.method === 'POST' && pathname === '/api/kb/source/sync') {
+      const { repo, id, branch } = body;
+      if (!repo || !validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+      try {
+        const r = await kbsource.syncSource({ repo, id, branch });
+        return json(res, 200, { ok: true, source: r.source, stats: r.stats });
+      } catch (e) { return json(res, e.status || 500, { error: e.message }); }
+    }
+    if (req.method === 'POST' && pathname === '/api/kb/source/delete') {
+      const { repo, id } = body;
+      if (!repo || !validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+      try {
+        await kbsource.deleteSource({ repo, id });
+        return json(res, 200, { ok: true });
+      } catch (e) { return json(res, e.status || 500, { error: e.message }); }
     }
 
     // ================= 本地 agent 预检（v1 行为不变） =================

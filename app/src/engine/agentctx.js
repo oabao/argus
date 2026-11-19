@@ -7,11 +7,22 @@ const path = require('path');
 
 const TOTAL_MAX = 2 * 1024 * 1024;   // 整个 .argus 目录上限 2MB
 const DOC_MAX = 512 * 1024;          // 单篇文档上限
-const DOC_COUNT_MAX = 40;
+// v2.15.0：git 知识库可能一次带进上百篇文档（agent 是按需读文件的，不像模型要全塞 prompt），
+// 所以篇数上限放宽到与扫描上限一致；真正的约束是 TOTAL_MAX。
+const DOC_COUNT_MAX = 200;
 
 function safeName(name, i) {
   const base = String(name || 'doc').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 80);
   return (base || 'doc') + (i ? '-' + i : '') + '.md';
+}
+
+// git 来源的文档保留目录结构：kb/<仓库名>/<relPath>。平铺会丢掉「它在哪个模块」这个最重要的信息，
+// agent 拿着扁平文件名去 grep 根本对不上仓库结构。
+function safeRelPath(relPath) {
+  const segs = String(relPath || '').split('/').filter(Boolean)
+    .map(s => s.replace(/[\\:*?"<>|\s]+/g, '_').slice(0, 80))
+    .filter(s => s && s !== '.' && s !== '..');
+  return segs.join('/');
 }
 
 // deps: { intentRaw, kbDocs, repoName }
@@ -40,11 +51,22 @@ function materializeAgentCtx(agentRepo, deps) {
       const text = String(d.content || '').slice(0, DOC_MAX);
       if (!text.trim()) continue;
       if (total + Buffer.byteLength(text) > TOTAL_MAX) break;
-      const file = safeName(d.name, 0);
-      // 同名冲突加序号
-      let finalName = file, n = 1;
-      while (index.some(x => x.file === finalName)) finalName = safeName(d.name, n++);
-      fs.writeFileSync(path.join(base, 'kb', finalName), text, 'utf8');
+      // v2.15.0：git 来源的文档按 <仓库名>/<relPath> 落盘，保留目录结构；手工文档仍平铺
+      let finalName, target;
+      if (d.sourceId && d.relPath) {
+        // d.name 形如「仓库名/相对路径」，第一段就是仓库名（也是 .argus/kb 下的分组目录）
+        const label = safeRelPath(String(d.name || '').split('/')[0]) || 'git';
+        const rel = safeRelPath(d.relPath) || safeName(d.name, 0);
+        finalName = label + '/' + rel;
+        target = path.join(base, 'kb', ...finalName.split('/'));
+      } else {
+        finalName = safeName(d.name, 0);
+        let n = 1;
+        while (index.some(x => x.file === finalName)) finalName = safeName(d.name, n++);
+        target = path.join(base, 'kb', finalName);
+      }
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, text, 'utf8');
       total += Buffer.byteLength(text);
       wrote.kb++;
       index.push({ file: finalName, name: String(d.name || finalName), chars: text.length });
