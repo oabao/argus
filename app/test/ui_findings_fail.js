@@ -260,6 +260,8 @@ const STUB_JOB_TRUNC = {
       [...document.querySelectorAll('.mask')].filter(m => !m.classList.contains('hidden')).map(m => m.id || m.className));
 
     // 任务结束的判据：进度框被标了 data-finished。框在 5s 后自动移除，所以每 120ms 抢一次。
+    // consumed 记已经取过的 jobId：上一轮的收尾框可能还在 DOM 里，别把它的行当成本轮结果。
+    const consumed = new Set();
     const waitJobDone = async () => {
       for (let i = 0; i < 250; i++) {
         const r = await page.evaluate(() => {
@@ -272,7 +274,7 @@ const STUB_JOB_TRUNC = {
             }))
           };
         });
-        if (r && r.lines.length) return r;
+        if (r && r.lines.length && !consumed.has(r.jobId)) { consumed.add(r.jobId); return r; }
         await sleep(120);
       }
       return null;
@@ -419,6 +421,18 @@ const STUB_JOB_TRUNC = {
       /没有发现问题/.test(uiA4.findingsText) && !/未成功/.test(uiA4.findingsText),
       uiA4.findingsText.replace(/\s+/g, ' ').slice(0, 140));
     await closeFindingsPanel();
+
+    // ---------- A3：落盘清单被后端截断（meta.files 上限 300）时按钮不许谎称「全部重试」 ----------
+    nextStubJob = 'stubTrunc';
+    await runFindings();
+    const doneA3 = await waitJobDone();
+    const uiA5 = await uiState();
+    check('A3 清单少于失败数时：摘要仍按真实失败数说「5/5」（不拿清单长度冒充）',
+      !!doneA3 && /5\/5 个文件未检查成功/.test(uiA5.panelText), uiA5.panelText.slice(0, 120));
+    check('A3 清单少于失败数时：按钮降级成「重试前 2 个文件」',
+      /重试前 2 个文件/.test(uiA5.retryLabel), uiA5.retryLabel || '(没有按钮)');
+    nextStubJob = 'stubFail';
+    await page.waitForTimeout(300);
 
     // ============================================================
     // 场景 B：真实后端（假模型 500 → 两个评审器都失败）
