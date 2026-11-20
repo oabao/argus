@@ -133,7 +133,8 @@ const KNOWN_SILENT = new Set([
   // 表单提交类：空表单直接点提交，不给校验提示（同一类问题，见 controls-known-issues.json F-01）
   'btnFindPrev', 'fsUp', 'fsMkdir', 'btnAgentTest', 'btnRmAdd', 'btnRaAdd',
   'btnKbAdd', 'btnKbGitAdd', 'btnTreeClear', 'btnKbBrSkip', 'btnLoginGo',
-  'btnUserCreate', 'btnRuleAdd', 'btnBenchCopy', 'btnGlSearch', 'icCancel'  // 取消：浮层未激活时静默
+  'btnUserCreate', 'btnRuleAdd', 'btnBenchCopy', 'btnGlSearch', 'icCancel',  // 取消：浮层未激活时静默
+  'jrTab'           // 走读旅程标签：未加载差异时是 disabled 态，点击本就不该有反应
 ]);
 
 // 已知失败但**不属于本组定位**的断言（几何归 u1、准确性归 u2、专项交互待补真实产物）。
@@ -309,7 +310,16 @@ async function observe(pg, sel, opts) {
   let last = 0;
   for (const t of [60, 140, 260, 420, 600]) {
     await pg.waitForTimeout(t - last); last = t;
-    const after = await snap(pg, o.extra);
+    let after;
+    try {
+      after = await snap(pg, o.extra);
+    } catch (e) {
+      if (/Execution context was destroyed|navigat|Target closed/i.test(String((e && e.message) || e))) {
+        signals = ['页面导航/reload（上下文被销毁）'];
+        break;
+      }
+      throw e;
+    }
     signals = signalsOf(before, after, {
       dialogs: dialogLog.length - d0, popups: popupCount - p0, downloads: dlCount - l0, nav: navCount - n0
     });
