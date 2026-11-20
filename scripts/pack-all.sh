@@ -15,6 +15,21 @@ TGZ="$DIST/argus-v${VERSION}-linux.tar.gz"
 ZIP="$DIST/argus-v${VERSION}-windows.zip"
 
 cd "$ROOT"
+
+# ---- 发版闸门（v2.15.19）：没有「对应当前 HEAD 且通过」的测试报告，不许打包 ----
+# 校验：工作区干净 / VERSION 已提交 / tests/reports/latest 的 head==当前 HEAD 且 verdict=pass /
+#      同一版本号没有对应多个 HEAD（禁止同名重打）。
+if [ "${SKIP_RELEASE_GATE:-0}" != "1" ]; then
+  echo "== 发版闸门 =="
+  if ! "${NODE_BIN:-node}" tests/guards/g4-release-gate.js; then
+    echo
+    echo "闸门未通过：先跑 'node tests/run-all.js' 出报告，再重试打包。"
+    echo "（确实要跳过，用 SKIP_RELEASE_GATE=1，但不建议：跳过意味着这份包没有验收证据）"
+    exit 1
+  fi
+  echo
+fi
+
 bash scripts/pack-linux.sh
 bash scripts/pack-windows.sh
 

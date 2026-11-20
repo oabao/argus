@@ -26,10 +26,32 @@ const BINARY_EXT_RE = /\.(png|jpe?g|gif|bmp|webp|ico|tiff?|psd|pdf|zip|gz|tgz|bz
 // git 在路径含空格/特殊字符时会加引号并做 C 风格转义，这里一并还原。
 function unquotePath(t) {
   const s = String(t == null ? '' : t).trim();
-  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
-    return s.slice(1, -1).replace(/\\(.)/g, '$1');
+  if (s.length < 2 || !s.startsWith('"') || !s.endsWith('"')) return s;
+  // v2.15.19：git 默认 core.quotepath=true，非 ASCII（中文等）会被写成 \346\225\260 这种
+  // C 风格**八进制字节转义**。只做 `\\(.)` 会把 "\346" 变成 "346"，路径变成
+  // "db/346225260346215256.py" → 与 v2.15.18 同一种后果：/api/files 匹配不到 →
+  // 「加载差异」永远转圈。这里按字节累加，再用 UTF-8 解回字符串。
+  const body = s.slice(1, -1);
+  const map = { t: '\t', n: '\n', r: '\r', '"': '"', '\\': '\\', a: '\x07', b: '\b', f: '\f', v: '\v' };
+  const bytes = [];
+  const flush = (out) => {
+    if (!bytes.length) return out;
+    const str = Buffer.from(bytes).toString('utf8');
+    bytes.length = 0;
+    return out + str;
+  };
+  let out = '';
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c !== '\\') { out = flush(out) + c; continue; }
+    const rest = body.slice(i + 1);
+    const oct = /^[0-7]{1,3}/.exec(rest);
+    if (oct) { bytes.push(parseInt(oct[0], 8)); i += oct[0].length; continue; }
+    const ch = rest[0];
+    out = flush(out) + (map[ch] != null ? map[ch] : ch);
+    i += 1;
   }
-  return s;
+  return flush(out);
 }
 
 // 从 `--- a/x` / `+++ b/y` 的行尾取路径；/dev/null 返回 ''（新增/删除的另一侧）

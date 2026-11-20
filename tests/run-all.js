@@ -1,0 +1,173 @@
+// tests/run-all.js —— 验收总入口（每次发版前必须跑，产出测试报告）
+//
+//   node tests/run-all.js                   全量（含浏览器 UI）
+//   node tests/run-all.js --fast            跳过浏览器（约 1 分钟）
+//   node tests/run-all.js --only=guards     只跑某组：guards|matrix|ui|legacy
+//   node tests/run-all.js --no-report       不写报告（调试用）
+//
+// 报告写到 tests/reports/v<版本>-<时间戳>.md / .json，并更新 latest.*；
+// 发版闸门 tests/guards/g4-release-gate.js 会校验 latest 的 HEAD 与结论。
+//
+// 分组说明：
+//   guards = 四个守卫（作用域 / 三态 / 静默失败 / 发版闸门，最后一个自检时跳过避免自我依赖）
+//   matrix = 形态矩阵与属性测试（开关组合、数据形态、路径模糊）
+//   legacy = app/test/ 下的既有单测（零依赖 Node）
+//   ui     = 浏览器级用例（app/test/ui_*.js + tests/ui/*.js）
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { ROOT, APP, NODE, run, version, head, dirty } = require('./lib/harness');
+const report = require('./lib/report');
+
+const args = process.argv.slice(2);
+const FAST = args.includes('--fast');
+const NO_REPORT = args.includes('--no-report');
+const ONLY = (args.find(a => a.startsWith('--only=')) || '').split('=')[1] || '';
+const want = (g) => !ONLY || ONLY.split(',').includes(g);
+
+// ---- 既有单测（零依赖、自我收尾） ----
+const LEGACY = [
+  'run_tests.js', 'consistency_test.js', 'diffparse_test.js', 'security_test.js',
+  'hardening_test.js', 'timeout_test.js', 'critic_test.js', 'findings_mode_test.js',
+  'findings_fail_test.js', 'explainer_parse_test.js', 'preview_test.js', 'worktree_test.js',
+  'filter_test.js', 'intent_test.js', 'flowchart_test.js', 'stale_test.js', 'agentctx_test.js',
+  'bench_test.js', 'concurrency_test.js', 'session_test.js', 'multi_instance_auth_test.js',
+  'job_background_test.js', 'journey_test.js', 'kbsource_test.js', 'docs_check.js',
+  'e2e_team.js'
+];
+// 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
+const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js'];
+
+function listFiles(dir, re) {
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter(f => re.test(f)).map(f => path.join(dir, f)).sort();
+}
+
+// 有些既有用例（job_background / multi_instance_auth / ui_*）依赖 playwright-core，
+// 它装在 WorkBuddy 托管的 node_modules 里。这里统一注入 NODE_PATH，避免「同一条命令在 CI 上缺依赖」。
+const PW_MODULES = process.env.TEST_NODE_PATH
+  || (fs.existsSync('/Users/zmb/.workbuddy/binaries/node/workspace/node_modules')
+    ? '/Users/zmb/.workbuddy/binaries/node/workspace/node_modules' : '');
+const CHILD_ENV = Object.assign({}, process.env, PW_MODULES ? { NODE_PATH: PW_MODULES } : {});
+
+function runOne(file, cwd) {
+  const rel = path.relative(ROOT, file);
+  const t0 = Date.now();
+  const r = run(NODE, [file], { cwd: cwd || ROOT, env: CHILD_ENV });
+  const out = r.out || '';
+  const m = /结果：(\d+) 通过，(\d+) 失败(?:，(\d+) 跳过)?/.exec(out);
+  const pass = m ? Number(m[1]) : 0;
+  const fail = m ? Number(m[2]) : (r.code ? 1 : 0);
+  const skip = m && m[3] ? Number(m[3]) : 0;
+  const failures = out.split('\n').filter(l => /^\s+✗/.test(l)).map(l => l.trim()).slice(0, 20);
+  return {
+    name: rel, kind: '', ok: r.code === 0 && fail === 0, pass, fail, skip, failures,
+    ms: Date.now() - t0, out: r.code === 0 && fail === 0 ? '' : out
+  };
+}
+
+function groupOf(kind, files, label) {
+  const rows = [];
+  for (const f of files) {
+    const r = runOne(f, kind === 'ui' || kind === 'legacy' ? APP : ROOT);
+    r.kind = label;
+    rows.push(r);
+    const icon = r.ok ? '✓' : '✗';
+    console.log(`  ${icon} ${r.name}  ${r.pass}/${r.pass + r.fail}${r.skip ? '（跳过 ' + r.skip + '）' : ''}  ${(r.ms / 1000).toFixed(1)}s`);
+  }
+  return rows;
+}
+
+// ---- 覆盖清单校验 ----
+function checkCoverage() {
+  const p = path.join(ROOT, 'tests', 'coverage.json');
+  if (!fs.existsSync(p)) return { total: 0, covered: 0, partial: 0, gap: 0, gaps: [], p0: [] };
+  const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const items = data.items || [];
+  let covered = 0, partial = 0, gap = 0;
+  const gaps = [];
+  const p0 = [];
+  const missingFiles = [];
+  for (const it of items) {
+    const cases = it.cases || [];
+    const exists = cases.every(c => {
+      const f = path.join(ROOT, c.split('#')[0]);
+      const ok = fs.existsSync(f);
+      if (!ok) missingFiles.push(it.id + ' → ' + c);
+      return ok;
+    });
+    if (!cases.length || !exists) {
+      gap++; gaps.push(it); if (it.priority === 'P0') p0.push(it);
+    } else if (it.status === 'partial') { partial++; gaps.push(it); }
+    else covered++;
+  }
+  return { total: items.length, covered, partial, gap, gaps, p0, missingFiles };
+}
+
+(async () => {
+  const t0 = Date.now();
+  const startedAt = new Date().toISOString();
+  console.log(`\n== 验收测试 v${version()} @ ${head()} ${dirty() ? '（工作区有改动）' : ''} ==\n`);
+
+  const groups = [];
+  if (want('guards')) {
+    console.log('-- 守卫 --');
+    const files = listFiles(path.join(ROOT, 'tests', 'guards'), /^g[1-3].*\.js$/)   // g4 由发版时单独跑（自检会依赖报告）
+      .filter(f => !/g4-/.test(f));
+    const rows = groupOf('guards', files, 'guards');
+    groups.push(...rows);
+  }
+  if (want('matrix')) {
+    const files = listFiles(path.join(ROOT, 'tests', 'matrix'), /\.js$/);
+    if (files.length) {
+      console.log('\n-- 形态/属性矩阵 --');
+      groups.push(...groupOf('matrix', files, 'matrix'));
+    }
+  }
+  if (want('checks')) {
+    const files = listFiles(path.join(ROOT, 'tests', 'checks'), /\.js$/);
+    if (files.length) {
+      console.log('\n-- 专项检查（凭据/计数/一致性）--');
+      groups.push(...groupOf('checks', files, 'checks'));
+    }
+  }
+  if (want('legacy')) {
+    console.log('\n-- 既有单测 --');
+    const files = LEGACY.map(f => path.join(APP, 'test', f)).filter(f => fs.existsSync(f));
+    groups.push(...groupOf('legacy', files, 'legacy'));
+  }
+  if (want('ui') && !FAST) {
+    console.log('\n-- 浏览器 UI --');
+    const files = [
+      ...listFiles(path.join(APP, 'test'), /^ui_.*\.js$/).filter(f => !MANUAL.includes(path.basename(f))),
+      ...listFiles(path.join(ROOT, 'tests', 'ui'), /^u\d.*\.js$/)
+    ];
+    groups.push(...groupOf('ui', files, 'ui'));
+  }
+
+  const cov = checkCoverage();
+  const failedGroups = groups.filter(g => !g.ok);
+  const verdict = (failedGroups.length === 0 && cov.p0.length === 0) ? 'pass' : 'fail';
+
+  const result = {
+    version: version(), head: head(), dirty: !!dirty(), startedAt,
+    durationMs: Date.now() - t0,
+    groups, coverage: { total: cov.total, covered: cov.covered, partial: cov.partial, gap: cov.gap, gaps: cov.gaps.map(g => ({ id: g.id, title: g.title, type: g.type, priority: g.priority, note: g.note || '' })) },
+    p0Gaps: cov.p0.map(x => x.id + ' ' + x.title),
+    verdict
+  };
+  if (cov.missingFiles && cov.missingFiles.length) {
+    console.log('\n覆盖清单引用了不存在的用例文件：');
+    cov.missingFiles.slice(0, 20).forEach(x => console.log('  - ' + x));
+  }
+
+  if (!NO_REPORT) {
+    const { mdPath } = report.write(result);
+    console.log('\n报告：' + path.relative(ROOT, mdPath));
+  }
+
+  console.log(`\n== 结论：${verdict === 'pass' ? '通过' : '不通过'} ==`);
+  console.log(`   组 ${groups.length} 个，失败 ${failedGroups.length} 个；覆盖 ${cov.covered}/${cov.total}（部分 ${cov.partial}，缺口 ${cov.gap}）`);
+  if (cov.p0.length) console.log('   P0 缺口：' + cov.p0.map(x => x.id).join('、'));
+  process.exit(verdict === 'pass' ? 0 : 1);
+})().catch(e => { console.error('编排失败：', e); process.exit(1); });

@@ -1,0 +1,391 @@
+# 功能覆盖清单（人读版）
+
+> 本文件由 `tests/coverage-report.js` 从 `tests/coverage.json` 生成，**不要手改**。
+> 改清单 = 改 `coverage.json`，然后跑 `node tests/coverage-report.js`。
+
+这份清单回答一个问题：**产品对用户承诺的每件事，是否都有一条能跑的用例**。
+条目既包括功能接口，也包括 UI 布局与「数字/口径是否正确」——后两类最容易在改动中被悄悄破坏。
+
+## 总览
+
+- 条目总数：**191**
+- 已覆盖 ✅ 120（63%） · 部分 ⚠️ 25 · 缺口 ❌ 42 · 人工 🔧 4
+- P0 条目 65 条，其中 **P0 缺口 0 条**（会阻断发版，见文末）
+- 按 `run-all.js` 的口径（只认「cases 非空且文件存在」）：可跑 144 条，不可跑 47 条（其中部分覆盖 24 条）——
+  所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
+
+| 状态 | 含义 | 判定口径 |
+| --- | --- | --- |
+| ✅ 已覆盖 | 有能跑的用例 | `cases` 指向真实存在的文件，且断言覆盖该条目 |
+| ⚠️ 部分 | 覆盖了一部分 | 有用例，但文档承诺的某些分支/口径没断言 |
+| ❌ 缺口 | 没有用例 | `cases` 为空；`note` 必须写「缺什么、谁来补」 |
+| 🔧 人工 | 只能人工验证 | 需要真实 agent / 系统环境 / 部署动作，自动化无意义 |
+
+## 按类型
+
+| 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 功能 | 95 | 61 | 13 | 18 | 3 | 0 |
+| UI布局 | 16 | 2 | 4 | 10 | 0 | 0 |
+| 准确性 | 29 | 19 | 4 | 6 | 0 | 0 |
+| 健壮性 | 27 | 21 | 1 | 5 | 0 | 0 |
+| 安全 | 14 | 11 | 1 | 2 | 0 | 0 |
+| 兼容 | 3 | 1 | 2 | 0 | 0 | 0 |
+| 发布 | 7 | 5 | 0 | 1 | 1 | 0 |
+| **合计** | 191 | 120 | 25 | 42 | 4 | 0 |
+
+## 按区域
+
+| 区域 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 仓库接入 | 10 | 5 | 2 | 3 | 0 | 0 |
+| 走读视图 | 15 | 8 | 3 | 4 | 0 | 0 |
+| AI 说明 | 21 | 16 | 1 | 3 | 1 | 0 |
+| 改动流程图 | 11 | 5 | 0 | 6 | 0 | 0 |
+| AI 评审发现 | 13 | 9 | 1 | 3 | 0 | 0 |
+| 走读旅程 | 15 | 10 | 3 | 2 | 0 | 0 |
+| 协作 | 7 | 3 | 0 | 4 | 0 | 0 |
+| 知识库 | 8 | 7 | 0 | 1 | 0 | 0 |
+| 规则库 | 2 | 2 | 0 | 0 | 0 | 0 |
+| GitLab | 6 | 4 | 0 | 2 | 0 | 0 |
+| 报告 | 6 | 4 | 2 | 0 | 0 | 0 |
+| 团队与权限 | 10 | 7 | 3 | 0 | 0 | 0 |
+| 数据与部署 | 8 | 4 | 1 | 0 | 3 | 0 |
+| 评测台 | 5 | 4 | 0 | 1 | 0 | 0 |
+| UI 布局 | 14 | 2 | 4 | 8 | 0 | 0 |
+| 准确性 | 16 | 9 | 4 | 3 | 0 | 0 |
+| 健壮性 | 9 | 8 | 0 | 1 | 0 | 0 |
+| 安全 | 6 | 5 | 1 | 0 | 0 | 0 |
+| 发布 | 6 | 5 | 0 | 1 | 0 | 0 |
+| 守卫 | 3 | 3 | 0 | 0 | 0 | 0 |
+
+## 仓库接入（10 条：✅5 ⚠️2 ❌3 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| ACC-01 | 本地目录接入：填路径 → 列出分支 → 建立比对 | 功能 | P0 | ✅ 已覆盖 | `app/test/e2e_team.js` |  |
+| ACC-02 | Git 地址克隆（含分批进度、目录已存在不覆盖） | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| ACC-03 | 拉取更新只 fetch 元数据，不动工作区 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| ACC-04 | 分支下拉按最近提交排序 + 可输入筛选任意 ref | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_skipdir.js` |  |
+| ACC-05 | 历史记录恢复：仓库/分支/产物 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_history.js` |  |
+| ACC-06 | 空差异给出可行动空状态（不是「无匹配文件」） | 功能 | P1 | ⚠️ 部分 | `tests/matrix/m1-shape-matrix.js` | 后端侧已测（m1 7.1：/api/diff 200 + files=[] + totalHunks=0；7.3 key 照常；7.4/7.5 /api/generate 返回 400「两个分支没有代码差异」而非 500/假入队）。前端空态文案与「换个 base/target」入口仍无断言 → 待 u1/u2 或单独 ui 用例 |
+| ACC-07 | 「浏览…」目录选择弹窗：上级 / 新建文件夹 / 选定路径 | 功能 | P1 | ❌ 缺口 | — | 服务端 /api/fs/list\|mkdir 已实现，无 UI 用例。属 UI 交互，建议并入 tests/ui/u1-layout.js（guard-ui）或单独 ui_fs.js |
+| ACC-08 | Git 来源：代码目录留空落到 <站点>/repos；目标非空拒绝克隆并给两条路 | 功能 | P1 | ❌ 缺口 | — | clone 任务（queue 'clone'）无自动化用例，「绝不覆盖」只有代码约束。需 e2e/节点用例：预置非空目录 → 断言只提示不写盘 |
+| ACC-09 | 历史恢复 git 来源：先 fetch 更新；本地目录被删按原地址重克隆 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_history.js` | 覆盖恢复仓库/分支/产物；「目录被删后重克隆」分支无用例 |
+| ACC-10 | 首次引导：选站点工作目录 / 代码克隆目录 / 「用默认目录」，选完不再询问 | 功能 | P1 | ❌ 缺口 | — | 只有 /api/site/init 的越界校验（security_test）；引导弹窗与「用默认目录」路径无 UI 用例。建议 u1-layout 或单独 ui_site.js |
+
+## 走读视图（15 条：✅8 ⚠️3 ❌4 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| VIEW-01 | 文件树状态徽章 A/M/D/R（含 GitLab 合成头） | 准确性 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| VIEW-02 | 懒加载：首屏占位 → 滚动加载 → 失败可重试 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_skipdir.js` |  |
+| VIEW-03 | 路径含 b/ 片段（db/、lib/、web/）解析与回取正确 | 准确性 | P0 | ✅ 已覆盖 | `app/test/diffparse_test.js`<br>`tests/matrix/m2-diffpath-fuzz.js` | m2 随机 60 组覆盖 db/lib/web/job/abi 片段与 a//b/ 前缀，并断言每个解析 path 都能 git diff 回取；含 D1 重命名两侧都含 db/ |
+| VIEW-05 | 排除目录/文件：左右两侧联动 + 眼睛开关 + 按仓库记忆 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_skipdir.js` |  |
+| VIEW-04 | 行内/左右双视图切换不丢滚动位置与进度框 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js` |  |
+| VIEW-06 | Markdown / HTML 预览（含 mermaid） | 功能 | P1 | ✅ 已覆盖 | `app/test/preview_test.js` |  |
+| VIEW-07 | 文件树键盘导航（Tab 停靠、j/k、←→、回车） | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_tree_kbd.js` |  |
+| VIEW-08 | 超大 diff 不卡（懒加载 + 计数） | 健壮性 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 有懒加载用例，但没压过 1000+ 文件 |
+| VIEW-09 | diff 行右缘按最高严重度着色（红/橙/黄/蓝） | 功能 | P1 | ❌ 缺口 | — | 无断言 risk 着色 class 的用例（可用注入 findings 夹具，不必真跑模型）。建议 guard-ui u2 补 |
+| VIEW-10 | 锚点变化时提示「重建有差异的部分」 | 功能 | P1 | ✅ 已覆盖 | `app/test/stale_test.js` |  |
+| VIEW-11 | 文件树工具条：全部加载 / 全部展开 / 👁 显示已排除 三键语义 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 眼睛开关左右联动有护栏；「全部加载」「全部展开/折叠」无断言（大 diff 下尤其重要） |
+| VIEW-12 | 全部改动被排除时 diff 给「显示这些文件」而非空白 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 已排除计数有覆盖；「全部被排除」空态文案与按钮未断言 |
+| VIEW-13 | 从旅程/说明卡跳到被排除文件时自动切到「显示已排除」 | 功能 | P1 | ❌ 缺口 | — | 跨组件联动无用例（skipdir 只测树与 diff 自身）。建议 guard-ui u1 补 |
+| VIEW-14 | 说明卡：悬停预览 / 点击钉住 / 再点取消 / 拖选文本不误触发 | 功能 | P1 | ❌ 缺口 | — | v2.6.30 行为，零 UI 用例。可用 Playwright 对 .card 断言显隐 |
+| VIEW-16 | 上下文行可继续展开（diff 折叠行加载更多） | 功能 | P2 | ❌ 缺口 | — | 文档承诺「上下文行可继续展开」，无用例（含折叠行展开后行号是否连续） |
+
+## AI 说明（21 条：✅16 ⚠️1 ❌3 🔧1）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| EXP-01 | 模型直连 / 本地 agent 两种模式与来源标注 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| EXP-02 | 成本预估 + 高成本二次确认 + 服务端复核 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| EXP-03 | 生成范围：只补缺失 / 全部重算 / 仅此文件 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| EXP-04 | 锚点增量：内容不变则复用，变则重生成 | 准确性 | P0 | ✅ 已覆盖 | `app/test/stale_test.js` |  |
+| EXP-05 | 断点续跑：取消/重启后只补剩余 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/job_background_test.js` |  |
+| EXP-09 | 生成过程中已完成的说明能当场看到 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_live_progress.js` |  |
+| EXP-10 | 勾「用知识库」时生成不炸且分支对齐生效 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/findings_fail_test.js` | v2.15.16 事故：payload 越界 |
+| EXP-11 | 文件过滤：跳过目录 / 跳过非代码文档，说明与检查同口径、按仓库记忆 | 功能 | P0 | ⚠️ 部分 | `app/test/ui_skipdir.js`<br>`tests/matrix/m1-shape-matrix.js` | m1 5.0~5.5 只跑「skipDirs=['docs'] + skipNonCode=true」一体：标签「已跳过 2」、进度「按过滤规则跳过 2 个文件」、docs/guide.md 与 static/logo.png 不进产物。缺：跳过目录单独、跳过非代码单独、以及「说明 vs 检查同口径」的对照；ui_skipdir 补左右联动与记忆 |
+| EXP-16 | 停止语义：当前文件跑完再停、已生成保留、可按「只补缺失」续跑 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_live_progress.js`<br>`app/test/job_background_test.js` |  |
+| EXP-19 | agent 读的必须是目标提交：工作区 / 临时 worktree / 建不出来如实告知 | 准确性 | P0 | ✅ 已覆盖 | `app/test/worktree_test.js` |  |
+| EXP-06 | 本次改动背景注入 + 超长提炼 + 与代码冲突以代码为准 | 功能 | P1 | ✅ 已覆盖 | `app/test/intent_test.js` |  |
+| EXP-07 | 说明卡：追问 / 划词 / 实时解读 / 保存为正式说明 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| EXP-08 | 审稿与批量修正（只有分更高才写回） | 功能 | P1 | ✅ 已覆盖 | `app/test/critic_test.js` |  |
+| EXP-12 | 背景 >2000 字提炼为要点注入，原文落盘 intents/ 不丢 | 准确性 | P1 | ✅ 已覆盖 | `app/test/intent_test.js` |  |
+| EXP-13 | 长背景 + 知识库落 .argus/（README/intent/kb）供 agent 自读，用完即删 | 功能 | P1 | ✅ 已覆盖 | `app/test/agentctx_test.js` |  |
+| EXP-15 | 发现跳转到说明卡后的「上一条/下一条/回到列表」与 n/p 一致 | 功能 | P1 | ❌ 缺口 | — | ui_findings_fail 只测失败态，未测逐条走查导航；建议 guard-ui u2 或 ui_findings_fail 扩展 |
+| EXP-17 | 背景为空时先提醒一次（仍然不填 / 回去填写） | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_intent_warn.js` |  |
+| EXP-18 | 「测试模型」用未保存表单值、五阶段诊断、诊断信息可复制且 Key 脱敏 | 功能 | P1 | ❌ 缺口 | — | FAQ 承诺 config/network/http/parse/shape 五阶段，无 /api/llm/test 用例。建议 e2e 用假端点逐阶段断言 |
+| EXP-20 | 清除记录：列出全部范围、输入「删除」才执行、知识库与归档不受影响 | 功能 | P1 | ❌ 缺口 | — | 危险操作无用例，且无前端确认断言。建议 guard-ui u1 补（输入错误文字时按钮不可用） |
+| EXP-21 | 单处「按意见重写」出建议稿不覆盖原文，点「采用此稿」才写回 | 功能 | P1 | ✅ 已覆盖 | `app/test/critic_test.js` |  |
+| EXP-14 | 复用本地 agent 会话：换提交自动换会话 / 24h / 10 次 / 加锁 / 失败退回 | 功能 | P2 | 🔧 人工 | — | 实验开关，需真实 agent CLI 才有意义；当前无自动化用例。验收时人工开开关观察 bridge.log 的 --resume |
+
+## 改动流程图（11 条：✅5 ⚠️0 ❌6 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| FLOW-01 | 仅 agent 模式生成；测试文件自动跳过 | 功能 | P1 | ✅ 已覆盖 | `app/test/flowchart_test.js` |  |
+| FLOW-02 | 调用链/业务链/影响范围渲染 + 深度口径 | 功能 | P1 | ✅ 已覆盖 | `app/test/flowchart_test.js` |  |
+| FLOW-03 | 代码抽屉：git show 取源码、搜索、回到改动行 | 功能 | P1 | ✅ 已覆盖 | `app/test/worktree_test.js` |  |
+| FLOW-04 | 每侧节点上限 12 + 「还有 N 个未画出」可展开 + 深度只算已画出部分 | 准确性 | P1 | ❌ 缺口 | — | flowchart_test 未覆盖截断口径。可用渲染夹具断言「未画出」标签与深度文案 |
+| FLOW-05 | 代码抽屉全文：以上下各 1000 行取窗、边界才加载、可收起回片段 | 功能 | P1 | ❌ 缺口 | — | 抽屉全文分页零用例；worktree_test 只测临时检出，不测抽屉取数 |
+| FLOW-06 | 抽屉搜索：≥2 字符 / 停顿 250ms / 命中标黄与 3/17 / 声明行优先 / 只看声明 | 功能 | P1 | ❌ 缺口 | — | 搜索行为全未测（含「命中在窗口外时重开窗口」） |
+| FLOW-08 | 定位兜底：只给文件名时按清单找，同名优先同目录并注明 N 个同名 | 准确性 | P1 | ❌ 缺口 | — | 同名兜底无断言；docs 明确承诺「宁可不点也不跳错」，属准确性 P0 邻域，建议优先补 |
+| FLOW-09 | 导出件降级：无 key 不挂节点链接、全文/上下文禁用、复制位置仍可用 | 功能 | P1 | ✅ 已覆盖 | `app/test/flowchart_test.js` |  |
+| FLOW-10 | 测试/规格文件自动跳过；「文档改动也生成流程图」开关生效 | 功能 | P1 | ✅ 已覆盖 | `app/test/flowchart_test.js` |  |
+| FLOW-11 | 生命周期：说明重建则流程图同步重建；orphan/清空产物时删除，不留「新说明+旧图」 | 准确性 | P1 | ❌ 缺口 | — | flowchart_test 无清理/重建断言；这正是文档点名的错位风险，建议优先补（可直接对 artifactStore 断言文件存在性） |
+| FLOW-07 | 抽屉「⌖ 回到改动行」浮出条件；Esc 先清搜索再关抽屉 | 功能 | P2 | ❌ 缺口 | — | 键盘与锚点交互无用例 |
+
+## AI 评审发现（13 条：✅9 ⚠️1 ❌3 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| FND-01 | 单模型/并行/纯 agent 三种模式 | 功能 | P0 | ✅ 已覆盖 | `app/test/findings_mode_test.js` |  |
+| FND-02 | 契约校验：非法输出拒收并重试 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| FND-04 | 人守门：采纳/驳回/重开 + 处置留痕 | 功能 | P0 | ✅ 已覆盖 | `app/test/consistency_test.js` |  |
+| FND-05 | 全失败不显示「✓ 未发现问题」，给出每评审器原因 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/findings_fail_test.js` | v2.15.12 事故 |
+| FND-06 | 中途停止：未跑到的文件不算「没问题」 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/ui_findings_fail.js` | v2.15.13 事故 |
+| FND-07 | 失败摘要 + 只重试失败文件 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_findings_fail.js` |  |
+| FND-10 | 失败原因归类人话（连不上/鉴权/404/限流/5xx/超时/桥接/契约）且凭据打码 | 安全 | P0 | ✅ 已覆盖 | `app/test/findings_fail_test.js` |  |
+| FND-11 | 「重试这 N 个文件」只重查失败、旧发现不删、成功后整体替换 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_findings_fail.js` |  |
+| FND-03 | 跨评审器合并 + detectedBy 共识标注 + LLM 仲裁 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| FND-08 | 副模型可单独测连（主模型通 ≠ 副模型可用） | 功能 | P1 | ⚠️ 部分 | — | 有接口与按钮，缺自动化用例 |
+| FND-09 | 大文件自动分批（每批 2 处改动）避免输出截断漏评 | 健壮性 | P1 | ❌ 缺口 | — | 分批口径无用例；需断言请求批次数与每批 hunk 数 |
+| FND-13 | 评审策略段控三档：「本地 agent」档仅在开启 agent 时出现 | UI布局 | P1 | ❌ 缺口 | — | 按钮 display:none 的逻辑无断言；属权限/配置态可见性 |
+| FND-12 | LLM 仲裁：近似重复交主模型终审、失败回退确定性合并不丢发现 | 功能 | P2 | ❌ 缺口 | — | 仲裁开关无用例（findings_mode 只测三档策略） |
+
+## 走读旅程（15 条：✅10 ⚠️3 ❌2 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| JR-01 | 生成入口：随说明一起 / 只生成旅程 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_journey_autochain.js` |  |
+| JR-02 | 严格 1:1：节点集合 = 改动集合 | 准确性 | P0 | ✅ 已覆盖 | `app/test/journey_test.js` |  |
+| JR-03 | 骨架分批：169 处也能排出逻辑顺序 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/journey_test.js` | v2.15.11 事故 |
+| JR-04 | 降级三态（no-llm / order-by-path / skeleton-invalid / nodes-missing / partial） | 健壮性 | P0 | ✅ 已覆盖 | `app/test/ui_journey_degrade.js` |  |
+| JR-05 | 知识点：别名容错 + 空则补一次 + 为空给原因 | 功能 | P1 | ✅ 已覆盖 | `app/test/journey_test.js` |  |
+| JR-06 | 设计说明区块：排序原则/前后 3 步/跳转/自检 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey_design.js` |  |
+| JR-07 | 人工顺序（拖动）+ 覆盖确认 + 位置记忆 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js` |  |
+| JR-08 | 排队生成 + 取消排队 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey_queue.js` |  |
+| JR-09 | 缩放四档 + 筛选条只改视图不改数据 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js` |  |
+| JR-10 | 已读三态（白/黄/绿）+ 节点右侧评论数 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_journey.js` | 已确认态有覆盖；节点评论数未断言 |
+| JR-11 | 抽屉键盘：↑↓ 换步 / Enter 打开当前处 / Esc 收起，一次只关一层 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_journey.js` | 换步有覆盖；「上层有卡片时一次 Esc 只关一层」未断言 |
+| JR-12 | 位置记忆：步数/缩放/筛选/滚动；开说明卡收起、关闭后回原位 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_journey.js` | 位置记忆有覆盖；「说明卡开合后回原位」未覆盖 |
+| JR-13 | 排队按评审记：切仓库回来仍在、换评审不串 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey_queue.js` |  |
+| JR-14 | 上千处改动全量展示，缩放只改呈现密度不分页不截断 | 健壮性 | P1 | ❌ 缺口 | — | 只压过 169 处；上千处的 DOM 体量与全量节点未压测。建议 guard-matrix 造大数据夹具 |
+| JR-15 | 旅程接口权限：读 viewer / 写（generate\|order\|progress）developer | 安全 | P1 | ❌ 缺口 | — | 路由权限表已配（auth.js:33-37），但无 403 断言；security_test 的权限矩阵未含 journey 路由 |
+
+## 协作（7 条：✅3 ⚠️0 ❌4 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| COL-01 | 行级评论 / 线程回复 / resolve / @提及 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| COL-02 | AI 采纳落为「AI 草稿」评论并留痕 | 功能 | P1 | ✅ 已覆盖 | `app/test/consistency_test.js` |  |
+| COL-03 | 评论弹窗三种关闭（右上 × / Esc / 点遮罩） | UI布局 | P1 | ❌ 缺口 | — | 无 UI 用例断言三种关闭路径 |
+| COL-04 | 成员 chips 点一下插入 @用户名；被 @ 的人可见提及 | 功能 | P1 | ❌ 缺口 | — | @ 提及零用例（成员列表接口存在）。建议 guard-ui u1 |
+| COL-05 | 线程 resolve / reopen 与解决人、时间留痕 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| COL-07 | 线程按 hunkId 锚定：代码内容变化后线程仍在、不串到别的改动 | 功能 | P1 | ❌ 缺口 | — | run_tests 只测线程聚合与 resolve；「换 diff 后线程归属不变」未断言 |
+| COL-06 | 评论署名 = 登录账号（显示名优先）；免登录模式记 local 且无 @ 能力 | 功能 | P2 | ❌ 缺口 | — | 署名规则无断言；e2e_smoke 属 manual 不纳入自动跑 |
+
+## 知识库（8 条：✅7 ⚠️0 ❌1 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| KB-02 | Git 来源：浅克隆/子目录/白名单/上限/凭证脱敏 | 功能 | P0 | ✅ 已覆盖 | `app/test/kbsource_test.js` |  |
+| KB-03 | 分支对齐握手：缺分支让用户选或本次不用 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_kb_git.js` |  |
+| KB-06 | 模型模式只注入与 target 分支对齐的文档；手工文档不受分支限制 | 准确性 | P0 | ✅ 已覆盖 | `app/test/kbsource_test.js` |  |
+| KB-01 | 手工上传文档并参与检索 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js`<br>`tests/matrix/m1-shape-matrix.js` | m1 1A/1B 断言 useKb=true 时进度出现「命中知识库」（证明 KB 分支真走到）；1C/1D 覆盖发现检查的 KB 分支。注意 m1 有 5 条断言依赖服务端进度/log 文案原文（「已跳过 2」「按过滤规则跳过 2 个文件」「命中知识库」「2 个评审器并行」「未处理异常」），改文案会连带红，属刻意 |
+| KB-04 | 同步失败用快照 + 如实标注 commit/时间 | 健壮性 | P1 | ✅ 已覆盖 | `app/test/kbsource_test.js` |  |
+| KB-05 | 单分支 200 篇 / 2MB / 单篇 512KB 截断并标「已截断」；单仓库最多 5 个来源 | 功能 | P1 | ✅ 已覆盖 | `app/test/kbsource_test.js` |  |
+| KB-07 | agent 模式文档按原目录落 .argus/kb/<仓库名>，可按路径直读 | 功能 | P1 | ✅ 已覆盖 | `app/test/agentctx_test.js` |  |
+| KB-08 | kbgit/ 是缓存：删掉不影响配置与已同步文档，下次生成重拉 | 健壮性 | P2 | ❌ 缺口 | — | 缓存可删语义无用例 |
+
+## 规则库（2 条：✅2 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| RUL-01 | 维度开关 + 自定义规则注入提示词 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| RUL-02 | 停用维度不进提示词；自定义规则原文注入检查提示词 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js`<br>`app/test/e2e_team.js` |  |
+
+## GitLab（6 条：✅4 ⚠️0 ❌2 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| GL-06 | Webhook：令牌校验失败直接拒绝、同 MR 同头提交并发只跑一次 | 安全 | P0 | ✅ 已覆盖 | `app/test/hardening_test.js` |  |
+| GL-01 | 导入 MR（合成 diff 头）+ 打开 MR | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| GL-02 | 回写评论（范围 1/2/3）+ Webhook 幂等 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| GL-04 | merge 事件自动归档进报告中心 | 功能 | P1 | ❌ 缺口 | — | merge 归档零用例；webhook 只测幂等与令牌（hardening） |
+| GL-03 | 未配置时状态明确、接口可预期报错 | 健壮性 | P2 | ✅ 已覆盖 | `app/test/e2e_smoke.js` |  |
+| GL-05 | 纯 MR 模式无本地仓库时退回模型直连；MR 模式预览不支持给出提示 | 健壮性 | P2 | ❌ 缺口 | — | 降级路径无用例 |
+
+## 报告（6 条：✅4 ⚠️2 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| RPT-01 | 导出 HTML/Markdown（自包含）+ 归档快照 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| RPT-04 | 归档是冻结快照：之后说明/发现再变，归档件不变 | 功能 | P0 | ⚠️ 部分 | `app/test/run_tests.js` | 只测「归档→列表→读取→删除」；没有「归档后改产物，再读归档件仍为旧内容」的断言。建议补在 run_tests 报告中心块 |
+| RPT-06 | 报告内容完整性：执行摘要/风险清单/说明汇编/讨论纪要/模型透明度附录 | 准确性 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| RPT-02 | 讨论纪要 + 模型透明度附录 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| RPT-03 | 报告中心列表/查看/删除（不影响源报告） | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| RPT-05 | 报告中心删除只清归档，不影响源评审与产物 | 功能 | P1 | ⚠️ 部分 | `app/test/run_tests.js` | 测了删除后归档消失；未断言源 store 的说明/发现仍在 |
+
+## 团队与权限（10 条：✅7 ⚠️3 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| AUTH-01 | 首次创建所有者 / 邀请制 / 关闭注册 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_auth.js` |  |
+| AUTH-02 | 五级角色权限矩阵（越权必须 403） | 安全 | P0 | ✅ 已覆盖 | `app/test/e2e_team.js` |  |
+| AUTH-03 | viewer 仓库路径白名单 | 安全 | P0 | ✅ 已覆盖 | `app/test/security_test.js` |  |
+| AUTH-04 | 会话：落盘重启不掉线、停用即失效、7 天过期 | 功能 | P0 | ✅ 已覆盖 | `app/test/session_test.js` |  |
+| AUTH-08 | 密码 scrypt + 随机盐，users.json 不明文落盘 | 安全 | P0 | ✅ 已覆盖 | `tests/checks/c1-credentials.js` | 直接读磁盘 users.json 校验 scrypt+随机盐，不信任接口自述 |
+| AUTH-05 | 同机多实例会话互不顶替（cookie 带端口） | 功能 | P1 | ✅ 已覆盖 | `app/test/multi_instance_auth_test.js` |  |
+| AUTH-06 | 登录限流与锁定 | 安全 | P1 | ✅ 已覆盖 | `app/test/e2e_team.js` |  |
+| AUTH-07 | 用户管理：创建（显示名可选）/ 改角色 / 重置密码只展示一次 / 停用 / 删除 | 功能 | P1 | ⚠️ 部分 | `app/test/security_test.js`<br>`app/test/run_tests.js` | 只有路由权限断言；创建/重置/停用/删除的行为无用例 |
+| AUTH-10 | cookieName 自定义；旧名 crv_token 只读兼容 | 兼容 | P1 | ⚠️ 部分 | `app/test/multi_instance_auth_test.js` | 端口隔离已覆盖；旧 cookie 名兼容与自定义名称未断言 |
+| AUTH-09 | 预置所有者 auth.owner 跳过引导；auth.enabled:false 免登录 | 功能 | P2 | ⚠️ 部分 | `app/test/e2e_smoke.js` | 仅 e2e_smoke（manual，不纳入自动跑）触及；auth.owner 分支无用例 |
+
+## 数据与部署（8 条：✅4 ⚠️1 ❌0 🔧3）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| DATA-07 | 站点目录不得指向 app/public 之内（init 校验） | 安全 | P0 | ✅ 已覆盖 | `app/test/security_test.js` |  |
+| DATA-01 | 站点工作目录热切换 + 数据布局 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| DATA-02 | v1 数据目录直接可用（锚点一致） | 兼容 | P1 | ✅ 已覆盖 | `app/test/consistency_test.js` |  |
+| DATA-04 | 启动前自检（Node/git/端口/文件/目录） | 发布 | P1 | 🔧 人工 | — | 需要真实包与系统环境，发布时人工跑 ./start.sh --check |
+| DATA-08 | 数据布局与命名（reviews/flowcharts/kb/kbgit/intents/meta/reports/rules.json/users.json/site.json） | 兼容 | P1 | ⚠️ 部分 | `app/test/run_tests.js`<br>`app/test/consistency_test.js` | 产物 v1 读取有覆盖；目录清单未逐项断言（漏一个目录不会报错） |
+| DATA-03 | 企业组件：S3/MinIO、SQLite/PG、Redis 队列（缺配置明确报错） | 功能 | P2 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
+| DATA-05 | CRV_HOST / 端口 / 反代路径 | 功能 | P2 | 🔧 人工 | — | 需真实部署环境：改 CRV_HOST=0.0.0.0、换端口、反代前缀后各访问一次（含 cookie 路径）；自动化只能测进程内路由，测不到绑定与反代 |
+| DATA-06 | 备份=拷贝整目录；迁移=拷到同路径后站点引导指过去 | 功能 | P2 | 🔧 人工 | — | 属部署动作，需真实两套目录人工验证；无自动化价值 |
+
+## 评测台（5 条：✅4 ⚠️0 ❌1 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| BENCH-05 | 仅 owner 可见可用（入口隐藏 + 接口 403），设置开关显式开启 | 安全 | P1 | ❌ 缺口 | — | 路由权限表存在，但没有测非 owner 调 bench 接口 403 的用例 |
+| BENCH-01 | 多模式对比 + 六维权重 + 匿名 A/B/C + 推荐 | 功能 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
+| BENCH-02 | 存为副本多版本共存；同比对校验；列表当前比对置顶；改名与恢复自动名 | 功能 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
+| BENCH-03 | 评委匿名 A/B/C + 逐处乱序；映射只存评分记录 | 准确性 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
+| BENCH-04 | 六维权重归一化 / 存为默认 / 报告内实时重算不改归档 | 准确性 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
+
+## UI 布局（14 条：✅2 ⚠️4 ❌8 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| UI-01 | 三档视口（1440/1024/768）关键区块可见且不重叠 | UI布局 | P0 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 实跑 55 通过 / 0 失败：三档下文件树/diff/评审栏可见、两两重叠=0、抽屉不压树且可点；768 实测 scrollWidth=innerWidth=768（页头不再溢出）。三处 skip 是「代码行尚未加载」类条件跳过 |
+| UI-02 | 长路径/长标题不撑破布局（省略号，不横向溢出） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | 超长英文名/中文名/深目录，文件树行、diff 标题、抽屉节点三处都量 scrollWidth 或省略号；三档视口全通过 |
+| UI-03 | 任务进度框与工具条不遮挡（折叠态高度受控） | UI布局 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | ui_skipdir 有几何护栏，未覆盖进度框遮挡 |
+| UI-05 | 抽屉/弹窗层级正确（说明卡、旅程抽屉、设置三者的遮挡关系） | UI布局 | P1 | ⚠️ 部分 | `tests/ui/u1-layout.js` | u1 全绿：抽屉展开不覆盖文件树、diff 区仍可 elementFromPoint 命中、关闭后文件树恢复可点、抽屉内可交互。说明卡与设置弹窗的层级仍未单独断言，故 partial |
+| UI-06 | 页脚固定贴可视区底部：diff 再长也不把页脚顶出屏幕 | UI布局 | P1 | ❌ 缺口 | — | FAQ 明确承诺，零几何断言。建议 u1-layout 在 1440/768 两档断言 footer.bottom ≈ viewport.height |
+| UI-08 | 窄屏（≤768）代码/旅程抽屉变底部浮层 + 遮罩；宽屏为非模态无遮罩 | UI布局 | P1 | ❌ 缺口 | — | u1 在 768 只验证「抽屉不覆盖文件树/diff、仍可点」（侧栏形态），未验证 docs 承诺的「窄屏变底部浮层 + 遮罩」。需按 CSS 断点断言遮罩存在与浮层位置 |
+| UI-09 | 空状态不塌：未加载差异 / 无说明 / 旅程空 / 报告空 / 知识库空 | UI布局 | P1 | ⚠️ 部分 | `app/test/ui_journey_degrade.js` | 旅程空态有覆盖；其余空态无「有文案+有下一步按钮+不塌」断言 |
+| UI-10 | 长列表（发现清单/评论/用户/报告）在弹窗内滚动，不撑破弹窗 | UI布局 | P1 | ❌ 缺口 | — | 100+ 条发现/评论的弹窗高度无压测 |
+| UI-11 | 主区内部滚动、工具条 sticky，长 diff 能滚到底且工具条始终可点 | UI布局 | P1 | ❌ 缺口 | — | 滚动容器与 sticky 无断言；与 UI-02/UI-03 同属几何护栏 |
+| UI-13 | 浮层不越出视口：toast / 成本确认窗 / 窄屏抽屉在小视口内可见可关 | UI布局 | P1 | ❌ 缺口 | — | 768 高以下 toast 与弹窗底部按钮可点性无断言 |
+| UI-04 | 暗色模式：文字与背景对比度达标（关键面板） | UI布局 | P2 | ⚠️ 部分 | `tests/ui/u1-layout.js` | u1 自算相对亮度：文件树 12.75 / diff 正文 12.75 / 评审栏 6.57 / 行号 6.21 达标；目录名 4.49、hunk 头 4.45 未达 AA 4.5，用例按 4.4 放行并打印实测值。待设计调色后收紧阈值 |
+| UI-07 | 配置区 / 评审栏 / 文件树 收起展开后高度受控且选择被记住 | UI布局 | P2 | ❌ 缺口 | — | 折叠记忆与折叠后主区高度无断言 |
+| UI-12 | 明暗主题切换生效并写入 localStorage(crv_theme)，刷新保持 | UI布局 | P2 | ❌ 缺口 | — | 主题切换零用例（与 UI-04 对比度分开：这里测生效与持久化） |
+| UI-14 | 顶栏「文档」新窗口不丢当前比对现场；页脚微信号点击复制并提示 | UI布局 | P2 | ❌ 缺口 | — | target=_blank 与复制回退（http 无剪贴板权限）无断言 |
+
+## 准确性（16 条：✅9 ⚠️4 ❌3 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| ACCU-01 | 文件树计数 = diff 实际 hunk 数（含过滤后口径） | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_skipdir.js`<br>`tests/ui/u2-accuracy.js` | u2 断言每个文件 N/M 的分子=已有说明数、分母=实际 hunk 数，且分母之和 == /api/diff.totalHunks |
+| ACCU-02 | 覆盖率 N/M 与产物条数一致；补齐计数不虚报 | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 对「已覆盖 N/M 处」与 store.hunks、diff 文件标题三处对账 |
+| ACCU-03 | 行号/锚点跳转准确（点节点跳到对应行） | 准确性 | P0 | ⚠️ 部分 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 已校验「点第 k 个节点 → 高亮 hunk id == order[k-1]」并滚进可视区、连点两次不错位；仍未校验行内像素偏移（锚点落到 hunk 内哪一行） |
+| ACCU-05 | 旅程顺序 = diff 顺序不重排（顺序只影响走读，不影响 diff） | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_journey_degrade.js` |  |
+| ACCU-06 | 评论/发现/说明挂在正确文件与 hunk（路径解析正确） | 准确性 | P0 | ✅ 已覆盖 | `app/test/diffparse_test.js` |  |
+| ACCU-07 | 严重度计数一致：riskBadges = 发现清单 = 报告/归档列表 | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c2-counts.js` | 产物/刷新回显/处置 summary/归档报告 四处计数一致 |
+| ACCU-13 | 去重不重复：同 hunk 同标题合并 / 重复同步不累积 / 重试不追加旧发现 | 准确性 | P0 | ✅ 已覆盖 | `app/test/kbsource_test.js`<br>`app/test/run_tests.js` |  |
+| ACCU-14 | 覆盖数三处一致：文件树 1/4、顶部「已覆盖 N 处」、抽屉覆盖 chip | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_live_progress.js`<br>`tests/ui/u2-accuracy.js` | u2 对账：文件树分母之和 == totalHunks、评审栏 N/M == store.hunks、diff 标题 N/M 同口径、生成完成后全点亮一致 |
+| ACCU-04 | 成本估算与实际口径一致（token/价格/×N） | 准确性 | P1 | ✅ 已覆盖 | `app/test/diffparse_test.js` |  |
+| ACCU-08 | 评论区 badge = 线程数（含 AI 草稿）；面板统计与顶栏一致 | 准确性 | P1 | ❌ 缺口 | — | count 与统计文案无对账用例 |
+| ACCU-09 | 旅程「第 N/M 步」「已确认 x/y」与节点数一致，已确认不超总数 | 准确性 | P1 | ⚠️ 部分 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 已对账「共 N 步」与 order.length、chip 两个 N；「已确认 x/y」仍未断言 |
+| ACCU-10 | 并行模式成本 ×N 的 N = 实际评审器数（主模型 + 副模型 + agent） | 准确性 | P1 | ❌ 缺口 | — | 预估文案的 ×N 与真实评审器集合无对账用例 |
+| ACCU-12 | 排序稳定：同严重度不乱序 / 报告按归档时间倒序 / 分支按提交时间倒序 | 准确性 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 分支排序有覆盖；发现同级稳定排序与报告列表顺序未断言 |
+| ACCU-15 | 非 ASCII（中文）路径在 core.quotepath=true 下的八进制转义需还原 | 准确性 | P1 | ✅ 已覆盖 | `tests/matrix/m2-diffpath-fuzz.js` | 原 GAP-1：v2.15.19 修复（diffparse 改按字节累加后 UTF-8 解回），m2 Z2 已翻成正例：path 精确等于 db/数据.py，且该 path 能取回 diff |
+| ACCU-16 | 成本弹窗「仅补缺失」的文件数/改动处 = 仍有未覆盖改动的文件与该文件改动处之和 | 准确性 | P1 | ⚠️ 部分 | `tests/ui/u2-accuracy.js` | u2 实跑 2 红：界面显示「文件数 4 · 改动处 6」，按「仅补缺失」期望 3 个文件 / 5 处。需产品确认真实口径：若确应只算缺失，则是前端 scope=missing 统计 bug |
+| ACCU-11 | 耗时口径：单文件「✓ N/M 处说明（x s）」；历史未记录显示「—」而非 0 | 准确性 | P2 | ❌ 缺口 | — | bench 客观指标与进度行的耗时口径未断言 |
+
+## 健壮性（9 条：✅8 ⚠️0 ❌1 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| ROB-01 | 同一评审不并行两个任务；排队可取消 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/ui_busy_guard.js` |  |
+| ROB-02 | 关浏览器任务继续；重启断点续跑 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/job_background_test.js` |  |
+| ROB-05 | 并发：两仓库同时生成互不影响；同仓库两分支不丢更新 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/concurrency_test.js` |  |
+| ROB-08 | 解析出的 path 必须能在真实仓库回取，否则占位块永远「加载中」（假路径） | 健壮性 | P0 | ✅ 已覆盖 | `tests/matrix/m2-diffpath-fuzz.js`<br>`tests/matrix/m1-shape-matrix.js` | m2 随机 60 组 + 重命名/删除/空格/中文定向（属性 P1/P2）；m1 3.2/3.3 在真实 HTTP 链路上验同形态 |
+| ROB-03 | 请求超时原地重试；模型端点返回 HTML 有明确报错 | 健壮性 | P1 | ✅ 已覆盖 | `app/test/timeout_test.js` |  |
+| ROB-04 | 二进制 / 纯模式变更（chmod、0 字节）的处理 | 健壮性 | P1 | ✅ 已覆盖 | `app/test/diffparse_test.js`<br>`tests/matrix/m1-shape-matrix.js` | m1 3.6 二进制 png → skipped=binary；3.7 0 字节 + 纯 chmod → skipped=mode-only。原条目里的「空 diff」不在本条，见 ROB-09 |
+| ROB-07 | 服务进程不在时提示「无法连接本地服务（127.0.0.1:端口）」而非永久转圈 | 健壮性 | P1 | ❌ 缺口 | — | 前端断线文案无断言 |
+| ROB-09 | diff 形态边界：纯重命名（内容不变、无 hunk）/ 两分支无差异 / 超长行 / CRLF | 健壮性 | P1 | ✅ 已覆盖 | `tests/matrix/m1-shape-matrix.js` | m1 8.3 纯重命名（R + oldPath + hunks=0 + skipped=mode-only）、8.4 该 path 仍可取回；8.5 20 万字符单行不丢 hunk、8.7 回取后 >10 万字符内容完整；8.6 CRLF 不丢 hunk、8.8 回取后行仍以 + 开头；空 diff 见 7.1~7.5；8.2 是三者同仓的集合断言 |
+| ROB-06 | 队列：done/error/canceled 记录 7 天清理；progress 环形缓冲 ≤200 条 | 健壮性 | P2 | ✅ 已覆盖 | `app/test/hardening_test.js`<br>`app/test/consistency_test.js` |  |
+
+## 安全（6 条：✅5 ⚠️1 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| SEC-01 | 产物 key / 路径穿越 / 分支名注入 | 安全 | P0 | ✅ 已覆盖 | `app/test/security_test.js` |  |
+| SEC-02 | API Key 一律脱敏（回显、错误信息、note、报告） | 安全 | P0 | ✅ 已覆盖 | `app/test/findings_fail_test.js` |  |
+| SEC-03 | XSS：评论/说明/文件名不当 HTML 执行 | 安全 | P0 | ⚠️ 部分 | `app/test/security_test.js` | 有 esc 约定，缺针对性用例 |
+| SEC-06 | 桥接只允许回环地址；agentToken 不外送、agentEnv 只回键名 | 安全 | P0 | ✅ 已覆盖 | `app/test/security_test.js` |  |
+| SEC-04 | 请求体坏 JSON → 400；超过上限 → 413（不静默吞） | 安全 | P1 | ✅ 已覆盖 | `app/test/hardening_test.js` |  |
+| SEC-05 | 产物幽灵条目剪枝（删产物后 hunks/findings/comments/threads/flowcharts 不残留） | 健壮性 | P1 | ✅ 已覆盖 | `app/test/hardening_test.js` |  |
+
+## 发布（6 条：✅5 ⚠️0 ❌1 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| REL-01 | 版本号一致（VERSION / index.html ?v= / 包名） | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
+| REL-02 | 包内文件与工作区逐字节一致（不含中间态） | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
+| REL-03 | 同名版本禁止重打（不同 HEAD 必须升版本） | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
+| REL-04 | 发版前必须有干净的、对应当前 HEAD 的测试报告 | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
+| REL-05 | 文档与功能同步（docs_check 关键词覆盖） | 发布 | P1 | ✅ 已覆盖 | `app/test/docs_check.js` |  |
+| REL-06 | 前端资源 ?v= 与服务端 /api/version 不一致时版本徽标变黄；静态资源 no-cache | 发布 | P1 | ❌ 缺口 | — | 版本徽标一致性无断言（FAQ 承诺的排障入口） |
+
+## 守卫（3 条：✅3 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| GD-01 | 越界引用（函数内引用外层局部变量） | 健壮性 | P0 | ✅ 已覆盖 | `tests/guards/g1-scope.js` | v2.15.16 事故 |
+| GD-02 | 三态契约存在性（失败/未执行 不得等于 无发现） | 健壮性 | P0 | ✅ 已覆盖 | `tests/guards/g2-three-state.js` |  |
+| GD-03 | 禁止新增静默 catch（基线棘轮） | 健壮性 | P1 | ✅ 已覆盖 | `tests/guards/g3-silent-catch.js` |  |
+
+## P0 缺口（阻断发版）
+
+当前没有 P0 缺口。
+
+## 清单校验
+
+通过：编号唯一、`cases` 指向的文件全部存在、状态与 `cases` 自洽。
+
+## 怎么跑
+
+```bash
+node tests/run-all.js                 # 全量（含浏览器 UI，最慢）
+node tests/run-all.js --fast          # 跳过浏览器，约 1 分钟
+node tests/run-all.js --only=guards   # 只跑某组：guards | matrix | ui | legacy
+node tests/run-all.js --only=guards --fast   # 只跑守卫，最快的一道自检
+node tests/coverage-report.js         # 重新生成本文件
+```
+
+`run-all.js` 会顺带校验本清单：`cases` 指向的文件必须存在，且 P0 缺口会让结论变成「不通过」。
+浏览器级用例（`app/test/ui_*.js`、`tests/ui/u*.js`）需要 playwright-core 与本地 chromium；
+`--fast` 会跳过它们，CI 里建议「快跑 --fast + 发版前跑全量」。
+
+## 怎么加条目
+
+1. 打开 `tests/coverage.json`，在对应 `area` 里加一条：
+
+```json
+{ "id": "VIEW-99", "area": "走读视图", "title": "一句话说清用户能看到/做到什么",
+  "type": "功能", "priority": "P1", "status": "gap", "cases": [],
+  "note": "缺什么、谁来补" }
+```
+
+2. 能写用例就先写用例，再把真实路径填进 `cases`（可带 `#小节名`）；**不要填还没落盘的文件**。
+3. 编号沿用「区域缩写-两位序号」（如 `VIEW-16`）；冲突就往后顺延，不要复用已废弃的编号——报告和事故复盘都按编号引用。
+4. 跑 `node tests/coverage-report.js` 重新生成本文件，再跑 `node tests/run-all.js --only=guards --fast` 验证。
+
+约定：`status=covered` 必须有 `cases`；`status=gap` 的 `note` 必须写清缺口与责任人/补法，
+否则这份清单会退化成一张「看起来都覆盖了」的装饰品。
+

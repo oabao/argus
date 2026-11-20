@@ -94,6 +94,18 @@ header {
 }
 /* 品牌区：名称 + 渐变副标 */
 header .brand { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+/* v2.15.19：窄屏（≤980，含 768 半屏）头部不再硬撑一行 —— 实测 768 下子项合计约 950px，
+   整页被撑出横向滚动条（tests/ui/u1-layout.js 的几何断言就是抓这个）。
+   做法：允许换行 + 收窄内边距 + 隐藏纯装饰的副标/版本徽标；断点不设 720，是因为 768 正好在它之外。 */
+@media (max-width: 980px) {
+  header {
+    height: auto; min-height: 54px; flex-wrap: wrap;
+    padding: 4px var(--sp-3); row-gap: 2px;
+  }
+  header .sub, header .ver-badge { display: none; }
+  header .hdr-divider { display: none; }
+  header .hdr-nav, header .hdr-tools, header .hdr-account { gap: 4px; }
+}
 header .logo { font-size: 16px; font-weight: 700; letter-spacing: 0.5px; color: var(--header-fg); }
 header .logo .ver { display: none; }
 header .ver {
