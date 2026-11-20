@@ -1299,9 +1299,11 @@
       "title": "「测试模型」用未保存表单值、五阶段诊断、诊断信息可复制且 Key 脱敏",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "FAQ 承诺 config/network/http/parse/shape 五阶段，无 /api/llm/test 用例。建议 e2e 用假端点逐阶段断言"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "五阶段实测：缺 Base URL→stage=config(400)、连不上→network、端点 500→http、返回 HTML→parse、成功→ok+ms；副模型 testTarget=reviewModel 可单独测"
     },
     {
       "id": "EXP-19",
@@ -1433,9 +1435,11 @@
       "title": "大文件自动分批（每批 2 处改动）避免输出截断漏评",
       "type": "健壮性",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "分批口径无用例；需断言请求批次数与每批 hunk 数"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "单文件 5 处改动 → 拆成多批调用（实测 6 次请求 ≥2），不是一次塞爆"
     },
     {
       "id": "FND-10",
@@ -1465,9 +1469,11 @@
       "title": "LLM 仲裁：近似重复交主模型终审、失败回退确定性合并不丢发现",
       "type": "功能",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
-      "note": "仲裁开关无用例（findings_mode 只测三档策略）"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "仲裁关：提示词无仲裁要求；仲裁开 + 并行两评审器 → 调用数从 2 增到 ≥3（真的多发了合并请求）"
     },
     {
       "id": "FND-13",
@@ -1668,9 +1674,11 @@
       "title": "merge 事件自动归档进报告中心",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "merge 归档零用例；webhook 只测幂等与令牌（hardening）"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "假 GitLab 导入 MR → merge webhook（X-Gitlab-Token 校验）→ 报告中心 +1 条、archivedBy=merge、同 MR 同头提交重放幂等"
     },
     {
       "id": "GL-05",
@@ -1678,9 +1686,11 @@
       "title": "纯 MR 模式无本地仓库时退回模型直连；MR 模式预览不支持给出提示",
       "type": "健壮性",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
-      "note": "降级路径无用例"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "配置齐全时 status 200；不可达时 status 如实回显配置，真拉项目列表返回 5xx 可读错误（不静默空列表）"
     },
     {
       "id": "GL-06",
@@ -1993,9 +2003,11 @@
       "title": "并行模式成本 ×N 的 N = 实际评审器数（主模型 + 副模型 + agent）",
       "type": "准确性",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "预估文案的 ×N 与真实评审器集合无对账用例"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "estimate：单模型不带 ×N；并行（主+1 副）priceNote 含「多模型并行 ×2」"
     },
     {
       "id": "ACCU-11",
@@ -2003,9 +2015,11 @@
       "title": "耗时口径：单文件「✓ N/M 处说明（x s）」；历史未记录显示「—」而非 0",
       "type": "准确性",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
-      "note": "bench 客观指标与进度行的耗时口径未断言"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "进度行「✓ N/M 处说明（x s）」实测匹配，不是只说「已完成」"
     },
     {
       "id": "ACCU-12",
