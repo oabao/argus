@@ -34,6 +34,14 @@ const LEVELS = ['概念', '组件', '协议'];
 const SKELETON_IN_TOKENS = 2000; // 估价用（骨架一次调用约 2000 输入）
 const PER_HUNK_IN_TOKENS = 60;   // 估价用（填肉每处约 60 输入）
 const PER_HUNK_OUT_TOKENS = 200; // 估价用（填肉每处约 200 输出）
+// v2.15.11：骨架一次调用能塞多少处改动。超过就拆成「先排文件 → 再排文件内」两阶段
+// （一次排 169 处，模型必然漏 id 或输出被 max_tokens 截断 → 必然降级 → 「重试永远没用」）。
+// 阈值允许用环境变量覆盖，测试用小值逼出分批路径；默认 60 是「一次调用输出规模仍然安全」的经验值。
+const SKELETON_BATCH = 60;
+const SKELETON_BATCH_ENV = 'CRG_SKELETON_BATCH';
+const NOTE_MAX = 200;            // stats.note 上限（一句人话原因，直接展示给用户）
+const NOTE_RAW_MAX = 120;        // note 里引用模型原始输出的上限
+const NOTE_REASON_MAX = 60;      // 组合 note 时单条原因的上限（防止多条原因拼爆 200 字）
 
 // ---- §3 节点类型判定（确定性规则，零 token；模型无权参与） ----
 const TEST_DIR_RE = /(^|\/)(__tests__|tests?|specs?|fixtures?|mocks?)\//i;
@@ -48,6 +56,63 @@ const COMMENT_PREFIX_RE = /^(\/\/|#|\/\*|\*|--|<!--)/;
 function cut(s, n) {
   const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
   return t.length > n ? t.slice(0, n) : t;
+}
+
+// stats.note：一句人话原因（≤200 字）。没有原因就是空串 —— 前端据此决定要不要展示
+function clampNote(s) {
+  return cut(s, NOTE_MAX);
+}
+
+// stats.batches：{total, ok, failed} —— 字段类型必须稳定（前端直接展示「第 k/n 批」）
+function normalizeBatches(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const num = v => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const total = num(r.total);
+  const okRaw = num(r.ok);
+  const ok = total ? Math.min(okRaw, total) : okRaw;
+  const failed = r.failed == null ? Math.max(0, total - ok) : num(r.failed);
+  return { total, ok, failed };
+}
+
+// 骨架分批阈值：默认 SKELETON_BATCH，CRG_SKELETON_BATCH 可覆盖（非法值一律落回默认）
+function skeletonBatchLimit() {
+  const raw = String(process.env[SKELETON_BATCH_ENV] == null ? '' : process.env[SKELETON_BATCH_ENV]).trim();
+  if (!raw) return SKELETON_BATCH;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return SKELETON_BATCH;
+  return Math.floor(n);
+}
+
+// 扫一段（可能被截断的）文本里「引号内的 8 位 id」：出现了几个、有几个是完整闭合的。
+// 用来区分「模型输出被 max_tokens 截断」与「模型根本没按 JSON 回」——两者的处置与文案不同。
+function scanQuotedIds(text) {
+  const s = String(text == null ? '' : text);
+  let total = 0;
+  let closed = 0;
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] !== '"') { i++; continue; }
+    let j = i + 1;
+    let val = '';
+    let ended = false;
+    while (j < s.length) {
+      const c = s[j];
+      if (c === '\\') { val += s[j + 1] || ''; j += 2; continue; }
+      if (c === '"') { ended = true; break; }
+      val += c;
+      j++;
+    }
+    if (/^[0-9a-z]{8}$/i.test(val)) {
+      total++;
+      if (ended) closed++;
+    }
+    if (!ended) break;         // 未闭合 → 后面都是被截断的残片，不再统计
+    i = j + 1;
+  }
+  return { total, closed };
 }
 
 // 一个 hunk 所有「变更行」的正文（去掉 diff 的首字符 +/-，再按普通代码看）
@@ -314,9 +379,49 @@ function normalizeJourney(raw, hunks, meta) {
       knowledge: knowledge.length,
       coversAll,
       patched,
-      degraded: m.degraded || null
+      degraded: m.degraded || null,
+      // v2.15.11：失败原因必须带出来（旧版解析失败时一句都不说，用户只能看到「逻辑顺序生成失败」）
+      note: clampNote(m.note),
+      // 骨架分批记账：单次调用时是 {total:1, ok:1, failed:0}；没调用过模型（no-llm 降级）是 {0,0,0}
+      batches: normalizeBatches(m.batches)
     }
   };
+}
+
+// 按文件聚合（文件顺序 = 首次出现顺序，即 git 的路径顺序），供骨架分批使用
+function groupByFile(hunks) {
+  const list = [];
+  const map = new Map();
+  for (const h of Array.isArray(hunks) ? hunks : []) {
+    const f = String((h && h.file) || '');
+    if (!map.has(f)) {
+      const g = { file: f, hunks: [] };
+      map.set(f, g);
+      list.push(g);
+    }
+    map.get(f).hunks.push(h);
+  }
+  return list;
+}
+
+// 把已排好文件顺序的改动组成 ≤ limit 的批：尽量整文件成批；单文件超过 limit 就按 hunk 顺序切块。
+// 批与批之间不交叉文件顺序 —— 合并时按批顺序拼接即可保持「文件顺序 + 文件内模型顺序」。
+function planInnerBatches(hunks, limit) {
+  const n = Math.max(1, Math.floor(limit) || SKELETON_BATCH);
+  const batches = [];
+  let cur = [];
+  const flush = () => { if (cur.length) { batches.push(cur); cur = []; } };
+  for (const g of groupByFile(hunks)) {
+    if (g.hunks.length > n) {
+      flush();                                  // 大文件先冲刷，保证批顺序 = 文件顺序
+      for (let i = 0; i < g.hunks.length; i += n) batches.push(g.hunks.slice(i, i + n));
+      continue;
+    }
+    if (cur.length + g.hunks.length > n) flush();
+    cur = cur.concat(g.hunks);
+  }
+  flush();
+  return batches;
 }
 
 // ---- §5 提示词（逐条落在这里，别只写在文档里） ----
@@ -339,6 +444,34 @@ const SKELETON_SHAPE =
   ' "modules":[{"n":"模块名","summary":"完整句子"}],\n' +
   ' "knowledge":[{"lv":"概念|组件|协议","t":"名称","short":"≤40字","full":[["定义","…"],["关键机制","…"]],' +
   '"arch":["仅组件类：分层，≤4 层"],"why":"≤80字","where":"路径:行","link":"官方文档 · 某节"}]}';
+
+// ---- v2.15.11 骨架分批的两段提示词 ----
+// 阶段一（文件级）：输入只有「每个文件一行」，输出规模 = 文件数量级，169 处改动也只需回 20~40 行路径，
+// 不会被 max_tokens 截断，也不会「漏 id」（漏一个路径只丢一个文件的位置，不影响其它文件）。
+const SKELETON_FILE_RULES = [
+  '1. files 必须包含我给的**每一个**文件路径，且只包含这些路径（漏一个都算失败）。',
+  '2. 排序依据是**逻辑顺序**：入口（路由/命令/消息消费）→ 数据层 → 领域逻辑 → 输出/UI → 配置/文档/测试；' +
+    '同一调用链内的文件必须相邻。',
+  '3. modules 是按模块聚合的改动简介，summary 必须是完整句子（说清这次改了什么，不要写「优化了代码」这种空话）。',
+  '4. knowledge 只写**读懂这次改动必须知道**的理论/组件（最多 6 条），不写本次改动的实现理由。',
+  '5. 组件介绍必须与官方文档一致；拿不准就不写 arch，不要编造模块名，抓不到出处就不写 link。'
+].join('\n');
+
+const SKELETON_FILE_SHAPE =
+  '输出格式（严格 JSON）：\n' +
+  '{"files":["文件路径1","文件路径2","…"],\n' +
+  ' "modules":[{"n":"模块名","summary":"完整句子"}],\n' +
+  ' "knowledge":[{"lv":"概念|组件|协议","t":"名称","short":"≤40字","full":[["定义","…"]],"why":"≤80字","where":"路径:行","link":"官方文档 · 某节"}]}';
+
+// 阶段二（文件内）：每批 ≤ SKELETON_BATCH，order 只含本批 id —— 模型只需排这一批的内部顺序
+const SKELETON_BATCH_RULES = [
+  '1. order 必须包含本批**每一个** hunkId，且只包含本批这些 id（漏一个都算失败）。',
+  '2. 排序依据是**逻辑顺序**：入口（路由/命令/消息消费）→ 数据层 → 领域逻辑 → 输出/UI → 配置/文档/测试；' +
+    '同一调用链内的改动必须相邻。',
+  '3. 只输出本批内部的 order，不要输出 modules / knowledge，也不要输出本批以外的 id。'
+].join('\n');
+
+const SKELETON_BATCH_SHAPE = '输出格式（严格 JSON）：\n{"order":["8位id","…"]}';
 
 const MEAT_SYSTEM =
   '你是资深代码走读向导，正在为「走读顺序」里的每一处改动写节点文案。\n' +
@@ -533,20 +666,82 @@ function createJourney(deps) {
     } catch (e) { return false; }
   }
 
-  // 一次结构化 JSON 调用：本地 agent 优先（能深读仓库），失败/未开启退回模型直连
+  // 一次结构化 JSON 调用：本地 agent 优先（能深读仓库），失败/未开启退回模型直连。
+  // raw 一并带出：失败时要靠它区分「JSON 被截断」与「根本不是 JSON」，并且要能说明开头内容。
   async function askJson({ system, user, repoPath, filePath, ctx }) {
     if (agentReady()) {
       const r = await agent.agentExplain({
         kind: 'journey', repoPath, filePath: filePath || '', header: '', diffText: user, question: system
       });
-      return { json: extractJson(r.answer), via: 'agent', model: r.agent || r.model || 'agent' };
+      const answer = String((r && r.answer) == null ? '' : r.answer);
+      return { json: extractJson(answer), via: 'agent', model: r.agent || r.model || 'agent', raw: answer };
     }
-    const content = await llm.llmChat([{ role: 'system', content: system }, { role: 'user', content: user }]);
-    return { json: extractJson(content), via: 'model', model: modelReady().label || 'model' };
+    const raw = await llm.llmChat([{ role: 'system', content: system }, { role: 'user', content: user }]);
+    const content = String(raw == null ? '' : raw);
+    return { json: extractJson(content), via: 'model', model: modelReady().label || 'model', raw: content };
+  }
+
+  // ---- 敏感串脱敏（note / 进度日志会直接展示给用户，绝不能带出 API Key） ----
+  // 从当前配置里收集需要抹掉的串（读不到配置就只做样式兜底，绝不因此抛错）
+  function secretsOf() {
+    const out = new Set();
+    const push = (v) => {
+      const s = String(v == null ? '' : v).trim();
+      if (s.length >= 6) out.add(s);
+    };
+    try {
+      if (llm && typeof llm.loadSettings === 'function') {
+        const st = llm.loadSettings() || {};
+        push(st.apiKey);
+        push(st.key);
+        push(st.token);
+        for (const k of ['reviewModels', 'models', 'reviewAgents', 'agents']) {
+          for (const it of (Array.isArray(st[k]) ? st[k] : [])) {
+            if (it && typeof it === 'object') { push(it.apiKey); push(it.key); push(it.token); }
+          }
+        }
+      }
+    } catch (e) { /* 读不到配置就只做样式掩码 */ }
+    try {
+      if (llm && typeof llm.resolveLLM === 'function') {
+        const r = llm.resolveLLM() || {};
+        push(r.apiKey); push(r.key); push(r.token);
+      }
+    } catch (e) { /* 未配置模型时会抛，忽略 */ }
+    return [...out];
+  }
+
+  function redact(text) {
+    let s = String(text == null ? '' : text);
+    for (const sec of secretsOf()) s = s.split(sec).join('***');
+    return s
+      .replace(/sk-[A-Za-z0-9_\-]{6,}/g, '***')
+      .replace(/(Bearer\s+)[A-Za-z0-9._\-]{6,}/gi, '$1***')
+      .replace(/((?:api[_-]?key|apiKey|token|secret)\s*[:=]\s*)["']?[^\s，。；)）"']{6,}["']?/gi, '$1***');
+  }
+
+  // 进度日志/note 里的「一句原因」：脱敏 + 截断（异常信息也可能带出 Key）
+  function reasonText(msg) {
+    return cut(redact(msg), NOTE_REASON_MAX);
+  }
+
+  // 一次模型输出为什么不能用：给 note 用的一句话（已脱敏、长度受控）
+  function jsonReason(raw) {
+    const s = redact(raw).trim();
+    if (!s) return '模型返回了空内容';
+    const scan = scanQuotedIds(s);
+    const closedTail = s[s.length - 1] === '}' || s[s.length - 1] === ']';
+    if (scan.total > 0 && !closedTail) {
+      return `模型输出疑似被截断（${scan.total} 个 id 只闭合到第 ${scan.closed} 个）`;
+    }
+    return `模型输出不是合法 JSON（开头：${cut(s, NOTE_RAW_MAX)}）`;
   }
 
   // 确定性降级：order 按「文件路径 + 行号」，t 用 header 提炼，m 用一级目录，knowledge 空
+  // meta 可带 { mode, model, note, batches }：**模型参与过但失败**时 mode 必须是 model/agent，
+  // 只有「压根没配模型也没 agent」才写 rule —— 来源标注不许说谎（INV-7）。
   function degrade(hunks, meta, ctx, reason) {
+    const m = meta && typeof meta === 'object' ? meta : {};
     const sorted = sortByPath(hunks);
     const rawNodes = {};
     for (const h of sorted) {
@@ -555,7 +750,7 @@ function createJourney(deps) {
     const modules = [];
     for (const h of sorted) {
       const n = moduleOf(h.file);
-      if (!modules.some(m => m.n === n)) {
+      if (!modules.some(m2 => m2.n === n)) {
         const count = sorted.filter(x => moduleOf(x.file) === n).length;
         modules.push({ n, summary: `${n}：本次改动涉及 ${count} 处代码，已按文件与行号顺序排列。` });
       }
@@ -565,9 +760,17 @@ function createJourney(deps) {
         ? '逻辑顺序生成失败：本次按「文件路径 + 行号」排序（顺序仍完整，可手动拖动调整）'
         : '未检测到可用模型/本地 agent：按「文件路径 + 行号」生成代码顺序（逻辑顺序降级）');
     }
-    // mode:'rule' —— 本次没有任何模型/agent 参与，来源必须如实标成规则生成
+    const usedModel = m.mode === 'model' || m.mode === 'agent';
     const j = normalizeJourney({ order: sorted.map(h => h.id), nodes: rawNodes, edges: {}, modules, knowledge: [] },
-      hunks, { mode: 'rule', model: '', degraded: reason || 'no-llm', at: meta && meta.at });
+      hunks, {
+        // rule = 本次没有任何模型/agent 参与；模型参与过（哪怕失败）就如实写它参与过
+        mode: usedModel ? m.mode : 'rule',
+        model: usedModel ? cut(m.model, 80) : '',
+        degraded: reason || 'no-llm',
+        at: m.at,
+        note: usedModel ? m.note : '',
+        batches: usedModel ? m.batches : { total: 0, ok: 0, failed: 0 }
+      });
     j.stats.patched = 0; // 降级路径的节点是服务端自己生成的，不算「模型漏了」
     return j;
   }
@@ -588,7 +791,216 @@ function createJourney(deps) {
       SKELETON_SHAPE
     ].filter(Boolean).join('\n');
     const r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: payload.repo, ctx });
-    return r;
+    // 解析失败时把原因一并带出（旧版这里什么都不说，任务日志里只剩一句「逻辑顺序生成失败」）
+    const bad = !r.json || typeof r.json !== 'object' || !Array.isArray(r.json.order);
+    return Object.assign({}, r, {
+      note: bad ? jsonReason(r.raw) : '',
+      batches: bad ? { total: 1, ok: 0, failed: 1 } : { total: 1, ok: 1, failed: 0 },
+      degraded: null
+    });
+  }
+
+  // ②-2 骨架分批（改动数 > 阈值）：先排文件、再排文件内。
+  // 为什么这样拆：一次把 169 个 id 交给模型，输出必然超 max_tokens 或漏 id（→ 必然降级，
+  // 重试是同一个必然失败的调用）；而「文件数量级」的输出（几十行路径）永远塞得下。
+  // 失败只影响该批（该批按路径顺序），并在 stats.note 里如实写明原因。
+  async function buildSkeletonBatched(hunks, payload, ctx, cacheDocs, limit) {
+    const per = Math.max(1, Math.floor(limit) || SKELETON_BATCH);
+    const groups = groupByFile(hunks);
+    const notes = [];
+    let via = agentReady() ? 'agent' : 'model';
+    let modelName = '';
+    let batchesTotal = 0;
+    let batchesOk = 0;
+    let batchesFailed = 0;
+    const cacheBlock = cacheDocs.length
+      ? '\n\n【已有组件描述（上次生成时写入缓存，请沿用其口径，不要改写）】\n' +
+        cacheDocs.map(d => `- ${d.name}：${d.short}`).join('\n')
+      : '';
+    if (ctx) ctx.report(`改动较多（${hunks.length} 处 / ${groups.length} 个文件，超过单次 ${per} 处的上限）：` +
+      '骨架改为分批 —— 先排文件顺序，再按批排文件内顺序');
+
+    // ---- 阶段一：文件级顺序（输出规模只有文件数量级） ----
+    // 只有 1 个文件时这一步排不出新东西，但仍然值得调用：modules / knowledge 只能在这一步拿到
+    let fileOrder = groups.map(g => g.file);
+    let modules = [];
+    let knowledge = [];
+    if (groups.length) {
+      batchesTotal++;
+      const user = [
+        `本次改动涉及 ${groups.length} 个文件、共 ${hunks.length} 处改动。请只对这 ${groups.length} 个文件排阅读顺序：`,
+        groups.map((g) => {
+          const first = g.hunks[0] || {};
+          return `[FILE] ${g.file}  ${g.hunks.length} 处改动  首处：${headerSummary(first, (first.lines || []).length)}`;
+        }).join('\n'),
+        '',
+        SKELETON_FILE_RULES,
+        '',
+        cacheBlock,
+        SKELETON_FILE_SHAPE
+      ].filter(Boolean).join('\n');
+      let r = null;
+      let stage1Ok = false;
+      let failReason = '';
+      try {
+        r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: payload.repo, ctx });
+      } catch (e) {
+        failReason = `调用失败（${reasonText(e.message)}）`;
+        r = null;
+      }
+      if (r) {
+        via = r.via || via;
+        modelName = r.model || modelName;
+        const parsed = r.json;
+        const wanted = new Set(fileOrder);
+        const got = [];
+        const seen = new Set();
+        for (const rawPath of (parsed && Array.isArray(parsed.files) ? parsed.files : [])) {
+          const p = String(rawPath == null ? '' : rawPath).trim().replace(/^\.\//, '');
+          const hit = wanted.has(p) ? p : (wanted.has(p.replace(/\\/g, '/')) ? p.replace(/\\/g, '/') : '');
+          if (!hit || seen.has(hit)) continue;
+          got.push(hit); seen.add(hit);
+        }
+        if (got.length) {
+          const missed = fileOrder.filter(f => !seen.has(f));
+          for (const f of missed) got.push(f);      // 模型漏的文件按原顺序补到末尾
+          fileOrder = got;
+          stage1Ok = true;
+          modules = Array.isArray(parsed.modules) ? parsed.modules : [];
+          knowledge = Array.isArray(parsed.knowledge) ? parsed.knowledge : [];
+          if (missed.length && ctx) {
+            ctx.report(`  ① 文件级顺序：模型给了 ${got.length - missed.length}/${groups.length} 个文件，` +
+              `漏的 ${missed.length} 个按代码顺序补到末尾`);
+          }
+        } else {
+          failReason = parsed
+            ? `模型返回的 files 里没有一个能对上的文件路径（给了 ${Array.isArray(parsed.files) ? parsed.files.length : 0} 个）`
+            : jsonReason(r.raw);
+        }
+      }
+      if (stage1Ok) {
+        batchesOk++;
+      } else {
+        batchesFailed++;
+        notes.push(`文件级排序失败（${failReason || '模型输出不可用'}），文件按代码顺序`);
+        if (ctx) ctx.report(`  ⚠ 骨架分批：文件级排序失败（${failReason || '模型输出不可用'}），文件按代码顺序`);
+      }
+    }
+
+    // ---- 阶段二：按「文件顺序」组批，逐批只排批内顺序 ----
+    const orderedInput = [];
+    const byFile = new Map(groups.map(g => [g.file, g]));
+    for (const f of fileOrder) {
+      const g = byFile.get(f);
+      if (g) for (const h of g.hunks) orderedInput.push(h);
+    }
+    const plans = planInnerBatches(orderedInput, per);
+    const finalOrder = [];
+    let innerOk = 0;
+    let innerFailed = 0;
+    let firstFailReason = '';
+    let canceled = false;
+    for (let bi = 0; bi < plans.length; bi++) {
+      const batch = plans[bi];
+      const batchIds = new Set(batch.map(h => h.id));
+      if (ctx && typeof ctx.isCanceled === 'function' && ctx.isCanceled()) {
+        const left = plans.length - bi;
+        batchesTotal += left;
+        batchesFailed += left;
+        innerFailed += left;
+        canceled = true;
+        notes.push(`已取消：${left} 批未排，这些批按代码顺序`);
+        if (ctx) ctx.report(`已取消：骨架剩余 ${left} 批未处理（这些批按代码顺序）`);
+        for (let k = bi; k < plans.length; k++) for (const h of sortByPath(plans[k])) finalOrder.push(h.id);
+        break;
+      }
+      batchesTotal++;
+      const user = [
+        `本批 ${batch.length} 处改动（只排本批内部的阅读顺序）：`,
+        batch.map(skeletonLine).join('\n'),
+        '',
+        SKELETON_BATCH_RULES,
+        '',
+        SKELETON_BATCH_SHAPE
+      ].filter(Boolean).join('\n');
+      let r = null;
+      let batchErr = '';
+      try {
+        r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: payload.repo, ctx });
+      } catch (e) {
+        r = null;
+        batchErr = reasonText(e.message);
+      }
+      if (r) {
+        via = r.via || via;
+        modelName = r.model || modelName;
+      }
+      const parsed = r && r.json;
+      let okIds = [];
+      let failReason = '';
+      if (!r) {
+        failReason = `调用失败（${batchErr || '未知错误'}）`;
+      } else if (!parsed || !Array.isArray(parsed.order)) {
+        failReason = jsonReason(r.raw);
+      } else {
+        const seen = new Set();
+        for (const rawId of parsed.order) {
+          const id = String(rawId);
+          if (!batchIds.has(id) || seen.has(id)) continue;
+          okIds.push(id); seen.add(id);
+        }
+        if (!okIds.length) {
+          failReason = `模型返回的 order 里没有一个能对上的 id（给了 ${parsed.order.length} 个，全部非法）`;
+        }
+      }
+      if (!okIds.length) {
+        batchesFailed++;
+        innerFailed++;
+        if (!firstFailReason) firstFailReason = failReason;
+        if (ctx) ctx.report(`  ⚠ 骨架分批：第 ${bi + 1}/${plans.length} 批失败（${failReason}），该批按代码顺序`);
+        for (const h of sortByPath(batch)) finalOrder.push(h.id);
+        continue;
+      }
+      batchesOk++;
+      innerOk++;
+      const got = new Set(okIds);
+      for (const id of okIds) finalOrder.push(id);
+      const missed = sortByPath(batch.filter(h => !got.has(h.id)));
+      for (const h of missed) finalOrder.push(h.id);   // 缺的按「文件路径 + 行号」补到该批末尾
+      if (missed.length && ctx) ctx.report(`  ② 骨架第 ${bi + 1}/${plans.length} 批：模型漏了 ${missed.length} 个 id，已按代码顺序补到该批末尾`);
+      // 阶段二若也给了 modules/knowledge 则合并（阶段一优先，去重交给 normalize）
+      if (Array.isArray(parsed.modules)) modules = modules.concat(parsed.modules);
+      if (Array.isArray(parsed.knowledge)) knowledge = knowledge.concat(parsed.knowledge);
+    }
+
+    // 取消时上面已经写清「剩余批按代码顺序」，不要再叠一句「N 批全失败（模型输出不可用）」
+    if (innerFailed > 0 && !canceled) {
+      const why = firstFailReason || '模型输出不可用';
+      notes.push(innerFailed >= plans.length
+        ? `${plans.length} 批全失败，原因：${why}，已按代码顺序`
+        : `${plans.length} 批里 ${innerFailed} 批失败，原因：${why}，这些批按代码顺序`);
+    }
+
+    // 全失败 → order-by-path（连文件内顺序都没排出来）；部分失败 → partial-order
+    let degraded = null;
+    if (notes.length) {
+      degraded = (plans.length > 0 && innerOk === 0) ? 'order-by-path' : 'partial-order';
+    }
+    const note = notes.length ? clampNote('骨架分批：' + notes.join('；')) : '';
+    if (ctx) {
+      ctx.report(`② 骨架分批完成：${batchesTotal} 次调用（成功 ${batchesOk}、失败 ${batchesFailed}）、` +
+        `${fileOrder.length} 个文件、${finalOrder.length} 处改动已排序` +
+        (degraded ? `；本次降级：${degraded}` : ''));
+    }
+    return {
+      json: { order: finalOrder, modules, knowledge },
+      via,
+      model: modelName || (via === 'agent' ? 'agent' : (modelReady().label || 'model')),
+      raw: '',
+      note,
+      batches: { total: batchesTotal, ok: batchesOk, failed: batchesFailed },
+      degraded
+    };
   }
 
   // ③ 填肉：每批 ≤12 个 hunk；edges 只对 gapInfo().need===true 的相邻对索要
@@ -629,7 +1041,7 @@ function createJourney(deps) {
       try {
         r = await askJson({ system: MEAT_SYSTEM, user, repoPath: payload.repo, ctx });
       } catch (e) {
-        if (ctx) ctx.report(`  ⚠ 第 ${bi + 1}/${total} 批生成失败（${String(e.message).slice(0, 120)}），该批回退为 header 摘要`);
+        if (ctx) ctx.report(`  ⚠ 第 ${bi + 1}/${total} 批生成失败（${reasonText(e.message)}），该批回退为 header 摘要`);
         continue;
       }
       let parsed = r.json;
@@ -697,26 +1109,52 @@ function createJourney(deps) {
     } else {
       const cacheDocs = readTechCache(payload.repo);
       if (cacheDocs.length) ctx.report(`命中本仓库 ${cacheDocs.length} 篇组件知识缓存（本次沿用，不重复生成）`);
+      // v2.15.11：改动多的时候不能再「一次排全部」（必然截断/漏 id → 必然降级 → 重试永远没用），
+      // 超过阈值就拆成「先排文件 → 再排文件内」，每批 ≤ 阈值。
+      const batchLimit = skeletonBatchLimit();
       let skeleton = null;
       try {
-        skeleton = await buildSkeleton(hunks, payload, ctx, cacheDocs);
+        skeleton = hunks.length > batchLimit
+          ? await buildSkeletonBatched(hunks, payload, ctx, cacheDocs, batchLimit)
+          : await buildSkeleton(hunks, payload, ctx, cacheDocs);
       } catch (e) {
-        ctx.report(`  ⚠ 骨架生成失败（${String(e.message).slice(0, 120)}）`);
-        skeleton = null;
+        const why = reasonText(e.message);
+        ctx.report(`  ⚠ 骨架生成失败（${why}）`);
+        skeleton = {
+          json: null, via: agentOk ? 'agent' : 'model', model: '', raw: '',
+          note: `骨架生成失败（${why}）`,
+          batches: { total: 1, ok: 0, failed: 1 },
+          degraded: null
+        };
       }
       const sk = skeleton && skeleton.json;
       // v2.15.8：光「order 是数组」不算成功。模型/agent 可能返回 {"order": []}（或全是非法 id），
       // 这时旧逻辑会走「成功」分支 → 165 个节点全靠服务端补齐、模块「未归类」、知识点 0 条，
       // 却仍标「本地 agent 深读」——用户看到的就是「已补齐 165 处」+ 悬停没有任何说明。
-      // 这里要求至少有一个有效 id，否则按骨架失败降级（顺序仍完整，但如实说来源是规则）。
+      // 这里要求至少有一个有效 id，否则按骨架失败降级（顺序仍完整，但如实说来源）。
       const skIds = (sk && Array.isArray(sk.order)) ? sk.order.map(String) : [];
       const skIdSet = new Set(hunks.map(h => h.id));
       const skValid = skIds.filter(id => skIdSet.has(id));
+      // 模型参与过（哪怕失败）→ 来源就是 model/agent，不能再说成「本地规则（无模型）」
+      const skMode = (skeleton && skeleton.via === 'agent') ? 'agent' : 'model';
+      const skModel = (skeleton && skeleton.model) || (skMode === 'agent' ? '' : modelReady().label) || '';
+      const skNote = (skeleton && skeleton.note) || '';
+      let skBatches = (skeleton && skeleton.batches) || { total: 1, ok: 1, failed: 0 };
       if (!sk || !Array.isArray(sk.order) || skValid.length === 0) {
         // §4：②失败 → 降级为按路径排序（顺序仍完整）
         const reason = (!sk || !Array.isArray(sk.order)) ? 'order-by-path' : 'skeleton-invalid';
-        journey = degrade(hunks, { at }, ctx, reason);
-        if (skeleton && skeleton.model) journey.model = cut(skeleton.model, 80);
+        // 记账口径统一：这次骨架调用**没产出可用顺序**就算「失败批」—— 与分批路径
+        // 「该批返回的 id 全非法 → 失败批」同口径（同一个现象不能单批记成功、分批记失败）。
+        // 注意 batches 只是骨架调用账目，**判降级一律看 degraded**：nodes-missing / no-llm
+        // 也会置 degraded，但不算骨架失败（前者是填肉阶段缺文案，后者压根没调模型）。
+        if (reason === 'skeleton-invalid') skBatches = { total: 1, ok: 0, failed: 1 };
+        const why = reason === 'skeleton-invalid'
+          ? `模型返回的 order 里没有一个能对上的改动 id（给了 ${skIds.length} 个，全部非法）`
+          : (skNote || '模型输出不可用');
+        journey = degrade(hunks, {
+          at, mode: skMode, model: skModel,
+          note: clampNote(skNote || why), batches: skBatches
+        }, ctx, reason);
         if (reason === 'skeleton-invalid') {
           ctx.report(`⚠ 骨架输出里没有可用的改动 id（给了 ${skIds.length} 个，全部非法或为空），已按代码顺序排列`);
         }
@@ -754,14 +1192,21 @@ function createJourney(deps) {
         }, hunks, {
           mode: skeleton.via === 'agent' ? 'agent' : 'model',
           model: meat.agentName || skeleton.model || '',
-          at
+          at,
+          note: skNote,
+          batches: skBatches
         });
+        // 骨架分批里「部分批失败」的如实标注（顺序仍完整，但那几批是按代码顺序的）
+        if (skeleton.degraded) journey.stats.degraded = skeleton.degraded;
         if (journey.stats.patched) ctx.report(`③ 校验补齐 ${journey.stats.patched} 个节点（模型漏给的按 header 摘要补全）`);
         // v2.15.8：一个节点都没拿到文案（顺序有、逐处导语全缺）→ 如实标降级，
         // 否则抽屉里 165 个节点全是「未归类 + 悬停无内容」，用户以为功能坏了
         if (journey.order.length && journey.stats.patched === journey.order.length) {
-          journey.stats.degraded = 'nodes-missing';
+          if (!journey.stats.degraded) journey.stats.degraded = 'nodes-missing';
           ctx.report('⚠ 逐处导语全部缺失（模型只给了顺序，没给每个节点的说明），本次节点标题用改动摘要兜底');
+        }
+        if (journey.stats.degraded === 'partial-order') {
+          ctx.report(`⚠ 顺序部分降级：${journey.stats.note || '部分批按代码顺序'}`);
         }
         if (journey.stats.coversAll === false) {
           ctx.report(`⚠ 顺序未覆盖全部改动（${journey.order.length}/${journey.stats.hunks}），请重新生成`);
@@ -789,15 +1234,17 @@ function createJourney(deps) {
     ctx.report(`完成：${journey.order.length} 步走读顺序（${journey.stats.modules} 个模块、` +
       `${journey.stats.knowledge} 条知识点，来源：${source}` +
       (journey.model ? ` ${journey.model}` : '') + '）' +
-      (journey.stats.degraded ? `；本次降级：${journey.stats.degraded}` : '') + '，已保存');
+      (journey.stats.degraded ? `；本次降级：${journey.stats.degraded}` : '') +
+      (journey.stats.note ? `（原因：${journey.stats.note}）` : '') + '，已保存');
   }
 
   async function handler(job, ctx) {
     try {
       await runHandler(job, ctx);
     } catch (e) {
-      // 任务失败要留可见原因（前端进度区直接展示），同时把 job.error 交给队列记录
-      if (ctx && typeof ctx.report === 'function') ctx.report('走读旅程生成失败：' + String(e.message).slice(0, 200));
+      // 任务失败要留可见原因（前端进度区直接展示），同时把 job.error 交给队列记录。
+      // 错误信息可能带出凭据（例如 HTTP 客户端把 apiKey 拼进报错），一律先脱敏再展示。
+      if (ctx && typeof ctx.report === 'function') ctx.report('走读旅程生成失败：' + reasonText(e.message));
       throw e;
     }
   }
@@ -823,8 +1270,16 @@ module.exports = {
   normalizeKnowledge,
   normalizeModules,
   slugOf,
+  // v2.15.11 骨架分批（纯函数，便于单测）
+  groupByFile,
+  planInnerBatches,
+  normalizeBatches,
+  clampNote,
+  scanQuotedIds,
+  skeletonBatchLimit,
   KINDS, LEVELS, GAP_LINES, BATCH_SIZE, KNOWLEDGE_MAX,
-  JOURNEY_VERSION,
+  JOURNEY_VERSION, SKELETON_BATCH, SKELETON_BATCH_ENV, NOTE_MAX,
   SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS,
-  SKELETON_SYSTEM, SKELETON_RULES, SKELETON_SHAPE, MEAT_SYSTEM, MEAT_RULES, MEAT_SHAPE
+  SKELETON_SYSTEM, SKELETON_RULES, SKELETON_SHAPE, MEAT_SYSTEM, MEAT_RULES, MEAT_SHAPE,
+  SKELETON_FILE_RULES, SKELETON_FILE_SHAPE, SKELETON_BATCH_RULES, SKELETON_BATCH_SHAPE
 };

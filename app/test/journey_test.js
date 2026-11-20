@@ -11,7 +11,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const {
-  createJourney, classifyKind, normalizeJourney, gapInfo, validateOrder, moduleOf
+  createJourney, classifyKind, normalizeJourney, gapInfo, validateOrder, moduleOf, sortByPath
 } = require('../src/engine/journey');
 
 let pass = 0, fail = 0;
@@ -59,6 +59,85 @@ function makeRepo() {
   git('add', '.'); git('commit', '-q', '-m', 'feat');
   git('checkout', '-q', 'main');
   return tmp;
+}
+
+// 大仓库：nFiles 个文件各 1 处改动（hunk 数 === nFiles），用来复现「169 处改动」的真实规模
+function makeBigRepo(nFiles) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-journey-big-'));
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t',
+    GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t'
+  };
+  const git = (...a) => execFileSync('git', a, { cwd: tmp, stdio: 'pipe', env });
+  fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+  const names = [];
+  for (let i = 0; i < nFiles; i++) {
+    const n = 'f' + String(i).padStart(3, '0') + '.js';
+    names.push(n);
+    fs.writeFileSync(path.join(tmp, 'src', n), `function f${i}() {\n  return 1;\n}\nmodule.exports = { f${i} };\n`);
+  }
+  git('init', '-q', '-b', 'main');
+  git('add', '.'); git('commit', '-q', '-m', 'init');
+  git('checkout', '-q', '-b', 'feature');
+  for (let i = 0; i < nFiles; i++) {
+    fs.writeFileSync(path.join(tmp, 'src', names[i]), `function f${i}() {\n  return 2;\n}\nmodule.exports = { f${i} };\n`);
+  }
+  git('add', '.'); git('commit', '-q', '-m', 'change all');
+  git('checkout', '-q', 'main');
+  return tmp;
+}
+
+// 假模型（不联网）：按提示词里的标记区分「文件级骨架 / 批内骨架 / 填肉」，
+// truncateOver 模拟「一次要求太多 id 就被 max_tokens 截断」。
+function fakeModel(opts) {
+  const o = opts || {};
+  const state = { calls: 0, stage1: 0, stage2: 0, single: 0, meat: 0, truncated: 0, maxIdsPerCall: 0, prompts: [] };
+  const order = o.modelOrder || (xs => xs.slice().reverse());
+  const llm = {
+    loadSettings: () => ({ model: o.model || 'fake-model', apiKey: o.apiKey || 'k' }),
+    resolveLLM: () => ({ model: o.model || 'fake-model', endpoint: 'http://x', apiKey: o.apiKey || 'k' }),
+    llmChat: async (msgs) => {
+      state.calls++;
+      const text = msgs.map(m => m.content).join('\n');
+      state.prompts.push(text);
+      const ids = [...new Set([...text.matchAll(/\[HUNK_ID\] ([0-9a-z]{8})/g)].map(m => m[1]))];
+      state.maxIdsPerCall = Math.max(state.maxIdsPerCall, ids.length);
+      if (o.truncateOver && ids.length > o.truncateOver) {
+        // 模拟截断：JSON 停在半个字符串上（没有收尾的 }）
+        state.truncated++;
+        return '{"order":["' + ids.slice(0, Math.floor(ids.length / 2)).join('","') + '","';
+      }
+      if (o.alwaysGarbage) return o.alwaysGarbage;
+      if (text.includes('请只对这')) {                       // 阶段一：文件级
+        state.stage1++;
+        const files = [...new Set([...text.matchAll(/\[FILE\] (\S+)/g)].map(m => m[1]))];
+        return JSON.stringify({
+          files: order(files),
+          modules: [{ n: 'src', summary: '本次改动集中在 src 目录下的多个文件。' }],
+          knowledge: []
+        });
+      }
+      if (text.includes('只排本批内部的阅读顺序')) {            // 阶段二：批内
+        state.stage2++;
+        if (Array.isArray(o.failStage2) && o.failStage2.includes(state.stage2)) return '算了，我先不排了。';
+        return JSON.stringify({ order: order(ids) });
+      }
+      if (text.includes('必须全部出现在 order 里')) {           // 单次骨架（改动少时的旧路径）
+        state.single++;
+        return JSON.stringify({
+          order: order(ids),
+          modules: [{ n: 'src', summary: '本次改动集中在 src 目录。' }],
+          knowledge: []
+        });
+      }
+      state.meat++;                                          // 填肉
+      const nodes = {};
+      for (const id of ids) nodes[id] = { t: '这一处改动 ' + id, why: '按调用链顺序读它', m: 'src' };
+      return JSON.stringify({ nodes, edges: {} });
+    }
+  };
+  return { llm, state };
 }
 
 (async () => {
@@ -417,6 +496,158 @@ function makeRepo() {
     fs.rmSync(kbDir, { recursive: true, force: true });
     fs.rmSync(repoB, { recursive: true, force: true });
   });
+
+  // ---------- 5d. 骨架分批：改动很多时必须真的排出逻辑顺序（「重新生成永远没用」的修复） ----------
+  // 用户截图：169 处改动 → 抽屉写「169/169 全覆盖」「本地规则（无模型）」「逻辑顺序生成失败」，
+  // 点右上角「重新生成」重试多次结果完全一样。
+  // 根因：骨架把 169 个 id 塞进**一次**调用，模型必然漏 id 或输出被 max_tokens 截断 → 解析失败 →
+  // 按路径降级；重试是同一个必然失败的调用，所以「重试没用」是结构性的。
+  // 修复：超过 SKELETON_BATCH（默认 60，可用 CRG_SKELETON_BATCH 覆盖）就拆成
+  // 「先排文件 → 再排文件内」，每批 ≤ 阈值；某批失败只影响该批，并把原因写进 stats.note。
+  const BIG_N = 169;
+  const envBatch = process.env.CRG_SKELETON_BATCH;
+  delete process.env.CRG_SKELETON_BATCH;          // 本组用例按默认阈值（60）行为断言
+  const bigRepo = makeBigRepo(BIG_N);
+  const BIG_KEY = 'G'.repeat(16);
+  const bigRun = async (llm) => {
+    const art = memArtifacts(null);
+    const jr = createJourney({ artifacts: art, llm, agent: null, queue: { on: () => {} } });
+    const hunks = jr.collectHunks({ repo: bigRepo, base: 'main', target: 'feature' }, { report: () => {} });
+    const logs = [];
+    await jr.handler({ payload: { repo: bigRepo, base: 'main', target: 'feature', key: BIG_KEY } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    return { art, hunks, logs, j: art.current().journey, pathOrder: sortByPath(hunks).map(h => h.id) };
+  };
+
+  await ok('骨架分批：169 处 + 模型一次只吃得下 ≤60 个 id → 仍排出逻辑顺序（不是按路径）', async () => {
+    const { llm, state } = fakeModel({ truncateOver: 60, model: 'fake-small' });
+    const { hunks, logs, j, pathOrder } = await bigRun(llm);
+    assert.strictEqual(hunks.length, BIG_N, '前置：应有 ' + BIG_N + ' 处改动，实际 ' + hunks.length);
+    assert.strictEqual(j.order.length, BIG_N, '必须覆盖全部 ' + BIG_N + ' 处；日志：' + logs.join(' | '));
+    assert.strictEqual(j.stats.coversAll, true, '日志：' + logs.join(' | '));
+    assert.ok(j.stats.degraded === null || j.stats.degraded === 'partial-order',
+      '不应整体降级成 order-by-path，实际 ' + j.stats.degraded);
+    assert.notDeepStrictEqual(j.order, pathOrder, '顺序必须是模型排的逻辑顺序，不能等于纯路径顺序');
+    assert.ok(hunks.length > 60, '前置：改动数必须超过单批阈值，否则打不中根因');
+    // 修好后每批都 ≤ 60，所以那条「超了就截断」的假模型一次都没被打中（这正是修复的意义）
+    assert.ok(state.maxIdsPerCall <= 60, '任何一次调用都不该要求超过 60 个 id，实际 ' + state.maxIdsPerCall);
+    assert.strictEqual(state.truncated, 0, '分批后不该再触发截断（截断次数 ' + state.truncated + '）');
+    assert.ok(state.stage1 >= 1 && state.stage2 >= 2, '应走「先排文件 + 多批文件内」：' + JSON.stringify(state));
+    // 逐处说明也要到位（这些节点不是服务端补齐的）
+    assert.ok(j.order.every(id => j.nodes[id] && j.nodes[id].why), '每个节点都该有逐处导语');
+    assert.strictEqual(j.stats.patched, 0, '模型给全了就不该有补齐，实际 ' + j.stats.patched);
+    assert.strictEqual(j.stats.batches.failed, 0, '不应有失败批：' + JSON.stringify(j.stats.batches));
+    assert.ok(j.stats.batches.total >= 3, '169 处应至少拆成 3 批，实际 ' + JSON.stringify(j.stats.batches));
+    assert.strictEqual(j.stats.note, '', '没失败就不该写原因，实际：' + j.stats.note);
+  });
+
+  await ok('骨架全失败：degraded=order-by-path 且 stats.note 说清真正原因（不再静默）', async () => {
+    const { llm } = fakeModel({ alwaysGarbage: '抱歉，我无法完成这个任务。' });
+    const { j, pathOrder } = await bigRun(llm);
+    assert.strictEqual(j.stats.degraded, 'order-by-path', '全失败应按代码顺序，实际 ' + j.stats.degraded);
+    assert.ok(j.stats.note && j.stats.note.length > 0, 'note 不能为空（旧版就是这里静默）');
+    assert.ok(/不是合法 JSON/.test(j.stats.note), 'note 要说清是 JSON 不合法，实际：' + j.stats.note);
+    assert.ok(j.stats.note.length <= 200, 'note 上限 200 字，实际 ' + j.stats.note.length);
+    assert.deepStrictEqual(j.order, pathOrder, '全失败时顺序退化为「文件路径 + 行号」');
+    // 来源不说谎：模型参与过（虽然失败）→ mode 仍是 model，不能写成 rule/no-model
+    assert.strictEqual(j.mode, 'model', '模型参与过就不能标成 rule，实际 ' + j.mode);
+    assert.ok(j.model, 'model 名要带出来（前端要展示到底是谁失败了）');
+    assert.ok(j.stats.batches.failed > 0, '失败批数要记账：' + JSON.stringify(j.stats.batches));
+  });
+
+  await ok('骨架产出不可用（order 全是非法 id）：skeleton-invalid + note 说清，batches 记一次失败批', async () => {
+    // 记账口径：单批路径与分批路径必须一致 —— 分批里「该批 id 全非法」算失败批，
+    // 单批里「产出不可用」也必须算失败批，否则拿 batches.failed>0 当信号的人会漏判。
+    const art = memArtifacts(null);
+    const llm = {
+      loadSettings: () => ({ model: 'fake-model' }),
+      resolveLLM: () => ({ model: 'fake-model', apiKey: 'k' }),
+      llmChat: async (msgs) => {
+        const text = msgs.map(m => m.content).join('\n');
+        if (text.includes('必须全部出现在 order 里')) return '{"order":[],"modules":[],"knowledge":[]}';
+        return JSON.stringify({ nodes: {}, edges: {} });
+      }
+    };
+    const jr = createJourney({ artifacts: art, llm, agent: null, queue: { on: () => {} } });
+    await jr.handler({ payload: { repo, base: 'main', target: 'feature', key: 'S'.repeat(16) } },
+      { report: () => {}, touch: () => {}, isCanceled: () => false });
+    const j = art.current().journey;
+    assert.strictEqual(j.stats.degraded, 'skeleton-invalid', '实际 ' + j.stats.degraded);
+    assert.ok(/没有一个能对上的改动 id/.test(j.stats.note), 'note 要说清是 id 非法，实际：' + j.stats.note);
+    assert.deepStrictEqual(j.stats.batches, { total: 1, ok: 0, failed: 1 },
+      '产出不可用必须记成失败批（与分批路径同口径），实际 ' + JSON.stringify(j.stats.batches));
+    assert.strictEqual(j.mode, 'model', '模型参与过就不是 rule，实际 ' + j.mode);
+  });
+
+  await ok('骨架不分批：≤60 处仍是一次骨架调用（旧行为完全不变）', async () => {
+    const art = memArtifacts(null);
+    const { llm, state } = fakeModel({});
+    const jr = createJourney({ artifacts: art, llm, agent: null, queue: { on: () => {} } });
+    const logs = [];
+    await jr.handler({ payload: { repo, base: 'main', target: 'feature', key: 'K'.repeat(16) } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    const j = art.current().journey;
+    assert.strictEqual(state.stage1, 0, '不该走文件级阶段');
+    assert.strictEqual(state.stage2, 0, '不该走批内阶段');
+    assert.strictEqual(state.single, 1, '骨架应只调用一次（单次路径），实际 ' + state.single);
+    assert.ok(state.prompts[0].includes('必须全部出现在 order 里'), '单次骨架提示词保持原样');
+    assert.strictEqual(j.stats.batches.total, 1, '单批记账：' + JSON.stringify(j.stats.batches));
+    assert.strictEqual(j.stats.batches.failed, 0, '单批不该有失败：' + JSON.stringify(j.stats.batches));
+    assert.strictEqual(j.stats.degraded, null, '日志：' + logs.join(' | '));
+    assert.strictEqual(j.stats.note, '', '成功时 note 必须是空串');
+    assert.strictEqual(state.calls, 2, '2 处改动 = 1 次骨架 + 1 次填肉，实际 ' + state.calls);
+  });
+
+  await ok('骨架分批：只有 1 批失败 → degraded=partial-order（其余批照常排，note 说清哪批）', async () => {
+    const { llm, state } = fakeModel({ failStage2: [2] });      // 只让第 2 个批内调用失败
+    const { j, pathOrder } = await bigRun(llm);
+    assert.strictEqual(state.stage2, 3, '169 处 / 60 应拆成 3 个批内调用，实际 ' + state.stage2);
+    assert.strictEqual(j.stats.degraded, 'partial-order', '部分失败应标 partial-order，实际 ' + j.stats.degraded);
+    assert.strictEqual(j.stats.batches.failed, 1, '失败批数：' + JSON.stringify(j.stats.batches));
+    assert.strictEqual(j.stats.batches.total, 4, '1 次文件级 + 3 次批内：' + JSON.stringify(j.stats.batches));
+    assert.strictEqual(j.order.length, BIG_N, '顺序仍必须完整覆盖');
+    assert.ok(/1 批失败/.test(j.stats.note), 'note 要说清失败批数，实际：' + j.stats.note);
+    assert.ok(j.stats.note.length <= 200, 'note 上限 200 字，实际 ' + j.stats.note.length);
+    // 该批按代码顺序：整体顺序不该等于纯路径顺序（其余两批仍是模型的逻辑顺序）
+    assert.notDeepStrictEqual(j.order, pathOrder);
+  });
+
+  await ok('骨架分批的组批规则：整文件成批、单文件超阈值按 hunk 顺序切块', () => {
+    const { groupByFile, planInnerBatches, skeletonBatchLimit, SKELETON_BATCH } = require('../src/engine/journey');
+    const mk = (file, id) => ({ id, file, at: 1 });
+    // a.js 2 处、b.js 1 处、big.js 5 处（阈值 3 → big.js 必须切块）
+    const list = [mk('a.js', 'a1'), mk('a.js', 'a2'), mk('b.js', 'b1')]
+      .concat([1, 2, 3, 4, 5].map(i => mk('big.js', 'g' + i)));
+    const groups = groupByFile(list);
+    assert.deepStrictEqual(groups.map(g => g.file), ['a.js', 'b.js', 'big.js'], '文件顺序 = 首次出现顺序');
+    assert.deepStrictEqual(groups.map(g => g.hunks.length), [2, 1, 5]);
+    const batches = planInnerBatches(list, 3);
+    assert.deepStrictEqual(batches.map(b => b.map(h => h.id)),
+      [['a1', 'a2', 'b1'], ['g1', 'g2', 'g3'], ['g4', 'g5']], '跨文件小碎块合成一批，大文件按 hunk 顺序切');
+    // 每批都不超过阈值
+    for (const b of batches) assert.ok(b.length <= 3, '批大小不得超过阈值：' + b.length);
+    // 阈值可被环境变量覆盖（测试就靠它逼出分批路径）
+    assert.strictEqual(skeletonBatchLimit(), SKELETON_BATCH, '默认阈值');
+    process.env.CRG_SKELETON_BATCH = '7';
+    assert.strictEqual(skeletonBatchLimit(), 7, '环境变量可覆盖');
+    process.env.CRG_SKELETON_BATCH = 'abc';
+    assert.strictEqual(skeletonBatchLimit(), SKELETON_BATCH, '非法值落回默认');
+    delete process.env.CRG_SKELETON_BATCH;
+    assert.strictEqual(skeletonBatchLimit(), SKELETON_BATCH);
+  });
+
+  await ok('note 不泄漏敏感串：模型报错里带出 API Key 也要抹掉', async () => {
+    const KEY = 'sk-live-SECRETKEY-9f8e7d';
+    const { llm } = fakeModel({ apiKey: KEY, alwaysGarbage: '调用失败：401 Unauthorized（apiKey=' + KEY + '）' });
+    const { j } = await bigRun(llm);
+    assert.ok(j.stats.note, 'note 不能为空');
+    assert.ok(j.stats.note.indexOf(KEY) < 0 && j.stats.note.indexOf('SECRETKEY') < 0,
+      'note 里不能出现 API Key，实际：' + j.stats.note);
+    assert.ok(!/sk-[A-Za-z0-9]{6,}/.test(j.stats.note), '应以掩码替代：' + j.stats.note);
+  });
+
+  fs.rmSync(bigRepo, { recursive: true, force: true });
+  if (envBatch != null) process.env.CRG_SKELETON_BATCH = envBatch;
 
   fs.rmSync(repo, { recursive: true, force: true });
 

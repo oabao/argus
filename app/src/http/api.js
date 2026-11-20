@@ -22,7 +22,7 @@ const {
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 // v2.14.0：走读旅程 —— 路由层只用到「顺序排列校验」与估算口径常量（纯函数，无副作用）
 const {
-  validateOrder, SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS
+  validateOrder, SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS, SKELETON_BATCH
 } = require('../engine/journey');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
@@ -151,6 +151,8 @@ async function estimateCached(repo, base, target, { paths, hunkIds, useKb, kind,
 }
 
 // v2.14.0：走读旅程的估价口径（契约 §6）—— 骨架固定约 2000 输入 + 每处 60 输入 / 200 输出。
+// v2.15.11：改动超过 SKELETON_BATCH（60）处时骨架会分批（1 次文件级 + N 次批内），
+//   输入略高于这里固定的 2000，priceNote 会如实补一句（口径仍「只会偏高不会低估」的近似值）。
 // 与说明/检查的「按 diff 字符数折算」不同：旅程骨架只送 header+前 3 行，填肉才送全文，
 // 所以按 hunk 数计价更接近真实消耗。价格常量仍取自 cost.js（PRICE），单价口径全项目一致。
 function journeyEstimateOf(est) {
@@ -161,8 +163,13 @@ function journeyEstimateOf(est) {
   const out = Object.assign({}, base, { totalIn, totalOut });
   out.estCost = +(totalIn / 1e6 * PRICE.inPerM + totalOut / 1e6 * PRICE.outPerM).toFixed(2);
   out.confirmNeeded = out.estCost > 2 || totalIn > 120000;
-  out.priceNote = `走读旅程：骨架 1 次（约 ${SKELETON_IN_TOKENS} 输入）+ 每处改动约 ` +
-    `${PER_HUNK_IN_TOKENS} 输入、${PER_HUNK_OUT_TOKENS} 输出；` + (base.priceNote || '');
+  out.priceNote = `走读旅程：骨架约 ${SKELETON_IN_TOKENS} 输入` +
+    // v2.15.11：超过分批阈值时骨架会拆成「先排文件 + 按批排文件内」多次调用，
+    // 输入会略高于上面的固定估值 —— 成本确认窗里必须如实说明（不能再说「骨架 1 次」）
+    (n > SKELETON_BATCH
+      ? `（改动 ${n} 处超过 ${SKELETON_BATCH} 处，排顺序会拆成「先排文件 + 分批排批内」多次调用，输入略高于此估值）`
+      : '') +
+    ` + 每处改动约 ${PER_HUNK_IN_TOKENS} 输入、${PER_HUNK_OUT_TOKENS} 输出；` + (base.priceNote || '');
   return out;
 }
 

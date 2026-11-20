@@ -6388,6 +6388,15 @@
   const JR_LV_CLS = { '概念': 'lv-c', '组件': 'lv-a', '协议': 'lv-p' };
   // 产出者来源文案（与 src/engine/journey.js 的 modes 表同义）：rule = 没有任何模型参与，来源必须如实说
   const JR_MODE_TEXT = { agent: '本地 agent 深读', model: '模型直连', rule: '本地规则（无模型）' };
+  // v2.15.11：mode 与 degraded 是两件事，来源文案必须按 degraded 细分 ——
+  // 「配了模型但模型调用失败」不是「无模型」，一律写「本地规则（无模型）」就是来源在说谎。
+  // 规则：rule + no-llm = 真没模型；rule + 其它降级 = 有配置但没有任何模型产出（local rule fallback）；
+  //      model/agent + degraded = 模型参与了但失败（顺序按代码）。
+  const JR_MODE_TEXT_DEGRADED = {
+    rule: '本地规则（降级）',
+    model: '模型直连（降级，顺序按代码）',
+    agent: '本地 agent 深读（降级，顺序按代码）'
+  };
   // 降级文案（stats.degraded）：说清「为什么这次不是逻辑顺序 / 为什么没有模型」，并给出可行动的一步
   const JR_DEGRADED_TEXT = {
     'no-llm': '本次未配置模型（也没开本地 agent），已按代码顺序生成；配置模型后点「重新生成」即可补上逻辑顺序、知识点与逐节点说明。',
@@ -6395,7 +6404,10 @@
     // v2.15.8：模型/agent 输出里没有一个能对上的改动 id → 顺序只能靠补齐，必须如实说
     'skeleton-invalid': '顺序生成失败（模型/本地 agent 的输出里没有一个能对上的改动 id），本次按代码顺序排列、节点标题取自改动摘要，没有知识点与模块划分；点「重新生成」可再试一次。',
     // v2.15.8：顺序拿到了，但每个节点的导语都没拿到 → 悬停自然没有内容，要说明原因
-    'nodes-missing': '只拿到了阅读顺序，逐处「为什么先看这里」缺失（模型没给节点文案），所以悬停没有说明、模块也归到「未归类」；点「重新生成」可再试一次。'
+    'nodes-missing': '只拿到了阅读顺序，逐处「为什么先看这里」缺失（模型没给节点文案），所以悬停没有说明、模块也归到「未归类」；点「重新生成」可再试一次。',
+    // v2.15.11：骨架分批时「部分批失败」—— 失败的批按代码顺序，成功的批仍是逻辑顺序，
+    // 不能说成整份「按代码顺序」（会让人以为逻辑顺序完全没生效）
+    'partial-order': '部分批次排列失败，这些改动按代码顺序（其余仍是逻辑顺序）；点「重新生成」只会重排失败的批次，不会整份重来。'
   };
 
   // 仅本地自测：?journeyFixture=1 时用夹具渲染（test/fixtures/journey-demo.json），生产路径完全不受影响
@@ -6429,6 +6441,11 @@
   let jrOverflowBody = null; // 覆盖确认时暂存的请求体（needOverwriteConfirm → 重发）
   let jrCostBody = null;     // 成本确认时暂存的请求体（needConfirm → 重发）
   let jrKbPlan = null;       // v2.15.0：分支缺失时选定的 kbBranchPlan（覆盖/成本确认重发时继续带上）
+  // v2.15.11：连续降级计数（只在内存里，不持久化）—— 同一份评审连续两次生成都降级，
+  // 说明「再点一次重新生成」大概率还是失败，得先让用户去查配置，而不是让他一直点。
+  // 用法：j → {stats.degraded, at}；at 是这次生成的落盘时间，用来区分「新的一次生成」与「同一份产物又读了一遍」。
+  const JR_DEG_STREAK_MAX = 2;
+  let jrDegStreak = { key: '', at: '', n: 0 };
 
   // ---------- 位置记忆（键含 storeKey，换一次比对就是另一份记忆） ----------
   function jrStoreKey() {
@@ -6580,6 +6597,8 @@
   function jrApply(data) {
     const j = (data && data.journey) || null;
     jr.journey = j;
+    // v2.15.11：每次拿到新产物就记一次「这轮是不是又降级了」（渲染函数会被反复调用，不能在那里计数）
+    jrTrackDegraded(j);
     const p = (data && data.progress) || {};
     const visited = Array.isArray(p.visited) ? p.visited.slice() : [];
     const confirmed = Array.isArray(p.confirmed) ? p.confirmed.slice() : [];
@@ -6668,12 +6687,39 @@
   }
 
   // 来源如实展示：agent（带 agent 名）/ model（带模型名）/ rule（无模型，绝不谎称模型生成）
-  function jrSourceText(j) {
+  // v2.15.11：必须结合 stats.degraded 一起看 —— 「配了模型但模型调用失败」和「压根没有模型」
+  // 是两种完全不同的来源，副标题一律写「本地规则（无模型）」会让用户误以为配置丢了。
+  function jrModeText(j) {
     if (!j || !j.mode) return '';
+    const st = (j && j.stats) || {};
+    const code = st.degraded ? String(st.degraded) : '';
     const mode = JR_MODE_TEXT[j.mode] ? j.mode : 'rule';
+    if (code && JR_MODE_TEXT_DEGRADED[mode]) return JR_MODE_TEXT_DEGRADED[mode];
     if (mode === 'rule') return JR_MODE_TEXT.rule;
     const name = String(j.model || '').trim();
     return name ? `${JR_MODE_TEXT[mode]}（${name}）` : JR_MODE_TEXT[mode];
+  }
+
+  // 后端给的人话原因（stats.note，≤200 字，可能为空）：只做去空白 + 兜底截断，不改写内容
+  function jrNoteText(st) {
+    const s = st && st.note != null ? String(st.note).trim() : '';
+    if (!s) return '';
+    return s.length > 200 ? s.slice(0, 200) + '…' : s;
+  }
+
+  // 连续降级计数：同一份评审（state.key）每「新生成一次且仍降级」+1；不降级 / 换了评审就归零。
+  // 同一份产物被反复读取（点开抽屉、轮询刷新）不算新的一次 —— 靠 journey.at 区分生成批次。
+  function jrTrackDegraded(j) {
+    const key = String(state.key || '');
+    const code = (j && j.stats && j.stats.degraded) ? String(j.stats.degraded) : '';
+    const at = j ? String(j.at || '') : '';
+    if (!code) { jrDegStreak = { key, at, n: 0 }; return; }
+    const sameReview = jrDegStreak.key === key;
+    const isNewRun = !sameReview || jrDegStreak.at !== at;
+    jrDegStreak = { key, at, n: isNewRun ? (sameReview ? jrDegStreak.n + 1 : 1) : Math.max(1, jrDegStreak.n) };
+  }
+  function jrDegStreakHit() {
+    return jrDegStreak.key === String(state.key || '') && jrDegStreak.n >= JR_DEG_STREAK_MAX;
   }
 
   function jrRenderHeader() {
@@ -6711,7 +6757,7 @@
       else if (!total) sub.textContent = '还没有生成走读旅程';
       else {
         const parts = [`过滤后 ${total} 处改动 = ${total} 个节点，全量渲染，按逻辑顺序串起来`];
-        const src = jrSourceText(jr.journey);
+        const src = jrModeText(jr.journey);
         if (src) parts.push(src);
         sub.textContent = parts.join(' · ');
       }
@@ -6722,8 +6768,20 @@
       const code = total && st.degraded ? String(st.degraded) : '';
       deg.classList.toggle('hidden', !code);
       if (code) {
-        deg.innerHTML = '<b>降级</b><span>' + esc(JR_DEGRADED_TEXT[code] || `本次为降级生成（${code}）`) + '</span>';
-        deg.title = 'stats.degraded = ' + code;
+        // v2.15.11：除了「降级了」，还要说「为什么降级」—— 后端 stats.note 是人话原因，
+        // 不给原因用户只能反复点「重新生成」（同一句「失败」重复 N 次也不会有新信息）
+        let html = '<b>降级</b><span>' + esc(JR_DEGRADED_TEXT[code] || `本次为降级生成（${code}）`);
+        const note = jrNoteText(st);
+        if (note) html += '<br>原因：' + esc(note);
+        // 连续两次都降级：再点一次大概还是失败，直接给出可行动的一步（先验配置，别原地重试）
+        if (jrDegStreakHit()) {
+          html += `<br>已经连续 ${jrDegStreak.n} 次降级，重试大概率还是失败：` +
+            '建议先在设置里「测试模型」确认可用，或改用本地 agent';
+        }
+        html += '</span>';
+        deg.innerHTML = html;
+        const model = String((jr.journey && jr.journey.model) || '').trim();
+        deg.title = 'stats.degraded = ' + code + (model ? ' · model = ' + model : '');
       } else {
         deg.innerHTML = '';
         deg.title = '';
@@ -7310,6 +7368,29 @@
     }
     return tip;
   }
+  // 「这一处为什么没有导语」—— 必须按 stats.degraded 分流，归因不能错：
+  // order-by-path / partial-order 时根本不存在「模型漏给了它」，整套节点都是服务端按代码顺序生成的，
+  // 说成「模型漏给了它」等于让用户去怪模型漏节点，而真正的失败原因是模型输出没解析成顺序。
+  function jrWhyMissing(st) {
+    const code = st && st.degraded ? String(st.degraded) : '';
+    const note = jrNoteText(st);
+    if (code === 'order-by-path' || code === 'partial-order') {
+      const head = code === 'partial-order'
+        ? '这一处的顺序是按代码顺序降级生成的（部分批次排列失败），没有逐处导语'
+        : '这一处是按代码顺序降级生成的，没有逐处导语';
+      return head + (note ? `；原因：${note}` : '') +
+        '；点抽屉右上角「重新生成」重试；若反复失败，多半是模型输出被截断，' +
+        '可在设置里换个输出更长的模型或开本地 agent';
+    }
+    if (code === 'skeleton-invalid') {
+      return '本次模型/agent 没有产出逐处导语（顺序也是补齐的：模型给的顺序里没有一个能对上的改动 id）' +
+        (note ? `；原因：${note}` : '');
+    }
+    if (code === 'nodes-missing') return '本次模型/agent 没有产出逐处导语（只拿到了顺序）';
+    if (code === 'no-llm') return '本次没有配置模型（也没开本地 agent），节点按代码顺序生成，没有逐处导语';
+    return '这个节点是服务端补齐的（模型漏给了它）';
+  }
+
   function jrShowTip(el) {
     const id = el && el.dataset ? el.dataset.jrId : '';
     if (!id) return;
@@ -7318,10 +7399,10 @@
     if (!String(meta.why || '').trim()) {
       // v2.15.8：不编造理由，但也不能静默 —— 明确告诉用户「这一处没有导语 + 为什么 + 怎么补」
       const st = (jr.journey && jr.journey.stats) || {};
-      const whyNot = st.degraded === 'nodes-missing' || st.degraded === 'skeleton-invalid'
-        ? '本次模型/agent 没有产出逐处导语（' + (st.degraded === 'skeleton-invalid' ? '顺序也是补齐的' : '只拿到了顺序') + '）'
-        : '这个节点是服务端补齐的（模型漏给了它）';
-      tip.innerHTML = `<b>这一处没有「为什么现在读这里」</b>${esc(whyNot)}；点抽屉右上角「重新生成」可再试一次。`;
+      const whyNot = jrWhyMissing(st);
+      // 归因文案里已经带行动建议的（按代码顺序降级那支），不要再叠一句「重新生成」造成重复
+      const tail = whyNot.indexOf('重新生成') >= 0 ? '。' : '；点抽屉右上角「重新生成」可再试一次。';
+      tip.innerHTML = `<b>这一处没有「为什么现在读这里」</b>${esc(whyNot)}${esc(tail)}`;
     } else {
       tip.innerHTML = `<b>为什么现在读这里 · ${esc(meta.m)}</b>${esc(meta.why)}`;
     }
