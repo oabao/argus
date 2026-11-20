@@ -37,6 +37,26 @@ function validateFinding(raw) {
     evidence: cleanStr(raw.evidence, 200),
     suggestion: cleanStr(raw.suggestion, 3000),
     detectedBy: String(raw.detectedBy || 'model'),
+    // v2.15.22：对抗验证结果（质疑 + 仲裁）。可选：老的产物/未验证的发现没有这个字段。
+    // 只保留结构化字段并逐项限长——模型输出可能很长，也可能是 HTML，直接落盘会撑大产物或注入面板。
+    verification: (raw.verification && typeof raw.verification === 'object') ? {
+      status: ['unverified', 'refuted', 'confirmed', 'need_confirm'].includes(String(raw.verification.status))
+        ? String(raw.verification.status) : 'unverified',
+      originalSeverity: cleanStr(raw.verification.originalSeverity, 20),
+      finalSeverity: cleanStr(raw.verification.finalSeverity, 20),
+      rule: cleanStr(raw.verification.rule, 40),
+      note: cleanStr(raw.verification.note, 300),
+      error: cleanStr(raw.verification.error, 300),
+      verifier: raw.verification.verifier || null,
+      judgedBy: raw.verification.judgedBy || null,
+      facts: Array.isArray(raw.verification.facts) ? raw.verification.facts.slice(0, 10) : [],
+      premises: Array.isArray(raw.verification.premises) ? raw.verification.premises.slice(0, 10) : [],
+      counter: Array.isArray(raw.verification.counter) ? raw.verification.counter.slice(0, 8) : [],
+      support: Array.isArray(raw.verification.support) ? raw.verification.support.slice(0, 8) : [],
+      commands: Array.isArray(raw.verification.commands) ? raw.verification.commands.slice(0, 12) : [],
+      verifiedAt: cleanStr(raw.verification.verifiedAt, 40),
+      ms: Number(raw.verification.ms) || 0
+    } : undefined,
     status: FINDING_STATUS.includes(raw.status) ? raw.status : 'draft',
     foundAt: raw.foundAt || new Date().toISOString()
   };

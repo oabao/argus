@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.21">
+<link rel="stylesheet" href="/styles.css?v=2.15.22">
 </head>
 <body>
 <header>
@@ -1047,8 +1047,33 @@
   <a class="doc-link-mini" href="/docs.html" target="_blank" rel="noopener">使用文档</a>
 </footer>
 
+<!-- v2.15.22：发现详情（全屏，不用抽屉——证据多，抽屉放不下） -->
+<div id="fdMask" class="mask hidden">
+  <div class="modal fd-modal" role="dialog" aria-modal="true" aria-labelledby="fdTitle">
+    <div class="fd-top">
+      <div class="fd-top-main">
+        <h3 id="fdTitle">发现详情</h3>
+        <div id="fdMeta" class="fd-meta"></div>
+      </div>
+      <button id="fdClose" class="ghost" title="关闭（Esc）">✕</button>
+    </div>
+    <div class="fd-body">
+      <nav id="fdNav" class="fd-nav"></nav>
+      <div id="fdMain" class="fd-main"></div>
+    </div>
+    <div class="fd-acts">
+      <button id="fdVerify" class="mini" title="让复核方去仓库取证，再由规则判定（需要模型或本地 agent）">复核这条</button>
+      <button id="fdAdopt" class="mini">采纳</button>
+      <button id="fdDismiss" class="mini danger">驳回（误报）</button>
+      <button id="fdReopen" class="mini">重新打开</button>
+      <span id="fdMsg" class="msg"></span>
+      <button id="fdDone" class="ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.21"></script>
-<script src="/app.js?v=2.15.21"></script>
+<script src="/preview.js?v=2.15.22"></script>
+<script src="/app.js?v=2.15.22"></script>
 </body>
 </html>

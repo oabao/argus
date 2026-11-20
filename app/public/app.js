@@ -5037,6 +5037,30 @@
   });
   $('btnFindingsClose').addEventListener('click', () => closeModal($('findingsMask')));
 
+  // ---------- v2.15.22：发现详情面板的按钮绑定 ----------
+  // 复核/采纳/驳回都走「对人负责」的现有接口；复核是同步慢操作，按钮期间禁用防重复点。
+  $('fdClose').addEventListener('click', () => closeModal($('fdMask')));
+  $('fdDone').addEventListener('click', () => closeModal($('fdMask')));
+  $('fdVerify').addEventListener('click', fdVerifyOne);
+  $('fdAdopt').addEventListener('click', async () => {
+    const f = allFindings()[fdCur]; if (!f) return;
+    await actFinding(f._hid, f._li, 'adopt');
+    renderFindingsPanelIfOpen(); renderRiskBadges();
+    closeModal($('fdMask'));
+  });
+  $('fdDismiss').addEventListener('click', async () => {
+    const f = allFindings()[fdCur]; if (!f) return;
+    await actFinding(f._hid, f._li, 'dismiss');
+    renderFindingsPanelIfOpen(); renderRiskBadges();
+    closeModal($('fdMask'));
+  });
+  $('fdReopen').addEventListener('click', async () => {
+    const f = allFindings()[fdCur]; if (!f) return;
+    await actFinding(f._hid, f._li, 'reopen');
+    renderFindingsPanelIfOpen(); renderRiskBadges();
+    closeModal($('fdMask'));
+  });
+
   // ---------- v2.9.5：审稿（Critic）—— 判断 AI 说明是否「人能看懂、不偷懒」 ----------
   const CRITIC_KIND = { mechanical: '机械复述', vague: '空话套话', ambiguous: '有歧义', missing: '信息缺失', unsupported: '缺乏依据', other: '其他' };
   function criticOf(id) {
@@ -5155,6 +5179,181 @@
     } catch (e) { msg.textContent = '重写失败：' + e.message; }
   }
 
+  // ================= v2.15.22：发现详情（全屏面板，不用抽屉 —— 证据多） =================
+  // 设计要点：① 代码用 HTML 渲染（行号 + 命中高亮），但**必须 esc()**，否则评审一个含 <script> 的文件就是 XSS；
+  //          ② 所有 文件:行号 都可点，走 /api/code 取窗口（它自带同名兜底与 ambiguous 提示）；
+  //          ③ 复核（对抗验证）在这里触发单条，慢也没关系，用户能看到结果。
+  let fdCur = -1;
+  const FD_ST = { confirmed: '已核实', refuted: '疑似误报', need_confirm: '待确认', unverified: '证据不足' };
+  function fdSevText(f) {
+    const v = f.verification || {};
+    const o = v.originalSeverity || f.severity, n = v.finalSeverity || f.severity;
+    const left = `<span class="fd-sev">${esc(SEV_LABEL[o] || o)}</span>`;
+    return o !== n ? left + ' → <span class="fd-down">' + esc(SEV_LABEL[n] || n) + '</span>' : left;
+  }
+  function fdBadge(f) {
+    const v = f.verification;
+    if (!v || !v.status) return '<span class="fd-badge">未复核</span>';
+    return `<span class="fd-badge">${esc(FD_ST[v.status] || v.status)}</span>`;
+  }
+  function fdCodeHtml(lines, hit) {
+    const hits = new Set(hit || []);
+    return (lines || []).map(x =>
+      `<div class="cd-row${hits.has(x.n) ? ' cd-hit' : ''}"><span class="cd-n">${x.n}</span>` +
+      `<span class="cd-t">${esc(x.text)}</span></div>`).join('');
+  }
+  // 从「位置文案」（如「第 21 行」）里取行号；取不到就退到第 1 行，不抛错
+  function fdAnchorLine(f) {
+    const t = String(findingPosText(f && f._hid) || '');
+    const m = t.match(/(\d+)/);
+    return m ? Number(m[1]) : 1;
+  }
+  async function fdCode(file, line, span) {
+    if (!file) return null;
+    const n = span || 40;
+    const start = Math.max(1, Number(line) || 1);
+    try {
+      const r = await api('/api/code?key=' + encodeURIComponent(state.key || '') +
+        '&path=' + encodeURIComponent(file) + '&mode=full&start=' + start);
+      return r && r.lines ? r : null;
+    } catch (e) { return { error: e.message || String(e) }; }
+  }
+  function fdEvHtml(evs, kind) {
+    if (!evs || !evs.length) return '<div class="fd-empty">（无）</div>';
+    return evs.map(x => {
+      const src = x.source ? `<div class="fd-ev-src">${esc(x.source)}</div>` : '';
+      // 命令与输出都要显示：只给输出，用户不知道这条输出是怎么来的（也就没法复核）
+      const cmd = x.cmd ? `<div class="fd-cmd" style="margin-bottom:4px">$ ${esc(x.cmd)}</div>` : '';
+      const out = x.output ? `<div class="fd-cmd">${esc(x.output)}</div>` : '';
+      return `<div class="fd-ev"><div class="fd-ev-t">${esc(x.text || '')}</div>${src}${cmd}${out}` +
+        (x.source ? `<div style="margin-top:6px"><button class="mini" data-fd-open="${esc(JSON.stringify({ path: x.source.split(':')[0], line: Number((x.source.split(':')[1] || '').replace(/\\D/g, '')) || 1 }))}">打开原文</button></div>` : '') +
+        '</div>';
+    }).join('');
+  }
+  async function openFindingDetail(idx) {
+    const all = allFindings();
+    const f = all[idx];
+    if (!f) { toast('这条发现已不存在，请刷新'); return; }
+    fdCur = idx;
+    const ctx = (state.store && state.store.contexts) || {};
+    const file = (ctx[f._hid] && ctx[f._hid].file) || f.file || '';
+    $('fdTitle').textContent = f.title || '发现详情';
+    $('fdMeta').innerHTML = fdSevText(f) + ' · ' + esc(CAT_LABEL[f.category] || f.category) +
+      ' · 置信 ' + esc(f.confidence) + ' · ' + fdBadge(f) +
+      (f.verification && f.verification.verifier ? ' · 复核 ' + esc(f.verification.verifier.name || f.verification.verifier.type) : '') +
+      (f.verification && f.verification.judgedBy ? ' · 仲裁 ' + esc(f.verification.judgedBy.name || f.verification.judgedBy.type) : '') +
+      (file ? '<br>' + esc(file) + ' · ' + esc(findingPosText(f._hid)) : '');
+    const v = f.verification || null;
+    const navItems = [
+      ['concl', '① 结论'], ['facts', '② 原始依据'], ['counter', '③ 反例搜索'], ['support', '④ 复现证据'],
+      ['premise', '⑤ 前提清单'], ['judge', '⑥ 判定理由'], ['code', '⑦ 相关代码']
+    ];
+    $('fdNav').innerHTML = navItems.map(([k, t], i) => `<button data-fd-go="${k}" class="${i === 0 ? 'on' : ''}">${t}</button>`).join('');
+    $('fdNav').querySelectorAll('button').forEach(b => {
+      b.addEventListener('click', () => {
+        $('fdNav').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+        const el = $('fdMain').querySelector('#fd-' + b.dataset.fdGo);
+        if (el) el.scrollIntoView({ block: 'start' });
+      });
+    });
+    const main = $('fdMain');
+    main.innerHTML =
+      `<section class="fd-sec" id="fd-concl"><h4>① 结论</h4>` +
+        `<div class="fd-ev"><div class="fd-ev-t">${esc(f.description || '（无说明）')}</div>` +
+        (v && v.note ? `<div class="fd-ev-src">复核结论：${esc(v.note)}</div>` : '') + `</div></section>` +
+      `<section class="fd-sec" id="fd-facts"><h4>② 原始依据 <span class="fd-badge">原判断给的</span></h4>` +
+        (f.evidence ? `<div class="fd-ev"><div class="fd-ev-t">${esc(f.evidence)}</div></div>` : '<div class="fd-empty">（没有写依据 —— 这本身值得警惕）</div>') +
+        (f.suggestion ? `<div class="fd-ev"><div class="fd-ev-t"><b>建议：</b>${esc(f.suggestion)}</div></div>` : '') + `</section>` +
+      `<section class="fd-sec" id="fd-counter"><h4>③ 反例搜索 <span class="fd-badge">能推翻它的证据</span></h4>` +
+        fdEvHtml(v && v.counter, 'counter') + `</section>` +
+      `<section class="fd-sec" id="fd-support"><h4>④ 复现证据 <span class="fd-badge">能证实它的证据</span></h4>` +
+        fdEvHtml(v && v.support, 'support') + `</section>` +
+      `<section class="fd-sec" id="fd-premise"><h4>⑤ 前提清单 <span class="fd-badge">结论依赖的文件之外的事实</span></h4>` +
+        ((v && v.premises && v.premises.length) ? v.premises.map(p =>
+          `<div class="fd-ev"><div class="fd-ev-t">${p.verified ? '✓' : '✗'} ${esc(p.text)}</div>` +
+          (p.how ? `<div class="fd-ev-src">${esc(p.how)}</div>` : '') +
+          (p.verified ? '' : '<div class="fd-ev-src" style="color:var(--sev-minor)">未验证 → 因此最高只给 major</div>') + '</div>').join('')
+          : '<div class="fd-empty">（未复核，没有前提清单）</div>') + `</section>` +
+      `<section class="fd-sec" id="fd-judge"><h4>⑥ 判定理由</h4>` +
+        `<div class="fd-ev"><div class="fd-ev-t">${v ? esc(v.rule || '—') + (v.ms ? '（' + v.ms + 'ms）' : '') : '未复核'}</div>` +
+        (v && v.error ? `<div class="fd-ev-src" style="color:var(--sev-blocker)">${esc(v.error)}</div>` : '') +
+        (v && v.commands && v.commands.length ? `<div class="fd-ev-src">实际执行的命令：${v.commands.map(c => esc(c.cmd)).join(' ； ')}</div>` : '') +
+        `</div></section>` +
+      `<section class="fd-sec" id="fd-code"><h4>⑦ 相关代码 <span class="fd-badge">只读</span></h4><div id="fd-code-box" class="fd-empty">加载中…</div></section>`;
+    // 先把面板打开，再异步补代码。反过来（await 完再 openModal）一旦取代码抛错，
+    // 面板就永远不显示，用户只看到「点了没反应」——正是要避免的那类体验问题。
+    openModal($('fdMask'));
+    // 操作按钮状态（同步设置，保证面板一打开就是对的）
+    $('fdAdopt').style.display = f.status === 'draft' ? '' : 'none';
+    $('fdDismiss').style.display = f.status === 'draft' ? '' : 'none';
+    $('fdReopen').style.display = f.status === 'draft' ? 'none' : '';
+    $('fdMsg').textContent = '';
+    // 相关代码：按该发现的锚点取窗口（失败只影响这一块，不影响其余证据）
+    const box = main.querySelector('#fd-code-box');
+    const line = fdAnchorLine(f);
+    let r = null;
+    try { r = await fdCode(file, line, 40); }
+    catch (e) { r = { error: (e && e.message) || String(e) }; }
+    if (!document.body.contains(box)) { /* 面板已被关掉，不再写 */ }
+    else if (!r) box.innerHTML = '<div class="fd-empty">取不到该文件（可能已不在当前分支）</div>';
+    else if (r.error) box.innerHTML = `<div class="fd-empty">取代码失败：${esc(r.error)}</div>`;
+    else {
+      box.className = '';
+      box.innerHTML = `<div class="fd-code-head">${esc(r.path || file)}（第 ${r.from}–${r.to} 行 / 共 ${r.total} 行）` +
+        `<button class="mini" data-fd-open="${esc(JSON.stringify({ path: r.path || file, line: 1 }))}">打开原文</button>` +
+        `<button class="mini" data-fd-copy="${esc(r.path || file)}">复制路径</button></div>` +
+        `<div class="fd-code">${fdCodeHtml(r.lines, [line])}</div>`;
+    }
+    // 代码块里的「打开原文 / 复制路径」
+    main.querySelectorAll('[data-fd-open]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        let o = {}; try { o = JSON.parse(btn.dataset.fdOpen); } catch (e) { o = {}; }
+        const rr = await fdCode(o.path, o.line || 1, 200);
+        if (!rr || rr.error) { toast('打开失败：' + ((rr && rr.error) || '文件不可读')); return; }
+        $('fdMain').querySelector('#fd-code-box').innerHTML =
+          `<div class="fd-code-head">${esc(rr.path)}（第 ${rr.from}–${rr.to} 行 / 共 ${rr.total} 行，从第 1 行起）` +
+          `<button class="mini" data-fd-copy="${esc(rr.path)}">复制路径</button></div>` +
+          `<div class="fd-code">${fdCodeHtml(rr.lines, [o.line || 1])}</div>`;
+        $('fdMain').querySelector('#fd-code-box').scrollIntoView({ block: 'start' });
+        $('fdMain').querySelectorAll('[data-fd-copy]').forEach(b2 => b2.addEventListener('click', () => fdCopy(b2.dataset.fdCopy)));
+      });
+    });
+    main.querySelectorAll('[data-fd-copy]').forEach(btn => btn.addEventListener('click', () => fdCopy(btn.dataset.fdCopy)));
+    // 操作按钮状态
+    $('fdAdopt').style.display = f.status === 'draft' ? '' : 'none';
+    $('fdDismiss').style.display = f.status === 'draft' ? '' : 'none';
+    $('fdReopen').style.display = f.status === 'draft' ? 'none' : '';
+    $('fdMsg').textContent = '';
+    openModal($('fdMask'));
+  }
+  function fdCopy(p) {
+    const done = () => toast('已复制：' + p);
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(p).then(done, () => toast('复制失败，请手动选中：' + p)); return; }
+    } catch (e) { /* 退回下面的兜底 */ }
+    toast('路径：' + p);
+  }
+  // 复核单条：调 /api/findings/verify，慢也没关系（用户能在面板里看到结果）
+  async function fdVerifyOne() {
+    const all = allFindings();
+    const f = all[fdCur];
+    if (!f) return;
+    const btn = $('fdVerify');
+    btn.disabled = true; $('fdMsg').textContent = '复核中：请复核方去仓库取证（可能要几十秒）…';
+    try {
+      const r = await api('/api/findings/verify', { key: state.key, findingIds: [f._hid + '#' + f._li], scope: 'all' });
+      const it = (r && r.items && r.items[0]) || null;
+      if (r && r.warnings && r.warnings.length) $('fdMsg').textContent = r.warnings.join('；');
+      await refreshStore();          // 拉回带 verification 的产物
+      renderFindingsPanelIfOpen(); renderRiskBadges();
+      await openFindingDetail(fdCur);
+      if (it) $('fdMsg').textContent = '复核完成：' + (FD_ST[it.status] || it.status) +
+        (it.from !== it.to ? '（' + it.from + ' → ' + it.to + '）' : '（维持原级别）') + (it.rule ? ' · ' + it.rule : '');
+    } catch (e) {
+      $('fdMsg').textContent = '复核失败：' + (e.message || e);
+    } finally { btn.disabled = false; }
+  }
+
   function renderFindingsPanelIfOpen() {
     if (!$('findingsMask').classList.contains('hidden')) renderFindingsPanel();
   }
@@ -5245,7 +5444,9 @@
 
     // 按当前严重度筛选列表（data-fi 仍指向 all 的下标，保证采纳/驳回/跳转不受影响）
     const shown = all.map((f, i) => ({ f, i })).filter(x => !state.sevFilter || x.f.severity === state.sevFilter);
-    list.innerHTML = shown.length ? shown.map(({ f, idx }) => {
+    // 注意：shown 的元素是 {f, i}（i 才是 all 的下标）。v2.15.22 之前这里解构的是 idx，
+    // 结果 data-fi / 现在的 data-detail 全是 "undefined" —— 点标题跳转和详情都拿不到下标。
+    list.innerHTML = shown.length ? shown.map(({ f, i: idx }) => {
       const ctx = (state.store && state.store.contexts) || {};
       const file = (ctx[f._hid] && ctx[f._hid].file) || '';
       return `<div class="fitem ${f.severity} ${f.status === 'dismissed' ? 'dismissed' : ''}" data-fi="${idx}">` +
@@ -5267,6 +5468,7 @@
               `<button class="mini danger" data-act="dismiss" data-hunk="${f._hid}" data-li="${f._li}">驳回（误报）</button>`
             : `<button class="mini" data-act="reopen" data-hunk="${f._hid}" data-li="${f._li}">重新打开</button>`) +
           `<button class="mini" data-jump="${f._hid}">跳到代码</button>` +
+          `<button class="mini" data-detail="${idx}" title="查看这条发现的完整证据链（依据 / 反例 / 前提 / 代码）">详情</button>` +
         '</div></div>';
     }).join('') : `<div class="empty">「${esc(SEV_LABEL[state.sevFilter] || state.sevFilter)}」等级下没有发现。点上方「清除筛选」查看全部。</div>`;
 
@@ -5285,6 +5487,10 @@
     };
     list.querySelectorAll('button[data-jump]').forEach(btn => {
       btn.addEventListener('click', () => jumpFrom(btn.dataset.jump));
+    });
+    // v2.15.22：详情按钮 —— 打开全屏证据面板（不关发现清单，关掉后还能回来）
+    list.querySelectorAll('button[data-detail]').forEach(btn => {
+      btn.addEventListener('click', () => openFindingDetail(Number(btn.dataset.detail)));
     });
     list.querySelectorAll('.fi-title').forEach(el => {
       el.style.cursor = 'pointer';

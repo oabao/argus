@@ -51,6 +51,8 @@ const ROUTE_PERMS = {
   'POST /api/comments/act': 'reviewer',
   // 发现处置（人守门）：reviewer
   'POST /api/findings/act': 'reviewer',
+  // v2.15.22：对抗验证会调模型/agent 取证（消耗额度、写产物），与「运行 AI 检查」同级 → reviewer
+  'POST /api/findings/verify': 'reviewer',
   'POST /api/hunk/keep': 'reviewer',
   'POST /api/store/clear': 'reviewer',
   // 报告归档 / 删除归档

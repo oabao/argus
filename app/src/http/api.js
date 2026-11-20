@@ -17,7 +17,7 @@ const { normalizeHeader } = require('../core/anchor');
 const { asBool, rank } = require('../core/auth');
 const {
   ensureStoreShape, findingsSummary, commentsSummary, threadComments,
-  validateComment, validateFindings
+  validateComment, validateFindings, validateFinding
 } = require('../core/contract');
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 // v2.14.0：走读旅程 —— 路由层只用到「顺序排列校验」与估算口径常量（纯函数，无副作用）
@@ -1755,6 +1755,89 @@ function createApi(deps) {
       await saveStore(key, store);
       const sum = findingsSummary(store);
       return json(res, 200, { ok: true, finding: f, summary: { total: sum.total, bySeverity: sum.bySeverity, open: sum.open } });
+    }
+
+    // ================= v2.15.22：对抗验证（质疑 → 取证 → 判定） =================
+    // 为什么需要：2026-11-20 一条真误报——只读了 ORM 与调用方，没扫同批迁移，就把「本迁移缺列」
+    // 推成「上线必炸」，而一次 grep 就能找到补列迁移。提示词已改成「取证到全仓库」，这里补机制：
+    // 让一个**隔离上下文**的复核方对它取证，再由规则判定（确定性、不花钱），模型/agent 只负责取证。
+    if (req.method === 'POST' && pathname === '/api/findings/verify') {
+      const { key, findingIds, verifier, judge: judgeCfg, scope } = body;
+      const st = llm.loadSettings();
+      const conf = st.verify || {};
+      const vCfg = Object.assign({ type: 'model', agent: '', model: '' }, conf.verifier || {}, verifier || {});
+      const jCfg = Object.assign({ type: 'rule' }, conf.judge || {}, judgeCfg || {});
+      const wantScope = String(scope || conf.scope || 'blocker+major');
+      const store = ensureStoreShape(await loadStore(key) || {});
+      const repo = store.repo || (store.meta && store.meta.repo) || '';
+      // 收集待验证项：显式 findingIds 优先，否则按 scope 取「未验证」的
+      const picked = [];
+      const ids = Array.isArray(findingIds) ? new Set(findingIds.map(String)) : null;
+      for (const [hid, list] of Object.entries(store.findings || {})) {
+        (list || []).forEach((f, i) => {
+          const tag = hid + '#' + i;
+          if (ids) { if (ids.has(tag) || ids.has(String(i)) && ids.size === 1) picked.push({ hid, i, f }); return; }
+          const sevOk = wantScope === 'all' ||
+            (wantScope === 'blocker' ? f.severity === 'blocker' : ['blocker', 'major'].includes(f.severity));
+          if (sevOk && f.status === 'draft' && !(f.verification && f.verification.status && f.verification.status !== 'unverified')) {
+            picked.push({ hid, i, f });
+          }
+        });
+      }
+      const limit = Math.max(1, Math.min(20, Number(conf.maxPerRun) || 10));
+      const targets = picked.slice(0, limit);
+      if (!targets.length) {
+        return json(res, 200, { ok: true, verified: 0, skipped: picked.length, note: '没有需要验证的发现（可能都已验证过，或不在此范围）' });
+      }
+      // 质疑方：model 走主模型；agent 走本地 agent（不可用则降级 model 并记录，不静默）
+      const verifyMod = require('../engine/verify');
+      const warnings = [];
+      const finder = async (prompt) => {
+        if (vCfg.type === 'agent') {
+          try {
+            if (agent && typeof agent.ask === 'function') {
+              const r = await agent.ask({ repo, question: prompt, mode: 'verify' });
+              if (r && r.answer) return r.answer;
+              throw new Error((r && r.error) || '本地 agent 没有返回内容');
+            }
+            throw new Error('本地 agent 未启用（设置里开启「用本地 code agent 解读」并配置桥接）');
+          } catch (e) {
+            warnings.push('质疑方 agent 不可用，已降级为模型直连：' + String((e && e.message) || e).slice(0, 160));
+          }
+        }
+        return llm.llmChat([
+          { role: 'system', content: verifyMod.VERIFY_SYSTEM },
+          { role: 'user', content: prompt }
+        ]);
+      };
+      const judgeFn = jCfg.type === 'model'
+        ? async ({ finding, verdict, judged }) => {
+            const txt = await llm.llmChat([
+              { role: 'system', content: '你是资深评审仲裁者。你只做一件事：判断复核结论是否成立，且**只能维持或下调严重度**，不得上调。只输出 JSON：{"status":"confirmed|refuted|need_confirm","finalSeverity":"blocker|major|minor|info","reason":"≤40字"}' },
+              { role: 'user', content: JSON.stringify({ finding: { title: finding.title, severity: finding.severity, description: finding.description }, verdict, ruleJudged: judged }).slice(0, 8000) }
+            ]);
+            const j = verifyMod.extractJson(txt) || {};
+            return j;
+          }
+        : null;
+      const out = [];
+      for (const t of targets) {
+        const ctx = (store.contexts && store.contexts[t.hid]) || {};
+        const v = await verifyMod.verifyOne(
+          { finder, judge: judgeFn, verifierType: vCfg.type, verifierName: vCfg.agent || vCfg.model || '', judgeType: jCfg.type, judgeName: jCfg.model || jCfg.agent || '' },
+          t.f, { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo }, {}
+        );
+        // 落盘：只改 verification，不动 status（人守门的采纳/驳回不受影响）
+        const nf = validateFinding(Object.assign({}, t.f, { verification: v }));
+        if (nf) store.findings[t.hid][t.i] = nf;
+        out.push({ id: t.hid + '#' + t.i, status: v.status, from: v.originalSeverity, to: v.finalSeverity, rule: v.rule, error: v.error || '' });
+      }
+      await saveStore(key, store);
+      const sum = findingsSummary(store);
+      return json(res, 200, {
+        ok: true, verified: out.length, items: out, warnings,
+        summary: { total: sum.total, bySeverity: sum.bySeverity, open: sum.open }
+      });
     }
 
     // ================= 任务查询 / 取消（v1 兼容形状 + 新增 cancel） =================
