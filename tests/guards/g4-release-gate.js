@@ -8,8 +8,12 @@
 //   1. 工作区干净（没有未提交改动）；
 //   2. VERSION 已提交，且与工作区一致（版本号必须进 git）；
 //   3. tests/reports/latest.json 存在、head 与当前 HEAD 一致、结论为通过；
-//   4. 同一版本号不存在「不同 HEAD」的历史报告（禁止同名重打）；
-//   5. 若 dist/ 下有当前版本的包，包内关键文件与工作区逐字节一致。
+//   4. 若 dist/ 下已有当前版本的包，包内代码与工作区逐字节一致（禁止同名重打）。
+//
+// 第 4 条曾经是拿「同一版本号的历史报告里有几个 HEAD」来判的，会误报：
+// 一个版本在发布前修 bug、重跑测试是正常行为（报告自然对应多个 HEAD），
+// 而真正要防的只有一件事——同一个版本号对外发出两份内容不同的包。
+// 所以改成直接比包内代码：包已存在且与工作区不同 → 说明这版已经发出去了，必须升版本号。
 //
 // 用法：
 //   node tests/guards/g4-release-gate.js            发版前校验
@@ -28,6 +32,65 @@ const DIST = path.join(ROOT, 'dist');
 
 function sha(file) {
   try { return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'); } catch (e) { return ''; }
+}
+
+// 列出目录下所有文件的相对路径（跳过 app/data 运行时目录与 mac 的 ._ 垃圾文件）
+function listRel(dir, pre, out) {
+  out = out || [];
+  if (!fs.existsSync(dir)) return out;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.name.startsWith('._') || e.name === '.DS_Store') continue;
+    const rel = pre ? pre + '/' + e.name : e.name;
+    if (rel === 'data' || rel.startsWith('data/')) continue;   // 运行时数据：包内本来就只有空目录
+    if (e.isDirectory()) listRel(path.join(dir, e.name), rel, out);
+    else out.push(rel);
+  }
+  return out.sort();
+}
+
+// 包内 app/ 与工作区 app/ 双向逐字节比对：多一个文件、少一个文件、内容变了，都算不一致
+function compareTree(pkgRoot, pkgLabel) {
+  const pkgApp = path.join(pkgRoot, 'app');
+  const wsApp = path.join(ROOT, 'app');
+  const pkgFiles = listRel(pkgApp, '');
+  const wsFiles = listRel(wsApp, '');
+  const wsSet = new Set(wsFiles);
+  const pkgSet = new Set(pkgFiles);
+  const onlyInPkg = pkgFiles.filter(f => !wsSet.has(f));
+  const onlyInWs = wsFiles.filter(f => !pkgSet.has(f));
+  const diff = pkgFiles.filter(f => wsSet.has(f) && sha(path.join(pkgApp, f)) !== sha(path.join(wsApp, f)));
+  const bad = [...onlyInPkg.map(f => '包内有、工作区没有：' + f),
+               ...onlyInWs.map(f => '工作区有、包内没有：' + f),
+               ...diff.map(f => '内容不同：' + f)];
+  R.check(`${pkgLabel} 的 app/ 与工作区一致（比对 ${pkgFiles.length} 个文件）`, bad.length === 0,
+    bad.slice(0, 6).join('；'));
+}
+
+// 判断「这个版本号是不是已经出过包了」：出过且内容不一样 → 同名重打，必须升版本号
+function packageMatchesWorkspace(ver) {
+  const tar = path.join(DIST, `argus-v${ver}-linux.tar.gz`);
+  const zip = path.join(DIST, `argus-v${ver}-windows.zip`);
+  if (!fs.existsSync(tar) && !fs.existsSync(zip)) {
+    R.check(`版本 ${ver} 尚未出过包（首次打包，无同名重打风险）`, true);
+    return;
+  }
+  const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'argus-gate-'));
+  try {
+    if (fs.existsSync(tar)) {
+      const r = run('tar', ['-xzf', tar, '-C', tmp]);
+      if (r.code === 0) compareTree(path.join(tmp, `argus-v${ver}-linux`), `linux 包 ${path.basename(tar)}`);
+      else R.check('linux 包可解压', false, tar);
+    }
+    if (fs.existsSync(zip)) {
+      const ztmp = path.join(tmp, 'zip');
+      fs.mkdirSync(ztmp, { recursive: true });
+      const r = run('unzip', ['-q', zip, '-d', ztmp]);
+      if (r.code === 0) compareTree(path.join(ztmp, `argus-v${ver}-windows`), `windows 包 ${path.basename(zip)}`);
+      else R.check('windows 包可解压', false, zip);
+    }
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* silent-ok: 临时目录清理失败不影响结论 */ }
+  }
 }
 
 (function main() {
@@ -77,43 +140,9 @@ function sha(file) {
     R.check('报告是在干净工作区上生成的', !dirtyInReport, '带未提交改动跑出来的报告不算数');
   }
 
-  // 4. 同一版本号不许对应多个 HEAD（同名重打）
-  if (fs.existsSync(REPORTS)) {
-    const sameVer = fs.readdirSync(REPORTS)
-      .filter(f => f.endsWith('.json') && f !== 'latest.json')
-      .map(f => { try { return JSON.parse(fs.readFileSync(path.join(REPORTS, f), 'utf8')); } catch (e) { return null; } })
-      .filter(x => x && x.version === ver);
-    const heads = [...new Set(sameVer.map(x => x.head))];
-    R.check(`版本 ${ver} 只对应一个提交（不同 HEAD 说明同名重打过，必须升版本号）`, heads.length <= 1, JSON.stringify(heads));
-  }
-
-  // 5. dist 包与工作区一致（存在才查）
-  if (process.argv.includes('--pre-pack') && fs.existsSync(DIST)) {
-    const tar = path.join(DIST, `argus-v${ver}-linux.tar.gz`);
-    if (fs.existsSync(tar)) {
-      const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'argus-gate-'));
-      run('tar', ['-xzf', tar, '-C', tmp, '--include=*public/app.js', '--include=*src/engine/detector.js']);
-      const findOne = (dir, name) => {
-        const stack = [dir];
-        while (stack.length) {
-          const cur = stack.pop();
-          for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
-            const p = path.join(cur, e.name);
-            if (e.isDirectory()) stack.push(p);
-            else if (e.name === name) return p;
-          }
-        }
-        return '';
-      };
-      const pairs = [['app.js', 'app/public/app.js'], ['detector.js', 'app/src/engine/detector.js']];
-      for (const [name, rel] of pairs) {
-        const inPkg = findOne(tmp, name);
-        if (!inPkg) { R.check(`包内含 ${rel}`, false, tar); continue; }
-        R.check(`包内 ${rel} 与工作区一致`, sha(inPkg) === sha(path.join(ROOT, rel)));
-      }
-      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* silent-ok: 临时目录清理失败不影响结论 */ }
-    }
-  }
+  // 4. 同名重打检测：包里已有的代码必须与工作区一致
+  //    （包是「已经发出去的那份」，工作区是「现在这份」；不一致说明同一版本号要出两份内容）
+  packageMatchesWorkspace(ver);
 
   const fail = R.done();
   if (fail) {

@@ -339,7 +339,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | REL-01 | 版本号一致（VERSION / index.html ?v= / 包名） | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
 | REL-02 | 包内文件与工作区逐字节一致（不含中间态） | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
-| REL-03 | 同名版本禁止重打（不同 HEAD 必须升版本） | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
+| REL-03 | 同名版本禁止重打（已出过包的版本，包内代码必须等于工作区） | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
 | REL-04 | 发版前必须有干净的、对应当前 HEAD 的测试报告 | 发布 | P0 | ✅ 已覆盖 | `tests/guards/g4-release-gate.js` |  |
 | REL-05 | 文档与功能同步（docs_check 关键词覆盖） | 发布 | P1 | ✅ 已覆盖 | `app/test/docs_check.js` |  |
 | REL-06 | 前端资源 ?v= 与服务端 /api/version 不一致时版本徽标变黄；静态资源 no-cache | 发布 | P1 | ❌ 缺口 | — | 版本徽标一致性无断言（FAQ 承诺的排障入口） |
