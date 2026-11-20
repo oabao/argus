@@ -681,6 +681,16 @@ const STUB_JOB_TRUNC = {
         /停止/.test(uiE2.findingsText) && /不代表没有问题/.test(uiE2.findingsText) &&
           !/本次没有发现问题/.test(uiE2.findingsText),
         uiE2.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+      // 后端给了 failureSummary.unchecked → 当场文案就该说准数字（老实例没有则退回「可能」）
+      const uncheckedE = Math.max(0, Number(fsE.unchecked) || 0);
+      if (uncheckedE > 0) {
+        check('E 取消：当场（不刷新）就用 failureSummary.unchecked 说准「还有 N 个没检查到」',
+          /还有 \d+ 个文件没检查到/.test(uiE2.findingsText) ||
+            /全部 \d+ 个文件都还没检查到/.test(uiE2.findingsText),
+          'unchecked=' + uncheckedE + ' / ' + uiE2.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+      } else {
+        skip('E 取消：当场说准「还有 N 个」', '后端 failureSummary 还没有 unchecked 字段');
+      }
       await closeFindingsPanel();
       // 重试请求体只带那 1 个文件（stub 掉 generate，避免再跑一轮慢模型）
       const retryCalls = [];
@@ -754,6 +764,16 @@ const STUB_JOB_TRUNC = {
         /停止/.test(uiF2.findingsText) && !/本次没有发现问题/.test(uiF2.findingsText) &&
           /不代表没有问题/.test(uiF2.findingsText),
         uiF2.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+      // 这条正是 detector-backend 用例 8 的 UI 侧对照：failed=0 但 unchecked>0
+      const uncheckedF = Math.max(0, Number(fsF.unchecked) || 0);
+      if (uncheckedF > 0) {
+        check('F 取消且 failed=0：当场就说准「还有 N 个没检查到」，而不是含糊的「可能」',
+          /还有 \d+ 个文件没检查到/.test(uiF2.findingsText) ||
+            /全部 \d+ 个文件都还没检查到/.test(uiF2.findingsText),
+          'unchecked=' + uncheckedF + ' / ' + uiF2.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+      } else {
+        skip('F 取消且 failed=0：当场说准「还有 N 个」', '后端 failureSummary 还没有 unchecked 字段');
+      }
       await closeFindingsPanel();
     }
 

@@ -521,7 +521,11 @@ function createDetector(deps) {
       if (ctx.isCanceled()) {
         // v2.16.0：中途取消也要把已发生的失败回给前端（否则契约字段缺失，界面回退成「未发现问题」）
         job.failedPaths = failedPaths;
-        job.failureSummary = { total: files.length, failed: failCount, reasons: reasonsNow() };
+        // unchecked = 本次压根没跑到的文件数（i = 已处理完的文件数）—— 当场路径也能说准「还有几个没检查到」，
+        // 不必等刷新后才从 meta 拿到精确值。放在 failureSummary 里是因为 /api/job 对它整包透出（无需改白名单）。
+        job.failureSummary = {
+          total: files.length, failed: failCount, unchecked: files.length - i, reasons: reasonsNow()
+        };
         // 同步落盘：前端会用 meta.findingsFailures 水合「刷新后的失败面板」，
         // 取消时不写就会留下上一轮的旧记录（甚至是被这次取消推翻的「全成功」）。
         // canceled/unchecked：刷新后必须还能说出「被停止、还有 N 个文件没检查到」——
@@ -654,8 +658,9 @@ function createDetector(deps) {
     const reasonText = reasons.map(x => `${x.text} ×${x.count}`).join('、');
     // 前端契约（字段名不可改）：job.failedPaths / job.failureSummary
     // count = 因此原因失败的「文件数」（同文件多评审器同因只算 1）；runners = 撞到该原因的评审器名（可选，前端拼在括号里）
+    // unchecked = 本次没跑到的文件数（正常跑完恒为 0；取消时才非 0）—— 让当场文案与刷新后同样精确
     job.failedPaths = failedPaths;
-    job.failureSummary = { total: files.length, failed: failCount, reasons };
+    job.failureSummary = { total: files.length, failed: failCount, unchecked: 0, reasons };
 
     // v2.6.30（P1-2）：结尾落盘走 mergeSave —— findings 只覆盖本轮处理过的 hunkId，
     // 未处理文件/其他任务的发现与处置原样保留；meta 浅合并（不冲掉说明任务的元信息）

@@ -217,7 +217,8 @@ async function run(handler, job) {
       '完成：新增 0 条发现；当前待处理 blocker=0 major=0 minor=0 info=0（采纳/驳回在「评审发现」面板操作）',
       '全成功时完成播报必须与旧文案逐字一致，实际：' + done);
     assert.deepStrictEqual(job.failedPaths, []);
-    assert.deepStrictEqual(job.failureSummary, { total: 1, failed: 0, reasons: [] });
+    // unchecked：当场路径也要给出「还有几个文件没检查到」的精确值（跑完 = 0）
+    assert.deepStrictEqual(job.failureSummary, { total: 1, failed: 0, unchecked: 0, reasons: [] });
     assert.ok(!job.error, '全成功不设 job.error');
     // 成功一轮必须把落盘汇总翻成 failed:0 —— 否则前端刷新后仍会挂上一轮的失败面板
     const meta = (art.current() || {}).meta || {};
@@ -246,6 +247,7 @@ async function run(handler, job) {
     assert.deepStrictEqual(job.failedPaths, ['src/a.js'], '取消前已失败的文件要留在 failedPaths');
     assert.strictEqual(job.failureSummary.total, 2, 'total 是本次要检查的文件数');
     assert.strictEqual(job.failureSummary.failed, 1);
+    assert.strictEqual(job.failureSummary.unchecked, 1, '当场就要给出没跑到的文件数（不必等刷新）');
     assert.strictEqual(job.failureSummary.reasons[0].code, 'net');
     assert.ok(logs.some(l => /已取消：剩余 1 个文件未检查/.test(l)), '取消播报应保留：' + logs.join(' | '));
 
@@ -272,6 +274,7 @@ async function run(handler, job) {
     assert.deepStrictEqual(job.failedPaths, [], '没有文件真失败时 failedPaths 为空');
     assert.strictEqual(job.failureSummary.failed, 0);
     assert.strictEqual(job.failureSummary.total, 2);
+    assert.strictEqual(job.failureSummary.unchecked, 1, 'job 上也要有精确的未检查数，别让前端只能含糊说「可能还没检查到」');
     const meta = (art.current() || {}).meta || {};
     assert.strictEqual(meta.findingsFailures.canceled, true, 'failed=0 的取消也必须留 canceled 标记');
     assert.strictEqual(meta.findingsFailures.unchecked, 1, '还有 1 个文件没检查到');

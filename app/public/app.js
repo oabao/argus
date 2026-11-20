@@ -3566,10 +3566,12 @@
     const canceled = !!(j.canceled || j.status === 'canceled');
     const reasons = Array.isArray(fs.reasons) ? fs.reasons.filter(r => r && (r.text || r.code)) : [];
     const paths = Array.isArray(j.failedPaths) ? j.failedPaths.filter(p => typeof p === 'string' && p) : [];
-    // unchecked（压根没跑到几个文件）只有落盘的 meta 里才有精确值；当场 job 上没这个字段，
-    // 所以按 0 记（=「不确定」），文案相应退成「其余文件可能还没检查到」，不编数字。
-    state.fndLast = { failed, total, canceled, unchecked: 0 };
-    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled, unchecked: 0 } : null;
+    // unchecked = 本次「压根没跑到」的文件数（服务端精确值：files.length - i；非取消路径恒为 0）。
+    // 有了它，当场（不刷新）也能说准「还有 N 个没检查到」；老实例没有这个键 → 0 → 退成
+    // 「其余文件可能还没检查到」（不编数字）。注意别拿 total - failed 顶替：那会把已成功的文件也算进去。
+    const unchecked = Math.max(0, Number(fs.unchecked) || 0);
+    state.fndLast = { failed, total, canceled, unchecked };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled, unchecked } : null;
     renderFindingsFailurePanel();
     return true;
   }
