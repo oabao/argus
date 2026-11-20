@@ -2236,7 +2236,7 @@
       "title": "全路由 × 五角色矩阵：低角色必须 403，够角色不得 401/403",
       "type": "安全",
       "priority": "P0",
-      "status": "partial",
+      "status": "covered",
       "cases": [
         "tests/checks/c3-authz.js"
       ],
@@ -2322,7 +2322,7 @@
       "title": "135 个按钮逐个：点击有可见反馈且不产生未捕获异常",
       "type": "UI布局",
       "priority": "P0",
-      "status": "partial",
+      "status": "covered",
       "cases": [
         "tests/ui/u5-controls.js"
       ],
@@ -2466,7 +2466,7 @@
       "title": "文档里的数字口径 == 代码常量（两边都动态读，不写死期望值）",
       "type": "准确性",
       "priority": "P0",
-      "status": "partial",
+      "status": "covered",
       "cases": [
         "tests/checks/c5-docs-truth.js"
       ],
@@ -2502,7 +2502,7 @@
       "title": "任意两因素（知识库×过滤×评审模式×旅程×角色）的每种搭配至少出现一次",
       "type": "健壮性",
       "priority": "P0",
-      "status": "partial",
+      "status": "covered",
       "cases": [
         "tests/matrix/m3-pairwise.js"
       ],
@@ -2538,7 +2538,7 @@
       "title": "两条历史记录来回切换不串：文件树/diff/产物计数各自恢复",
       "type": "准确性",
       "priority": "P0",
-      "status": "partial",
+      "status": "covered",
       "cases": [
         "tests/ui/u3-history.js"
       ],
@@ -2562,7 +2562,7 @@
       "title": "导出件自包含：不引用外网、不出现本地绝对路径与未替换占位符",
       "type": "准确性",
       "priority": "P0",
-      "status": "partial",
+      "status": "covered",
       "cases": [
         "tests/checks/c4-report-export.js"
       ],
@@ -2574,7 +2574,7 @@
       "title": "导出件里的数字 == 源产物实际数字（改动处/覆盖/发现/讨论四处对账）",
       "type": "准确性",
       "priority": "P0",
-      "status": "partial",
+      "status": "covered",
       "cases": [
         "tests/checks/c4-report-export.js"
       ],
