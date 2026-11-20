@@ -27,6 +27,12 @@
     allowSignup: true,         // 是否开放自助注册（邀请制时为 false）
     members: [],               // 成员列表（评论 @ 提示用）：{id, username, displayName, role}
     findingsMode: localStorage.getItem('crv_fmode') || 'single',
+    // v2.16.0：最近一次 AI 检查的失败账目（全部来自服务端 job.failureSummary / job.failedPaths）
+    // fndFail  = 当前还要给用户看的失败摘要（null = 没有失败，或这一轮还没结果）
+    // fndLast  = 最近一次**已结束**的检查结果 { failed, total }，发现面板的空态据此区分
+    //            「没检查成功」与「检查过、确实没有问题」—— 前者不能说成后者。
+    fndFail: null,
+    fndLast: null,
     sevFilter: null,           // 严重度筛选（null = 全部）：点风险徽章/面板徽章切换
     findNav: null,             // 从评审发现跳转后的导航上下文 {ids:[hunkId], i}
     src: 'local',              // v2.4：仓库来源 local（本地目录）/ git（git 地址拉到工作目录）
@@ -677,6 +683,7 @@
     state.base = base; state.target = target;
     state.key = r.key; state.files = r.files; state.mr = r.mr || null;
     clearForeignJobBoxes();     // v2.15.2：换了评审就先把上一个评审的进度框收掉
+    resetFindingsFailureState();  // v2.16.0：上一个评审的「检查失败摘要」不跟到新评审上
     state.blobs = {}; state.blobLoading.clear();
     state.fileCache.clear(); state.fileLoading.clear(); state.loadErrors.clear();
     pendingLoads.clear();
@@ -715,6 +722,7 @@
     state.repo = r.repo; state.base = r.base; state.target = r.target;
     state.key = r.key; state.files = r.files; state.mr = r.mr;
     clearForeignJobBoxes();     // v2.15.2：同上（MR 模式也走同一条渲染链路）
+    resetFindingsFailureState();  // v2.16.0：同 loadDiff —— 失败摘要只属于它那次评审
     state.branches = [];
     state.blobs = {}; state.blobLoading.clear();
     state.fileCache.clear(); state.fileLoading.clear(); state.loadErrors.clear();
@@ -994,6 +1002,8 @@
     }
     state.threads = (state.store && state.store.threads) || {};
     loadSelThreads();
+    // v2.16.0：刷新页面 / 回到这个评审后，把上次检查的失败账目从落盘 meta.findingsFailures 恢复出来
+    hydrateFindingsFailureFromMeta();
     // v2.14.0：产物刷新后同步刷新走读旅程（生成任务跑完 → pollJob → refreshStore，抽屉内容自动到位）
     jrOnStoreReady();
   }
@@ -3513,6 +3523,162 @@
     if (err && err.message) box.title = err.message;
   }
 
+  // ===== v2.16.0：进度行的视觉分级（失败 / 警告 / 成功）=====
+  // 服务端自己把进度文案拼好（「✗ 未检查成功（2/2 评审器失败）：…」「⚠ 部分评审器失败：…」），
+  // 前端**只按行首那一个字符**决定颜色：不改写、不替换、不推断任何字符串 ——
+  // 后端的措辞还会继续演进（补原因码、多评审器并列…），这里跟着改文案就等于给自己挖坑。
+  const PROGRESS_LINE_CLASS = {
+    '\u2717': 'pl-fail',   // ✗ 失败
+    '\u26A0': 'pl-warn',   // ⚠ 警告
+    '\u2713': 'pl-ok'      // ✓ 成功
+  };
+  function progressLineClass(line) {
+    const s = String(line == null ? '' : line).replace(/^\s+/, '');
+    if (!s) return '';
+    return PROGRESS_LINE_CLASS[s.charAt(0)] || '';
+  }
+  function progressLineHTML(line) {
+    const cls = progressLineClass(line);
+    return `<div${cls ? ' class="' + cls + '"' : ''}>${esc(line)}</div>`;
+  }
+
+  // ===== v2.16.0：检查失败摘要 =====
+  // 用户投诉的核心：32 个文件全都没检查成功，界面却写「✓ 未发现问题」——
+  // 「没检查成功」被显示成了「没问题」。账目一律以服务端的 job.failureSummary / job.failedPaths 为准：
+  //   failureSummary = { total, failed, reasons: [{ code, text, count }] }（reasons 已按 count 降序）
+  //   failedPaths    = ['a.js', 'b.js']
+  // 服务端没给这两个字段（旧实例）时，前端不猜、不粉饰，保持原样。
+  function resetFindingsFailureState() {
+    state.fndFail = null;
+    state.fndLast = null;
+    const el = $('fndFailPanel');       // 只收面板，不为了收它而把 #jobBar 建出来
+    if (el) el.remove();
+  }
+
+  // 收下这次任务的失败账目；返回 true 表示这次任务确实是「检查类」任务（带了 failureSummary）
+  function handleJobFailureSummary(j) {
+    const fs = j && j.failureSummary;
+    if (!fs || typeof fs !== 'object') return false;   // 旧服务端：不推断，也不清掉别人的状态
+    const total = Math.max(0, Number(fs.total) || 0);
+    const failed = Math.max(0, Number(fs.failed) || 0);
+    const reasons = Array.isArray(fs.reasons) ? fs.reasons.filter(r => r && (r.text || r.code)) : [];
+    const paths = Array.isArray(j.failedPaths) ? j.failedPaths.filter(p => typeof p === 'string' && p) : [];
+    state.fndLast = { failed, total };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths } : null;
+    renderFindingsFailurePanel();
+    return true;
+  }
+
+  // 失败文件清单放进 title（悬停可见），太多时截断，别让提示条铺满屏幕
+  function fndFailedPathsTip(f) {
+    const n = f.paths.length;
+    if (!n) return '';
+    const head = f.paths.slice(0, 8).join('\n');
+    return n > 8 ? head + `\n…（共 ${n} 个文件）` : head;
+  }
+
+  // 页面刷新 / 过一会儿回到这个评审：失败账目从落盘的 meta.findingsFailures 恢复。
+  // 服务端每轮检查都会写它（成功时 failed:0），形状与 job.failureSummary 对齐，另带每文件原因：
+  //   meta.findingsFailures = { at, total, failed, reasons:[{code,text,count,runners}], files:[{path, reasons:[text]}] }
+  // 没有它的话，刷新之后面板和空态又退回「还没有 AI 检查」，用户会以为上次没事 —— 正是这次投诉的翻版。
+  // 本页已经拿到更鲜的 job 结果时不覆盖（fndLast 非空即跳过）。
+  function hydrateFindingsFailureFromMeta() {
+    if (state.fndLast) return false;
+    const m = (state.store && state.store.meta && state.store.meta.findingsFailures) || null;
+    if (!m || typeof m !== 'object') return false;
+    const total = Math.max(0, Number(m.total) || 0);
+    if (!total) return false;
+    const failed = Math.max(0, Number(m.failed) || 0);
+    const reasons = Array.isArray(m.reasons) ? m.reasons.filter(r => r && (r.text || r.code)) : [];
+    const paths = Array.isArray(m.files)
+      ? m.files.map(f => (f && typeof f.path === 'string' ? f.path : '')).filter(Boolean)
+      : [];
+    state.fndLast = { failed, total };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths } : null;
+    if (state.fndFail) renderFindingsFailurePanel();
+    else { const el = $('fndFailPanel'); if (el) el.remove(); }
+    return true;
+  }
+
+  // 失败摘要块：挂在 #jobBar（进度框的宿主）里，任务结束、进度框自动收走后它还在 ——
+  // 用户随时能回来重试，也不会被「5 秒后自动消失」的进度框带走。
+  function renderFindingsFailurePanel() {
+    const bar = jobBarHost();
+    if (!bar) return;
+    let el = $('fndFailPanel');
+    const f = state.fndFail;
+    if (!f || !(f.failed > 0)) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'fndFailPanel';
+      el.className = 'fnd-fail';
+      el.setAttribute('role', 'alert');   // 读屏也要知道「这次没查成功」
+      bar.appendChild(el);
+    }
+    const reasons = (f.reasons || []).length
+      ? f.reasons
+      : [{ code: 'other', text: '未给出原因', count: f.failed }];
+    // 每条原因都列（后端已按数量降序）；runners 是可选字段，服务端给了就带上「是哪个评审器」
+    const reasonHTML = reasons.map(r => {
+      const who = Array.isArray(r.runners) && r.runners.length ? `（${r.runners.join('、')}）` : '';
+      const text = String(r.text || r.code || '');
+      const count = Math.max(0, Number(r.count) || 0);
+      return `<div class="ff-reason"${r.code ? ` data-code="${esc(r.code)}"` : ''}>` +
+        `<b>${esc(text)}</b> <span class="ff-count">×${count}</span>${who ? `<span class="ff-who">${esc(who)}</span>` : ''}</div>`;
+    }).join('');
+    const retry = f.paths.length
+      ? `<button type="button" class="mini danger" id="ffRetry" title="只重跑这次没检查成功的 ${f.paths.length} 个文件">重试这 ${f.paths.length} 个文件</button>`
+      : '';
+    el.innerHTML =
+      `<div class="ff-title"${f.paths.length ? ` title="${esc(fndFailedPathsTip(f))}"` : ''}>` +
+        `⛔ ${f.failed}/${f.total} 个文件未检查成功</div>` +
+      '<div class="ff-reasons"><span class="ff-rlabel">原因：</span>' +
+        `<span class="ff-rlist">${reasonHTML}</span></div>` +
+      `<div class="ff-acts">${retry}` +
+        '<button type="button" class="mini" id="ffSettings" title="打开设置并滚到模型连通性测试">去设置里测试模型</button>' +
+      '</div>';
+    const rb = el.querySelector('#ffRetry');
+    if (rb) rb.addEventListener('click', () => retryFailedFindings());
+    const sb = el.querySelector('#ffSettings');
+    if (sb) sb.addEventListener('click', () => gotoModelTest());
+  }
+
+  // 「重试这 N 个文件」= 同一条检查链路，只是把 paths 限定为这次失败的文件（后端 /api/findings/generate 支持 paths）
+  async function retryFailedFindings() {
+    const f = state.fndFail;
+    if (!f || !f.paths.length) { toast('没有可重试的文件清单'); return; }
+    if (!state.key) { toast('请先加载一次差异'); return; }
+    const paths = f.paths.slice();
+    state.fndFail = null;              // 先收掉面板，避免连点重复提交；fndLast 保留，空态仍如实说「上次未成功」
+    renderFindingsFailurePanel();
+    toast(`重新检查这 ${paths.length} 个文件…`);
+    await submitFindingsRun(findingsRunBody({ paths }), currentFindingsMode());
+  }
+
+  // 「去设置里测试模型」= 复用现有入口：打开设置窗（它会拉设置并把字段填好）→ 滚到模型测试区并高亮
+  function gotoModelTest() {
+    const mask = $('settingsMask');
+    if (!mask) return;
+    if (mask.classList.contains('hidden')) $('btnSettings').click();
+    let tries = 0;
+    const focusTest = () => {
+      const btn = $('btnModelTest');
+      const box = $('modelTestMsg') || btn;
+      if (box && box.scrollIntoView) box.scrollIntoView({ block: 'center' });
+      if (btn) {
+        btn.style.outline = '2px solid var(--primary)';
+        setTimeout(() => { btn.style.outline = ''; }, 2400);
+        try { btn.focus(); } catch (e) { /* 忽略 */ }
+      }
+    };
+    const tick = () => {
+      if (!mask.classList.contains('hidden') || tries >= 25) { focusTest(); return; }
+      tries++;
+      setTimeout(tick, 120);   // 打开设置要等 /api/settings 回来，别在空窗上滚
+    };
+    tick();
+  }
+
   // scopeKey：这个进度框属于哪一次评审（= state.key）。切换仓库/分支后要按它收掉别人的框。
   function pollJob(jobId, label, scopeKey) {
     const boxId = jobBoxId(jobId);
@@ -3561,7 +3727,8 @@
       if (box.dataset.dead === '1' || !box.isConnected) { clearInterval(timer); return; }
       try {
         const j = await api('/api/job?id=' + jobId);
-        linesEl.innerHTML = j.progress.map(p => `<div>${esc(p)}</div>`).join('');
+        // v2.16.0：按行首状态符分级着色（✗ 失败 / ⚠ 警告 / ✓ 成功），文案本身不动
+        linesEl.innerHTML = j.progress.map(p => progressLineHTML(p)).join('');
         box.scrollTop = box.scrollHeight;
         // v2.15.3：任务还在跑 → 顺手把「已经落盘的那部分说明」点亮（只拉 id 列表，几 KB）
         if (!j.done) syncLiveCoverage();
@@ -3571,7 +3738,16 @@
         if (j.done) {
           clearInterval(timer);
           stopBtn.disabled = true;
-          if (j.error) toast(esc(what) + '失败：' + j.error);
+          // v2.16.0：检查类任务收尾时先收下失败账目（哪些文件没查成功、为什么）——
+          // 必须在 refreshStore / 发现面板重渲染之前，空态才能据此说「未成功」而不是「没问题」。
+          // 服务端没给 failureSummary 时这里什么都不做（不推断、不粉饰）。
+          handleJobFailureSummary(j);
+          if (j.error) {
+            // 任务整体失败时产物不会更新，但发现面板若正开着，空态文案仍要按最新账目重算
+            // （否则「面板一直开着」的用户会继续看到上一轮的「没有发现问题」）
+            renderFindingsPanelIfOpen();
+            toast(esc(what) + '失败：' + j.error);
+          }
           else {
             state.coveredIds = null;      // 收尾：以完整产物为准（覆盖集合由 store 决定）
             await refreshStore();
@@ -4728,37 +4904,52 @@
     refreshFndEstimate();
   });
   $('btnFndCancel').addEventListener('click', () => closeModal($('fndGoMask')));
+
+  // v2.16.0：把「组一次检查请求体」与「提交并处理分支握手/占用」抽出来，
+  // 让确认窗与失败面板的「重试这 N 个文件」走**同一条**链路（只是多带一个 paths）。
+  // extra 里目前用到：intent（本次改动背景）、paths（只检查这些文件）。
+  function findingsRunBody(extra) {
+    const mode = currentFindingsMode();
+    const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
+    const skip = fndSkipParams();
+    return Object.assign({
+      repo: state.repo, base: state.base, target: state.target, key: state.key,
+      useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
+      skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
+    }, extra || {});
+  }
+  // body 里已经带 confirmCost（成本已在确认窗或用户点重试时确认过）；
+  // 分支缺失（needKbBranch）与已有任务占用（activeJob）都由这里统一接住。
+  async function submitFindingsRun(body, mode) {
+    const submit = async (kbBranchPlan, extra) => {
+      try {
+        const payload = Object.assign({}, body,
+          kbBranchPlan ? { kbBranchPlan } : {}, extra || {});
+        const r = await api('/api/findings/generate', payload);
+        // v2.15.4：这份评审已有任务在跑 → 让用户决定
+        if (r && r.activeJob) {
+          openBusyModal(r.activeJob, { replace: () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })) });
+          return;
+        }
+        if (r && r.needKbBranch) { openKbBranchModal(r.needKbBranch, submit); return; }
+        if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
+        if (!r || !r.jobId) { toast('提交失败：服务端没有返回任务号'); return; }
+        // 新一轮检查已真正开始 → 上一轮的失败摘要面板收起（账目等这一轮结束时再更新）
+        state.fndFail = null;
+        renderFindingsFailurePanel();
+        pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
+      } catch (e) { toast(e.message); }
+    };
+    await submit(null);
+  }
+
   $('btnFndGo').addEventListener('click', () => {
     // v2.12.1：同样先确认「没填背景」；取消可回到本确认窗继续填
     confirmIntentOrRun('fnd', async () => {
-      const mode = currentFindingsMode();
-      const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
-      const skip = fndSkipParams();
       const intent = ($('fndIntent').value || '').trim();   // v2.10.0：关窗前取走
       writeIntentMem(state.repo, intent);
       closeModal($('fndGoMask'));
-      const body = {
-        repo: state.repo, base: state.base, target: state.target, key: state.key,
-        useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
-        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode, intent
-      };
-      // v2.15.0：同上 —— 分支缺失时选完分支带着 kbBranchPlan 重发这一次检查
-      const submit = async (kbBranchPlan, extra) => {
-        try {
-          const payload = Object.assign({}, body,
-            kbBranchPlan ? { kbBranchPlan } : {}, extra || {});
-          const r = await api('/api/findings/generate', payload);
-          // v2.15.4：这份评审已有任务在跑 → 让用户决定
-          if (r && r.activeJob) {
-            openBusyModal(r.activeJob, { replace: () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })) });
-            return;
-          }
-          if (r && r.needKbBranch) { openKbBranchModal(r.needKbBranch, submit); return; }
-          if (r.needConfirm) { toast('成本确认未通过，请重试'); return; }
-          pollJob(r.jobId, mode === 'agent' ? '本地 agent 检查' : '评审发现检查');
-        } catch (e) { toast(e.message); }
-      };
-      await submit(null);
+      await submitFindingsRun(findingsRunBody({ intent }), currentFindingsMode());
     });
   });
 
@@ -4915,13 +5106,35 @@
     return `第 ${r.ns} 行附近`;
   }
 
+  // v2.16.0：发现面板的空态必须分清三种情况（这次投诉的核心）：
+  //   ① 全部文件都没检查成功 → 「本次检查未成功（原因见进度框），不代表没有问题」——绝不能说成「没问题」
+  //   ② 检查确实跑完了、没有发现 → 「本次没有发现问题」
+  //   ③ 还没检查过 → 引导去点「运行 AI 检查」
+  // ②③ 的区分只依据服务端 job.failureSummary（failed===0 才算跑完），没有该字段就退回 ③，不推断。
+  function findingsEmptyHTML() {
+    const last = state.fndLast;
+    if (last && last.total > 0 && last.failed >= last.total) {
+      return '<div class="empty err">本次检查未成功（原因见进度框），不代表没有问题。' +
+        '修好模型/agent 后点进度框下方的「重试这 N 个文件」只重跑没成功的文件。</div>';
+    }
+    // 部分失败：别把「其余文件没发现问题」说成「整次检查没问题」
+    if (last && last.total > 0 && last.failed > 0) {
+      return `<div class="empty err">${last.failed}/${last.total} 个文件未检查成功（原因见进度框）；` +
+        '已检查过的文件里没有发现问题。点进度框下方的「重试这 N 个文件」可以只补这些文件。</div>';
+    }
+    if (last && last.total > 0 && last.failed === 0) {
+      return `<div class="empty">本次没有发现问题。${last.total} 个文件都检查过了，可以点评审栏的「运行 AI 检查」再查一次。</div>`;
+    }
+    return '<div class="empty">还没有 AI 评审发现。点评审栏的「运行 AI 检查」开始检查（按严重度/类别/置信度输出结构化问题）。</div>';
+  }
+
   function renderFindingsPanel() {
     const all = allFindings();
     const head = $('findingsHead');
     const list = $('findingsList');
     if (!all.length) {
       head.innerHTML = '';
-      list.innerHTML = '<div class="empty">还没有 AI 评审发现。点评审栏的「AI 评审发现」开始检查（按严重度/类别/置信度输出结构化问题）。</div>';
+      list.innerHTML = findingsEmptyHTML();
       return;
     }
     const open = all.filter(f => f.status === 'draft');

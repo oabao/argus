@@ -1097,6 +1097,35 @@ body > header, #cfgSection, #reviewBar { flex: 0 0 auto; }
 /* 评审条收起时，任务进度同步压成一行（进度仍可见，不把省下的高度又占回去） */
 #reviewBar.folded + .job-bar .progress { max-height: 32px; margin: 4px 0 6px; }
 
+/* ===== v2.16.0：进度行按状态分级着色（前端只按行首字符判定，文案由服务端拼） ===== */
+.progress .progress-lines div.pl-fail { color: var(--sev-blocker); font-weight: 600; }
+.progress .progress-lines div.pl-warn { color: var(--sev-major); }
+.progress .progress-lines div.pl-ok { color: var(--ok-text); }
+/* 评审条收起时进度框被压到 32px：失败行也要能一眼看见，别被压在折叠区外 */
+#reviewBar.folded + .job-bar .progress .progress-lines div.pl-fail { font-weight: 700; }
+
+/* ===== v2.16.0：检查失败摘要（「没查成功」必须说出来，不能显示成「未发现问题」） ===== */
+.fnd-fail {
+  border: 1px solid var(--sev-blocker); border-left: 4px solid var(--sev-blocker);
+  background: var(--sev-blocker-soft); color: var(--text);
+  border-radius: 8px; padding: 10px 14px; margin: 0 0 12px;
+  font-size: 12.5px; line-height: 1.7;
+}
+.fnd-fail .ff-title { font-weight: 700; color: var(--sev-blocker); }
+.fnd-fail .ff-reasons { display: flex; gap: 2px; align-items: flex-start; flex-wrap: wrap; }
+.fnd-fail .ff-rlabel { color: var(--muted); flex: 0 0 auto; }
+.fnd-fail .ff-rlist { flex: 1 1 60%; min-width: 0; }
+.fnd-fail .ff-reason { word-break: break-word; }
+.fnd-fail .ff-reason b { color: var(--text); }
+.fnd-fail .ff-count { color: var(--sev-blocker); font-weight: 600; }
+.fnd-fail .ff-who { color: var(--muted); }
+.fnd-fail .ff-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+/* 发现面板的空态：失败态要和「没有问题」的灰字空态在视觉上分开 */
+.findings-list .empty.err {
+  color: var(--text); border: 1px solid var(--sev-blocker); border-left: 3px solid var(--sev-blocker);
+  background: var(--sev-blocker-soft); border-radius: 8px; text-align: left;
+}
+
 /* 键盘可达：改动行可聚焦（Tab 顺序打开说明卡），焦点行给品牌色虚线描边 */
 tr[data-hunk-id]:focus { outline: none; }
 tr[data-hunk-id]:focus-visible { outline: 2px dashed var(--primary); outline-offset: -2px; }

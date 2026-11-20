@@ -176,7 +176,9 @@ function memArtifacts(initial) {
     assert.ok(job.partial && job.partial.failed === 1 && job.partial.total === 2,
       '部分失败应留 job.partial={failed:1,total:2}，实际 ' + JSON.stringify(job.partial));
     assert.ok(!job.error, '部分失败不应设 job.error');
-    assert.ok(logs.some(l => /1\/2 个文件失败，可重试/.test(l)), '完成播报应写明失败数：' + logs.join(' | '));
+    // v2.16.0：旧文案「N/M 个文件失败，可重试」只说结果不说原因 —— 现在必须带失败类型与后续动作
+    assert.ok(logs.some(l => /1\/2 个文件未检查成功（原因：连不上端点 ×1）/.test(l)), '完成播报应写明失败数与原因：' + logs.join(' | '));
+    assert.ok(logs.some(l => /旧发现未被改动，可重试/.test(l)), '完成播报应告诉用户旧发现没被动、可重试：' + logs.join(' | '));
     const final = art.current();
     assert.strictEqual(Object.keys(final.findings).length, 1, '成功文件的发现应保留');
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -190,7 +192,10 @@ function memArtifacts(initial) {
     const logs = [];
     const job = { payload: { repo: tmp, base: 'HEAD~1', target: 'HEAD', key: 'k', useKb: false } };
     await handler(job, { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
-    assert.strictEqual(job.error, '所有文件检查失败', '全部失败应设 job.error，实际 ' + JSON.stringify(job.error));
+    assert.ok(/^全部 2 个文件未检查成功：/.test(job.error || ''),
+      '全部失败应设 job.error 并说明全部未成功，实际 ' + JSON.stringify(job.error));
+    // v2.16.0：job.error 必须带失败原因（旧文案只说「所有文件检查失败」，用户不知道该改什么）
+    assert.ok(String(job.error).includes('连不上端点'), 'job.error 应含归类后的失败原因，实际 ' + JSON.stringify(job.error));
     assert.strictEqual(job.partial, undefined, '全失败不设 partial');
     assert.strictEqual(Object.keys(art.current().findings || {}).length, 0, '零发现落盘');
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -1,0 +1,318 @@
+// test/findings_fail_test.js —— v2.16.0：AI 检查「假成功」与「不说原因」修复
+// 用户反馈（真实截图）：32/32 个文件全部失败，界面却是
+//   ⚠ 评审器失败（不影响其他评审器）：deepseek-v4.1-flash-local、本地 agent（主）
+//   ✓ 未发现问题
+//   ... 完成：新增 0 条发现；32/32 个文件失败，可重试
+// 三个缺陷：
+//   1. final 为空就报「✓ 未发现问题」，而此刻两个评审器全都抛了异常（失败被显示成通过）；
+//   2. detectFile 的 rejected 分支只记 label，把 r.reason 丢掉 —— 界面上说不出「为什么失败」；
+//   3. 结尾只说「N/N 个文件失败，可重试」，不写失败类型，也不告诉用户该去改什么。
+// 本用例覆盖（零依赖：假 llm + 假 agent + 内存 artifacts）：
+//   1. 两个评审器都抛异常 → 没有「✓ 未发现问题」，有「✗ 未检查成功（2/2 评审器失败）」+ 归类文案，
+//      job.failedPaths 含该文件、failureSummary.failed===1
+//   2. 一个成功一个失败 → 「⚠ 部分评审器失败」，成功侧「未发现问题」照常出现，该文件不算失败
+//   3. 错误里带 sk-live-xxx / Bearer abcdefg → 进度、failureSummary、meta 里都看不到原文（脱敏）
+//   4. 全成功 → 完成播报与旧文案逐字一致，failedPaths 为空数组
+//   5. classifyError / redactErr 单元
+//   6. 文件级失败不删该文件的旧发现（截图里「旧发现未被改动」必须属实）
+// 运行：node test/findings_fail_test.js
+'use strict';
+const assert = require('assert');
+const { createDetector, classifyError, redactErr } = require('../src/engine/detector');
+
+let pass = 0, fail = 0;
+async function ok(name, fn) {
+  try { await fn(); pass++; console.log('  ✓ ' + name); }
+  catch (e) { fail++; console.log('  ✗ ' + name + ' —— ' + (e.message || e)); }
+}
+
+// 单文件 1 处改动
+const DIFF1 = [
+  'diff --git a/src/a.js b/src/a.js',
+  'index 1111111..2222222 100644',
+  '--- a/src/a.js',
+  '+++ b/src/a.js',
+  '@@ -1,3 +1,4 @@',
+  ' function add(a, b) {',
+  '-  return a + b;',
+  '+  return a + b + 1;',
+  ' }',
+  '+module.exports = { add };',
+  ''
+].join('\n');
+
+// 两个文件各 1 处改动（用来验证「原因 ×N」的计数与多路径汇总）
+const DIFF2 = [
+  'diff --git a/src/a.js b/src/a.js',
+  '--- a/src/a.js',
+  '+++ b/src/a.js',
+  '@@ -1,2 +1,2 @@',
+  '-const a = 1;',
+  '+const a = 2;',
+  'diff --git a/src/b.js b/src/b.js',
+  '--- a/src/b.js',
+  '+++ b/src/b.js',
+  '@@ -1,2 +1,2 @@',
+  '-const b = 1;',
+  '+const b = 2;',
+  ''
+].join('\n');
+
+function memArtifacts(initial) {
+  let mem = initial === undefined ? null : initial;
+  return {
+    current: () => mem,
+    loadReview: async () => (mem == null ? null : JSON.parse(JSON.stringify(mem))),
+    saveReview: async (k, s) => { mem = JSON.parse(JSON.stringify(s)); },
+    loadKb: async () => ({ docs: [] })
+  };
+}
+
+// 假环境：1 个模型评审器 + 1 个主 agent 评审器（parallel 模式 → 2/2 评审器）
+function mkDetector(opts) {
+  const o = opts || {};
+  const art = o.art || memArtifacts();
+  const calls = { model: 0, agent: 0 };
+  let handler = null;
+  createDetector({
+    artifacts: art,
+    llm: {
+      loadSettings: () => ({ arbitratorEnabled: false }),
+      reviewModelsInUse: () => [{
+        name: 'deepseek-v4.1-flash-local', provider: 'custom',
+        endpoint: 'http://127.0.0.1:1/v1', model: 'deepseek-v4.1-flash-local', apiKey: 'sk-live-TESTSECRET0001'
+      }],
+      llmChatWith: async (cfg, msgs) => { calls.model++; return o.chat(cfg, msgs); },
+      llmChat: async (msgs) => { calls.model++; return o.chat(null, msgs); }
+    },
+    kb: { buildBlock: async () => ({ block: '', used: 0 }) },
+    queue: { on: (t, h) => { if (t === 'findings') handler = h; } },
+    rules: null,
+    agent: {
+      reviewAgentsInUse: () => [],
+      mainRunner: () => ({ label: '本地 agent（主）', cfg: { bridgeUrl: 'http://127.0.0.1:9', options: {} } }),
+      agentExplainWith: async (cfg, payload) => { calls.agent++; return { answer: await o.agentChat(payload) }; }
+    }
+  });
+  return { handler, art, calls };
+}
+
+function mkJob(diffText) {
+  return { payload: { repo: null, base: 'b', target: 't', key: 'k1', useKb: false, mode: 'parallel', diffText } };
+}
+
+async function run(handler, job) {
+  const logs = [];
+  await handler(job, { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+  return logs;
+}
+
+(async () => {
+  console.log('AI 检查失败展示测试（v2.16.0）');
+
+  // ---------- 1. 两个评审器都抛异常：不许显示成「未发现问题」 ----------
+  await ok('两个评审器都抛异常：显示「✗ 未检查成功（2/2 评审器失败）」+ 归类原因，不显示「✓ 未发现问题」', async () => {
+    const { handler, art } = mkDetector({
+      chat: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:11434'); },
+      agentChat: async () => { throw new Error('LLM 请求超时（240s），请检查端点连通性'); }
+    });
+    const job = mkJob(DIFF1);
+    const logs = await run(handler, job);
+
+    assert.ok(!logs.some(l => String(l).includes('✓ 未发现问题')),
+      '全部评审器失败时绝不能显示「✓ 未发现问题」，实际：' + logs.join(' | '));
+    const line = logs.find(l => String(l).includes('未检查成功'));
+    assert.ok(line, '应有一行「✗ 未检查成功」，实际：' + logs.join(' | '));
+    assert.strictEqual(line,
+      '  ✗ 未检查成功（2/2 评审器失败）：deepseek-v4.1-flash-local — 连不上端点；本地 agent（主） — 请求超时',
+      '进度行应写明每个评审器的失败原因，实际：' + line);
+
+    assert.deepStrictEqual(job.failedPaths, ['src/a.js'], 'failedPaths 应含失败文件');
+    assert.ok(job.failureSummary, '应有 failureSummary');
+    assert.strictEqual(job.failureSummary.total, 1);
+    assert.strictEqual(job.failureSummary.failed, 1);
+    assert.strictEqual(job.failureSummary.reasons.length, 2, '两个评审器应归类出两条原因：' + JSON.stringify(job.failureSummary.reasons));
+    assert.deepStrictEqual(job.failureSummary.reasons.map(r => r.code).sort(), ['net', 'timeout']);
+    // 每个原因各命中 1 个文件、各来自 1 个评审器（count 是文件数口径）
+    for (const r of job.failureSummary.reasons) {
+      assert.strictEqual(r.count, 1, '每个原因命中 1 个文件：' + JSON.stringify(r));
+      assert.strictEqual(r.runners.length, 1, 'runners 应有 1 个评审器：' + JSON.stringify(r));
+    }
+    assert.strictEqual(job.failureSummary.reasons.find(r => r.code === 'net').runners[0], 'deepseek-v4.1-flash-local');
+    assert.strictEqual(job.failureSummary.reasons.find(r => r.code === 'timeout').runners[0], '本地 agent（主）');
+    assert.ok(/^全部 1 个文件未检查成功：/.test(job.error || ''), 'job.error 应说明全部失败与原因，实际：' + job.error);
+    assert.ok(String(job.error).includes('连不上端点'), 'job.error 应含归类原因：' + job.error);
+
+    // 落盘：刷新页面后还能看到「上次检查为何失败」
+    const meta = (art.current() || {}).meta || {};
+    assert.ok(meta.findingsFailures, 'meta.findingsFailures 应落盘');
+    assert.strictEqual(meta.findingsFailures.failed, 1);
+    assert.strictEqual(meta.findingsFailures.files[0].path, 'src/a.js');
+  });
+
+  // ---------- 2. 一个成功一个失败：部分失败，不算文件级失败 ----------
+  await ok('一个成功一个失败：显示「⚠ 部分评审器失败」，成功侧照常「✓ 未发现问题」，不算失败文件', async () => {
+    const { handler } = mkDetector({
+      chat: async () => '{"findings":[]}',
+      agentChat: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:8790'); }
+    });
+    const job = mkJob(DIFF1);
+    const logs = await run(handler, job);
+
+    const part = logs.find(l => String(l).includes('部分评审器失败'));
+    assert.ok(part, '应有「⚠ 部分评审器失败」，实际：' + logs.join(' | '));
+    assert.strictEqual(part, '  ⚠ 部分评审器失败：本地 agent（主） — 连不上端点',
+      '部分失败行应带原因，实际：' + part);
+    assert.ok(logs.some(l => l === '  ✓ 未发现问题'), '成功侧零发现应照常报「✓ 未发现问题」：' + logs.join(' | '));
+    assert.ok(!logs.some(l => String(l).includes('未检查成功')), '部分失败不是文件级失败');
+    assert.deepStrictEqual(job.failedPaths, [], '部分失败不算 failed 文件');
+    assert.strictEqual(job.failureSummary.failed, 0);
+    assert.ok(!job.error, '部分失败不设 job.error，实际：' + job.error);
+    assert.strictEqual(job.partial, undefined, '未检查成功数为 0 时不设 partial');
+  });
+
+  // ---------- 3. 错误里带凭据：一律打码 ----------
+  await ok('错误信息带 sk-live-xxx / Bearer abcdefg：进度、failureSummary、meta 都不出现原文', async () => {
+    const { handler, art } = mkDetector({
+      chat: async () => {
+        throw new Error('LLM HTTP 401：Invalid API key sk-live-9f8e7d，header Authorization: Bearer abcdefg');
+      },
+      agentChat: async () => {
+        throw new Error('桥接拒绝请求 HTTP 401：x-gde-token=Bearer abcdefg (key sk-live-abcdef99)');
+      }
+    });
+    const job = mkJob(DIFF2);
+    const logs = await run(handler, job);
+
+    const seen = [logs.join('\n'), JSON.stringify(job.failureSummary || {}), String(job.error || ''),
+      JSON.stringify(((art.current() || {}).meta || {}).findingsFailures || {})].join('\n');
+    for (const secret of ['sk-live', 'abcdefg', '9f8e7d', 'abcdef99']) {
+      assert.ok(!seen.includes(secret), '凭据「' + secret + '」不应出现在界面文案或落盘汇总里：' + seen);
+    }
+    assert.deepStrictEqual(job.failedPaths, ['src/a.js', 'src/b.js'], '两个文件都应记入 failedPaths：' + JSON.stringify(job.failedPaths));
+    assert.strictEqual(job.failureSummary.failed, 2);
+    assert.strictEqual(job.failureSummary.reasons.length, 1, '四个 401 应归为同一条原因：' + JSON.stringify(job.failureSummary.reasons));
+    assert.strictEqual(job.failureSummary.reasons[0].code, 'auth');
+    // count 口径 = 因此原因失败的「文件数」（2 个文件 × 2 评审器同因 → 2，不是 4）
+    assert.strictEqual(job.failureSummary.reasons[0].count, 2, '同一文件多评审器同因只算 1 个文件');
+    assert.deepStrictEqual(job.failureSummary.reasons[0].runners,
+      ['deepseek-v4.1-flash-local', '本地 agent（主）'], 'runners 应列出撞到该原因的评审器');
+    assert.ok(logs.some(l => String(l).includes('鉴权失败')), '进度里应能看到归类后的原因：' + logs.join(' | '));
+    assert.ok(logs.some(l => /2\/2 个文件未检查成功（原因：鉴权失败（Key 无效或无权限） ×2）/.test(l)),
+      '完成播报应写明失败数 + 原因与文件数：' + logs.join(' | '));
+  });
+
+  // ---------- 4. 全成功：文案逐字不变，零噪音 ----------
+  await ok('全成功：完成播报逐字不变，failedPaths 为空数组，无 failureSummary 噪音', async () => {
+    const { handler, art } = mkDetector({
+      chat: async () => '{"findings":[]}',
+      agentChat: async () => '{"findings":[]}'
+    });
+    const job = mkJob(DIFF1);
+    const logs = await run(handler, job);
+
+    assert.ok(logs.some(l => l === '  ✓ 未发现问题'), '全成功零发现应报「✓ 未发现问题」：' + logs.join(' | '));
+    const done = logs.find(l => String(l).startsWith('完成：'));
+    assert.strictEqual(done,
+      '完成：新增 0 条发现；当前待处理 blocker=0 major=0 minor=0 info=0（采纳/驳回在「评审发现」面板操作）',
+      '全成功时完成播报必须与旧文案逐字一致，实际：' + done);
+    assert.deepStrictEqual(job.failedPaths, []);
+    assert.deepStrictEqual(job.failureSummary, { total: 1, failed: 0, reasons: [] });
+    assert.ok(!job.error, '全成功不设 job.error');
+    // 成功一轮必须把落盘汇总翻成 failed:0 —— 否则前端刷新后仍会挂上一轮的失败面板
+    const meta = (art.current() || {}).meta || {};
+    assert.ok(meta.findingsFailures, '成功一轮也应刷新 meta.findingsFailures');
+    assert.strictEqual(meta.findingsFailures.failed, 0);
+    assert.deepStrictEqual(meta.findingsFailures.reasons, []);
+  });
+
+  // ---------- 7. 中途取消：已发生的失败要带住（含落盘，供刷新后水合） ----------
+  await ok('中途取消：job 与 meta 都保留取消前已失败的目录（刷新后不退回「没有发现问题」）', async () => {
+    const { handler, art } = mkDetector({
+      chat: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:11434'); },
+      agentChat: async () => { throw new Error('LLM 请求超时'); }
+    });
+    const job = mkJob(DIFF2);
+    const logs = [];
+    let checks = 0;  // 第 1 个文件正常跑（失败），第 2 个文件前取消
+    await handler(job, {
+      report: l => logs.push(l), touch: () => {},
+      isCanceled: () => (checks++ >= 1)
+    });
+
+    assert.deepStrictEqual(job.failedPaths, ['src/a.js'], '取消前已失败的文件要留在 failedPaths');
+    assert.strictEqual(job.failureSummary.total, 2, 'total 是本次要检查的文件数');
+    assert.strictEqual(job.failureSummary.failed, 1);
+    assert.strictEqual(job.failureSummary.reasons[0].code, 'net');
+    assert.ok(logs.some(l => /已取消：剩余 1 个文件未检查/.test(l)), '取消播报应保留：' + logs.join(' | '));
+
+    const meta = (art.current() || {}).meta || {};
+    assert.ok(meta.findingsFailures, '取消也要落盘失败汇总（前端刷新后靠它水合面板）');
+    assert.strictEqual(meta.findingsFailures.failed, 1);
+    assert.deepStrictEqual(meta.findingsFailures.files.map(x => x.path), ['src/a.js']);
+  });
+
+  // ---------- 5. 归类与脱敏单元 ----------
+  await ok('classifyError：ECONNREFUSED / 401 / 429 / timeout / not valid JSON 归类正确', async () => {
+    const cases = [
+      ['connect ECONNREFUSED 127.0.0.1:11434', 'net'],
+      ['socket hang up', 'net'],
+      ['LLM HTTP 401：Unauthorized', 'auth'],
+      ['LLM HTTP 403：forbidden', 'auth'],
+      ['LLM HTTP 404：model_not_found', 'notfound'],
+      ['LLM HTTP 429：Too Many Requests', 'ratelimit'],
+      ['LLM HTTP 502：Bad Gateway', 'server'],
+      ['LLM 请求超时（240s），请检查端点连通性', 'timeout'],
+      ['桥接进程已启动但没响应，详情见 data/bridge.log', 'agent'],
+      ['模型端点返回的 JSON 解析失败：not valid JSON', 'contract'],
+      ['莫名其妙的一句话', 'other']
+    ];
+    for (const [msg, code] of cases) {
+      const got = classifyError(msg);
+      assert.strictEqual(got.code, code, '「' + msg + '」应归类为 ' + code + '，实际 ' + got.code);
+      assert.ok(got.text && typeof got.text === 'string', '应带中文文案：' + JSON.stringify(got));
+    }
+    assert.strictEqual(classifyError('connect ECONNREFUSED 127.0.0.1:1').text, '连不上端点');
+  });
+
+  await ok('redactErr：sk- / Bearer / token= / apiKey= 打码，并截断到 120 字', async () => {
+    const out = redactErr('key sk-live-abc123 header Bearer abcdefg token=zzz9 apiKey=qqq7');
+    for (const secret of ['abc123', 'abcdefg', 'zzz9', 'qqq7']) {
+      assert.ok(!out.includes(secret), '应打码「' + secret + '」，实际：' + out);
+    }
+    assert.ok(out.includes('***'), '应出现打码占位：' + out);
+    const long = redactErr('x'.repeat(500));
+    assert.ok(long.length <= 121, '应截断到 120 字左右，实际 ' + long.length);
+  });
+
+  // ---------- 6. 文件级失败不删旧发现 ----------
+  await ok('文件级失败：该文件的旧发现不被改动（进度承诺「旧发现未被改动」必须属实）', async () => {
+    const art = memArtifacts();
+    // 第一轮：正常产出 1 条发现
+    const good = mkDetector({ art, chat: async () => '{"findings":[]}', agentChat: async () => '{"findings":[]}' });
+    await run(good.handler, mkJob(DIFF1));
+    const ids = Object.keys(((art.current() || {}).findings) || {});
+    assert.strictEqual(ids.length, 0, '空发现时没有旧发现可测');
+
+    // 第一轮改成有发现：直接用合法 finding 覆盖
+    const hunkId = Object.keys(((art.current() || {}).contexts) || {})[0];
+    assert.ok(hunkId, '应已落盘 contexts 拿到 hunkId');
+    const seeded = JSON.parse(JSON.stringify(art.current()));
+    seeded.findings = { [hunkId]: [{ hunkId, severity: 'major', category: 'bug', confidence: 'high', title: '旧发现', description: 'd', suggestion: 's', status: 'draft', detectedBy: 'model' }] };
+    await art.saveReview('k1', seeded);
+
+    // 第二轮：两个评审器全抛异常 → 该文件的旧发现必须原样还在
+    const bad = mkDetector({
+      art,
+      chat: async () => { throw new Error('connect ECONNREFUSED 127.0.0.1:11434'); },
+      agentChat: async () => { throw new Error('LLM 请求超时'); }
+    });
+    await run(bad.handler, mkJob(DIFF1));
+    const after = (art.current() || {}).findings || {};
+    assert.ok(after[hunkId] && after[hunkId].length === 1, '文件级失败不应删除旧发现，实际：' + JSON.stringify(after));
+    assert.strictEqual(after[hunkId][0].title, '旧发现');
+  });
+
+  console.log(`\n结果：${pass} 通过，${fail} 失败`);
+  process.exit(fail ? 1 : 0);
+})().catch(e => { console.error('测试异常：', e); process.exit(1); });

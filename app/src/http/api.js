@@ -1753,6 +1753,10 @@ function createApi(deps) {
         error: job.error || null, canceled: !!job.canceled, progress: job.progress || []
       };
       if (job.partial !== undefined && job.partial !== null) out.partial = job.partial;
+      // v2.15.12：检查失败要说清「哪些文件没成功 / 为什么」—— 此前只回 partial 计数，
+      // 前端因此无法给出原因与「重试失败的 N 个文件」入口（用户看到的是「✓ 未发现问题」）。
+      if (Array.isArray(job.failedPaths) && job.failedPaths.length) out.failedPaths = job.failedPaths;
+      if (job.failureSummary) out.failureSummary = job.failureSummary;
       return json(res, 200, out);
     }
     // v2.14.2：按评审 key 列任务 —— 刷新页面后前端凭它恢复进度框与「停止」按钮。

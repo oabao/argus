@@ -1,0 +1,551 @@
+// test/ui_findings_fail.js —— 「运行 AI 检查失败」不许显示成「✓ 未发现问题」（v2.16.0）
+//
+// 用户投诉原文（32 个文件全部如此）：
+//   ⚠ 评审器失败（不影响其他评审器）：deepseek-v4.1-flash-local、本地 agent（主）
+//   ✓ 未发现问题
+//   完成：新增 0 条发现；32/32 个文件失败，可重试；当前待处理 blocker=0 major=0 minor=0 info=0
+// 三处问题：
+//   ① 失败被念成通过：文件级「全部评审器都挂了」仍打 ✓ 未发现问题（后端 Detector 的责任）；
+//   ② 前端把每行进度当纯文本渲染，✗/⚠/✓ 一个色，失败看不出来（本用例的主战场）；
+//   ③ 任务结束后没有任何地方说「哪些文件没查成功、为什么、怎么办」，发现面板空态还写
+//      「没有发现问题」——把「没检查成功」说成「没问题」，这是最伤人的一处。
+//
+// 本用例验证**前端**这三件事（②③ + 契约渲染），口径全部来自服务端：
+//   GET /api/job?id=  →  job.failureSummary = { total, failed, reasons:[{code,text,count}] }
+//                        job.failedPaths    = ['a.js', …]
+//   POST /api/findings/generate  body 支持 paths（只检查指定文件）→ 「重试这 N 个文件」复用它
+// 前端不推断、不改写后端文案：没有 failureSummary 就什么都不做（不许自己把 ⚠ 推成「失败」）。
+//
+// 用法（必须在 app 目录下跑）：
+//   NODE_PATH=/Users/zmb/.workbuddy/binaries/node/workspace/node_modules \
+//     /Users/zmb/.workbuddy/binaries/node/versions/22.22.2-6/bin/node test/ui_findings_fail.js
+'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const { spawn, execFileSync } = require('child_process');
+
+let chromium;
+try {
+  ({ chromium } = require('playwright-core'));
+} catch (e) {
+  console.error('缺少 playwright-core（' + e.message + '）\n提示：NODE_PATH=<node_modules 所在目录> node test/ui_findings_fail.js');
+  process.exit(2);
+}
+
+const APP_SRC = path.join(__dirname, '..');
+const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-fndfail-'));
+const APP = path.join(WORK, 'app');
+const DATA = path.join(WORK, 'data');
+const REPO_FAIL = path.join(WORK, 'repo_fail');   // 假模型返 500 → 两个评审器都失败
+const REPO_OK = path.join(WORK, 'repo_ok');       // 假模型返 {"findings":[]} → 全成功
+const WANT_PORT = Number(process.env.PORT || 8893);
+const EXE = process.env.CHROME_PATH || '/Users/zmb/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell';
+
+const results = [];
+const skipped = [];
+const check = (n, c, extra) => {
+  results.push(!!c);
+  console.log((c ? '  ✓ ' : '  ✗ ') + n + (!c && extra ? ' —— ' + extra : ''));
+};
+// 后端还没上线某字段时如实打 SKIP：不冒充「通过」（假绿比红更糟），但也不算失败
+const skip = (n, why) => {
+  skipped.push(n + ' —— ' + why);
+  console.log('  · SKIP ' + n + ' —— ' + why);
+};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function buildRepo(dir, files, marker) {
+  fs.mkdirSync(dir, { recursive: true });
+  const nameOf = f => { const i = String(f).indexOf('|'); return i < 0 ? String(f) : String(f).slice(0, i); };
+  const markOf = f => { const i = String(f).indexOf('|'); return i < 0 ? marker : String(f).slice(i + 1); };
+  const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, stdio: 'pipe' });
+  g('init', '-q', '-b', 'main');
+  for (const f of files) fs.writeFileSync(path.join(dir, nameOf(f)), `export const v = 1; // ${markOf(f)}\n`);
+  g('add', '.'); g('commit', '-q', '-m', 'base');
+  g('checkout', '-q', '-b', 'feature');
+  for (const f of files) fs.writeFileSync(path.join(dir, nameOf(f)), `export const v = 2; // ${markOf(f)}\n`);
+  g('commit', '-q', '-am', 'change');
+}
+
+// 假 OpenAI 兼容端点：prompt 里带 OK_MARK 的仓库回「没问题」，其余一律 500（模拟端点连不上/服务端报错）
+function startFakeModel() {
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', d => { raw += d; });
+    req.on('end', async () => {
+      let body = {};
+      try { body = JSON.parse(raw || '{}'); } catch (e) { body = {}; }
+      const text = (body.messages || []).map(m => m.content || '').join('\n');
+      await sleep(60);
+      if (/OK_MARK/.test(text)) {
+        const payload = JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: '{"findings":[]}' } }] });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+        return;
+      }
+      const payload = JSON.stringify({ error: { message: 'upstream unreachable (stub 500)' } });
+      res.writeHead(500, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+      res.end(payload);
+    });
+  });
+  return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port })));
+}
+
+async function httpJson(port, method, pathname, body) {
+  const res = await fetch('http://127.0.0.1:' + port + pathname, {
+    method, headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch (e) { json = null; }
+  return { status: res.status, json, text };
+}
+
+// ---------- 桩：把契约里的 job 记录直接喂给前端（与后端上线时序解耦） ----------
+// 两种进度行形态都放进去（后端契约里就是这么写的）：
+//   文件级判定：  ✗ 未检查成功（2/2 评审器失败）：<label> — <原因>
+//   逐评审器告警：  ⚠ 部分评审器失败：<label> — <原因>
+const STUB_FAIL_PROGRESS = [
+  '(1/2) 检查 a1.js …',
+  '  ✗ 未检查成功（2/2 评审器失败）：fake-1 — 连不上端点；fake-2 — 请求超时',
+  '(2/2) 检查 a2.js …',
+  '  ⚠ 部分评审器失败：fake-2 — 请求超时',
+  '  ✗ 未检查成功（2/2 评审器失败）：fake-1 — 连不上端点；fake-2 — 请求超时',
+  '完成：新增 0 条发现；2/2 个文件失败，可重试；当前待处理 blocker=0 major=0 minor=0 info=0'
+];
+const STUB_JOB_FAIL = {
+  id: 'stubFail', status: 'done', done: true, error: null, canceled: false,
+  progress: STUB_FAIL_PROGRESS,
+  failedPaths: ['a1.js', 'a2.js'],
+  failureSummary: {
+    total: 2, failed: 2,
+    reasons: [
+      { code: 'net', text: '连不上端点', count: 2 },
+      { code: 'timeout', text: '请求超时', count: 1 }
+    ]
+  }
+};
+const STUB_JOB_OK = {
+  id: 'stubRetry', status: 'done', done: true, error: null, canceled: false,
+  progress: [
+    '(1/2) 检查 a1.js …',
+    '  ✓ 未发现问题',
+    '(2/2) 检查 a2.js …',
+    '  ✓ 未发现问题',
+    '完成：新增 0 条发现；2/2 个文件检查完成'
+  ],
+  failedPaths: [],
+  failureSummary: { total: 2, failed: 0, reasons: [] }
+};
+
+(async () => {
+  let server = null, fake = null, browser = null;
+  const t0 = Date.now();
+  try {
+    console.log('AI 检查失败 → 不许显示成「未发现问题」（v2.16.0）');
+    buildRepo(REPO_FAIL, ['a1.js', 'a2.js'], 'FAIL_MARK');
+    buildRepo(REPO_OK, ['ok1.js', 'ok2.js'], 'OK_MARK');
+    fake = await startFakeModel();
+    fs.mkdirSync(APP, { recursive: true });
+    execFileSync('rsync', ['-a', '--exclude', 'data', APP_SRC + '/', APP + '/'], { stdio: 'pipe' });
+    fs.writeFileSync(path.join(APP, 'config.yaml'), 'title: FNDFAIL\nauth:\n  enabled: false\n', 'utf8');
+    fs.mkdirSync(DATA, { recursive: true });
+    // 两个评审器（主模型 + 1 个副模型）都指向假端点：并行模式下「2/2 评审器失败」
+    fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({
+      provider: 'custom',
+      baseUrl: 'http://127.0.0.1:' + fake.port,
+      apiKey: 'k-main',
+      model: 'stub-main',
+      reviewModels: [{
+        name: 'fake-2', provider: 'custom',
+        baseUrl: 'http://127.0.0.1:' + fake.port, apiKey: 'k-2', model: 'stub-2', enabled: true
+      }],
+      reviewAgents: [],
+      agentEnabled: false
+    }, null, 2), 'utf8');
+
+    let port = 0;
+    for (let p = WANT_PORT; p < WANT_PORT + 12; p++) {
+      try { await fetch('http://127.0.0.1:' + p + '/api/version'); } catch (e) { port = p; break; }
+    }
+    const proc = spawn(process.execPath, ['server.js', String(port)], {
+      cwd: APP,
+      env: Object.assign({}, process.env, { CRV_CONFIG: path.join(APP, 'config.yaml') }),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    server = proc;
+    let log = '';
+    proc.stdout.on('data', d => { log += String(d); });
+    proc.stderr.on('data', d => { log += String(d); });
+    let up = false;
+    for (let i = 0; i < 80; i++) {
+      try { const r = await httpJson(port, 'GET', '/api/version'); if (r.json && r.json.pid === proc.pid) { up = true; break; } } catch (e) { /* 等 */ }
+      await sleep(150);
+    }
+    if (!up) throw new Error('实例没起来：\n' + log.slice(-600));
+    await httpJson(port, 'POST', '/api/site/init', { dataDir: DATA });
+    const BASE = 'http://127.0.0.1:' + port + '/';
+    console.log('  · 实例端口：' + port + '（假模型端口：' + fake.port + '）');
+
+    browser = await chromium.launch({ headless: true, executablePath: EXE });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
+    const errs = [];
+    page.on('pageerror', e => errs.push('pageerror: ' + e.message));
+    page.on('console', m => { if (m.type() === 'error' && !/status of 404/.test(m.text())) errs.push('console: ' + m.text()); });
+
+    const loadRepo = async (repo) => {
+      await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(400);
+      if (await page.evaluate(() => document.getElementById('cfgSection').classList.contains('folded'))) {
+        await page.click('#btnCfgFold');
+        await page.waitForTimeout(250);
+      }
+      await page.fill('#repoPath', repo);
+      await page.click('#btnLoadRepo');
+      await page.waitForFunction(() => !document.getElementById('baseBranch').disabled, null, { timeout: 20000 });
+      await page.waitForTimeout(600);
+      await page.fill('#baseBranch', 'main');
+      await page.fill('#targetBranch', 'feature');
+      await page.click('#btnDiff');
+      await page.waitForFunction(() => document.querySelectorAll('#fileTree .titem.file').length === 2, null, { timeout: 30000 });
+      await page.waitForTimeout(300);
+      // 评审条可能被「已有产物就自动收起」的逻辑折叠成一行 → 先展开，否则点不到并行按钮
+      if (await page.evaluate(() => document.getElementById('reviewBar').classList.contains('folded'))) {
+        await page.click('#btnBarFold');
+        await page.waitForTimeout(250);
+      }
+      // 并行 ×2：主模型 + 副模型（两个都失败才是用户截图那种 2/2）
+      const masks = await visibleMasks();
+      if (masks.length) throw new Error('换仓库后还开着遮罩，点不到工具条：' + masks.join(', '));
+      await page.click('#fmParallel');
+      await page.waitForTimeout(150);
+      const parallelOn = await page.evaluate(() =>
+        document.getElementById('fmParallel').classList.contains('active'));
+      if (!parallelOn) throw new Error('并行评审模式没切上');
+      await page.waitForTimeout(150);
+    };
+
+    // 走真实 UI 发起一次检查（确认窗 → 「没填背景」确认 → 提交）
+    const runFindings = async () => {
+      await page.click('#btnFindings');
+      await page.waitForFunction(() => !document.getElementById('fndGoMask').classList.contains('hidden'), null, { timeout: 10000 });
+      await page.waitForFunction(() => !document.getElementById('btnFndGo').disabled, null, { timeout: 20000 });
+      await page.click('#btnFndGo');
+      const warn = await page.waitForFunction(
+        () => !document.getElementById('intentWarnMask').classList.contains('hidden'), null, { timeout: 4000 }
+      ).catch(() => null);
+      if (warn) await page.click('#btnIntentWarnGo');
+    };
+
+    // 排障用：点不到元素时把「当前还开着的遮罩」打出来，别只留一句 timeout
+    const visibleMasks = () => page.evaluate(() =>
+      [...document.querySelectorAll('.mask')].filter(m => !m.classList.contains('hidden')).map(m => m.id || m.className));
+
+    // 任务结束的判据：进度框被标了 data-finished。框在 5s 后自动移除，所以每 120ms 抢一次。
+    const waitJobDone = async () => {
+      for (let i = 0; i < 250; i++) {
+        const r = await page.evaluate(() => {
+          const box = document.querySelector('#jobBar .progress[data-finished="1"]');
+          if (!box) return null;
+          return {
+            jobId: box.dataset.jobId || '',
+            lines: [...box.querySelectorAll('.progress-lines div')].map(d => ({
+              text: (d.textContent || '').trim(), cls: d.className, color: getComputedStyle(d).color
+            }))
+          };
+        });
+        if (r && r.lines.length) return r;
+        await sleep(120);
+      }
+      return null;
+    };
+
+    // 期望的三档颜色（从 :root 的变量里取真值，别写死 rgb）
+    const readColors = () => page.evaluate(() => {
+      const probe = css => {
+        const el = document.createElement('span');
+        el.style.color = css;
+        document.body.appendChild(el);
+        const c = getComputedStyle(el).color;
+        el.remove();
+        return c;
+      };
+      return {
+        fail: probe('var(--sev-blocker)'),
+        warn: probe('var(--sev-major)'),
+        ok: probe('var(--ok-text)'),
+        text: probe('var(--text)')
+      };
+    });
+
+    const uiState = () => page.evaluate(() => {
+      const panel = document.getElementById('fndFailPanel');
+      return {
+        panelExists: !!panel,
+        panelText: panel ? (panel.textContent || '').replace(/\s+/g, ' ').trim() : '',
+        retryLabel: panel && panel.querySelector('#ffRetry') ? panel.querySelector('#ffRetry').textContent : '',
+        hasSettingsBtn: !!(panel && panel.querySelector('#ffSettings')),
+        reasonCount: panel ? panel.querySelectorAll('.ff-reason').length : 0,
+        findingsText: (document.getElementById('findingsList') || {}).textContent || '',
+        settingsOpen: !document.getElementById('settingsMask').classList.contains('hidden')
+      };
+    });
+    const openFindingsPanel = async () => {
+      await page.click('#btnFindingsPanel');
+      await page.waitForFunction(() => !document.getElementById('findingsMask').classList.contains('hidden'), null, { timeout: 8000 });
+      await page.waitForTimeout(200);
+    };
+    const closeFindingsPanel = async () => {
+      await page.click('#btnFindingsClose');
+      await page.waitForTimeout(250);
+    };
+
+    // ============================================================
+    // 场景 A：桩 —— 前端契约（不依赖后端上线时序）
+    // ============================================================
+    console.log('· 场景 A：两个评审器都失败（契约桩：✗ 行 + failureSummary + failedPaths）…');
+    await loadRepo(REPO_FAIL);
+    const colors = await readColors();
+    const genCalls = [];
+    await page.route(/\/api\/findings\/generate$/, async route => {
+      let body = {};
+      try { body = route.request().postDataJSON() || {}; } catch (e) { body = {}; }
+      genCalls.push(body);
+      const jobId = (body.paths && body.paths.length) ? 'stubRetry' : 'stubFail';
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jobId }) });
+    });
+    await page.route(/\/api\/job\?id=/, async route => {
+      const id = new URL(route.request().url()).searchParams.get('id');
+      const rec = id === 'stubRetry' ? STUB_JOB_OK : STUB_JOB_FAIL;
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rec) });
+    });
+
+    await runFindings();
+    const doneA = await waitJobDone();
+    check('A1 任务结束后仍能在进度区读到行（不是空白）', !!doneA && doneA.lines.length >= 2,
+      doneA ? String(doneA.lines.length) : '进度框在 5s 内没抓到');
+    const failLine = doneA ? doneA.lines.find(l => l.text.startsWith('✗')) : null;
+    check('A1 进度区出现服务端拼的「✗ 未检查成功」行', !!failLine && /未检查成功（2\/2 评审器失败）/.test(failLine.text),
+      doneA ? doneA.lines.map(l => l.text.slice(0, 24)).join(' | ') : '—');
+    check('A1 「✗」行带失败色（pl-fail + --sev-blocker），不再是纯文本',
+      !!failLine && /\bpl-fail\b/.test(failLine.cls) && failLine.color === colors.fail,
+      failLine ? `cls=${failLine.cls} color=${failLine.color} want=${colors.fail}` : '没有 ✗ 行');
+    const warnLine = doneA ? doneA.lines.find(l => l.text.startsWith('⚠')) : null;
+    check('A1 「⚠」行带警告色（pl-warn + --sev-major）',
+      !!warnLine && /\bpl-warn\b/.test(warnLine.cls) && warnLine.color === colors.warn,
+      warnLine ? `cls=${warnLine.cls} color=${warnLine.color} want=${colors.warn}` : '没有 ⚠ 行');
+    const plainLine = doneA ? doneA.lines.find(l => !/^[✗⚠✓]/.test(l.text)) : null;
+    check('A1 无状态符的行保持普通文字色（没被整块染色）',
+      !!plainLine && plainLine.color === colors.text && !/\bpl-/.test(plainLine.cls),
+      plainLine ? `color=${plainLine.color} want=${colors.text}` : '没有普通行');
+
+    const uiA = await uiState();
+    check('A1 任务结束后出现失败摘要块（不是只在进度里滚过去）', uiA.panelExists, uiA.panelText.slice(0, 80));
+    check('A1 失败摘要写明「2/2 个文件未检查成功」', /2\/2 个文件未检查成功/.test(uiA.panelText), uiA.panelText.slice(0, 120));
+    check('A1 原因逐条渲染且带「×数量」（不是只说一句「失败」）',
+      /连不上端点/.test(uiA.panelText) && /×2/.test(uiA.panelText) && uiA.reasonCount === 2,
+      `reasonCount=${uiA.reasonCount} text=${uiA.panelText.slice(0, 160)}`);
+    check('A1 全部原因都列出来了（第二条「请求超时」没被截掉）', /请求超时/.test(uiA.panelText), uiA.panelText);
+    check('A1 有「重试这 2 个文件」按钮（数量=失败文件数）', /重试这 2 个文件/.test(uiA.retryLabel), uiA.retryLabel);
+    check('A1 有「去设置里测试模型」入口', uiA.hasSettingsBtn, uiA.panelText);
+
+    await openFindingsPanel();
+    const uiA2 = await uiState();
+    check('A1 发现面板空态说「本次检查未成功」，不再说「没有问题」',
+      /未成功/.test(uiA2.findingsText) && /没有发现问题/.test(uiA2.findingsText) === false,
+      uiA2.findingsText.replace(/\s+/g, ' ').slice(0, 140));
+    check('A1 空态给出下一步（原因见进度框 / 重试）', /原因见进度框/.test(uiA2.findingsText), uiA2.findingsText.slice(0, 140));
+    await closeFindingsPanel();
+
+    // 「去设置里测试模型」→ 打开设置窗并把模型测试区滚到眼前
+    await page.click('#ffSettings');
+    const settingsUp = await page.waitForFunction(
+      () => !document.getElementById('settingsMask').classList.contains('hidden'), null, { timeout: 8000 }
+    ).catch(() => null);
+    const testBtnVisible = await page.evaluate(() => {
+      const b = document.getElementById('btnModelTest');
+      if (!b) return false;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    check('A1 「去设置里测试模型」真的把人带到设置窗的模型测试按钮', !!settingsUp && testBtnVisible, String(testBtnVisible));
+    await page.click('#btnSettingsCancel');
+    await page.waitForTimeout(250);
+
+    // ---------- A2：点「重试这 2 个文件」 ----------
+    await page.click('#ffRetry');
+    await page.waitForTimeout(600);
+    const retryCall = genCalls.find(c => Array.isArray(c.paths) && c.paths.length);
+    const sortedPaths = retryCall ? [...retryCall.paths].sort() : [];
+    check('A2 重试发的就是 /api/findings/generate，body.paths 恰好等于失败文件列表',
+      !!retryCall && JSON.stringify(sortedPaths) === JSON.stringify(['a1.js', 'a2.js']),
+      retryCall ? JSON.stringify(retryCall.paths) : '没抓到请求');
+    check('A2 重试复用同一条链路（repo/base/target/key 与首次请求一致，confirmCost=true）',
+      !!retryCall && retryCall.repo === genCalls[0].repo && retryCall.base === 'main' &&
+        retryCall.target === 'feature' && retryCall.key === genCalls[0].key && retryCall.confirmCost === true,
+      retryCall ? JSON.stringify({ repo: retryCall.repo, base: retryCall.base, target: retryCall.target, confirmCost: retryCall.confirmCost }) : '—');
+
+    const doneA2 = await waitJobDone();
+    const okLine = doneA2 ? doneA2.lines.find(l => l.text.startsWith('✓')) : null;
+    check('A2 重试成功那轮：「✓」行是成功色（pl-ok + --ok-text）',
+      !!okLine && /\bpl-ok\b/.test(okLine.cls) && okLine.color === colors.ok,
+      okLine ? `cls=${okLine.cls} color=${okLine.color} want=${colors.ok}` : '重试那轮没抓到 ✓ 行');
+    const uiA3 = await uiState();
+    check('A2 检查成功后失败摘要块整体消失（不留上次的残留文案）',
+      !uiA3.panelExists && !/未检查成功/.test(uiA3.panelText), uiA3.panelText.slice(0, 80));
+    await openFindingsPanel();
+    const uiA4 = await uiState();
+    check('A2 检查成功后空态回到「本次没有发现问题」',
+      /没有发现问题/.test(uiA4.findingsText) && !/未成功/.test(uiA4.findingsText),
+      uiA4.findingsText.replace(/\s+/g, ' ').slice(0, 140));
+    await closeFindingsPanel();
+
+    // ============================================================
+    // 场景 B：真实后端（假模型 500 → 两个评审器都失败）
+    // 这一段依赖后端把 failureSummary / failedPaths 写进 job 记录。
+    // 后端还没上线时如实 SKIP（不冒充通过），上线后同一段自动变严格断言。
+    // ============================================================
+    console.log('· 场景 B：真实后端两个评审器都失败（假模型 500）…');
+    await page.unroute(/\/api\/findings\/generate$/);
+    await page.unroute(/\/api\/job\?id=/);
+    await loadRepo(REPO_FAIL);
+    await runFindings();
+    const doneB = await waitJobDone();
+    check('B 真实路径：检查任务跑完（进度框收尾）', !!doneB, '没抓到收尾的进度框');
+    let jobRaw = null;
+    if (doneB && doneB.jobId) {
+      jobRaw = await page.evaluate(async id => {
+        const r = await fetch('/api/job?id=' + encodeURIComponent(id));
+        return r.ok ? r.json() : null;
+      }, doneB.jobId);
+    }
+    const backendHasSummary = !!(jobRaw && jobRaw.failureSummary && typeof jobRaw.failureSummary === 'object');
+    // 无论后端新旧，这条都不许破：进度行按行首字符着色
+    const chColor = { '✗': colors.fail, '⚠': colors.warn, '✓': colors.ok };
+    const badLines = (doneB ? doneB.lines : []).filter(l => {
+      const ch = l.text.charAt(0);
+      if (!chColor[ch]) return false;
+      return !(/\bpl-(fail|warn|ok)\b/.test(l.cls) && l.color === chColor[ch]);
+    });
+    check('B 真实路径：每一行的颜色都和它的行首状态符一致（✗/⚠/✓ 三档）',
+      badLines.length === 0, badLines.map(l => l.text.slice(0, 30) + ' → ' + l.cls + '/' + l.color).join(' | '));
+
+    if (!backendHasSummary) {
+      skip('B 真实路径：✗ 未检查成功 行 / 失败摘要块 / 空态「未成功」',
+        '后端 GET /api/job 还没有 failureSummary+failedPaths（detector-backend 并行上线中）');
+      const uiB0 = await uiState();
+      check('B 真实路径（后端未上线字段）：前端不自行编造失败面板', !uiB0.panelExists, uiB0.panelText.slice(0, 60));
+    } else {
+      const fsB = jobRaw.failureSummary;
+      check('B 真实路径：job.failureSummary 是 2/2 失败（假模型 500 → 两个评审器都挂）',
+        Number(fsB.failed) === 2 && Number(fsB.total) === 2, JSON.stringify(fsB));
+      check('B 真实路径：job.failedPaths 就是这两个文件',
+        JSON.stringify([...(jobRaw.failedPaths || [])].sort()) === JSON.stringify(['a1.js', 'a2.js']),
+        JSON.stringify(jobRaw.failedPaths));
+      const failLineB = (doneB ? doneB.lines : []).find(l => l.text.startsWith('✗'));
+      check('B 真实路径：进度区出现「✗ 未检查成功」行且是失败色',
+        !!failLineB && /\bpl-fail\b/.test(failLineB.cls) && failLineB.color === colors.fail,
+        failLineB ? failLineB.text.slice(0, 40) + ' → ' + failLineB.cls : '没有 ✗ 行');
+      const uiB = await uiState();
+      // 可选：SHOT=<png> 把「真实失败现场」截一张图，便于人工复核版式（不纳入断言）
+      if (process.env.SHOT) {
+        try { await page.screenshot({ path: process.env.SHOT }); console.log('    · 截图：' + process.env.SHOT); }
+        catch (e) { console.log('    · 截图失败：' + e.message); }
+      }
+      check('B 真实路径：失败摘要块 2/2 + 原因 ×N + 重试按钮',
+        uiB.panelExists && /2\/2 个文件未检查成功/.test(uiB.panelText) && /×\d/.test(uiB.panelText) &&
+          /重试这 2 个文件/.test(uiB.retryLabel),
+        uiB.panelText.slice(0, 160));
+      console.log('    · 真实失败摘要块文案：' + uiB.panelText.slice(0, 220));
+      // 后端 reasons[] 里带可选 runners（撞到该原因的评审器名）→ 前端要把它们拼在括号里
+      const withRunners = (fsB.reasons || []).find(r => Array.isArray(r.runners) && r.runners.length);
+      if (withRunners) {
+        check('B 真实路径：原因行带上「是哪个评审器」（reasons[].runners → 括号）',
+          uiB.panelText.indexOf('（' + withRunners.runners.join('、') + '）') >= 0,
+          withRunners.runners.join('、') + ' / ' + uiB.panelText.slice(0, 160));
+      }
+      await openFindingsPanel();
+      if (process.env.SHOT_FINDINGS) {
+        try { await page.screenshot({ path: process.env.SHOT_FINDINGS }); console.log('    · 截图（发现面板空态）：' + process.env.SHOT_FINDINGS); }
+        catch (e) { console.log('    · 截图失败：' + e.message); }
+      }
+      const uiB2 = await uiState();
+      check('B 真实路径：发现面板空态不说「没问题」',
+        /未成功/.test(uiB2.findingsText) && !/没有发现问题/.test(uiB2.findingsText),
+        uiB2.findingsText.replace(/\s+/g, ' ').slice(0, 140));
+      await closeFindingsPanel();
+    }
+
+    // ============================================================
+    // 场景 D：刷新页面后账目还在（meta.findingsFailures 落盘 → 前端水合）
+    // 用户不会一直开着这个标签页：刷新之后如果面板和空态又退回「还没有 AI 检查」，
+    // 等于这次修复只在「当场」有效 —— 所以这条必须验。
+    // ============================================================
+    console.log('· 场景 D：刷新页面后失败账目仍可见（落盘 meta.findingsFailures）…');
+    if (backendHasSummary) {
+      // 整页重载 → 重新走一遍「选仓库 + 看差异」（= 用户过一会儿回来）
+      await loadRepo(REPO_FAIL);
+      const uiD = await uiState();
+      check('D 刷新后失败摘要块仍在（不再是「什么都没发生」）',
+        uiD.panelExists && /2\/2 个文件未检查成功/.test(uiD.panelText), uiD.panelText.slice(0, 120));
+      check('D 刷新后原因仍带数量与评审器（来自落盘 reasons[].runners）',
+        /×2/.test(uiD.panelText), uiD.panelText.slice(0, 160));
+      check('D 刷新后「重试这 2 个文件」仍可用（paths 来自 meta.findingsFailures.files）',
+        /重试这 2 个文件/.test(uiD.retryLabel), uiD.retryLabel || '(没有按钮)');
+      await openFindingsPanel();
+      const uiD2 = await uiState();
+      check('D 刷新后空态仍说「本次检查未成功」，不退回「没有问题」',
+        /未成功/.test(uiD2.findingsText) && !/没有发现问题/.test(uiD2.findingsText),
+        uiD2.findingsText.replace(/\s+/g, ' ').slice(0, 140));
+      await closeFindingsPanel();
+    } else {
+      skip('D 刷新后失败账目仍可见', '后端未提供 failureSummary/meta.findingsFailures');
+    }
+
+    // ============================================================
+    // 场景 C：真实后端全成功（假模型回 {"findings":[]}）
+    // ============================================================
+    console.log('· 场景 C：真实后端全成功（假模型 {"findings":[]}）…');
+    await loadRepo(REPO_OK);
+    await runFindings();
+    const doneC = await waitJobDone();
+    check('C 全成功：检查任务跑完', !!doneC, '没抓到收尾的进度框');
+    const uiC = await uiState();
+    check('C 全成功：不出现失败摘要块', !uiC.panelExists && !/未检查成功/.test(uiC.panelText), uiC.panelText.slice(0, 60));
+    let jobRawC = null;
+    if (doneC && doneC.jobId) {
+      jobRawC = await page.evaluate(async id => {
+        const r = await fetch('/api/job?id=' + encodeURIComponent(id));
+        return r.ok ? r.json() : null;
+      }, doneC.jobId);
+    }
+    await openFindingsPanel();
+    const uiC2 = await uiState();
+    check('C 全成功：空态不含「未成功」（这次是真检查过了）', !/未成功/.test(uiC2.findingsText), uiC2.findingsText.slice(0, 120));
+    if (jobRawC && jobRawC.failureSummary) {
+      check('C 全成功：failureSummary.failed === 0', Number(jobRawC.failureSummary.failed) === 0, JSON.stringify(jobRawC.failureSummary));
+      check('C 全成功：空态回到「本次没有发现问题」', /没有发现问题/.test(uiC2.findingsText), uiC2.findingsText.replace(/\s+/g, ' ').slice(0, 140));
+    } else {
+      skip('C 全成功：空态「本次没有发现问题」', '后端 GET /api/job 还没有 failureSummary（无法区分「没查」和「查过没问题」）');
+    }
+    await closeFindingsPanel();
+
+    check('无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
+  } catch (e) {
+    console.error('异常：', e && e.stack ? e.stack.split('\n').slice(0, 12).join('\n') : e);
+    results.push(false);
+  } finally {
+    try { if (browser) await browser.close(); } catch (e) { /* 忽略 */ }
+    try { if (server && !server.killed) server.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
+    try { if (fake && fake.srv) fake.srv.close(); } catch (e) { /* 忽略 */ }
+    try { fs.rmSync(WORK, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
+  }
+  const fail = results.filter(x => !x).length;
+  console.log('\n结果：' + (results.length - fail) + ' 通过，' + fail + ' 失败，' + skipped.length + ' 跳过（' +
+    ((Date.now() - t0) / 1000).toFixed(1) + 's）');
+  if (skipped.length) console.log('跳过项（后端字段未上线，不冒充通过）：\n  - ' + skipped.join('\n  - '));
+  process.exit(fail ? 1 : 0);
+})();

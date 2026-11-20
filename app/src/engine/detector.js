@@ -81,6 +81,80 @@ function mergeFindings(lists) {
   return out;
 }
 
+// ---- v2.16.0（用户反馈 P0）：「失败了却显示成功」与「说不出为什么失败」----
+// 此前 detectFile 的 rejected 分支只记 label、把 reason 丢掉，界面只能写「评审器失败」：
+// 用户看到 32/32 全失败，却既不知道是连不上 / 401 / 超时 / 输出不合契约，也不知道该去改什么。
+// 下面三个纯函数负责：脱敏（错误里常带凭据）→ 归类（固定 code 集合，供汇总与前端按 code 展示）
+// → 一行可读文案。
+
+// 脱敏：sk-xxx / Bearer xxx / token=xxx / apiKey=xxx 一律打码；过长截断（错误信息可能带凭据，不能原样进界面）
+function redactErr(msg) {
+  let s = String(msg && msg.message != null ? msg.message : (msg == null ? '' : msg))
+    .replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  s = s
+    .replace(/\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{4,}/gi, '***')                 // sk-live-xxx / pk-xxx
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{3,}/gi, 'Bearer ***')             // Authorization: Bearer xxx
+    .replace(/\b(api[-_]?key|token|secret|password|passwd|authorization|x-gde-token)\b(\s*[:=]\s*)(["']?)[^\s"',;)]+\3/gi,
+      (m, k, sep) => k + sep + '***');                                      // token=xxx / apiKey=xxx
+  return s.length > 120 ? s.slice(0, 120) + '…' : s;
+}
+
+// 失败归类：code 是固定集合（前端/汇总按它分组），text 是给用户看的中文原因。
+// 顺序即优先级：网络层 → 鉴权 → 不存在 → 限流 → 5xx → 超时 → agent → 契约 → 其它。
+const ERROR_KINDS = [
+  {
+    code: 'net', text: '连不上端点',
+    re: /ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|socket hang up|fetch failed|connect ECONN|不可达|无法连接|连接被拒|连接失败|拒绝连接/i
+  },
+  {
+    code: 'auth', text: '鉴权失败（Key 无效或无权限）',
+    re: /(?:\D|^)(?:401|403)(?:\D|$)|unauthorized|forbidden|invalid[ _-]?api[ _-]?key|incorrect api key|鉴权|无权限|密钥无效/i
+  },
+  {
+    code: 'notfound', text: '地址或模型名不存在',
+    re: /(?:\D|^)404(?:\D|$)|not found|model_not_found|no such model|模型不存在|地址不存在/i
+  },
+  {
+    code: 'ratelimit', text: '被限流',
+    re: /(?:\D|^)429(?:\D|$)|rate[ _-]?limit|too many requests|限流|请求过多/i
+  },
+  {
+    // 5xx 只认「像状态码」的出现（后面不跟 ms/数字），避免把 timeout 500ms 误判成端点 5xx
+    code: 'server', text: '端点 5xx',
+    re: /(?:\D|^)5\d\d(?!\d|ms)|internal server error|bad gateway|service unavailable/i
+  },
+  {
+    code: 'timeout', text: '请求超时',
+    re: /timeout|timed out|ETIMEDOUT|ESOCKETTIMEDOUT|aborted|超时/i
+  },
+  {
+    code: 'agent', text: '本地 agent 桥接不可用',
+    re: /bridge|桥接|agent\s*(?:未启动|未就绪|不可用|没有返回|未开启)|本地\s*agent/i
+  },
+  {
+    code: 'contract', text: '输出不合契约（不是合法 JSON）',
+    re: /JSON|契约|contract|parse|unexpected token|syntaxerror|不是合法|缺少必要字段/i
+  }
+];
+function classifyError(msg) {
+  const raw = String(msg && msg.message != null ? msg.message : (msg == null ? '' : msg));
+  if (!raw.trim()) return { code: 'other', text: '其它错误' };
+  for (const k of ERROR_KINDS) {
+    if (k.re.test(raw)) return { code: k.code, text: k.text };
+  }
+  return { code: 'other', text: '其它错误' };
+}
+
+// 进度行里「<评审器> — <原因>」的原因部分：能归类就用归类文案；归不了类就原样（已脱敏）显示，
+// 否则只剩「其它错误」等于又回到「不说为什么」。
+function describeFailure(entry) {
+  const raw = redactErr(entry && entry.error);
+  const c = classifyError(raw);
+  if (c.code === 'other') return raw ? raw.slice(0, 80) : '未知错误';
+  return c.text;
+}
+
 function createDetector(deps) {
   const { artifacts, llm, kb, queue, rules, agent } = deps;
 
@@ -232,13 +306,14 @@ function createDetector(deps) {
       const r = r0
         ? (r0.kind === 'agent' ? await detectWithAgent(f, repo, useKb, r0, agentRepo) : await detectWithModel(f, repo, useKb, r0.cfg || null))
         : await detectWithModel(f, repo, useKb, null);
-      return { ...r, runnerCount: 1, failedRunners: [] };
+      return { ...r, runnerCount: 1, failedRunners: [], failures: [] };
     }
     const results = await Promise.allSettled(runners.map(rn =>
       rn.kind === 'agent' ? detectWithAgent(f, repo, useKb, rn, agentRepo) : detectWithModel(f, repo, useKb, rn.cfg)));
     const lists = [];
-    const failedRunners = [];
-    let dropped = 0, anyOk = false;
+    const failedRunners = [];   // labels 数组（老契约，保持不动）
+    const failures = [];        // v2.16.0：{label, error} —— 失败原因（已脱敏），供进度与汇总使用
+    let dropped = 0, anyOk = false, batchDead = 0;
     results.forEach((r, i) => {
       const label = runners[i].kind === 'agent' ? runners[i].label : (runners[i].cfg ? runners[i].cfg.name : 'model');
       if (r.status === 'fulfilled' && r.value.ok) {
@@ -246,15 +321,26 @@ function createDetector(deps) {
         dropped += r.value.dropped;
       } else if (r.status === 'rejected') {
         failedRunners.push(label);
+        // v2.16.0：reason 不再丢弃 —— 否则界面只能说「评审器失败」，说不出为什么
+        failures.push({ label, error: redactErr(r.reason) });
+        batchDead++;
       } else {
         lists.push(r.value.findings); // ok=false（空结果合法：没问题就空）
         dropped += r.value.dropped;
+        // 逐批评审时「全部批次都抛异常」= 该评审器对文件的检查整体失败
+        if (r.value.batchFails > 0 && r.value.batchFails >= (r.value.batches || 1)) {
+          batchDead++;
+          failures.push({ label, error: `该文件 ${r.value.batches || 1} 批全部失败` });
+        }
       }
     });
     const merged = mergeFindings(lists);
     return {
       ok: anyOk || merged.length > 0 || lists.length > 0, findings: merged, dropped, runnerCount: runners.length, failedRunners,
-      allRunnersFailed: failedRunners.length === runners.length // P1-5：全体评审器都抛异常 = 文件级失败
+      failures,
+      allRunnersFailed: failedRunners.length === runners.length, // P1-5：全体评审器都抛异常 = 文件级失败
+      // 每个评审器都整份失败（抛异常，或全部批次都抛异常）—— 文件级失败信号
+      allBatchesFailed: results.length > 0 && batchDead === results.length
     };
   }
 
@@ -383,42 +469,140 @@ function createDetector(deps) {
     ctx.touch();
 
     let totalNew = 0, totalDropped = 0, arbitratedFiles = 0, failCount = 0;
+    // v2.16.0：本轮失败汇总（用户反馈：32/32 全失败，界面只说「可重试」，不说为什么、该怎么办）
+    const failedPaths = [];        // 真正没检查成功的文件（去重保序）
+    const reasonMap = new Map();   // code+text -> { code, text, count }
+    const fileFailures = [];       // [{ path, reasons: [text] }] —— 落 meta.findingsFailures
+    const failedRunnerLabels = []; // 失败评审器 label（去重保序，写进 job.error）
+    const runnerLabelOf = (rn) => (rn && rn.kind === 'agent' ? rn.label : (rn && rn.cfg ? rn.cfg.name : 'model'));
+    // 失败汇总快照（按次数降序）：进度播报、job 契约、meta 落盘共用；中途取消也要带上已发生的失败
+    const reasonsNow = () => [...reasonMap.values()].sort((a, b) => b.count - a.count);
+
+    // 记一次文件级失败：归类 + 计数 + 去重（entries: [{label, error}]，error 已在源头脱敏）
+    // 计数口径（与前端约定）：count = 「有多少个文件」因为这个原因没检查成功 ——
+    // 同一文件里多个评审器撞同一个原因只算 1（否则「32 个文件」会显示成「连不上端点 ×64」）。
+    function noteFailure(filePath, entries, fallbackText) {
+      const list = (Array.isArray(entries) ? entries : []).filter(e => e && (e.label || e.error));
+      const perFile = new Map();   // k -> { code, text, runners: [] }（本文件内按原因去重）
+      const texts = [];
+      const note = (raw, label) => {
+        const c = classifyError(raw);
+        const text = c.code === 'other' ? (raw ? raw.slice(0, 80) : (fallbackText || '未知错误')) : c.text;
+        const k = c.code + '\u0001' + text;
+        const slot = perFile.get(k) || { code: c.code, text, runners: [] };
+        if (label && !slot.runners.includes(label)) slot.runners.push(label);
+        perFile.set(k, slot);
+        if (!texts.includes(text)) texts.push(text);
+        return c;
+      };
+      if (list.length) {
+        for (const e of list) {
+          note(redactErr(e.error), e.label);
+          if (e.label && !failedRunnerLabels.includes(e.label)) failedRunnerLabels.push(e.label);
+        }
+      } else {
+        note(redactErr(fallbackText) || '未知错误', '');
+      }
+      // 每个原因对本文件只 +1（文件级口径）
+      for (const [k, slot] of perFile) {
+        const prev = reasonMap.get(k);
+        if (prev) {
+          prev.count++;
+          for (const l of slot.runners) if (!prev.runners.includes(l)) prev.runners.push(l);
+        } else {
+          reasonMap.set(k, { code: slot.code, text: slot.text, count: 1, runners: slot.runners.slice() });
+        }
+      }
+      if (filePath && !failedPaths.includes(filePath)) failedPaths.push(filePath);
+      if (filePath) fileFailures.push({ path: filePath, reasons: texts });
+    }
 
     for (let i = 0; i < files.length; i++) {
-      if (ctx.isCanceled()) { ctx.report(`已取消：剩余 ${files.length - i} 个文件未检查，可重新发起续跑`); return; }
+      if (ctx.isCanceled()) {
+        // v2.16.0：中途取消也要把已发生的失败回给前端（否则契约字段缺失，界面回退成「未发现问题」）
+        job.failedPaths = failedPaths;
+        job.failureSummary = { total: files.length, failed: failCount, reasons: reasonsNow() };
+        // 同步落盘：前端会用 meta.findingsFailures 水合「刷新后的失败面板」，
+        // 取消时不写就会留下上一轮的旧记录（甚至是被这次取消推翻的「全成功」）。
+        try {
+          await mergeSave(artifacts, key, {}, {
+            findingsFailures: {
+              at: new Date().toISOString(),
+              total: files.length,
+              failed: failCount,
+              reasons: reasonsNow(),
+              files: fileFailures.slice(0, 300)
+            }
+          });
+        } catch (e) {
+          console.error('[argus][save-failed]', key, 'cancel-meta', e.message);
+        }
+        ctx.report(`已取消：剩余 ${files.length - i} 个文件未检查，可重新发起续跑`);
+        return;
+      }
       const f = files[i];
       ctx.report(`(${i + 1}/${files.length}) 检查 ${f.path} …`);
-      let fileFindings = null; // 该文件本轮最终发现；null = 检查抛异常（旧发现不动）
+      let fileFindings = null; // 该文件本轮最终发现；null = 检查没成功（旧发现不动）
       try {
         const r = await detectFile(f, repo, useKb, runners, agentRepo);
         totalDropped += r.dropped;
-        if (r.failedRunners.length) ctx.report(`  ⚠ 评审器失败（不影响其他评审器）：${r.failedRunners.join('、')}`);
+        const failures = Array.isArray(r.failures) ? r.failures : [];
+        const runnerTotal = r.runnerCount || runners.length || 1;
+        // 文件级失败 = 全部评审器抛异常，或全部批次都失败（此时「零发现」不等于「没问题」）
+        const fileFailed = !!r.allRunnersFailed || !!r.allBatchesFailed ||
+          (r.batchFails > 0 && r.batchFails >= (r.batches || 1));
+        const detailOf = (list) => list.map(e => `${e.label || '评审器'} — ${describeFailure(e)}`).join('；');
+        if (fileFailed) {
+          // 有失败原因的写原因；只有 label 的（老路径）退化成「该文件 N 批全部失败」
+          const known = failures.filter(e => e.error);
+          const detail = known.length
+            ? detailOf(known)
+            : (failures.length ? detailOf(failures) : `${(r.failedRunners || []).join('、') || '评审器'} — 该文件 ${r.batches || 1} 批全部失败`);
+          const n = failures.length || runnerTotal;
+          ctx.report(`  ✗ 未检查成功（${n}/${runnerTotal} 评审器失败）：${detail}`);
+        } else if (failures.length) {
+          ctx.report(`  ⚠ 部分评审器失败：${detailOf(failures)}`);
+        } else if (r.batchFails > 0) {
+          // 大文件按 ≤2 处一批评审：部分批次失败时其余批次结果照常采用，但也必须说出来（同样不许「打勾了事」）
+          ctx.report(`  ⚠ 该文件 ${r.batches || '?'} 批中有 ${r.batchFails} 批失败（其余批次结果照常采用）`);
+        }
         let final = r.findings;
         if (arbitratorOn && final.length >= 2) {
           const validIds = new Set(f.hunks.map(h => h.id));
           const arb = await arbitrate(final, f, validIds);
           if (arb.used) { final = arb.findings; arbitratedFiles++; ctx.report(`  ✓ 仲裁合并后保留 ${final.length} 条`); }
         }
-        if (final.length) {
-          ctx.report(`  ⚠ 发现 ${final.length} 个问题（${final.map(x => x.severity).join('、')}）`);
-        } else {
-          ctx.report('  ✓ 未发现问题');
+        // v2.16.0：「✓ 未发现问题」只在真的检查成功且零发现时出现（此前全失败也打勾）
+        if (!fileFailed) {
+          if (final.length) {
+            ctx.report(`  ⚠ 发现 ${final.length} 个问题（${final.map(x => x.severity).join('、')}）`);
+          } else {
+            ctx.report('  ✓ 未发现问题');
+          }
         }
-        // P1-5：全部批次/全部评审器都失败且零产出 ≠ 「没问题」——计文件级失败
-        const allBatchesFailed = r.batchFails > 0 && r.batchFails >= (r.batches || 1);
-        if (allBatchesFailed || r.allRunnersFailed) failCount++;
-        // 该文件本轮结果整体替换（重查该文件 = 覆盖旧发现；未处理的文件保持原状）
-        for (const h of f.hunks) delete findings[h.id];
-        fileFindings = {};
-        for (const x of final) {
-          findings[x.hunkId] = [...(findings[x.hunkId] || []), x];
-          newFindings[x.hunkId] = [...(newFindings[x.hunkId] || []), x];
-          fileFindings[x.hunkId] = [...(fileFindings[x.hunkId] || []), x];
-          totalNew++;
+        if (fileFailed) {
+          failCount++;
+          noteFailure(f.path, failures, `该文件 ${r.batches || 1} 批全部失败`);
+        } else {
+          // 该文件本轮结果整体替换（重查该文件 = 覆盖旧发现；未处理的文件保持原状）
+          // v2.16.0：文件级失败时不再删除该文件旧发现 —— 进度里承诺「旧发现未被改动」必须属实
+          for (const h of f.hunks) delete findings[h.id];
+          fileFindings = {};
+          for (const x of final) {
+            findings[x.hunkId] = [...(findings[x.hunkId] || []), x];
+            newFindings[x.hunkId] = [...(newFindings[x.hunkId] || []), x];
+            fileFindings[x.hunkId] = [...(fileFindings[x.hunkId] || []), x];
+            totalNew++;
+          }
         }
       } catch (e) {
         failCount++; // P1-5：真实失败计入统计（此前只写进度，全失败仍报「完成」）
-        ctx.report(`  ✗ ${f.path} 检查失败：${e.message}`);
+        // v2.16.0：抛出到这里的失败同样要脱敏 + 归类（此前直接拼 e.message，可能把 Key 带进界面）
+        const msg = redactErr(e);
+        const cls = classifyError(msg);
+        ctx.report(`  ✗ ${f.path} 检查失败：${cls.code === 'other' ? (msg || '未知错误') : cls.text}` +
+          (cls.code !== 'other' && msg ? `（${msg}）` : ''));
+        noteFailure(f.path, [{ label: runnerLabelOf(runners[0]), error: msg }]);
       }
       // 同步 contexts（追问/说明兜底可用）
       for (const h of f.hunks) {
@@ -461,6 +645,14 @@ function createDetector(deps) {
       ...models.map(m => m.name),
       ...agentRunners.map(r => 'agent:' + r.label)
     ];
+    // v2.16.0：失败汇总（按出现次数降序）—— 进度播报、job 契约、meta 落盘三处共用同一份数据
+    const reasons = reasonsNow();
+    const reasonText = reasons.map(x => `${x.text} ×${x.count}`).join('、');
+    // 前端契约（字段名不可改）：job.failedPaths / job.failureSummary
+    // count = 因此原因失败的「文件数」（同文件多评审器同因只算 1）；runners = 撞到该原因的评审器名（可选，前端拼在括号里）
+    job.failedPaths = failedPaths;
+    job.failureSummary = { total: files.length, failed: failCount, reasons };
+
     // v2.6.30（P1-2）：结尾落盘走 mergeSave —— findings 只覆盖本轮处理过的 hunkId，
     // 未处理文件/其他任务的发现与处置原样保留；meta 浅合并（不冲掉说明任务的元信息）
     const finalStore = await mergeSave(artifacts, key, {
@@ -482,6 +674,14 @@ function createDetector(deps) {
       intent: String(payload.intentRaw || intent || '').slice(0, 20000),
       intentFile: intentFile || '',
       findingsAt: new Date().toISOString(),
+      // v2.16.0：本轮失败汇总落盘 —— 刷新页面后还能看到「上次检查为何失败」（不只活在进度框里）
+      findingsFailures: {
+        at: new Date().toISOString(),
+        total: files.length,
+        failed: failCount,
+        reasons,
+        files: fileFailures.slice(0, 300)
+      },
       // v2.8.1：供评测台对比报告展示（并行按评审器数量折算估算成本）
       findingsDurationMs: Date.now() - t0,
       estFindingsCost: (() => {
@@ -494,17 +694,27 @@ function createDetector(deps) {
       ...(arbitratorOn ? { arbitrator: 'enabled（' + arbitratedFiles + ' 个文件经仲裁合并）' } : {})
     });
 
-    // P1-5：「完成但实际全失败」的假成功修正：全部失败 → job.error；部分失败 → 完成播报 + job.partial
+    // P1-5：「完成但实际全失败」的假成功修正：全部失败 → job.error（写明原因，不再只说「所有文件检查失败」）；
+    // 部分失败 → 完成播报 + job.partial
     if (files.length && failCount === files.length) {
-      job.error = '所有文件检查失败';
+      const who = failedRunnerLabels.length ? failedRunnerLabels.join('、') : detectorNames.join('、');
+      job.error = `全部 ${files.length} 个文件未检查成功：` +
+        (reasons.map(x => (x.count > 1 ? `${x.text} ×${x.count}` : x.text)).join('、') || '未知原因') +
+        (who ? `（${who}）` : '');
     } else if (failCount > 0) {
       job.partial = { failed: failCount, total: files.length };
     }
 
     const sum = findingsSummary(finalStore);
+    // v2.16.0：失败时把「多少文件没成功 + 为什么 + 旧发现没被动 + 可重试」写清楚；
+    // 全成功时这段为空，播报与旧文案逐字相同（不制造噪音）
+    const failNote = failCount
+      ? `；${failCount}/${files.length} 个文件未检查成功` + (reasonText ? `（原因：${reasonText}）` : '') +
+        '；这些文件的旧发现未被改动，可重试'
+      : '';
     ctx.report(`完成：新增 ${totalNew} 条发现` +
       (totalDropped ? `（拒收非法输出 ${totalDropped} 条）` : '') +
-      (failCount ? `；${failCount}/${files.length} 个文件失败，可重试` : '') +
+      failNote +
       `；当前待处理 blocker=${sum.bySeverity.blocker} major=${sum.bySeverity.major} ` +
       `minor=${sum.bySeverity.minor} info=${sum.bySeverity.info}（采纳/驳回在「评审发现」面板操作）`);
   }
@@ -521,8 +731,12 @@ function createDetector(deps) {
 
   queue.on('findings', handler);
   return {
-    handler, detectFile, detectWithModel, detectWithAgent, deriveFiles, extractJson, mergeFindings, arbitrate, FINDINGS_SYSTEM
+    handler, detectFile, detectWithModel, detectWithAgent, deriveFiles, extractJson, mergeFindings, arbitrate, FINDINGS_SYSTEM,
+    classifyError, redactErr, describeFailure
   };
 }
 
-module.exports = { createDetector, extractJson, mergeFindings, FINDINGS_SYSTEM };
+module.exports = {
+  createDetector, extractJson, mergeFindings, FINDINGS_SYSTEM,
+  classifyError, redactErr, describeFailure
+};
