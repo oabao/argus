@@ -10,8 +10,10 @@
       "priority": "P0",
       "status": "covered",
       "cases": [
+        "tests/matrix/m1-shape-matrix.js",
         "app/test/e2e_team.js"
-      ]
+      ],
+      "note": "本地目录接入的接口链路（/api/repo 列分支 → /api/diff 建立比对）由 m1 在真实 HTTP 上跑；原 e2e_team 仍保留（MANUAL，发版可不跑）"
     },
     {
       "id": "ACC-02",
@@ -54,8 +56,10 @@
       "priority": "P1",
       "status": "covered",
       "cases": [
+        "tests/ui/u3-history.js",
         "app/test/ui_history.js"
-      ]
+      ],
+      "note": "u3 自建实例覆盖：两条历史来回切不串、刷新仍在、删一条不影响另一条；原 ui_history 需外部实例，保留作补充"
     },
     {
       "id": "ACC-06",
@@ -646,8 +650,10 @@
       "priority": "P0",
       "status": "covered",
       "cases": [
+        "tests/ui/u6-signup.js",
         "app/test/ui_auth.js"
-      ]
+      ],
+      "note": "u6 覆盖首次引导（第一个账号=owner）、弱口令拒绝、已有账号后自助注册关闭；邀请制开关由 c3 覆盖"
     },
     {
       "id": "AUTH-02",
@@ -657,8 +663,10 @@
       "priority": "P0",
       "status": "covered",
       "cases": [
+        "tests/checks/c3-authz.js",
         "app/test/e2e_team.js"
-      ]
+      ],
+      "note": "c3 实跑 400 条（88 路由 × 5 角色）+ 匿名 401 82 条，远超原 e2e_team 的 10 项"
     },
     {
       "id": "AUTH-03",
@@ -701,8 +709,10 @@
       "priority": "P1",
       "status": "covered",
       "cases": [
+        "tests/checks/c3-authz.js",
         "app/test/e2e_team.js"
-      ]
+      ],
+      "note": "c3「登录限流」小节 5 条：连续 5 次错→401、锁定期正确密码也 401、提示可读、按 IP+账号计（不牵连他人）"
     },
     {
       "id": "DATA-01",
@@ -1113,9 +1123,10 @@
       "priority": "P1",
       "status": "partial",
       "cases": [
+        "tests/ui/u3-history.js",
         "app/test/ui_history.js"
       ],
-      "note": "覆盖恢复仓库/分支/产物；「目录被删后重克隆」分支无用例"
+      "note": "u3 覆盖「目录不存在 → 历史项给可行动提示、仍可点、重拉失败有提示」；fetch 更新分支仍靠人工"
     },
     {
       "id": "ACC-10",
@@ -1728,9 +1739,10 @@
       "priority": "P2",
       "status": "partial",
       "cases": [
+        "tests/checks/c3-authz.js",
         "app/test/e2e_smoke.js"
       ],
-      "note": "仅 e2e_smoke（manual，不纳入自动跑）触及；auth.owner 分支无用例"
+      "note": "c3「免登录模式」小节：匿名 /api/auth/me 200 且 role=owner、写操作不被 403（矩阵整体关闭）；auth.owner 预置分支仍靠人工"
     },
     {
       "id": "AUTH-10",

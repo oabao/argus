@@ -67,16 +67,16 @@
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| ACC-01 | 本地目录接入：填路径 → 列出分支 → 建立比对 | 功能 | P0 | ✅ 已覆盖 | `app/test/e2e_team.js` |  |
+| ACC-01 | 本地目录接入：填路径 → 列出分支 → 建立比对 | 功能 | P0 | ✅ 已覆盖 | `tests/matrix/m1-shape-matrix.js`<br>`app/test/e2e_team.js` | 本地目录接入的接口链路（/api/repo 列分支 → /api/diff 建立比对）由 m1 在真实 HTTP 上跑；原 e2e_team 仍保留（MANUAL，发版可不跑） |
 | ACC-02 | Git 地址克隆（含分批进度、目录已存在不覆盖） | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | HIST-01 | 两条历史记录来回切换不串：文件树/diff/产物计数各自恢复 | 准确性 | P0 | ⚠️ 部分 | `tests/ui/u3-history.js` | u3 实跑 65 条：两条历史来回切、删一条、目录不存在时给可行动提示。 |
 | ACC-03 | 拉取更新只 fetch 元数据，不动工作区 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | ACC-04 | 分支下拉按最近提交排序 + 可输入筛选任意 ref | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_skipdir.js` |  |
-| ACC-05 | 历史记录恢复：仓库/分支/产物 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_history.js` |  |
+| ACC-05 | 历史记录恢复：仓库/分支/产物 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u3-history.js`<br>`app/test/ui_history.js` | u3 自建实例覆盖：两条历史来回切不串、刷新仍在、删一条不影响另一条；原 ui_history 需外部实例，保留作补充 |
 | ACC-06 | 空差异给出可行动空状态（不是「无匹配文件」） | 功能 | P1 | ⚠️ 部分 | `tests/matrix/m1-shape-matrix.js` | 后端侧已测（m1 7.1：/api/diff 200 + files=[] + totalHunks=0；7.3 key 照常；7.4/7.5 /api/generate 返回 400「两个分支没有代码差异」而非 500/假入队）。前端空态文案与「换个 base/target」入口仍无断言 → 待 u1/u2 或单独 ui 用例 |
 | ACC-07 | 「浏览…」目录选择弹窗：上级 / 新建文件夹 / 选定路径 | 功能 | P1 | ❌ 缺口 | — | 服务端 /api/fs/list\|mkdir 已实现，无 UI 用例。属 UI 交互，建议并入 tests/ui/u1-layout.js（guard-ui）或单独 ui_fs.js |
 | ACC-08 | Git 来源：代码目录留空落到 <站点>/repos；目标非空拒绝克隆并给两条路 | 功能 | P1 | ❌ 缺口 | — | clone 任务（queue 'clone'）无自动化用例，「绝不覆盖」只有代码约束。需 e2e/节点用例：预置非空目录 → 断言只提示不写盘 |
-| ACC-09 | 历史恢复 git 来源：先 fetch 更新；本地目录被删按原地址重克隆 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_history.js` | 覆盖恢复仓库/分支/产物；「目录被删后重克隆」分支无用例 |
+| ACC-09 | 历史恢复 git 来源：先 fetch 更新；本地目录被删按原地址重克隆 | 功能 | P1 | ⚠️ 部分 | `tests/ui/u3-history.js`<br>`app/test/ui_history.js` | u3 覆盖「目录不存在 → 历史项给可行动提示、仍可点、重拉失败有提示」；fetch 更新分支仍靠人工 |
 | ACC-10 | 首次引导：选站点工作目录 / 代码克隆目录 / 「用默认目录」，选完不再询问 | 功能 | P1 | ❌ 缺口 | — | 只有 /api/site/init 的越界校验（security_test）；引导弹窗与「用默认目录」路径无 UI 用例。建议 u1-layout 或单独 ui_site.js |
 | HIST-02 | 历史记录刷新后仍在；删除一条不影响另一条 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u3-history.js` |  |
 
@@ -241,8 +241,8 @@
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| AUTH-01 | 首次创建所有者 / 邀请制 / 关闭注册 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_auth.js` |  |
-| AUTH-02 | 五级角色权限矩阵（越权必须 403） | 安全 | P0 | ✅ 已覆盖 | `app/test/e2e_team.js` |  |
+| AUTH-01 | 首次创建所有者 / 邀请制 / 关闭注册 | 功能 | P0 | ✅ 已覆盖 | `tests/ui/u6-signup.js`<br>`app/test/ui_auth.js` | u6 覆盖首次引导（第一个账号=owner）、弱口令拒绝、已有账号后自助注册关闭；邀请制开关由 c3 覆盖 |
+| AUTH-02 | 五级角色权限矩阵（越权必须 403） | 安全 | P0 | ✅ 已覆盖 | `tests/checks/c3-authz.js`<br>`app/test/e2e_team.js` | c3 实跑 400 条（88 路由 × 5 角色）+ 匿名 401 82 条，远超原 e2e_team 的 10 项 |
 | AUTH-03 | viewer 仓库路径白名单 | 安全 | P0 | ✅ 已覆盖 | `app/test/security_test.js` |  |
 | AUTH-04 | 会话：落盘重启不掉线、停用即失效、7 天过期 | 功能 | P0 | ✅ 已覆盖 | `app/test/session_test.js` |  |
 | AUTH-08 | 密码 scrypt + 随机盐，users.json 不明文落盘 | 安全 | P0 | ✅ 已覆盖 | `tests/checks/c1-credentials.js` | 直接读磁盘 users.json 校验 scrypt+随机盐，不信任接口自述 |
@@ -251,13 +251,13 @@
 | AUTHZ-03 | 不得提权：admin 不能创建 owner/admin，非 owner 不能删除用户 | 安全 | P0 | ✅ 已覆盖 | `tests/checks/c3-authz.js`<br>`tests/ui/u6-signup.js` |  |
 | AUTHZ-04 | 停用/登出后旧会话立刻失效 | 安全 | P0 | ✅ 已覆盖 | `tests/ui/u6-signup.js`<br>`tests/checks/c3-authz.js` |  |
 | AUTH-05 | 同机多实例会话互不顶替（cookie 带端口） | 功能 | P1 | ✅ 已覆盖 | `app/test/multi_instance_auth_test.js` |  |
-| AUTH-06 | 登录限流与锁定 | 安全 | P1 | ✅ 已覆盖 | `app/test/e2e_team.js` |  |
+| AUTH-06 | 登录限流与锁定 | 安全 | P1 | ✅ 已覆盖 | `tests/checks/c3-authz.js`<br>`app/test/e2e_team.js` | c3「登录限流」小节 5 条：连续 5 次错→401、锁定期正确密码也 401、提示可读、按 IP+账号计（不牵连他人） |
 | AUTH-07 | 用户管理：创建（显示名可选）/ 改角色 / 重置密码只展示一次 / 停用 / 删除 | 功能 | P1 | ⚠️ 部分 | `app/test/security_test.js`<br>`app/test/run_tests.js` | 只有路由权限断言；创建/重置/停用/删除的行为无用例 |
 | AUTH-10 | cookieName 自定义；旧名 crv_token 只读兼容 | 兼容 | P1 | ⚠️ 部分 | `app/test/multi_instance_auth_test.js` | 端口隔离已覆盖；旧 cookie 名兼容与自定义名称未断言 |
 | AUTHZ-05 | 评测台双门禁：非 owner 403，benchEnabled=false 时 owner 也 403 | 安全 | P1 | ✅ 已覆盖 | `tests/checks/c3-authz.js` |  |
 | AUTHZ-06 | 旅程接口：读归 viewer，写（generate/order/progress）归 developer | 安全 | P1 | ✅ 已覆盖 | `tests/checks/c3-authz.js` |  |
 | AUTHZ-07 | 同一套界面在五个角色下的入口可见性（用户管理/评测台/报告中心） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u6-signup.js` |  |
-| AUTH-09 | 预置所有者 auth.owner 跳过引导；auth.enabled:false 免登录 | 功能 | P2 | ⚠️ 部分 | `app/test/e2e_smoke.js` | 仅 e2e_smoke（manual，不纳入自动跑）触及；auth.owner 分支无用例 |
+| AUTH-09 | 预置所有者 auth.owner 跳过引导；auth.enabled:false 免登录 | 功能 | P2 | ⚠️ 部分 | `tests/checks/c3-authz.js`<br>`app/test/e2e_smoke.js` | c3「免登录模式」小节：匿名 /api/auth/me 200 且 role=owner、写操作不被 403（矩阵整体关闭）；auth.owner 预置分支仍靠人工 |
 
 ## 数据与部署（8 条：✅4 ⚠️1 ❌0 🔧3）
 
