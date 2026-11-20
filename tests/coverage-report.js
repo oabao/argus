@@ -129,7 +129,7 @@ p(`- 条目总数：**${all.total}**`);
 p(`- 已覆盖 ✅ ${all.covered}（${pct(all.covered, all.total)}） · 部分 ⚠️ ${all.partial} · 缺口 ❌ ${all.gap} · 人工 🔧 ${all.manual}`);
 p(`- P0 条目 ${items.filter(i => i.priority === 'P0').length} 条：可跑 ${p0Runnable} 条（其中 ⚠️ 部分覆盖 **${p0Partial.length}** 条）、**P0 缺口 ${p0Blocking.length} 条**（阻断发版，见文末）`);
 p('  注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。');
-p(`- 按 \`run-all.js\` 的口径（只认「cases 非空且文件存在」）：可跑 ${runnable} 条，不可跑 ${all.total - runnable} 条（其中部分覆盖 ${runAllPartial} 条）——`);
+p(`- 按 \`run-all.js\` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 ${runnable} 条，不可跑 ${all.total - runnable} 条（其中部分覆盖 ${runAllPartial} 条）——`);
 p('  所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。');
 p();
 p('| 状态 | 含义 | 判定口径 |');
