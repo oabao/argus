@@ -30,6 +30,12 @@ if [ "${SKIP_RELEASE_GATE:-0}" != "1" ]; then
   echo
 fi
 
+# 把这次发版的验收报告随包附上（用户/审计可以看到这份包是什么状态下打出来的）
+if [ -f "$ROOT/tests/reports/latest.md" ]; then
+  cp "$ROOT/tests/reports/latest.md" "$DIST/argus-v${VERSION}-测试报告.md"
+  echo "已附测试报告：dist/argus-v${VERSION}-测试报告.md"
+fi
+
 bash scripts/pack-linux.sh
 bash scripts/pack-windows.sh
 

@@ -58,7 +58,19 @@ function sha(file) {
   }
   R.check('报告可解析', !!latest);
   if (latest) {
-    R.check('报告对应的是当前 HEAD', latest.head === hd, `报告 ${latest.head} / 当前 ${hd}`);
+    // 报告对应的提交可以比 HEAD 早一点，但**产品/测试代码不能在两版之间有改动**：
+    // 允许的差异只有「报告本身、脚本、文档、根 README、.gitignore」这些不影响被测行为的东西。
+    // 这样「先出报告 → 再补一句发版说明」不会逼着你把整套测试重跑一遍。
+    if (latest.head === hd) {
+      R.check('报告对应的是当前 HEAD', true);
+    } else {
+      const changed = run('git', ['diff', '--name-only', latest.head + '..HEAD']).out
+        .split('\n').map(s => s.trim()).filter(Boolean);
+      const ALLOW = /^(\.gitignore|scripts\/|docs\/|tests\/reports\/|README\.md|tests\/README\.md)/;
+      const bad = changed.filter(p => !ALLOW.test(p));
+      R.check('报告对应的代码没有被后续改动（允许只改报告/脚本/文档）', bad.length === 0,
+        `报告 ${latest.head} → HEAD ${hd} 之间改了：${bad.slice(0, 6).join('、')}`);
+    }
     R.check('报告版本与当前版本一致', latest.version === ver, `报告 ${latest.version} / 当前 ${ver}`);
     R.check('报告结论为通过', latest.verdict === 'pass', '失败组：' + JSON.stringify(latest.verdict));
     const dirtyInReport = !!latest.dirty;
