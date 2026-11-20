@@ -2687,6 +2687,42 @@
         "tests/checks/c4-report-export.js"
       ],
       "note": ""
+    },
+    {
+      "id": "ACCU-17",
+      "area": "准确性",
+      "title": "检查提示词声明「改动是入口、取证到全仓库」（过滤只影响少生成说明，不影响能看什么）",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "c9 从假模型实际收到的请求里断言：含「改动只是入口/不是检查范围」+「全仓库/任意文件」；防止后人删掉这条约束"
+    },
+    {
+      "id": "ACCU-18",
+      "area": "准确性",
+      "title": "负面结论（缺列/不一致/未注册）必须先做反例搜索，找到反例就撤销",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "v2.15.21 起写进 detector 提示词；2026-11-20 真误报的直接教训（只差一次 grep）"
+    },
+    {
+      "id": "ACCU-19",
+      "area": "准确性",
+      "title": "说明阶段写「影响面」必须去看真实调用方，不许凭 diff 猜",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "explainer 的 SYSTEM_PROMPT 明确允许读全仓；c9 的 PROMPT-03 一起覆盖"
     }
   ]
 }

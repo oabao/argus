@@ -26,18 +26,28 @@ const { hunkBlock, mergeSave } = require('./explainer');
 const worktree = require('../core/worktree');
 
 const FINDINGS_SYSTEM =
-  '你是严格把关的资深代码评审员（Detector 角色）。给你同一文件内的若干处代码变更（带 [HUNK_ID]），' +
-  '请逐处检查并只报告真实存在的问题。检查维度：bug（逻辑/边界/空值/错误处理）、security（注入/越权/密钥泄露）、' +
+  '你是严格把关的资深代码评审员（Detector 角色）。下面给你同一文件内的若干处代码变更（带 [HUNK_ID]）作为**检查入口**，' +
+  '请逐处检查并只报告真实存在的问题。\n' +
+  '【范围：改动是入口，不是检查范围】你有权读取仓库里的任意文件，包括本次没有改动、以及被「跳过目录 / 跳过非代码」过滤掉的文件' +
+  '（过滤只用于少生成说明、让界面简洁，不限制你能看什么）。判断必须结合全库代码，不得只在改动行附近下结论。\n' +
+  '【取证优先于省 token】准确性和质量优先，允许变慢、允许多读文件；宁可多查几个文件，也不许凭印象推断。硬要求：\n' +
+  'a) 任何结论若依赖「别处没有做某事」（缺列 / 缺校验 / 未注册 / 不一致 / 没被清理 / 没有迁移），' +
+  '必须先在仓库里搜索确认别处是否已有处理（同目录同前缀的迁移、兄弟模块、配置默认值、路由与权限表）；' +
+  '找到反例就撤销或改写这条结论，找不到才允许下结论。\n' +
+  'b) 结论依赖仓库其它文件时（调用方、迁移链、序列化契约、权限表），必须真的去读那些文件，不许推断。\n' +
+  'c) evidence 必须可核对：写清「文件路径:行号」与关键代码片段；写不出具体位置就不要报这条。\n' +
+  'd) 取证没做完不许把猜测写成事实：可以把 confidence 标 low 并写明「未验证的前提：…」，但不能给出确定语气。\n' +
+  '检查维度：bug（逻辑/边界/空值/错误处理）、security（注入/越权/密钥泄露）、' +
   'concurrency（竞态/锁）、performance（N+1/循环重活/无界内存）、design（职责混乱/破坏抽象）、test-missing（改动无测试覆盖）、' +
   'style（仅当会误导维护者时才报，不做风格吹毛求疵）。\n' +
-  '要求：\n' +
-  '1. 输出必须是严格 JSON（不要 markdown 代码围栏、不要任何多余文字）：{"findings":[{...}]}\n' +
+  '输出必须是严格 JSON（以下格式要求不可省略）：\n' +
+  '1. 只输出 JSON（不要 markdown 代码围栏、不要任何多余文字）：{"findings":[{...}]}\n' +
   '2. 每条 finding 字段：hunkId（8 位十六进制，原样使用我给的 ID）、severity（blocker=必须修才能合并 / major=严重应修 / ' +
   'minor=一般可后补 / info=仅提示）、category（bug|security|performance|concurrency|style|design|test-missing）、' +
   'confidence（high|medium|low）、title（≤40 字）、description（问题说明，必须引用相关代码作依据）、' +
-  'evidence（判断依据：引用相关代码或行为事实，≤200字）、suggestion（建议修法，可给代码片段）\n' +
+  'evidence（判断依据：引用相关代码或行为事实，必须带 文件:行号，≤200字）、suggestion（建议修法，可给代码片段）\n' +
   '3. 没有值得报告的问题就输出 {"findings":[]}，宁缺毋滥；拿不准的问题 severity 不升级、confidence 用 low\n' +
-  '4. 用中文，客观克制，禁止编造 diff 中不存在的代码。evidence 只能来自我给你的 diff、参考资料与仓库事实：' +
+  '4. 用中文，客观克制，禁止编造仓库里不存在的代码与行号。evidence 必须来自你实际读到的 diff、参考资料与仓库文件：' +
   '引用不到就留空串，禁止臆测函数行为、禁止虚构行号或调用关系 —— 依据造假比漏报更严重';
 
 // 从模型回复里抽 JSON（容忍代码围栏与前后杂话）
@@ -213,6 +223,16 @@ function createDetector(deps) {
     if (f.agentCtxNote) prompt.push(String(f.agentCtxNote).trim());
     if (kbRes.block) prompt.push(kbRes.block);
     prompt.push(hunkBlock(f.hunks));
+    // 每次请求都重申一次取证范围：系统提示在长 prompt 里容易被稀释，而这条直接决定「报得准不准」。
+    // 依据：2026-11-20 一条真误报——评审只读了 ORM 与调用方，没去扫同批迁移，就把「本迁移缺列」推成「上线必炸」；
+    // 而只跑一次 grep 就能发现后续迁移已补列。所以「改动是入口，取证到全仓库」必须写进每一次请求。
+    prompt.push('【取证要求（优先于省 token，允许变慢）】\n' +
+      '· 这里的改动只是检查入口，不是你的检查范围：请结合全仓库代码判断，可以读取本次未改动、' +
+      '以及被「跳过目录 / 跳过非代码」过滤掉的文件（过滤只影响少生成说明，不影响你能看什么）。\n' +
+      '· 若你的结论是「缺某列 / 缺校验 / 未注册 / 与某处不一致 / 没被清理」，请先搜索仓库确认别处是否已有处理（同批迁移、兄弟模块、配置默认值、路由权限表）；' +
+      '找到反例就撤销这条结论。\n' +
+      '· evidence 要写清 文件路径:行号 + 关键代码；写不出具体位置就不要报。\n' +
+      '· 取证没做完就标 confidence=low 并写明「未验证的前提：…」，不要用确定语气。');
     if (rulesBlock) prompt.push(rulesBlock);
     if (extra) prompt.push(extra);
     return { text: prompt.join('\n'), kbUsed: kbRes.used };
