@@ -81,7 +81,9 @@ async function api(pathname, body, cookie) {
       assert.strictEqual(r.status, 200);
       assert.strictEqual(r.data.user.role, 'owner');
       rootCookie = r.cookie;
-      assert.ok(/crv_token=/.test(rootCookie));
+      // v2.15.6：会话 cookie 名带端口（crv_token_<port>），浏览器 cookie 不区分端口，
+      // 同机多实例会互相顶掉登录态。这里只校验「下发了 <name>=<token>」，不写死名字。
+      assert.ok(/^[A-Za-z0-9_]+=[a-f0-9]+$/.test(String(rootCookie || '')), '应下发会话 Cookie：' + rootCookie);
       const me = await api('/api/auth/me', undefined, rootCookie);
       assert.strictEqual(me.data.user.username, 'root');
     });

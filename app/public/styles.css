@@ -667,6 +667,16 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 .kb-add .row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .kb-add input[type="text"] { width: 100%; margin-bottom: 8px; }
 
+/* v2.15.9：旅程「排队等待」条 —— 带取消入口 */
+.jr-queue {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 6px 0 2px; padding: 6px 8px; border-radius: 8px;
+  background: var(--primary-soft); border: 1px dashed var(--primary);
+  color: var(--primary); font-size: 12px;
+}
+.jr-queue #jrQueueText { flex: 1 1 200px; min-width: 0; }
+.jr-queue button { flex: 0 0 auto; }
+
 /* v2.15.4：同评审已有任务在跑时的提示（列出它最近几行进度） */
 .busy-lines {
   margin: 8px 0; padding: 8px 10px; border-radius: 8px;

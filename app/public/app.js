@@ -683,6 +683,7 @@
     state.gapCount.clear();
     state.openFolders.clear();
     state.coveredIds = null;      // v2.15.3：换了评审，实时覆盖集合作废
+    if (jrQueue && jrQueue.key !== r.key) { jrQueue = null; jrRenderQueueBar(); }   // v2.15.9：排队只对原评审有效
     hideSelHint(); closeSelCard();
     state.filter = ''; $('fileFilter').value = '';
     if (r.files.length <= 60) {
@@ -3467,7 +3468,7 @@
         const r = await api('/api/generate', payload);
         // v2.15.4：这份评审已有任务在跑 → 让用户决定，别叠着跑
         if (r && r.activeJob) {
-          openBusyModal(r.activeJob, () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })));
+          openBusyModal(r.activeJob, { replace: () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })) });
           return;
         }
         // needKbBranch 是 HTTP 200 的响应体，不是错误：让用户选完分支后原样重发这一次生成
@@ -3631,6 +3632,32 @@
     return jobs.length;
   }
 
+  // v2.15.9：排队状态（必须可见、可取消 —— 误点一下不能就此没救）
+  // { key, jobType }：key 用来保证切了评审之后不会跑到别人身上
+  let jrQueue = null;
+  function jrRenderQueueBar() {
+    const bar = $('jrQueueBar');
+    if (!bar) return;
+    const on = !!(jrQueue && jrQueue.key === state.key);
+    bar.classList.toggle('hidden', !on);
+    if (on) $('jrQueueText').textContent =
+      `已排队：等「${JOB_TYPE_LABEL[jrQueue.jobType] || '当前任务'}」跑完后，自动生成走读旅程`;
+    const tab = $('jrTab');
+    if (tab) tab.title = on ? '走读旅程（排队中：等当前任务跑完）' : '展开/收起走读旅程';
+  }
+  function jrSetQueue(jobType) {
+    jrQueue = { key: state.key, jobType: jobType || '' };
+    jrRenderQueueBar();
+  }
+  function jrClearQueue(reason) {
+    if (!jrQueue) return;
+    jrQueue = null;
+    jrRenderQueueBar();
+    if (reason) toast(reason);
+  }
+  const jrQueueCancelBtn = $('jrQueueCancel');
+  if (jrQueueCancelBtn) jrQueueCancelBtn.addEventListener('click', () => jrClearQueue('已取消排队：这次不会自动生成走读旅程'));
+
   // v2.15.7：一个任务结束后，同一评审里可能还有**自动串联**的后继任务（勾了「同时生成旅程」时，
   // 说明任务收尾会自动入队 journey）。这类任务不是前端发起的，没人轮询它 —— 于是它跑完了
   // 页面也不知道：抽屉一直显示「还没有旅程」，用户以为没生成（刷新后才出现）。
@@ -3646,6 +3673,14 @@
       await refreshStore();
       updateCoverage(); renderFileList(); updateReviewBar({});
     } catch (e) { /* 忽略：下一轮交互还会再刷 */ }
+    // v2.15.9：整条链空闲了 → 兑现「排队生成旅程」的承诺（只触发一次；已取消则不动）
+    if (jrQueue && jrQueue.key === state.key) {
+      const q = jrQueue;
+      jrQueue = null;
+      jrRenderQueueBar();
+      try { jrGenerate({ force: true }); } catch (e) { toast('自动生成旅程失败：' + e.message); }
+      void q;
+    }
     return 0;
   }
 
@@ -3888,12 +3923,27 @@
 
   // ---------- v2.15.4：同一份评审已有任务在跑 ----------
   // 服务端不再让两次生成叠着跑（成本翻倍、两个进度框、并发写产物），这里负责「问用户」。
-  let busyPending = null;      // { job, retry }
-  function openBusyModal(job, retry) {
-    if (!job || !job.id) { if (typeof retry === 'function') retry(); return; }
-    busyPending = { job, retry };
+  // opts: { replace: 停掉它再生成, queue: 排到它后面（可选）, queueLabel: 按钮文案 }
+  let busyPending = null;
+  function openBusyModal(job, opts) {
+    const o = opts && typeof opts === 'object' ? opts : { replace: opts };
+    if (!job || !job.id) { if (typeof o.replace === 'function') o.replace(); return; }
+    busyPending = { job, replace: o.replace, queue: o.queue };
     const kind = JOB_TYPE_LABEL[job.type] || job.label || '任务';
-    $('busyWhat').textContent = `${kind}还在跑（${job.label || ''}）。你可以等它跑完，或者停掉它按当前的设置重新生成。`;
+    // v2.15.9：跑的是**别的**任务时，别把「停掉它」摆在主按钮上 —— 那等于为了生成旅程停掉正在跑的说明
+    $('busyWhat').textContent = o.queue
+      ? `${kind}还在跑（${job.label || ''}）。它跑完后会自动接着生成走读旅程；也可以立刻停掉它。`
+      : `${kind}还在跑（${job.label || ''}）。你可以等它跑完，或者停掉它按当前的设置重新生成。`;
+    const qBtn = $('btnBusyQueue');
+    qBtn.classList.toggle('hidden', !o.queue);
+    if (o.queue) {
+      qBtn.textContent = o.queueLabel || '等它跑完，再自动生成';
+      $('btnBusyReplace').classList.remove('primary');
+      $('btnBusyReplace').classList.add('ghost');
+    } else {
+      $('btnBusyReplace').classList.add('primary');
+      $('btnBusyReplace').classList.remove('ghost');
+    }
     const lines = (job.progress || []).map(x => `<div>${esc(x)}</div>`).join('');
     $('busyLines').innerHTML = lines || '<div>（还没有进度输出）</div>';
     openModal($('busyMask'));
@@ -3903,11 +3953,17 @@
     closeModal($('busyMask'));
     toast('已保持原样：那个任务会继续跑完');
   });
+  $('btnBusyQueue').addEventListener('click', () => {
+    const p = busyPending;
+    busyPending = null;
+    closeModal($('busyMask'));
+    if (p && typeof p.queue === 'function') p.queue();
+  });
   $('btnBusyReplace').addEventListener('click', () => {
     const p = busyPending;
     busyPending = null;
     closeModal($('busyMask'));
-    if (p && typeof p.retry === 'function') p.retry();
+    if (p && typeof p.replace === 'function') p.replace();
   });
 
   // ---------- v2.15.0：生成前的分支缺失握手（契约 §5.1 / §6.2） ----------
@@ -4694,7 +4750,7 @@
           const r = await api('/api/findings/generate', payload);
           // v2.15.4：这份评审已有任务在跑 → 让用户决定
           if (r && r.activeJob) {
-            openBusyModal(r.activeJob, () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })));
+            openBusyModal(r.activeJob, { replace: () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })) });
             return;
           }
           if (r && r.needKbBranch) { openKbBranchModal(r.needKbBranch, submit); return; }
@@ -6676,6 +6732,7 @@
   }
 
   function jrRenderEmpty() {
+    jrRenderQueueBar();
     const el = $('jrEmpty');
     if (!el) return;
     const hasJourney = !!(jr.journey && jr.order.length);
@@ -7146,9 +7203,19 @@
     if (jrKbPlan) body.kbBranchPlan = jrKbPlan;
     try {
       const r = await api('/api/journey/generate', body);
-      // v2.15.4：这份评审已有任务在跑 → 让用户决定（停掉旧的再生成）
+      // v2.15.4：这份评审已有任务在跑 → 让用户决定
+      // v2.15.9：跑的是**别的**任务（比如正在生成说明）时，默认「排队等它跑完再生成旅程」——
+      // 用户点的是「重新生成旅程」，不该因此把正在跑的说明停掉；真想立刻换，第二按钮仍可停掉。
       if (r && r.activeJob) {
-        openBusyModal(r.activeJob, () => jrGenerate(Object.assign({}, opts, { replaceActive: true })));
+        const other = r.activeJob.type !== 'journey';
+        openBusyModal(r.activeJob, {
+          replace: () => jrGenerate(Object.assign({}, opts, { replaceActive: true })),
+          queue: other ? () => {
+            jrSetQueue(r.activeJob.type);
+            toast('已排队：' + (JOB_TYPE_LABEL[r.activeJob.type] || '当前任务') + '跑完后会自动生成走读旅程（可在抽屉里取消）');
+          } : null,
+          queueLabel: '等它跑完，再自动生成旅程'
+        });
         return;
       }
       // v2.15.0：知识库缺本次目标分支 → 让用户选，选完带着 kbBranchPlan 重走一遍本函数

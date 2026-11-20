@@ -196,6 +196,11 @@
         <div id="jrSub" class="jr-sub"></div>
         <!-- 降级提示条（stats.degraded）：来源与降级是两件事，降级单独占一条，别混进 sub -->
         <div id="jrDegraded" class="jr-notice hidden" role="status"></div>
+        <!-- v2.15.9：排队状态必须可取消 —— 误点「等它跑完再自动生成」时总得有个地方撤回来 -->
+        <div id="jrQueueBar" class="jr-queue hidden" role="status">
+          <span id="jrQueueText"></span>
+          <button id="jrQueueCancel" class="mini ghost" type="button" title="取消排队：这次不会自动生成走读旅程">取消排队</button>
+        </div>
       </div>
 
       <div id="jrBody" class="jr-body">
@@ -726,6 +731,8 @@
     <p class="hint">同时跑两个会：①成本翻倍；②页面上出现两个进度框、分不清哪个是这次；③两个任务都「读最新产物再整份写回」，并发写可能互相覆盖。所以默认不叠着跑。</p>
     <div class="modal-actions">
       <button id="btnBusyWait" class="ghost">等它跑完（我先不动）</button>
+      <!-- v2.15.9：跑的是「别的任务」时，默认排到它后面，而不是把别人的活停掉 -->
+      <button id="btnBusyQueue" class="primary hidden">等它跑完，再自动生成</button>
       <button id="btnBusyReplace" class="primary">停掉它，按当前设置重新生成</button>
     </div>
   </div>
@@ -1041,7 +1048,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.8"></script>
-<script src="/app.js?v=2.15.8"></script>
+<script src="/preview.js?v=2.15.9"></script>
+<script src="/app.js?v=2.15.9"></script>
 </body>
 </html>
