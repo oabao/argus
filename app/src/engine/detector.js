@@ -198,7 +198,11 @@ function createDetector(deps) {
     const intent = String(f.intent || '').trim();
     const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo)
       // v2.15.0：同上 —— 只取与评审分支对齐的 git 知识库文档
-      ? await kb.buildBlock(repo, (intent ? intent + '\n' : '') + f.path + '\n' + diffAll, 3, { branchMap: payload.kbBranchMap })
+      // v2.15.16 修复：这里原来直接引用 runHandler 里的局部变量 payload（不在本函数作用域）
+      //   → 只要勾了「用知识库」，每个文件都抛 ReferenceError: payload is not defined，
+      //   32 个文件全失败，而设置里的连通性测试一切正常（跟模型无关）。
+      //   分支方案随文件对象传递（与 f.intent / f.sessionKey 同一套做法，浅拷贝时不会丢）。
+      ? await kb.buildBlock(repo, (intent ? intent + '\n' : '') + f.path + '\n' + diffAll, 3, { branchMap: f.kbBranchMap || null })
       : { block: '', used: 0 };
     const rulesBlock = rules ? rules.buildRulesBlock() : '';
     const prompt = [`文件路径：${f.path}`];
@@ -465,6 +469,9 @@ function createDetector(deps) {
     if (agentCtxNote) files.forEach(f => { f.agentCtxNote = agentCtxNote; });
     // v2.12.0：会话复用键（仓库 + 比对）
     files.forEach(f => { f.sessionKey = String(repo || '') + '|' + String(target || base || ''); });
+    // v2.15.16：知识库的「按分支对齐」方案随文件对象传下去（buildPrompt 里读 f.kbBranchMap）；
+    // 不要再在 buildPrompt 里直接引用 payload —— 那是 runHandler 的局部变量，勾了知识库就必炸。
+    files.forEach(f => { f.kbBranchMap = payload.kbBranchMap || null; });
     payload.remaining = files.map(f => f.path);
     ctx.touch();
 

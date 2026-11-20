@@ -85,7 +85,7 @@ function mkDetector(opts) {
       llmChatWith: async (cfg, msgs) => { calls.model++; return o.chat(cfg, msgs); },
       llmChat: async (msgs) => { calls.model++; return o.chat(null, msgs); }
     },
-    kb: { buildBlock: async () => ({ block: '', used: 0 }) },
+    kb: o.kb || { buildBlock: async () => ({ block: '', used: 0 }) },
     queue: { on: (t, h) => { if (t === 'findings') handler = h; } },
     rules: null,
     agent: {
@@ -339,6 +339,31 @@ async function run(handler, job) {
     const after = (art.current() || {}).findings || {};
     assert.ok(after[hunkId] && after[hunkId].length === 1, '文件级失败不应删除旧发现，实际：' + JSON.stringify(after));
     assert.strictEqual(after[hunkId][0].title, '旧发现');
+  });
+
+  // ---------- 7. 勾了「用知识库」时不许炸（v2.15.16 回归） ----------
+  // 真实报障：设置里连通性测试全正常，但运行 AI 检查 32/32 文件失败，日志清一色
+  // `test_xxx.py 检查失败：payload is not defined`。
+  // 根因是 buildPrompt 里引用了 runHandler 的局部变量 payload —— 只要 useKb=true 就 ReferenceError，
+  // 跟模型/网络毫无关系。这条用例锁死「开知识库也能跑通，且分支方案确实传到了 kb.buildBlock」。
+  await ok('开知识库（useKb=true）不炸：不出现 payload is not defined，且 branchMap 传到 buildBlock', async () => {
+    const seen = [];
+    const { handler } = mkDetector({
+      chat: async () => JSON.stringify({ findings: [] }),
+      agentChat: async () => JSON.stringify({ findings: [] }),
+      kb: { buildBlock: async (repo, query, topN, opts) => { seen.push({ repo, topN, opts }); return { block: '【知识库片段】x', used: 1 }; } }
+    });
+    const job = mkJob(DIFF1);
+    job.payload.repo = '/tmp/argus-fake-repo';           // 非 gitlab-mr 才走知识库
+    job.payload.useKb = true;
+    job.payload.kbBranchMap = { src1: 'feature' };
+    const logs = await run(handler, job);
+    const all = logs.join('\n');
+    assert.ok(!/payload is not defined/.test(all), '不该再出现 ReferenceError：' + all.slice(0, 200));
+    assert.ok(!/未检查成功/.test(all), '开知识库不该导致文件级失败：' + all.slice(0, 300));
+    assert.ok(seen.length >= 1, 'kb.buildBlock 应该被调用（每个文件一次）');
+    assert.deepStrictEqual(seen[0].opts, { branchMap: { src1: 'feature' } }, '分支方案必须传给 buildBlock，实际 ' + JSON.stringify(seen[0].opts));
+    assert.strictEqual(seen[0].repo, '/tmp/argus-fake-repo');
   });
 
   console.log(`\n结果：${pass} 通过，${fail} 失败`);
