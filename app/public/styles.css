@@ -827,6 +827,10 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
   padding: 6px 12px; margin-bottom: 6px; background: var(--panel);
 }
 .rm-item .hint { flex: 1; min-width: 200px; }
+/* v2.15.15：副模型的单独测试结果（✓ 823ms / ✗ auth：…），过长时省略、悬停看全文 */
+.rm-test-msg { flex: 0 1 auto; max-width: 46%; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rm-test-msg.ok { color: var(--ok-text); }
+.rm-test-msg.bad { color: var(--sev-blocker); }
 .rule-add input, .rule-add textarea { width: 100%; margin-bottom: 8px; }
 
 /* 报告中心 */

@@ -792,6 +792,18 @@ function createApi(deps) {
     // 失败返回可贴回的诊断包（请求 URL/脱敏头/请求体 + 响应状态/正文片段），便于反馈定位。
     if (req.method === 'POST' && pathname === '/api/llm/test') {
       const t0 = Date.now();
+      // v2.15.15：支持测**副模型**（并行评审真正用的那个）。
+      // 「测试模型」原先只测主模型——用户主模型连通正常，副模型（如本地网关 deepseek-xxx-local）
+      // 却是 401/404，于是并行检查里每个文件都失败，而测试按钮一直显示正常，根本查不出来。
+      if (String(body.testTarget || '') === 'reviewModel' || body.reviewModelId) {
+        const saved = (Array.isArray(llm.loadSettings().reviewModels) ? llm.loadSettings().reviewModels : [])
+          .find(m => m && String(m.id) === String(body.reviewModelId)) || {};
+        if (!body.provider) body.provider = saved.provider || 'custom';
+        if (!body.baseUrl) body.baseUrl = saved.baseUrl || '';
+        if (!body.model) body.model = saved.model || '';
+        // 掩码 Key / 空 Key → 用已保存的这把（副模型各用各的 Key，不能拿主模型的顶）
+        if (!body.apiKey || /\*{3,}/.test(String(body.apiKey))) body.apiKey = saved.apiKey || '';
+      }
       const preset = (llm.PROVIDERS || {})[body.provider] || (llm.PROVIDERS || {}).custom || {};
       const base = String(body.baseUrl || preset.baseUrl || '').replace(/\/+$/, '');
       const model = String(body.model || preset.model || '');

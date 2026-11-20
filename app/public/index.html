@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.14">
+<link rel="stylesheet" href="/styles.css?v=2.15.15">
 </head>
 <body>
 <header>
@@ -451,6 +451,7 @@
         <span><b>多模型并行评审</b>（评审发现时多个模型同时跑，相同问题合并并标注共识来源）</span>
       </label>
       <p class="hint">在下方添加参与并行评审的副模型（主模型始终参与）。评审栏「AI 评审发现」旁可选择单模型/并行模式。</p>
+      <p class="hint">每行右侧的「测试」只测<b>这一个</b>副模型——并行评审跑的是它们，<b>主模型测通不代表副模型能用</b>（各自的地址 / 模型名 / Key 互不相干）。</p>
       <div id="modelsBox">
         <div id="reviewModelsList"></div>
         <div class="rule-add">
@@ -1048,7 +1049,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.14"></script>
-<script src="/app.js?v=2.15.14"></script>
+<script src="/preview.js?v=2.15.15"></script>
+<script src="/app.js?v=2.15.15"></script>
 </body>
 </html>

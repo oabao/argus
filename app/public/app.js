@@ -4770,12 +4770,41 @@
         `<label class="kb-toggle"><input type="checkbox" data-rm-en="${i}" ${m.enabled !== false ? 'checked' : ''}> 启用</label>` +
         `<b>${esc(m.name || m.model || '模型')}</b>` +
         `<span class="hint">${esc(m.provider)} · ${esc(m.model || '')}${m.baseUrl ? ' · ' + esc(m.baseUrl) : ''} · ${esc(m.apiKey || '')}</span>` +
+        // v2.15.15：副模型也能单独测连。并行评审用的是副模型，主模型测通了不代表它通。
+        `<button class="mini" data-rm-test="${i}" title="用这个副模型的配置发一次最小请求">测试</button>` +
+        `<span class="rm-test-msg" data-rm-msg="${i}"></span>` +
         `<button class="mini danger" data-rm-del="${i}">删除</button>` +
       '</div>').join('');
     el.querySelectorAll('button[data-rm-del]').forEach(btn => {
       btn.addEventListener('click', () => {
         reviewModelsDraft.splice(Number(btn.dataset.rmDel), 1);
         renderReviewModels(reviewModelsDraft);
+      });
+    });
+    el.querySelectorAll('button[data-rm-test]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const i = Number(btn.dataset.rmTest);
+        const m = reviewModelsDraft[i] || {};
+        const msg = el.querySelector(`[data-rm-msg="${i}"]`);
+        const set = (t, cls) => { if (msg) { msg.textContent = t; msg.className = 'rm-test-msg ' + (cls || ''); } };
+        set('测试中…');
+        btn.disabled = true;
+        try {
+          const r = await api('/api/llm/test', {
+            testTarget: 'reviewModel', reviewModelId: m.id,
+            provider: m.provider, baseUrl: m.baseUrl, model: m.model, apiKey: m.apiKey
+          });
+          if (r && r.ok) set(`✓ ${r.ms}ms`, 'ok');
+          else {
+            // 失败要能直接定位：阶段 + 原因（auth/network/http/parse/shape 各不相同）
+            const stage = (r && r.stage) || '?';
+            set(`✗ ${stage}：${(r && r.error) || '未知错误'}`, 'bad');
+          }
+        } catch (e) {
+          set('✗ ' + (e.message || '请求失败'), 'bad');
+        } finally {
+          btn.disabled = false;
+        }
       });
     });
     el.querySelectorAll('input[data-rm-en]').forEach(chk => {
