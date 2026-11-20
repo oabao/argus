@@ -80,14 +80,34 @@ function groupOf(kind, files, label) {
 }
 
 // ---- 覆盖清单校验 ----
+// 判据（v2.15.20 收紧）：光「cases 指向的文件存在」不算覆盖 —— 那正是「角色矩阵/历史记录」
+// 长期假绿的根因（用例挂在 MANUAL 上，发版从来不跑）。现在要求 cases 里**至少一条**是本轮
+// 真正会执行的文件；一条都不在 → 记为 unrunnable，P0 的 unrunnable 直接阻断发版。
+function runnableSet() {
+  const rel = (f) => path.relative(ROOT, f).split(path.sep).join('/');
+  const set = new Set();
+  for (const f of LEGACY) if (fs.existsSync(path.join(APP, 'test', f))) set.add(rel(path.join(APP, 'test', f)));
+  for (const f of listFiles(path.join(ROOT, 'tests', 'guards'), /^g[1-3].*\.js$/)) set.add(rel(f));
+  for (const f of listFiles(path.join(ROOT, 'tests', 'matrix'), /\.js$/)) set.add(rel(f));
+  for (const f of listFiles(path.join(ROOT, 'tests', 'checks'), /\.js$/)) set.add(rel(f));
+  for (const f of listFiles(path.join(APP, 'test'), /^ui_.*\.js$/)) if (!MANUAL.includes(path.basename(f))) set.add(rel(f));
+  for (const f of listFiles(path.join(ROOT, 'tests', 'ui'), /^u\d.*\.js$/)) set.add(rel(f));
+  // g4 不归 run-all 编排（它自己读报告，会自我依赖），但 scripts/pack-all.sh 第 24 行强制调用它，
+  // 不通过就不许打包 —— 所以它确实「发版时会跑」，不是 MANUAL。
+  set.add('tests/guards/g4-release-gate.js');
+  return set;
+}
+
 function checkCoverage() {
   const p = path.join(ROOT, 'tests', 'coverage.json');
   if (!fs.existsSync(p)) return { total: 0, covered: 0, partial: 0, gap: 0, gaps: [], p0: [] };
   const data = JSON.parse(fs.readFileSync(p, 'utf8'));
   const items = data.items || [];
+  const runnable = runnableSet();
   let covered = 0, partial = 0, gap = 0;
   const gaps = [];
   const p0 = [];
+  const unrunnable = [];
   const missingFiles = [];
   for (const it of items) {
     const cases = it.cases || [];
@@ -97,12 +117,17 @@ function checkCoverage() {
       if (!ok) missingFiles.push(it.id + ' → ' + c);
       return ok;
     });
+    // # 后面是「小节名」，只按文件判可跑性
+    const hit = cases.some(c => runnable.has(c.split('#')[0].split(path.sep).join('/')));
     if (!cases.length || !exists) {
       gap++; gaps.push(it); if (it.priority === 'P0') p0.push(it);
+    } else if (!hit) {
+      gap++; gaps.push(it); unrunnable.push(it);
+      if (it.priority === 'P0') p0.push(it);
     } else if (it.status === 'partial') { partial++; gaps.push(it); }
     else covered++;
   }
-  return { total: items.length, covered, partial, gap, gaps, p0, missingFiles };
+  return { total: items.length, covered, partial, gap, gaps, p0, unrunnable, missingFiles };
 }
 
 (async () => {
@@ -153,13 +178,21 @@ function checkCoverage() {
   const result = {
     version: version(), head: head(), dirty: !!dirty(), startedAt,
     durationMs: Date.now() - t0,
-    groups, coverage: { total: cov.total, covered: cov.covered, partial: cov.partial, gap: cov.gap, gaps: cov.gaps.map(g => ({ id: g.id, title: g.title, type: g.type, priority: g.priority, note: g.note || '' })) },
+    groups, coverage: {
+      total: cov.total, covered: cov.covered, partial: cov.partial, gap: cov.gap,
+      unrunnable: (cov.unrunnable || []).map(x => ({ id: x.id, title: x.title, cases: x.cases || [] })),
+      gaps: cov.gaps.map(g => ({ id: g.id, title: g.title, type: g.type, priority: g.priority, note: g.note || '' }))
+    },
     p0Gaps: cov.p0.map(x => x.id + ' ' + x.title),
     verdict
   };
   if (cov.missingFiles && cov.missingFiles.length) {
     console.log('\n覆盖清单引用了不存在的用例文件：');
     cov.missingFiles.slice(0, 20).forEach(x => console.log('  - ' + x));
+  }
+  if (cov.unrunnable && cov.unrunnable.length) {
+    console.log('\n覆盖清单挂了「发版时不会跑」的用例（MANUAL / 不存在于编排里），只算部分覆盖：');
+    cov.unrunnable.slice(0, 20).forEach(x => console.log('  - ' + x.id + ' ' + x.title + ' → ' + (x.cases || []).join('、')));
   }
 
   if (!NO_REPORT) {

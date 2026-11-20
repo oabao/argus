@@ -195,6 +195,6 @@ function head() { return run('git', ['rev-parse', '--short', 'HEAD']).out.trim()
 function dirty() { return run('git', ['status', '--porcelain']).out.trim(); }
 
 module.exports = {
-  ROOT, APP, NODE, run, sleep, makeRepo, startInstance, httpJson, resetCookie,
+  ROOT, APP, NODE, run, sleep, makeRepo, startInstance, httpJson, httpJsonAs, login, resetCookie,
   createRunner, ping, version, head, dirty
 };
