@@ -705,10 +705,21 @@ function createJourney(deps) {
         skeleton = null;
       }
       const sk = skeleton && skeleton.json;
-      if (!sk || !Array.isArray(sk.order)) {
-        // §4：②失败 → 降级为按路径排序（顺序仍完整），degraded='order-by-path'
-        journey = degrade(hunks, { at }, ctx, 'order-by-path');
+      // v2.15.8：光「order 是数组」不算成功。模型/agent 可能返回 {"order": []}（或全是非法 id），
+      // 这时旧逻辑会走「成功」分支 → 165 个节点全靠服务端补齐、模块「未归类」、知识点 0 条，
+      // 却仍标「本地 agent 深读」——用户看到的就是「已补齐 165 处」+ 悬停没有任何说明。
+      // 这里要求至少有一个有效 id，否则按骨架失败降级（顺序仍完整，但如实说来源是规则）。
+      const skIds = (sk && Array.isArray(sk.order)) ? sk.order.map(String) : [];
+      const skIdSet = new Set(hunks.map(h => h.id));
+      const skValid = skIds.filter(id => skIdSet.has(id));
+      if (!sk || !Array.isArray(sk.order) || skValid.length === 0) {
+        // §4：②失败 → 降级为按路径排序（顺序仍完整）
+        const reason = (!sk || !Array.isArray(sk.order)) ? 'order-by-path' : 'skeleton-invalid';
+        journey = degrade(hunks, { at }, ctx, reason);
         if (skeleton && skeleton.model) journey.model = cut(skeleton.model, 80);
+        if (reason === 'skeleton-invalid') {
+          ctx.report(`⚠ 骨架输出里没有可用的改动 id（给了 ${skIds.length} 个，全部非法或为空），已按代码顺序排列`);
+        }
       } else {
         const byId = {};
         for (const h of hunks) byId[h.id] = h;
@@ -746,6 +757,12 @@ function createJourney(deps) {
           at
         });
         if (journey.stats.patched) ctx.report(`③ 校验补齐 ${journey.stats.patched} 个节点（模型漏给的按 header 摘要补全）`);
+        // v2.15.8：一个节点都没拿到文案（顺序有、逐处导语全缺）→ 如实标降级，
+        // 否则抽屉里 165 个节点全是「未归类 + 悬停无内容」，用户以为功能坏了
+        if (journey.order.length && journey.stats.patched === journey.order.length) {
+          journey.stats.degraded = 'nodes-missing';
+          ctx.report('⚠ 逐处导语全部缺失（模型只给了顺序，没给每个节点的说明），本次节点标题用改动摘要兜底');
+        }
         if (journey.stats.coversAll === false) {
           ctx.report(`⚠ 顺序未覆盖全部改动（${journey.order.length}/${journey.stats.hunks}），请重新生成`);
         }

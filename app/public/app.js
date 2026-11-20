@@ -6335,7 +6335,11 @@
   // 降级文案（stats.degraded）：说清「为什么这次不是逻辑顺序 / 为什么没有模型」，并给出可行动的一步
   const JR_DEGRADED_TEXT = {
     'no-llm': '本次未配置模型（也没开本地 agent），已按代码顺序生成；配置模型后点「重新生成」即可补上逻辑顺序、知识点与逐节点说明。',
-    'order-by-path': '逻辑顺序生成失败，本次按代码顺序排列（节点标题已回退为改动摘要）；稍后点「重新生成」可再试一次。'
+    'order-by-path': '逻辑顺序生成失败，本次按代码顺序排列（节点标题已回退为改动摘要）；稍后点「重新生成」可再试一次。',
+    // v2.15.8：模型/agent 输出里没有一个能对上的改动 id → 顺序只能靠补齐，必须如实说
+    'skeleton-invalid': '顺序生成失败（模型/本地 agent 的输出里没有一个能对上的改动 id），本次按代码顺序排列、节点标题取自改动摘要，没有知识点与模块划分；点「重新生成」可再试一次。',
+    // v2.15.8：顺序拿到了，但每个节点的导语都没拿到 → 悬停自然没有内容，要说明原因
+    'nodes-missing': '只拿到了阅读顺序，逐处「为什么先看这里」缺失（模型没给节点文案），所以悬停没有说明、模块也归到「未归类」；点「重新生成」可再试一次。'
   };
 
   // 仅本地自测：?journeyFixture=1 时用夹具渲染（test/fixtures/journey-demo.json），生产路径完全不受影响
@@ -6634,9 +6638,13 @@
     if (patchChip) {
       const patched = Number(st.patched) || 0;
       patchChip.classList.toggle('hidden', !(total && patched > 0));
+      if (!(total && patched > 0)) patchChip.textContent = '';   // 隐藏时别留上次的文案
       if (total && patched > 0) {
-        patchChip.textContent = `已补齐 ${patched} 处`;
-        patchChip.title = `模型输出漏了 ${patched} 个节点，服务端按文件与行号补齐并标为未归类`;
+        const all = patched === total;
+        patchChip.textContent = all ? `全部 ${patched} 处为补齐` : `已补齐 ${patched} 处`;
+        patchChip.title = all
+          ? `模型这次没有产出任何可用的节点文案，${patched} 个节点全部由服务端按改动摘要补齐（标为未归类、悬停无说明）`
+          : `模型输出漏了 ${patched} 个节点，服务端按文件与行号补齐并标为未归类`;
       }
     }
     const manualChip = $('jrManualChip');
@@ -6777,6 +6785,16 @@
       box.innerHTML = '<div class="jr-sect-empty">还没有模块简介（重新生成走读旅程后会出现）。</div>';
       return;
     }
+    // v2.15.8：只有一个「未归类」且是降级/全量补齐时，别让用户以为模块就叫「未归类」
+    {
+      const st = (jr.journey && jr.journey.stats) || {};
+      const onlyUnknown = counts.size === 1 && counts.has('未归类');
+      if (onlyUnknown && (st.degraded === 'skeleton-invalid' || Number(st.patched) === Number(st.hunks))) {
+        box.innerHTML = '<div class="jr-sect-empty">本次没有模块划分（顺序与节点都由服务端补齐），重新生成后会有。</div>';
+        if (countEl) countEl.textContent = '没有模块划分';
+        return;
+      }
+    }
     const parts = [];
     for (const [name, c] of counts.entries()) {
       const summary = jrModuleSummary(name);
@@ -6839,6 +6857,16 @@
       const meta = jrMeta(id);
       if (jr.kind !== 'all' && meta.k !== jr.kind) continue;
       shown.push({ id, pos: i, meta });
+    }
+    // v2.15.8：提示行别撒谎 —— 一个导语都没有时（降级/全量补齐），
+    // 还在写「悬停节点看为什么现在读这里」会让用户以为悬停坏了
+    const whyN = jr.order.filter(id => String((jrMeta(id) || {}).why || '').trim()).length;
+    const tipEl = $('jrFlowTip');
+    if (tipEl) {
+      const kb = ' <span class="jr-kb">键盘：↑ ↓ 换步 · Enter 打开当前这一处（焦点在抽屉里时生效）· Esc 收起</span>';
+      tipEl.innerHTML = (whyN
+        ? '悬停节点看「为什么现在读这里」· 拖 ⋮⋮ 调整顺序 · 点上方标签只看某一类'
+        : `本次没有逐处导语（悬停只会说明原因）· 拖 ⋮⋮ 调整顺序 · 点上方标签只看某一类`) + kb;
     }
     // 档位类：t1 = 80%（隐藏位置行）、t2 = 55%（单行标题）、jr-dots = 概览
     flow.className = 'jr-flow' + (jr.tier === 1 ? ' t1' : jr.tier === 2 ? ' t2' : jr.tier === 3 ? ' jr-dots' : '');
@@ -7219,10 +7247,17 @@
     const id = el && el.dataset ? el.dataset.jrId : '';
     if (!id) return;
     const meta = jrMeta(id);
-    // 降级 / 补齐的节点 why 为空：宁可不弹，也不要编一句「为什么现在读这里」
-    if (!meta.why) { jrHideTip(); return; }
     const tip = jrTipEl();
-    tip.innerHTML = `<b>为什么现在读这里 · ${esc(meta.m)}</b>${esc(meta.why)}`;
+    if (!String(meta.why || '').trim()) {
+      // v2.15.8：不编造理由，但也不能静默 —— 明确告诉用户「这一处没有导语 + 为什么 + 怎么补」
+      const st = (jr.journey && jr.journey.stats) || {};
+      const whyNot = st.degraded === 'nodes-missing' || st.degraded === 'skeleton-invalid'
+        ? '本次模型/agent 没有产出逐处导语（' + (st.degraded === 'skeleton-invalid' ? '顺序也是补齐的' : '只拿到了顺序') + '）'
+        : '这个节点是服务端补齐的（模型漏给了它）';
+      tip.innerHTML = `<b>这一处没有「为什么现在读这里」</b>${esc(whyNot)}；点抽屉右上角「重新生成」可再试一次。`;
+    } else {
+      tip.innerHTML = `<b>为什么现在读这里 · ${esc(meta.m)}</b>${esc(meta.why)}`;
+    }
     tip.classList.remove('hidden');
     const r = el.getBoundingClientRect();
     const w = tip.offsetWidth || 280;
