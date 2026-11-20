@@ -2309,13 +2309,17 @@
   function renderCardBody(id) {
     const body = $('cardBody');
     const pre = state.store && state.store.hunks && state.store.hunks[id];
-    $('btnExplain').style.display = pre ? 'none' : '';
+    // v2.15.19：产物里可能有「只有 file、没有 body」的占位条目（历史 v1 产物、或某些失败分支
+    // 只记了归属文件），旧代码直接 pre.body.split 会抛 TypeError，整个说明卡白屏。
+    // 没正文就按「暂无预生成说明」处理，把「实时解读」按钮露出来。
+    const preText = pre && typeof pre.body === 'string' ? pre.body : '';
+    $('btnExplain').style.display = preText ? 'none' : '';
     // v2.6：本处有流程图才显示查看按钮（流程图只随预生成说明产出）
     const hasFc = !!(state.store && state.store.flowcharts && state.store.flowcharts[id]);
     $('btnFlowchart').classList.toggle('hidden', !hasFc);
     let html;
-    if (pre) {
-      html = pre.body.split('\n').filter(Boolean).map(line => {
+    if (preText) {
+      html = preText.split('\n').filter(Boolean).map(line => {
         const m = /^\*\*(.+?)\*\*[：:]\s*(.*)$/.exec(line);
         if (m) return `<div class="card-sec"><span class="t">${esc(m[1])}</span>${esc(m[2])}</div>`;
         return `<div class="card-sec">${esc(line)}</div>`;

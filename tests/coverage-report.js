@@ -92,6 +92,9 @@ const stat = (list) => {
 const all = stat(items);
 // P0 缺口口径与 tests/run-all.js 保持一致：没有可用 cases 且优先级 P0
 const p0Blocking = items.filter(it => it.priority === 'P0' && !usableCases(it));
+// P0 里「有用例但仍 partial」的：不阻断发版，但必须让读报告的人知情
+const p0Partial = items.filter(it => it.priority === 'P0' && usableCases(it) && it.status === 'partial');
+const p0Runnable = items.filter(it => it.priority === 'P0' && usableCases(it)).length;
 // run-all 只看「有没有可用 cases」，不看声明的 status（manual 无 cases 也会被算成缺口）
 const runnable = items.filter(usableCases).length;
 const runAllPartial = items.filter(it => usableCases(it) && it.status === 'partial').length;
@@ -124,7 +127,8 @@ p('## 总览');
 p();
 p(`- 条目总数：**${all.total}**`);
 p(`- 已覆盖 ✅ ${all.covered}（${pct(all.covered, all.total)}） · 部分 ⚠️ ${all.partial} · 缺口 ❌ ${all.gap} · 人工 🔧 ${all.manual}`);
-p(`- P0 条目 ${items.filter(i => i.priority === 'P0').length} 条，其中 **P0 缺口 ${p0Blocking.length} 条**（会阻断发版，见文末）`);
+p(`- P0 条目 ${items.filter(i => i.priority === 'P0').length} 条：可跑 ${p0Runnable} 条（其中 ⚠️ 部分覆盖 **${p0Partial.length}** 条）、**P0 缺口 ${p0Blocking.length} 条**（阻断发版，见文末）`);
+p('  注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。');
 p(`- 按 \`run-all.js\` 的口径（只认「cases 非空且文件存在」）：可跑 ${runnable} 条，不可跑 ${all.total - runnable} 条（其中部分覆盖 ${runAllPartial} 条）——`);
 p('  所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。');
 p();
@@ -187,7 +191,22 @@ if (!p0Blocking.length) {
     p(`| ${esc(it.id)} | ${esc(it.title)} | ${esc(it.note || '未写明缺口')} |`);
   }
   p();
-  p('补法：把用例写进 `app/test/` 或 `tests/{guards,matrix,ui}/`，再把文件路径填进该条目的 `cases`。');
+  p('补法：把用例写进 `app/test/` 或 `tests/{guards,matrix,checks,ui}/`，再把文件路径填进该条目的 `cases`。');
+}
+p();
+p('### P0 部分覆盖（不阻断发版，但需要知情）');
+p();
+if (!p0Partial.length) {
+  p('没有 P0 条目停在 partial。');
+} else {
+  p('这些条目有用例、但只验了一部分。`run-all.js` 不会因此判不通过；发版前应确认「没验的那部分这次改动碰不到」。');
+  p();
+  p('| 编号 | 功能 / 场景 | 用例 | 还差什么 |');
+  p('| --- | --- | --- | --- |');
+  for (const it of p0Partial) {
+    const cases = (it.cases || []).map(c => '`' + esc(c) + '`').join('<br>');
+    p(`| ${esc(it.id)} | ${esc(it.title)} | ${cases} | ${esc(it.note || '未写明')} |`);
+  }
 }
 p();
 
@@ -216,7 +235,7 @@ p();
 p('```bash');
 p('node tests/run-all.js                 # 全量（含浏览器 UI，最慢）');
 p('node tests/run-all.js --fast          # 跳过浏览器，约 1 分钟');
-p('node tests/run-all.js --only=guards   # 只跑某组：guards | matrix | ui | legacy');
+p('node tests/run-all.js --only=guards   # 只跑某组：guards | matrix | checks | legacy | ui');
 p('node tests/run-all.js --only=guards --fast   # 只跑守卫，最快的一道自检');
 p('node tests/coverage-report.js         # 重新生成本文件');
 p('```');

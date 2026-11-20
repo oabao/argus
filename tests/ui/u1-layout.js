@@ -524,7 +524,8 @@ function widestOverflow(page) {
 
     R.check('无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
-    R.check('用例未抛异常', false, (e && e.message ? e.message : String(e)).split('\n')[0]);
+    const where = String(e && e.stack ? e.stack : '').split('\n').slice(0, 3).join(' ⏎ ');
+    R.check('用例未抛异常', false, (e && e.message ? e.message : String(e)).split('\n')[0] + ' @ ' + where);
   } finally {
     try { if (browser) await browser.close(); } catch (e) { /* 忽略 */ }
     try { if (inst) inst.stop(); } catch (e) { /* 忽略 */ }

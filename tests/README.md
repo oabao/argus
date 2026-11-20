@@ -115,6 +115,7 @@ const R = createRunner('我的用例');
 | 用例 | 需要什么 |
 | --- | --- |
 | `e2e_smoke.js` | 一个隔离实例（`node test/e2e_smoke.js http://127.0.0.1:<port>`） |
+| `e2e_team.js` | 自建隔离实例，但在受限沙箱里会被拦文件读取；发布时单独跑 `NODE_PATH=… node app/test/e2e_team.js`（15 项 RBAC） |
 | `ui_auth.js` | 一个「无账号 + 登录开启」的干净实例（`BASE=... node test/ui_auth.js`） |
 | `ui_tree_kbd.js` / `ui_intent_warn.js` | 一个免登录实例 + 仓库路径（`BASE=... REPO=...`） |
 | `ui_history.js` | 一个实例 + 两个仓库路径（`REPO_A` / `REPO_B`） |

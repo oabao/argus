@@ -8,10 +8,11 @@
 
 ## 总览
 
-- 条目总数：**191**
-- 已覆盖 ✅ 120（63%） · 部分 ⚠️ 25 · 缺口 ❌ 42 · 人工 🔧 4
-- P0 条目 65 条，其中 **P0 缺口 0 条**（会阻断发版，见文末）
-- 按 `run-all.js` 的口径（只认「cases 非空且文件存在」）：可跑 144 条，不可跑 47 条（其中部分覆盖 24 条）——
+- 条目总数：**192**
+- 已覆盖 ✅ 126（66%） · 部分 ⚠️ 21 · 缺口 ❌ 41 · 人工 🔧 4
+- P0 条目 65 条：可跑 65 条（其中 ⚠️ 部分覆盖 **4** 条）、**P0 缺口 0 条**（阻断发版，见文末）
+  注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。
+- 按 `run-all.js` 的口径（只认「cases 非空且文件存在」）：可跑 146 条，不可跑 46 条（其中部分覆盖 20 条）——
   所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
 
 | 状态 | 含义 | 判定口径 |
@@ -26,13 +27,13 @@
 | 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 功能 | 95 | 61 | 13 | 18 | 3 | 0 |
-| UI布局 | 16 | 2 | 4 | 10 | 0 | 0 |
-| 准确性 | 29 | 19 | 4 | 6 | 0 | 0 |
+| UI布局 | 17 | 5 | 2 | 10 | 0 | 0 |
+| 准确性 | 29 | 22 | 2 | 5 | 0 | 0 |
 | 健壮性 | 27 | 21 | 1 | 5 | 0 | 0 |
 | 安全 | 14 | 11 | 1 | 2 | 0 | 0 |
 | 兼容 | 3 | 1 | 2 | 0 | 0 | 0 |
 | 发布 | 7 | 5 | 0 | 1 | 1 | 0 |
-| **合计** | 191 | 120 | 25 | 42 | 4 | 0 |
+| **合计** | 192 | 126 | 21 | 41 | 4 | 0 |
 
 ## 按区域
 
@@ -52,8 +53,8 @@
 | 团队与权限 | 10 | 7 | 3 | 0 | 0 | 0 |
 | 数据与部署 | 8 | 4 | 1 | 0 | 3 | 0 |
 | 评测台 | 5 | 4 | 0 | 1 | 0 | 0 |
-| UI 布局 | 14 | 2 | 4 | 8 | 0 | 0 |
-| 准确性 | 16 | 9 | 4 | 3 | 0 | 0 |
+| UI 布局 | 15 | 5 | 2 | 8 | 0 | 0 |
+| 准确性 | 16 | 12 | 2 | 2 | 0 | 0 |
 | 健壮性 | 9 | 8 | 0 | 1 | 0 | 0 |
 | 安全 | 6 | 5 | 1 | 0 | 0 | 0 |
 | 发布 | 6 | 5 | 0 | 1 | 0 | 0 |
@@ -266,44 +267,45 @@
 | BENCH-03 | 评委匿名 A/B/C + 逐处乱序；映射只存评分记录 | 准确性 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
 | BENCH-04 | 六维权重归一化 / 存为默认 / 报告内实时重算不改归档 | 准确性 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
 
-## UI 布局（14 条：✅2 ⚠️4 ❌8 🔧0）
+## UI 布局（15 条：✅5 ⚠️2 ❌8 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| UI-01 | 三档视口（1440/1024/768）关键区块可见且不重叠 | UI布局 | P0 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 实跑 55 通过 / 0 失败：三档下文件树/diff/评审栏可见、两两重叠=0、抽屉不压树且可点；768 实测 scrollWidth=innerWidth=768（页头不再溢出）。三处 skip 是「代码行尚未加载」类条件跳过 |
-| UI-02 | 长路径/长标题不撑破布局（省略号，不横向溢出） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | 超长英文名/中文名/深目录，文件树行、diff 标题、抽屉节点三处都量 scrollWidth 或省略号；三档视口全通过 |
-| UI-03 | 任务进度框与工具条不遮挡（折叠态高度受控） | UI布局 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | ui_skipdir 有几何护栏，未覆盖进度框遮挡 |
-| UI-05 | 抽屉/弹窗层级正确（说明卡、旅程抽屉、设置三者的遮挡关系） | UI布局 | P1 | ⚠️ 部分 | `tests/ui/u1-layout.js` | u1 全绿：抽屉展开不覆盖文件树、diff 区仍可 elementFromPoint 命中、关闭后文件树恢复可点、抽屉内可交互。说明卡与设置弹窗的层级仍未单独断言，故 partial |
+| UI-01 | 三档视口（1440/1024/768）关键区块可见且不重叠 | UI布局 | P0 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 实跑 61 通过 / 0 失败 / 3 跳过：每视口 3 条（三区块可见且有面积 / 两两交集面积=0 允许 1px / 主内容区无越界）+ 整页不横向溢出（1440=1440、1024=1024、768=768）。3 条 skip 是无任务时 #jobBar 高 0 的条件跳过 |
+| UI-02 | 长路径/长标题不撑破布局（省略号，不横向溢出） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 每视口 3 条（.fname、.ft-path、抽屉 .jr-ttl 不撑破）+ 1 条「文件树横向溢出只来自深目录缩进」；三档全过 |
+| UI-03 | 任务进度框与工具条不遮挡（折叠态高度受控） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u2-accuracy.js` | u1 里 3 条是 skip（无任务时 #jobBar 高 0）；u2 用真实运行中的生成任务验了 4 条：进度框 vs 评审栏交集 0、vs diff 区交集 0、整页 scrollWidth 不溢出、进度日志里的长路径行不撑破 |
+| UI-05 | 抽屉/弹窗层级正确（说明卡、旅程抽屉、设置三者的遮挡关系） | UI布局 | P1 | ⚠️ 部分 | `tests/ui/u1-layout.js` | u1 抽屉层级 6 条已过：不覆盖文件树 / 不覆盖 diff / 文件树可点 / diff 可点 / 抽屉可交互 / 关闭后点文件树真的 active。缺口：说明卡 #card、设置/成本弹窗、遮罩层的层级与命中未断言。抽屉不做 z-index 数值比较——它是 main 的 flex 兄弟节点、与 diff 零重叠，比 z-index 无意义，改用重叠面积 + elementFromPoint |
 | UI-06 | 页脚固定贴可视区底部：diff 再长也不把页脚顶出屏幕 | UI布局 | P1 | ❌ 缺口 | — | FAQ 明确承诺，零几何断言。建议 u1-layout 在 1440/768 两档断言 footer.bottom ≈ viewport.height |
 | UI-08 | 窄屏（≤768）代码/旅程抽屉变底部浮层 + 遮罩；宽屏为非模态无遮罩 | UI布局 | P1 | ❌ 缺口 | — | u1 在 768 只验证「抽屉不覆盖文件树/diff、仍可点」（侧栏形态），未验证 docs 承诺的「窄屏变底部浮层 + 遮罩」。需按 CSS 断点断言遮罩存在与浮层位置 |
 | UI-09 | 空状态不塌：未加载差异 / 无说明 / 旅程空 / 报告空 / 知识库空 | UI布局 | P1 | ⚠️ 部分 | `app/test/ui_journey_degrade.js` | 旅程空态有覆盖；其余空态无「有文案+有下一步按钮+不塌」断言 |
 | UI-10 | 长列表（发现清单/评论/用户/报告）在弹窗内滚动，不撑破弹窗 | UI布局 | P1 | ❌ 缺口 | — | 100+ 条发现/评论的弹窗高度无压测 |
 | UI-11 | 主区内部滚动、工具条 sticky，长 diff 能滚到底且工具条始终可点 | UI布局 | P1 | ❌ 缺口 | — | 滚动容器与 sticky 无断言；与 UI-02/UI-03 同属几何护栏 |
 | UI-13 | 浮层不越出视口：toast / 成本确认窗 / 窄屏抽屉在小视口内可见可关 | UI布局 | P1 | ❌ 缺口 | — | 768 高以下 toast 与弹窗底部按钮可点性无断言 |
-| UI-04 | 暗色模式：文字与背景对比度达标（关键面板） | UI布局 | P2 | ⚠️ 部分 | `tests/ui/u1-layout.js` | u1 自算相对亮度：文件树 12.75 / diff 正文 12.75 / 评审栏 6.57 / 行号 6.21 达标；目录名 4.49、hunk 头 4.45 未达 AA 4.5，用例按 4.4 放行并打印实测值。待设计调色后收紧阈值 |
+| UI-15 | 页头响应式：三档下 header 不撑宽页面；≤980 换行 / >980 单行 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 每视口 2 条：header 右边界 <= innerWidth、窄屏 flex-wrap=wrap / 宽屏 nowrap（不只钉结果，也钉手段） |
+| UI-04 | 暗色模式：文字与背景对比度达标（关键面板） | UI布局 | P2 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 自算相对亮度 7 项：文件名 12.75 / diff 路径 14.22 / 评审栏 6.57 / 代码正文 12.75 / 行号 6.21(≥3.0) / 目录名 4.49(按 4.4) / hunk 头 4.45(按 4.4)。后两处为 AA 临界值，team-lead 已批准「4.4 阈值 + 断言名写明实测值」的口径 |
 | UI-07 | 配置区 / 评审栏 / 文件树 收起展开后高度受控且选择被记住 | UI布局 | P2 | ❌ 缺口 | — | 折叠记忆与折叠后主区高度无断言 |
 | UI-12 | 明暗主题切换生效并写入 localStorage(crv_theme)，刷新保持 | UI布局 | P2 | ❌ 缺口 | — | 主题切换零用例（与 UI-04 对比度分开：这里测生效与持久化） |
 | UI-14 | 顶栏「文档」新窗口不丢当前比对现场；页脚微信号点击复制并提示 | UI布局 | P2 | ❌ 缺口 | — | target=_blank 与复制回退（http 无剪贴板权限）无断言 |
 
-## 准确性（16 条：✅9 ⚠️4 ❌3 🔧0）
+## 准确性（16 条：✅12 ⚠️2 ❌2 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | ACCU-01 | 文件树计数 = diff 实际 hunk 数（含过滤后口径） | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_skipdir.js`<br>`tests/ui/u2-accuracy.js` | u2 断言每个文件 N/M 的分子=已有说明数、分母=实际 hunk 数，且分母之和 == /api/diff.totalHunks |
 | ACCU-02 | 覆盖率 N/M 与产物条数一致；补齐计数不虚报 | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 对「已覆盖 N/M 处」与 store.hunks、diff 文件标题三处对账 |
 | ACCU-03 | 行号/锚点跳转准确（点节点跳到对应行） | 准确性 | P0 | ⚠️ 部分 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 已校验「点第 k 个节点 → 高亮 hunk id == order[k-1]」并滚进可视区、连点两次不错位；仍未校验行内像素偏移（锚点落到 hunk 内哪一行） |
-| ACCU-05 | 旅程顺序 = diff 顺序不重排（顺序只影响走读，不影响 diff） | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_journey_degrade.js` |  |
-| ACCU-06 | 评论/发现/说明挂在正确文件与 hunk（路径解析正确） | 准确性 | P0 | ✅ 已覆盖 | `app/test/diffparse_test.js` |  |
-| ACCU-07 | 严重度计数一致：riskBadges = 发现清单 = 报告/归档列表 | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c2-counts.js` | 产物/刷新回显/处置 summary/归档报告 四处计数一致 |
+| ACCU-05 | 旅程顺序 = diff 顺序不重排（顺序只影响走读，不影响 diff） | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_journey_degrade.js`<br>`tests/ui/u2-accuracy.js` | u2 断言点两次旅程节点前后，diff 文件块顺序不变且 == /api/diff 返回的文件顺序 |
+| ACCU-06 | 评论/发现/说明挂在正确文件与 hunk（路径解析正确） | 准确性 | P0 | ✅ 已覆盖 | `app/test/diffparse_test.js`<br>`tests/ui/u2-accuracy.js` | 契约只到 hunkId（contract.js 的 validateFinding/validateComment 无行内偏移字段）→ 验收上限为「挂对 hunk」；u2 已验：清单行文件归属 + 点「跳到代码」后 .hunk-flash 的 data-hunk-id == 该发现 hunkId。行内锚点：契约无此字段，不适用 |
+| ACCU-07 | 严重度计数一致：riskBadges = 发现清单 = 报告/归档列表 | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c2-counts.js`<br>`tests/ui/u2-accuracy.js` | 产物/刷新回显/处置 summary/归档报告四处计数一致；u2 另验 /api/diff.findings.bySeverity == 发现清单各 severity 行数 == 面板 chip，风险徽章各级 == draft 计数，「已处置 N」== total-open |
 | ACCU-13 | 去重不重复：同 hunk 同标题合并 / 重复同步不累积 / 重试不追加旧发现 | 准确性 | P0 | ✅ 已覆盖 | `app/test/kbsource_test.js`<br>`app/test/run_tests.js` |  |
 | ACCU-14 | 覆盖数三处一致：文件树 1/4、顶部「已覆盖 N 处」、抽屉覆盖 chip | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_live_progress.js`<br>`tests/ui/u2-accuracy.js` | u2 对账：文件树分母之和 == totalHunks、评审栏 N/M == store.hunks、diff 标题 N/M 同口径、生成完成后全点亮一致 |
-| ACCU-04 | 成本估算与实际口径一致（token/价格/×N） | 准确性 | P1 | ✅ 已覆盖 | `app/test/diffparse_test.js` |  |
-| ACCU-08 | 评论区 badge = 线程数（含 AI 草稿）；面板统计与顶栏一致 | 准确性 | P1 | ❌ 缺口 | — | count 与统计文案无对账用例 |
-| ACCU-09 | 旅程「第 N/M 步」「已确认 x/y」与节点数一致，已确认不超总数 | 准确性 | P1 | ⚠️ 部分 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 已对账「共 N 步」与 order.length、chip 两个 N；「已确认 x/y」仍未断言 |
+| ACCU-04 | 成本估算与实际口径一致（token/价格/×N） | 准确性 | P1 | ✅ 已覆盖 | `app/test/diffparse_test.js`<br>`tests/ui/u2-accuracy.js` | diffparse 测 token/价格/skipped 不计费；u2 测「全部重算 4/6」与「仅补缺失 3/5」两个 scope 的文件数/改动处（file 粒度口径） |
+| ACCU-08 | 评论区 badge = 线程数（含 AI 草稿）；面板统计与顶栏一致 | 准确性 | P1 | ✅ 已覆盖 | `tests/ui/u2-accuracy.js` | 注入 3 条评论 / 2 个线程，顶栏徽章 == comments.threads=2（按线程数，不是按条数 3） |
+| ACCU-09 | 旅程「第 N/M 步」「已确认 x/y」与节点数一致，已确认不超总数 | 准确性 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | 「已确认 x/y」的 y == order.length、x == 后端 progress.confirmed 条数；点 ✓ 后 1/6、再点取消回 0/6，节点 .confirmed 视觉同步 |
 | ACCU-10 | 并行模式成本 ×N 的 N = 实际评审器数（主模型 + 副模型 + agent） | 准确性 | P1 | ❌ 缺口 | — | 预估文案的 ×N 与真实评审器集合无对账用例 |
 | ACCU-12 | 排序稳定：同严重度不乱序 / 报告按归档时间倒序 / 分支按提交时间倒序 | 准确性 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 分支排序有覆盖；发现同级稳定排序与报告列表顺序未断言 |
 | ACCU-15 | 非 ASCII（中文）路径在 core.quotepath=true 下的八进制转义需还原 | 准确性 | P1 | ✅ 已覆盖 | `tests/matrix/m2-diffpath-fuzz.js` | 原 GAP-1：v2.15.19 修复（diffparse 改按字节累加后 UTF-8 解回），m2 Z2 已翻成正例：path 精确等于 db/数据.py，且该 path 能取回 diff |
-| ACCU-16 | 成本弹窗「仅补缺失」的文件数/改动处 = 仍有未覆盖改动的文件与该文件改动处之和 | 准确性 | P1 | ⚠️ 部分 | `tests/ui/u2-accuracy.js` | u2 实跑 2 红：界面显示「文件数 4 · 改动处 6」，按「仅补缺失」期望 3 个文件 / 5 处。需产品确认真实口径：若确应只算缺失，则是前端 scope=missing 统计 bug |
+| ACCU-16 | 成本弹窗「仅补缺失」的文件数/改动处 = 仍有未覆盖改动的文件与该文件改动处之和 | 准确性 | P1 | ✅ 已覆盖 | `tests/ui/u2-accuracy.js` | u2 现覆盖：全部重算 4/6、仅补缺失 3/5（file 粒度）。此前记录的「界面 4/6 vs 期望 3/5」是用例自身 bug（同一弹窗连量两次读到残留文案），已修，产品口径正确 |
 | ACCU-11 | 耗时口径：单文件「✓ N/M 处说明（x s）」；历史未记录显示「—」而非 0 | 准确性 | P2 | ❌ 缺口 | — | bench 客观指标与进度行的耗时口径未断言 |
 
 ## 健壮性（9 条：✅8 ⚠️0 ❌1 🔧0）
@@ -354,6 +356,17 @@
 
 当前没有 P0 缺口。
 
+### P0 部分覆盖（不阻断发版，但需要知情）
+
+这些条目有用例、但只验了一部分。`run-all.js` 不会因此判不通过；发版前应确认「没验的那部分这次改动碰不到」。
+
+| 编号 | 功能 / 场景 | 用例 | 还差什么 |
+| --- | --- | --- | --- |
+| ACCU-03 | 行号/锚点跳转准确（点节点跳到对应行） | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 已校验「点第 k 个节点 → 高亮 hunk id == order[k-1]」并滚进可视区、连点两次不错位；仍未校验行内像素偏移（锚点落到 hunk 内哪一行） |
+| SEC-03 | XSS：评论/说明/文件名不当 HTML 执行 | `app/test/security_test.js` | 有 esc 约定，缺针对性用例 |
+| EXP-11 | 文件过滤：跳过目录 / 跳过非代码文档，说明与检查同口径、按仓库记忆 | `app/test/ui_skipdir.js`<br>`tests/matrix/m1-shape-matrix.js` | m1 5.0~5.5 只跑「skipDirs=['docs'] + skipNonCode=true」一体：标签「已跳过 2」、进度「按过滤规则跳过 2 个文件」、docs/guide.md 与 static/logo.png 不进产物。缺：跳过目录单独、跳过非代码单独、以及「说明 vs 检查同口径」的对照；ui_skipdir 补左右联动与记忆 |
+| RPT-04 | 归档是冻结快照：之后说明/发现再变，归档件不变 | `app/test/run_tests.js` | 只测「归档→列表→读取→删除」；没有「归档后改产物，再读归档件仍为旧内容」的断言。建议补在 run_tests 报告中心块 |
+
 ## 清单校验
 
 通过：编号唯一、`cases` 指向的文件全部存在、状态与 `cases` 自洽。
@@ -363,7 +376,7 @@
 ```bash
 node tests/run-all.js                 # 全量（含浏览器 UI，最慢）
 node tests/run-all.js --fast          # 跳过浏览器，约 1 分钟
-node tests/run-all.js --only=guards   # 只跑某组：guards | matrix | ui | legacy
+node tests/run-all.js --only=guards   # 只跑某组：guards | matrix | checks | legacy | ui
 node tests/run-all.js --only=guards --fast   # 只跑守卫，最快的一道自检
 node tests/coverage-report.js         # 重新生成本文件
 ```

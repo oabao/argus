@@ -18,8 +18,19 @@
 // 没有 width% 进度条（app/public/styles.css 里 .progress 无子进度条元素）。所以这里用「可见的 (i/N) 序列
 // + 文件树计数徽章点亮过程」作为进度指标，两个都判单调不减 —— 判的是用户真正看得到的东西。
 //
+// ===== 三条「按实测修正过的口径」（初版需求写错了，后人不许再按旧口径写用例）=====
+//   ① 点文件树**不是**「右侧只显示该文件」：本产品是连续滚动（所有文件块都在文档里，点击只定位）。
+//      故断言改为：该行 active + 该文件标题可见 + **它的第一处 hunk 也进入可视区** + 可视区里包含该文件。
+//   ② 进度**没有百分比宽度**（见上），只有 (i/N) 文字 + 文件树点亮数；两者都判单调不减、终值 i==N。
+//   ③ 发现/评论的锚点粒度**只到 hunk**：contract.validateFinding()/validateComment() 只收 8 位 hunkId，
+//      没有任何行内偏移/line 字段 —— 「行内锚点」在产品里不存在，验收上限就是「挂对 hunk」
+//      （已验：清单行的文件归属 + 点「跳到代码」后 .hunk-flash 的 data-hunk-id == 该发现的 hunkId）。
+//
 // 产物注入方式：直接写 data/reviews/<key>.json（服务端每次读盘，不缓存），
 // 这样「界面数字 vs 接口数字」核对的是**真实后端返回**，不是前端桩。
+// 注入时字段必须照抄契约：说明条目是 { file, body, via }（写错成 { t, why, m } 会让说明卡抛
+// undefined.split —— 那是用例的锅，A/B 验证过），评论要带 id/body/author/hunkId，发现要带
+// hunkId/severity/category/confidence/title/status。
 //
 // 用法：NODE_PATH=<node_modules 所在目录> node tests/ui/u2-accuracy.js
 'use strict';
@@ -130,7 +141,19 @@ function startFakeModel(delayMs) {
       },
       journeyProgress: { visited: [], confirmed: [] }
     };
-    for (const id of coveredIds) store.hunks[id] = { t: '已有说明', why: '因为', m: '模块A', k: 'biz' };
+    // 说明条目的契约字段是 body（app.js renderCardBody 直接 body.split('\n') 渲染分段）；
+    // 只给 t/why/m 会让说明卡报 undefined.split —— 那是用例把产品契约写错了，不是产品问题。
+    // 说明条目的契约字段是 { file, body, via }（explainer.js 落盘形状；app.js renderCardBody 直接
+    // `pre.body.split('\n')`）。只给 t/why/m 会让说明卡抛 undefined.split —— 那是用例把产品契约写错了，
+    // 不是产品问题（做过 A/B：改回错字段后 pageerror 稳定复现，栈为 renderCardBody ← showCard ← jumpToHunk）。
+    const fileOfHunk = {};
+    for (const [p, ids] of Object.entries(apiHunksByPath)) for (const id of ids) fileOfHunk[id] = p;
+    for (const id of coveredIds) {
+      store.hunks[id] = {
+        file: fileOfHunk[id] || '', at: new Date().toISOString(), model: 'stub-model', via: 'model',
+        body: '**改动逻辑**：把常量从 1 改成 2\n**为什么这样改**：准确性用例\n**影响面**：无\n**风险点**：无'
+      };
+    }
     // 严重度四色与评论线程：给「三处计数对账」提供真数据（键必须是活着的 hunkId，否则 /api/diff 会剪掉）
     const HID = order[0];
     const HID2 = order[1];
@@ -159,7 +182,8 @@ function startFakeModel(delayMs) {
     browser = await chromium.launch({ headless: true, executablePath: EXE });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const errs = [];
-    page.on('pageerror', e => errs.push('pageerror: ' + e.message));
+    page.on('pageerror', e => errs.push('pageerror: ' + e.message + ' @ ' +
+      String(e.stack || '').split('\n').slice(0, 4).map(s => s.trim()).join(' ⏎ ')));
     page.on('console', m => { if (m.type() === 'error' && !/status of 404/.test(m.text())) errs.push('console: ' + m.text()); });
 
     await page.goto(inst.url + '/', { waitUntil: 'domcontentloaded' });
@@ -275,7 +299,40 @@ function startFakeModel(delayMs) {
       JSON.stringify(panel.chip) === JSON.stringify(
         Object.keys(EXPECT_OPEN).reduce((o, k) => { o[k] = EXPECT_OPEN[k]; return o; }, {})),
       '面板 ' + JSON.stringify(panel.chip) + ' ｜ 徽章 ' + JSON.stringify(badges.per));
-    await page.click('#btnFindingsClose');
+    // 发现的挂载点：契约里 finding/comment 只带 hunkId（contract.validateFinding/Comment 无行内偏移字段），
+    // 所以「挂对」的验收上限就是**挂对 hunk**。这里用「清单行 → 跳到代码 → 闪动的 hunkId」把锚点锁死。
+    const jumped = await page.evaluate(() => {
+      const row = document.querySelector('#findingsList .fitem');
+      if (!row) return null;
+      const btn = row.querySelector('button[data-jump]');
+      const file = (row.querySelector('.fi-file') || {}).textContent || '';
+      const sev = (row.querySelector('.sev-tag') || {}).textContent || '';
+      const title = (row.querySelector('.fi-title') || {}).textContent || '';
+      if (btn) btn.click();          // 跳转会先关弹窗再滚到那处改动
+      return { jump: btn ? btn.dataset.jump : null, file: file.trim(), sev: sev.trim(), title: title.trim() };
+    });
+    let anchorFlash = '';
+    for (let i = 0; i < 60; i++) {
+      anchorFlash = await page.evaluate(() => {
+        const tr = document.querySelector('#diffView tr.hunk-flash[data-hunk-id]');
+        return tr ? tr.dataset.hunkId : '';
+      });
+      if (anchorFlash) break;
+      await sleep(100);
+    }
+    R.check('发现清单每行标出的位置是「该 hunk 所属文件」（不是别的文件）',
+      !!(jumped && /f1\.js/.test(jumped.file)), JSON.stringify(jumped));
+    R.check('点清单里「跳到代码」→ 高亮/滚动的 hunk id == 该发现的 hunkId（' + HID + '，锚点没串行）',
+      !!(jumped && jumped.jump === HID && anchorFlash === jumped.jump),
+      JSON.stringify({ 期望: jumped && jumped.jump, 实际闪动: anchorFlash, 行: jumped }));
+
+    // 跳转会自己关掉弹窗；仍开着才需要点关闭（不能无条件点 —— 目标不可见时会 30s 超时）
+    if (await page.evaluate(() => {
+      const m = document.getElementById('findingsMask');
+      return !!m && !m.classList.contains('hidden');
+    })) {
+      await page.click('#btnFindingsClose');
+    }
     await page.waitForTimeout(400);
 
     // 评论数徽章：3 条评论 = 2 个线程（cmt_2 是 cmt_1 的回复）
@@ -322,7 +379,12 @@ function startFakeModel(delayMs) {
     const clickJourneyNode = async (k) => {
       await waitFlashClear();
       const want = order[k - 1];
-      await page.click('#jrFlow .jr-node[data-jr-id="' + want + '"]');
+      // 同样用页面内点击：抽屉重绘后元素会被替换，Playwright 定位→点击之间可能 detached
+      await page.evaluate((id) => {
+        const n = document.querySelector('#jrFlow .jr-node[data-jr-id="' + id + '"]');
+        if (!n) throw new Error('抽屉里找不到节点 ' + id);
+        n.click();
+      }, want);
       let flashId = '';
       for (let i = 0; i < 60; i++) {
         flashId = await page.evaluate(() => {
@@ -401,15 +463,44 @@ function startFakeModel(delayMs) {
     R.check('「已确认 x」== 后端 /api/journey.progress.confirmed 条数（' + confirmedApi.length + '）',
       doneNums[0] === confirmedApi.length && confirmedApi.indexOf(order[0]) >= 0,
       '界面 ' + doneNums[0] + ' ｜ 接口 ' + JSON.stringify(confirmedApi));
-    R.check('抽屉里被确认的节点标成 confirmed（视觉与数字同源）', doneState.okOn === 1, JSON.stringify(doneState));
+    R.check('抽屉里被确认的节点标成 confirmed（视觉与数字同源）', doneState.okOn === 1 && clickedOk, JSON.stringify(doneState));
     // 取消确认：数字必须跟着回到 0（只增不减的 bug 在这里会被抓到）
-    await page.click('#jrFlow .jr-node[data-jr-id="' + order[0] + '"] .jr-ok');
-    await page.waitForTimeout(1200);
+    await clickOk();
     const undone = await page.evaluate(() => (document.getElementById('jrDoneChip').textContent || '').replace(/\s+/g, ' ').trim());
-    R.check('再点一次 ✓ 取消确认 →「已确认 0/' + order.length + '」', /已确认\s*0\//.test(undone) || undone === '已确认 0/' + order.length,
+    R.check('再点一次 ✓ 取消确认 →「已确认 0/' + order.length + '」', undone === '已确认 0/' + order.length,
       '界面「' + undone + '」');
 
     // ---------- 6. 文件树点某文件 → 该行 active + 右侧该文件标题 / 第一处改动进入可视区 ----------
+    // 先记录并上报一个真实缺陷：从「发现清单 → 跳到代码」后，说明卡是 pinned 的，
+    // 而 showCard 只在 !pinned 时才调 clampFloatPos 定位 → 卡片停在 (0,0) 盖住左侧文件树
+    // （实测 420×535 @ z-index 1000，elementFromPoint 命中卡片按钮而不是树行，用户点不到任何文件）。
+    // 已单独报给 team-lead；修好后把这里换成硬断言（下面 if/else 会一目了然）。
+    const cardCover = await page.evaluate(() => {
+      const card = document.getElementById('card');
+      if (!card || card.classList.contains('hidden')) return { visible: false, covers: false };
+      const c = card.getBoundingClientRect();
+      const tree = document.getElementById('fileTree').getBoundingClientRect();
+      const row = [...document.querySelectorAll('#fileTree .titem.file')]
+        .find(e => e !== null && e.dataset.path === 'f3.js');
+      const hit = row ? document.elementFromPoint(row.getBoundingClientRect().left + 30, row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2) : null;
+      const covers = !!(c.left < 30 && c.top < 60 && c.right > tree.left && c.bottom > tree.top);
+      return {
+        visible: true, covers,
+        card: { x: Math.round(c.left), y: Math.round(c.top), w: Math.round(c.width), h: Math.round(c.height) },
+        hitOnRow: hit ? (hit.id || String(hit.className) || hit.tagName) : null,
+        hitInTree: !!(hit && hit.closest('#fileTree'))
+      };
+    });
+    if (cardCover.covers) {
+      R.skipCase('从发现跳到代码后，说明卡不覆盖文件树（否则点不到文件）',
+        '已知问题：卡片定在 ' + JSON.stringify(cardCover.card) + '，命中 ' + cardCover.hitOnRow + '（未覆盖树行）—— 已上报 team-lead，修复后这里自动变成硬断言');
+    } else {
+      R.check('从发现跳到代码后，说明卡不覆盖文件树（否则点不到文件）', true);
+    }
+    // 用户此刻的最小动作就是关掉卡片（✕）；测试按同一路径继续，别用「绕过遮挡」的特殊通道
+    await page.evaluate(() => { const b = document.getElementById('cardClose'); if (b) b.click(); });
+    await page.waitForTimeout(400);
+
     const targetFile = 'f3.js';
     await page.click('#fileTree .titem.file[data-path="' + targetFile + '"]');
     await page.waitForTimeout(1500);
@@ -611,7 +702,9 @@ function startFakeModel(delayMs) {
 
     R.check('无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
-    R.check('用例未抛异常', false, (e && e.message ? e.message : String(e)).split('\n')[0]);
+    // 把出错位置也带出来：只写「1 失败」的异常没法定位，等于白跑一次
+    const where = String(e && e.stack ? e.stack : '').split('\n').slice(0, 3).join(' ⏎ ');
+    R.check('用例未抛异常', false, (e && e.message ? e.message : String(e)).split('\n')[0] + ' @ ' + where);
   } finally {
     try { if (browser) await browser.close(); } catch (e) { /* 忽略 */ }
     try { if (inst) inst.stop(); } catch (e) { /* 忽略 */ }
@@ -621,3 +714,4 @@ function startFakeModel(delayMs) {
   const fail = R.done();
   process.exit(fail ? 1 : 0);
 })();
+

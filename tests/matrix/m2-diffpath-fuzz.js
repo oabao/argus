@@ -97,7 +97,7 @@ function git(dir, args) {
 function setQuotepathOff(dir) {
   // 让 git 输出原始 UTF-8（不把非 ASCII 转成 \346 之类）。
   // 这一条只影响**测试造的临时仓库**：目的是把「路径解析」这个属性与「C 风格转义还原」
-  // 这个独立缺陷隔离开；后者由 GAP-1 用例单独登记（见文件末尾）。
+  // 这个独立缺陷隔离开；后者由 Z2 用例单独断言（见文件末尾「中文路径」一节）。
   git(dir, ['config', 'core.quotepath', 'false']);
 }
 function diffOf(dir, range) {

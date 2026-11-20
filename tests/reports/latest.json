@@ -1,9 +1,9 @@
 {
-  "version": "2.15.18",
-  "head": "15cf835",
+  "version": "2.15.19",
+  "head": "62ef4a7",
   "dirty": true,
-  "startedAt": "2026-11-20T07:22:26.724Z",
-  "durationMs": 63129,
+  "startedAt": "2026-11-20T07:36:45.846Z",
+  "durationMs": 44153,
   "groups": [
     {
       "name": "tests/guards/g1-scope.js",
@@ -13,7 +13,7 @@
       "fail": 0,
       "skip": 0,
       "failures": [],
-      "ms": 67,
+      "ms": 167,
       "out": ""
     },
     {
@@ -24,7 +24,7 @@
       "fail": 0,
       "skip": 0,
       "failures": [],
-      "ms": 42,
+      "ms": 88,
       "out": ""
     },
     {
@@ -35,7 +35,7 @@
       "fail": 0,
       "skip": 0,
       "failures": [],
-      "ms": 47,
+      "ms": 147,
       "out": ""
     },
     {
@@ -46,7 +46,7 @@
       "fail": 0,
       "skip": 0,
       "failures": [],
-      "ms": 7730,
+      "ms": 16351,
       "out": ""
     },
     {
@@ -57,7 +57,7 @@
       "fail": 0,
       "skip": 0,
       "failures": [],
-      "ms": 15063,
+      "ms": 24844,
       "out": ""
     },
     {
@@ -68,7 +68,7 @@
       "fail": 0,
       "skip": 0,
       "failures": [],
-      "ms": 524,
+      "ms": 1155,
       "out": ""
     },
     {
@@ -79,301 +79,15 @@
       "fail": 0,
       "skip": 0,
       "failures": [],
-      "ms": 904,
-      "out": ""
-    },
-    {
-      "name": "app/test/run_tests.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 48,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 1580,
-      "out": ""
-    },
-    {
-      "name": "app/test/consistency_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 8,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 1331,
-      "out": ""
-    },
-    {
-      "name": "app/test/diffparse_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 22,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 673,
-      "out": ""
-    },
-    {
-      "name": "app/test/security_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 17,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 771,
-      "out": ""
-    },
-    {
-      "name": "app/test/hardening_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 25,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 5021,
-      "out": ""
-    },
-    {
-      "name": "app/test/timeout_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 11,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 25,
-      "out": ""
-    },
-    {
-      "name": "app/test/critic_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 10,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 35,
-      "out": ""
-    },
-    {
-      "name": "app/test/findings_mode_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 4,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 33,
-      "out": ""
-    },
-    {
-      "name": "app/test/findings_fail_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 10,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 54,
-      "out": ""
-    },
-    {
-      "name": "app/test/explainer_parse_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 13,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 31,
-      "out": ""
-    },
-    {
-      "name": "app/test/preview_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 5,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 26,
-      "out": ""
-    },
-    {
-      "name": "app/test/worktree_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 18,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 2571,
-      "out": ""
-    },
-    {
-      "name": "app/test/filter_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 23,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 369,
-      "out": ""
-    },
-    {
-      "name": "app/test/intent_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 6,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 294,
-      "out": ""
-    },
-    {
-      "name": "app/test/flowchart_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 35,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 39,
-      "out": ""
-    },
-    {
-      "name": "app/test/stale_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 7,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 25,
-      "out": ""
-    },
-    {
-      "name": "app/test/agentctx_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 3,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 89,
-      "out": ""
-    },
-    {
-      "name": "app/test/bench_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 43,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 56,
-      "out": ""
-    },
-    {
-      "name": "app/test/concurrency_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 13,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 3193,
-      "out": ""
-    },
-    {
-      "name": "app/test/session_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 5,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 27,
-      "out": ""
-    },
-    {
-      "name": "app/test/multi_instance_auth_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 10,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 926,
-      "out": ""
-    },
-    {
-      "name": "app/test/job_background_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 12,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 13966,
-      "out": ""
-    },
-    {
-      "name": "app/test/journey_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 34,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 2997,
-      "out": ""
-    },
-    {
-      "name": "app/test/kbsource_test.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 35,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 2327,
-      "out": ""
-    },
-    {
-      "name": "app/test/docs_check.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 242,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 30,
-      "out": ""
-    },
-    {
-      "name": "app/test/e2e_team.js",
-      "kind": "legacy",
-      "ok": true,
-      "pass": 15,
-      "fail": 0,
-      "skip": 0,
-      "failures": [],
-      "ms": 2161,
+      "ms": 1273,
       "out": ""
     }
   ],
   "coverage": {
-    "total": 191,
-    "covered": 120,
-    "partial": 24,
-    "gap": 47,
+    "total": 192,
+    "covered": 125,
+    "partial": 21,
+    "gap": 46,
     "gaps": [
       {
         "id": "ACC-06",
@@ -411,25 +125,11 @@
         "note": "需真实部署环境：改 CRV_HOST=0.0.0.0、换端口、反代前缀后各访问一次（含 cookie 路径）；自动化只能测进程内路由，测不到绑定与反代"
       },
       {
-        "id": "UI-03",
-        "title": "任务进度框与工具条不遮挡（折叠态高度受控）",
-        "type": "UI布局",
-        "priority": "P1",
-        "note": "ui_skipdir 有几何护栏，未覆盖进度框遮挡"
-      },
-      {
-        "id": "UI-04",
-        "title": "暗色模式：文字与背景对比度达标（关键面板）",
-        "type": "UI布局",
-        "priority": "P2",
-        "note": "u1 自算相对亮度：文件树 12.75 / diff 正文 12.75 / 评审栏 6.57 / 行号 6.21 达标；目录名 4.49、hunk 头 4.45 未达 AA 4.5，用例按 4.4 放行并打印实测值。待设计调色后收紧阈值"
-      },
-      {
         "id": "UI-05",
         "title": "抽屉/弹窗层级正确（说明卡、旅程抽屉、设置三者的遮挡关系）",
         "type": "UI布局",
         "priority": "P1",
-        "note": "u1 全绿：抽屉展开不覆盖文件树、diff 区仍可 elementFromPoint 命中、关闭后文件树恢复可点、抽屉内可交互。说明卡与设置弹窗的层级仍未单独断言，故 partial"
+        "note": "u1 抽屉层级 6 条已过：不覆盖文件树 / 不覆盖 diff / 文件树可点 / diff 可点 / 抽屉可交互 / 关闭后点文件树真的 active。缺口：说明卡 #card、设置/成本弹窗、遮罩层的层级与命中未断言。抽屉不做 z-index 数值比较——它是 main 的 flex 兄弟节点、与 diff 零重叠，比 z-index 无意义，改用重叠面积 + elementFromPoint"
       },
       {
         "id": "ACCU-03",
@@ -437,6 +137,13 @@
         "type": "准确性",
         "priority": "P0",
         "note": "u2 已校验「点第 k 个节点 → 高亮 hunk id == order[k-1]」并滚进可视区、连点两次不错位；仍未校验行内像素偏移（锚点落到 hunk 内哪一行）"
+      },
+      {
+        "id": "ACCU-06",
+        "title": "评论/发现/说明挂在正确文件与 hunk（路径解析正确）",
+        "type": "准确性",
+        "priority": "P0",
+        "note": "u2 已验评论数徽章 == 线程数、发现清单行数与文件归属；但「挂在哪个 hunk」只到文件级，行内锚点未验（diffparse 只校验 hunkId 字段存在）"
       },
       {
         "id": "SEC-03",
@@ -817,20 +524,6 @@
         "note": "target=_blank 与复制回退（http 无剪贴板权限）无断言"
       },
       {
-        "id": "ACCU-08",
-        "title": "评论区 badge = 线程数（含 AI 草稿）；面板统计与顶栏一致",
-        "type": "准确性",
-        "priority": "P1",
-        "note": "count 与统计文案无对账用例"
-      },
-      {
-        "id": "ACCU-09",
-        "title": "旅程「第 N/M 步」「已确认 x/y」与节点数一致，已确认不超总数",
-        "type": "准确性",
-        "priority": "P1",
-        "note": "u2 已对账「共 N 步」与 order.length、chip 两个 N；「已确认 x/y」仍未断言"
-      },
-      {
         "id": "ACCU-10",
         "title": "并行模式成本 ×N 的 N = 实际评审器数（主模型 + 副模型 + agent）",
         "type": "准确性",
@@ -857,13 +550,6 @@
         "type": "健壮性",
         "priority": "P1",
         "note": "前端断线文案无断言"
-      },
-      {
-        "id": "ACCU-16",
-        "title": "成本弹窗「仅补缺失」的文件数/改动处 = 仍有未覆盖改动的文件与该文件改动处之和",
-        "type": "准确性",
-        "priority": "P1",
-        "note": "u2 实跑 2 红：界面显示「文件数 4 · 改动处 6」，按「仅补缺失」期望 3 个文件 / 5 处。需产品确认真实口径：若确应只算缺失，则是前端 scope=missing 统计 bug"
       },
       {
         "id": "REL-06",

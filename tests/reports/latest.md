@@ -1,9 +1,9 @@
-# 测试报告 · v2.15.18
+# 测试报告 · v2.15.19
 
 - 结论：**通过（可以发布）**
-- 提交：`15cf835`（⚠️ 工作区有未提交改动）
-- 时间：2026-11-20T07:22:26.724Z · 耗时 63.1s
-- 覆盖率：120/191 已覆盖，24 部分，47 缺口
+- 提交：`62ef4a7`（⚠️ 工作区有未提交改动）
+- 时间：2026-11-20T07:36:45.846Z · 耗时 44.2s
+- 覆盖率：125/192 已覆盖，21 部分，46 缺口
 
 ## 结果总览
 
@@ -16,32 +16,6 @@
 | tests/matrix/m2-diffpath-fuzz.js | matrix | ✅ | 140 | 0 | 0 |
 | tests/checks/c1-credentials.js | checks | ✅ | 13 | 0 | 0 |
 | tests/checks/c2-counts.js | checks | ✅ | 20 | 0 | 0 |
-| app/test/run_tests.js | legacy | ✅ | 48 | 0 | 0 |
-| app/test/consistency_test.js | legacy | ✅ | 8 | 0 | 0 |
-| app/test/diffparse_test.js | legacy | ✅ | 22 | 0 | 0 |
-| app/test/security_test.js | legacy | ✅ | 17 | 0 | 0 |
-| app/test/hardening_test.js | legacy | ✅ | 25 | 0 | 0 |
-| app/test/timeout_test.js | legacy | ✅ | 11 | 0 | 0 |
-| app/test/critic_test.js | legacy | ✅ | 10 | 0 | 0 |
-| app/test/findings_mode_test.js | legacy | ✅ | 4 | 0 | 0 |
-| app/test/findings_fail_test.js | legacy | ✅ | 10 | 0 | 0 |
-| app/test/explainer_parse_test.js | legacy | ✅ | 13 | 0 | 0 |
-| app/test/preview_test.js | legacy | ✅ | 5 | 0 | 0 |
-| app/test/worktree_test.js | legacy | ✅ | 18 | 0 | 0 |
-| app/test/filter_test.js | legacy | ✅ | 23 | 0 | 0 |
-| app/test/intent_test.js | legacy | ✅ | 6 | 0 | 0 |
-| app/test/flowchart_test.js | legacy | ✅ | 35 | 0 | 0 |
-| app/test/stale_test.js | legacy | ✅ | 7 | 0 | 0 |
-| app/test/agentctx_test.js | legacy | ✅ | 3 | 0 | 0 |
-| app/test/bench_test.js | legacy | ✅ | 43 | 0 | 0 |
-| app/test/concurrency_test.js | legacy | ✅ | 13 | 0 | 0 |
-| app/test/session_test.js | legacy | ✅ | 5 | 0 | 0 |
-| app/test/multi_instance_auth_test.js | legacy | ✅ | 10 | 0 | 0 |
-| app/test/job_background_test.js | legacy | ✅ | 12 | 0 | 0 |
-| app/test/journey_test.js | legacy | ✅ | 34 | 0 | 0 |
-| app/test/kbsource_test.js | legacy | ✅ | 35 | 0 | 0 |
-| app/test/docs_check.js | legacy | ✅ | 242 | 0 | 0 |
-| app/test/e2e_team.js | legacy | ✅ | 15 | 0 | 0 |
 
 ## 覆盖缺口
 
@@ -52,10 +26,9 @@
 | FND-08 | 副模型可单独测连（主模型通 ≠ 副模型可用） | 功能 | P1 | 有接口与按钮，缺自动化用例 |
 | DATA-04 | 启动前自检（Node/git/端口/文件/目录） | 发布 | P1 | 需要真实包与系统环境，发布时人工跑 ./start.sh --check |
 | DATA-05 | CRV_HOST / 端口 / 反代路径 | 功能 | P2 | 需真实部署环境：改 CRV_HOST=0.0.0.0、换端口、反代前缀后各访问一次（含 cookie 路径）；自动化只能 |
-| UI-03 | 任务进度框与工具条不遮挡（折叠态高度受控） | UI布局 | P1 | ui_skipdir 有几何护栏，未覆盖进度框遮挡 |
-| UI-04 | 暗色模式：文字与背景对比度达标（关键面板） | UI布局 | P2 | u1 自算相对亮度：文件树 12.75 / diff 正文 12.75 / 评审栏 6.57 / 行号 6.21 达标； |
-| UI-05 | 抽屉/弹窗层级正确（说明卡、旅程抽屉、设置三者的遮挡关系） | UI布局 | P1 | u1 全绿：抽屉展开不覆盖文件树、diff 区仍可 elementFromPoint 命中、关闭后文件树恢复可点、抽屉内 |
+| UI-05 | 抽屉/弹窗层级正确（说明卡、旅程抽屉、设置三者的遮挡关系） | UI布局 | P1 | u1 抽屉层级 6 条已过：不覆盖文件树 / 不覆盖 diff / 文件树可点 / diff 可点 / 抽屉可交互 /  |
 | ACCU-03 | 行号/锚点跳转准确（点节点跳到对应行） | 准确性 | P0 | u2 已校验「点第 k 个节点 → 高亮 hunk id == order[k-1]」并滚进可视区、连点两次不错位；仍未 |
+| ACCU-06 | 评论/发现/说明挂在正确文件与 hunk（路径解析正确） | 准确性 | P0 | u2 已验评论数徽章 == 线程数、发现清单行数与文件归属；但「挂在哪个 hunk」只到文件级，行内锚点未验（diffp |
 | SEC-03 | XSS：评论/说明/文件名不当 HTML 执行 | 安全 | P0 | 有 esc 约定，缺针对性用例 |
 | ACC-07 | 「浏览…」目录选择弹窗：上级 / 新建文件夹 / 选定路径 | 功能 | P1 | 服务端 /api/fs/list|mkdir 已实现，无 UI 用例。属 UI 交互，建议并入 tests/ui/u1- |
 | ACC-08 | Git 来源：代码目录留空落到 <站点>/repos；目标非空拒绝克隆并给两条路 | 功能 | P1 | clone 任务（queue 'clone'）无自动化用例，「绝不覆盖」只有代码约束。需 e2e/节点用例：预置非空目录 |
@@ -107,6 +80,7 @@
 | UI-09 | 空状态不塌：未加载差异 / 无说明 / 旅程空 / 报告空 / 知识库空 | UI布局 | P1 | 旅程空态有覆盖；其余空态无「有文案+有下一步按钮+不塌」断言 |
 | UI-10 | 长列表（发现清单/评论/用户/报告）在弹窗内滚动，不撑破弹窗 | UI布局 | P1 | 100+ 条发现/评论的弹窗高度无压测 |
 | UI-11 | 主区内部滚动、工具条 sticky，长 diff 能滚到底且工具条始终可点 | UI布局 | P1 | 滚动容器与 sticky 无断言；与 UI-02/UI-03 同属几何护栏 |
+| UI-12 | 明暗主题切换生效并写入 localStorage(crv_theme)，刷新保持 | UI布局 | P2 | 主题切换零用例（与 UI-04 对比度分开：这里测生效与持久化） |
 
 ---
 

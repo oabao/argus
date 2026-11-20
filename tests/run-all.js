@@ -32,11 +32,12 @@ const LEGACY = [
   'findings_fail_test.js', 'explainer_parse_test.js', 'preview_test.js', 'worktree_test.js',
   'filter_test.js', 'intent_test.js', 'flowchart_test.js', 'stale_test.js', 'agentctx_test.js',
   'bench_test.js', 'concurrency_test.js', 'session_test.js', 'multi_instance_auth_test.js',
-  'job_background_test.js', 'journey_test.js', 'kbsource_test.js', 'docs_check.js',
-  'e2e_team.js'
+  'job_background_test.js', 'journey_test.js', 'kbsource_test.js', 'docs_check.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
-const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js'];
+const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',
+  // e2e_team 会自建隔离实例，但它在部分沙箱环境里会被拦文件读取；发布时单独跑一次（见 tests/README.md）
+  'e2e_team.js'];
 
 function listFiles(dir, re) {
   if (!fs.existsSync(dir)) return [];
