@@ -1,0 +1,56 @@
+{
+  "_comment": "u5 控件巡检登记在案的已知问题。命中者记为 skip（报告会列出），不算通过；修好后必须从 u5 的 KNOWN_SILENT / KNOWN_FAIL 与本文件同时删除。",
+  "updatedAt": "2026-11-20",
+  "knownIssues": [
+    {
+      "id": "F-01",
+      "kind": "体验",
+      "scope": "表单提交类按钮（15 个）",
+      "symptom": "空表单直接点提交，界面没有任何校验提示（不 toast、不标红、按钮也不置灰）。用户不知道是没生效还是要求没填。",
+      "controls": ["btnFindPrev","fsUp","fsMkdir","btnAgentTest","btnRmAdd","btnRaAdd","btnKbAdd","btnKbGitAdd","btnTreeClear","btnKbBrSkip","btnLoginGo","btnUserCreate","btnRuleAdd","btnBenchCopy","btnGlSearch"],
+      "suggestion": "统一改成「必填项未填 → 输入框标红 + 一行说明」；或在未满足时置灰并 title 写原因。"},
+    {
+      "id": "F-02",
+      "kind": "体验",
+      "scope": "前置未满足时静默的 9 个按钮",
+      "symptom": "没选仓库点「加载仓库」、没打开说明卡点「上一条/下一条/解读/提问」、没排队点「取消排队」、浮层未激活点「发布评论/取消」，全部无反馈。",
+      "controls": ["btnLoadRepo","btnFetch","btnFindNext","btnExplain","btnAsk","jrQueueCancel","icSend","selAskBtn","icCancel"],
+      "suggestion": "统一 toast 一句「请先…」，或按状态置灰。"},
+    {
+      "id": "Q-01",
+      "kind": "判据",
+      "scope": "[I] 代表控件几何",
+      "symptom": "未加载 diff 时工具条区块 rect 全 0，几何断言无意义。",
+      "suggestion": "几何归 u1-layout（已覆盖三档视口），u5 不重复判。"},
+    {
+      "id": "Q-02",
+      "kind": "判据",
+      "scope": "[G] 长列表弹窗滚动",
+      "symptom": "注入 120 条产物后弹窗里 rows=0，注入方式未生效。",
+      "suggestion": "改成直接写 store 文件再打开弹窗（照 c4 的做法）。"},
+    {
+      "id": "Q-03",
+      "kind": "判据",
+      "scope": "遮罩背景不可点 / 关闭后恢复可点",
+      "symptom": "drawer 是非模态（宽屏无遮罩）；treeMask 中心命中的是遮罩内部行；关闭后命中 hint 被判成仍被盖。",
+      "suggestion": "判定改成 closest('.mask') === 该遮罩；drawer 单独按「不覆盖文件树」判（u1 已覆盖）。"},
+    {
+      "id": "Q-04",
+      "kind": "判据",
+      "scope": "[C] select#benchJudge 选项非空",
+      "symptom": "benchEnabled=false 时评委下拉本就为空。",
+      "suggestion": "按 benchEnabled 条件化。"},
+    {
+      "id": "Q-05",
+      "kind": "待补",
+      "scope": "VIEW-09 / VIEW-13 / VIEW-14 / COL-04",
+      "symptom": "依赖真实发现产物、排除状态、说明卡、成员列表，u5 未造出这些前置。",
+      "suggestion": "在 c4 的产物注入套路基础上补；或并入 u2-accuracy。"},
+    {
+      "id": "Q-06",
+      "kind": "环境",
+      "scope": "REL-06 版本徽标",
+      "symptom": "隔离实例只拷 app/，没有 VERSION，服务端返回 unknown。",
+      "suggestion": "startInstance 时把 VERSION 一起写进临时根目录。"}
+  ]
+}

@@ -375,8 +375,30 @@ class Auth {
     if (!u) return { ok: false, error: '用户不存在' };
     const targetRole = patch.role !== undefined ? String(patch.role).toLowerCase() : u.role;
     if (!ROLES.includes(targetRole)) return { ok: false, error: '未知角色：' + targetRole };
+
+    // ① 先判「能不能处置这个人」——按目标用户**当前**角色，与这次要改成什么无关。
+    //    v2.15.20 修复：原实现是 `if (err && rank(targetRole) !== rank(u.role))`，
+    //    只有「角色变了」才做权限检查。于是 admin 不改角色、只重置密码或停用，
+    //    就完全绕过检查 —— 实测 admin 能重置 owner 密码并停用 owner（直接劫持所有者账号）。
+    if (u.id === actor.id) {
+      // 处置自己只许改密码/显示名；给自己提权一律拒绝
+      if (patch.role !== undefined && rank(targetRole) > rank(u.role)) {
+        return { ok: false, error: '不能给自己提权' };
+      }
+    } else if (rank(actor.role) >= rank('owner')) {
+      // 所有者全权（含处置其他 owner）
+    } else if (rank(actor.role) >= rank('admin')) {
+      if (rank(u.role) >= rank('admin')) {
+        return { ok: false, error: '管理员不能处置同级或更高权限的账号（需要所有者操作）' };
+      }
+    } else {
+      return { ok: false, error: '需要管理员或所有者权限' };
+    }
+
+    // ② 再判「能授予什么角色」——任何人不能把与自己同级或更高的角色授出去
     const err = this._assertManager(actor, targetRole);
     if (err && rank(targetRole) !== rank(u.role)) return { ok: false, error: err };
+    if (err && u.id !== actor.id && rank(u.role) >= rank(actor.role)) return { ok: false, error: err };
     if (u.id === actor.id && patch.role !== undefined && rank(patch.role) < rank('owner') && rank(u.role) >= rank('owner')) {
       return { ok: false, error: '所有者不能降级自己（先用另一个所有者操作）' };
     }

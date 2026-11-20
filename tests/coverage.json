@@ -2133,6 +2133,452 @@
         "tests/ui/u1-layout.js"
       ],
       "note": "u1 每视口 2 条：header 右边界 <= innerWidth、窄屏 flex-wrap=wrap / 宽屏 nowrap（不只钉结果，也钉手段）"
+    },
+    {
+      "id": "WIRE-01",
+      "area": "接线与资产",
+      "title": "界面元素 id 无重复（重复 id 会让 $() 取到错元素）",
+      "type": "健壮性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c6-wiring.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "WIRE-02",
+      "area": "接线与资产",
+      "title": "无死控件：216 个控件每个都在 app.js 里被引用（棘轮只减不增）",
+      "type": "健壮性",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c6-wiring.js"
+      ],
+      "note": "v2.15.20 抓到 2 个死控件（并行评审两个勾选框）"
+    },
+    {
+      "id": "WIRE-03",
+      "area": "接线与资产",
+      "title": "每个遮罩/抽屉都被 app.js 引用",
+      "type": "健壮性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c6-wiring.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "WIRE-04",
+      "area": "接线与资产",
+      "title": "前端调用的每个 /api 路径后端都有对应路由",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c6-wiring.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "WIRE-05",
+      "area": "接线与资产",
+      "title": "权限表里的每条路由都真实存在（写了不存在的路由 = 误以为有保护）",
+      "type": "安全",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c6-wiring.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "WIRE-06",
+      "area": "接线与资产",
+      "title": "每个写操作都有显式权限条目，公开接口逐个注明别的门槛",
+      "type": "安全",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c6-wiring.js"
+      ],
+      "note": "v2.15.20 抓到 5 个写接口缺省 viewer"
+    },
+    {
+      "id": "WIRE-07",
+      "area": "接线与资产",
+      "title": "每个按钮都有文案或 title（看得懂点的是什么）",
+      "type": "UI布局",
+      "priority": "P2",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c6-wiring.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "AUTHZ-01",
+      "area": "团队与权限",
+      "title": "全路由 × 五角色矩阵：低角色必须 403，够角色不得 401/403",
+      "type": "安全",
+      "priority": "P0",
+      "status": "partial",
+      "cases": [
+        "tests/checks/c3-authz.js"
+      ],
+      "note": "c3 实跑 589 条：88 条路由 × 5 角色 = 400 条矩阵 + 匿名 82 + 提权 23。"
+    },
+    {
+      "id": "AUTHZ-02",
+      "area": "团队与权限",
+      "title": "未登录访问受保护路由一律 401（公开接口除外）",
+      "type": "安全",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c3-authz.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "AUTHZ-03",
+      "area": "团队与权限",
+      "title": "不得提权：admin 不能创建 owner/admin，非 owner 不能删除用户",
+      "type": "安全",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c3-authz.js",
+        "tests/ui/u6-signup.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "AUTHZ-04",
+      "area": "团队与权限",
+      "title": "停用/登出后旧会话立刻失效",
+      "type": "安全",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u6-signup.js",
+        "tests/checks/c3-authz.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "AUTHZ-05",
+      "area": "团队与权限",
+      "title": "评测台双门禁：非 owner 403，benchEnabled=false 时 owner 也 403",
+      "type": "安全",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c3-authz.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "AUTHZ-06",
+      "area": "团队与权限",
+      "title": "旅程接口：读归 viewer，写（generate/order/progress）归 developer",
+      "type": "安全",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c3-authz.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "AUTHZ-07",
+      "area": "团队与权限",
+      "title": "同一套界面在五个角色下的入口可见性（用户管理/评测台/报告中心）",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u6-signup.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "CTRL-01",
+      "area": "UI 布局",
+      "title": "135 个按钮逐个：点击有可见反馈且不产生未捕获异常",
+      "type": "UI布局",
+      "priority": "P0",
+      "status": "partial",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": "u5 实跑 659 通过：135 个按钮全部点过；其中 24 个「前置未满足时静默」的按钮登记为已知体验问题（F-01/F-02），修好后需从 KNOWN_SILENT 删除。"
+    },
+    {
+      "id": "CTRL-02",
+      "area": "UI 布局",
+      "title": "危险按钮（删除/清空/重置）必须二次确认，取消后无副作用",
+      "type": "UI布局",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "CTRL-03",
+      "area": "UI 布局",
+      "title": "27 个遮罩/弹窗：可通过入口打开、三种方式关闭、关闭后主区恢复可点",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "partial",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": "u5 已覆盖 27 个遮罩的打开/三种关闭；「背景不可点 / 关闭后恢复可点」判定在非模态 drawer 与 treeMask 上误报，暂登记（controls-known-issues Q-03），几何归 u1。"
+    },
+    {
+      "id": "CTRL-04",
+      "area": "UI 布局",
+      "title": "79 个输入框/下拉：有提示或 label、密码不明文、越界值有提示",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "CTRL-05",
+      "area": "UI 布局",
+      "title": "空状态不塌：未加载差异/无说明/旅程空/报告空/知识库空",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "CTRL-06",
+      "area": "UI 布局",
+      "title": "页脚贴可视区底部（1440/768，长 diff 滚到底仍贴底）",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "CTRL-07",
+      "area": "UI 布局",
+      "title": "主题切换生效并写入 localStorage，刷新保持",
+      "type": "UI布局",
+      "priority": "P2",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "CTRL-08",
+      "area": "UI 布局",
+      "title": "长列表（100+ 条）在弹窗内滚动，不撑破弹窗且按钮可点",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "partial",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": "长列表注入方式未生效（rows=0），登记为 controls-known-issues Q-02，待按 c4 的产物注入法补。"
+    },
+    {
+      "id": "CTRL-09",
+      "area": "UI 布局",
+      "title": "窄屏（≤768）抽屉为底部浮层 + 遮罩；宽屏无遮罩",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "partial",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": "窄屏抽屉形态实测为「整宽区块」而非遮罩式底部浮层，u5 按实际记录；docs 承诺与实现不一致，待产品确认口径。"
+    },
+    {
+      "id": "DOCS-01",
+      "area": "文档一致性",
+      "title": "文档提到的按钮/入口名在界面真实存在",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c5-docs-truth.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "DOCS-02",
+      "area": "文档一致性",
+      "title": "文档提到的接口路径在后端路由表里",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c5-docs-truth.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "DOCS-03",
+      "area": "文档一致性",
+      "title": "文档提到的配置项在 config.yaml / settings 里",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c5-docs-truth.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "DOCS-04",
+      "area": "文档一致性",
+      "title": "文档里的数字口径 == 代码常量（两边都动态读，不写死期望值）",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "partial",
+      "cases": [
+        "tests/checks/c5-docs-truth.js"
+      ],
+      "note": "c5 实跑 165 条：28 条数字口径两边动态读取比对。"
+    },
+    {
+      "id": "DOCS-05",
+      "area": "文档一致性",
+      "title": "代码里有的功能分区，文档里有对应章节（开发完必须更新文档）",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c5-docs-truth.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "DOCS-06",
+      "area": "文档一致性",
+      "title": "同一概念不在文档里出现两种叫法（术语一致）",
+      "type": "准确性",
+      "priority": "P2",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c5-docs-truth.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "PAIR-01",
+      "area": "组合覆盖",
+      "title": "任意两因素（知识库×过滤×评审模式×旅程×角色）的每种搭配至少出现一次",
+      "type": "健壮性",
+      "priority": "P0",
+      "status": "partial",
+      "cases": [
+        "tests/matrix/m3-pairwise.js"
+      ],
+      "note": "m3 pairwise 9 组 / 全排列 96 组，后端组合全绿；UI 组合 16 组显式跳过（单项已由 u1/u5 覆盖）。"
+    },
+    {
+      "id": "PAIR-02",
+      "area": "组合覆盖",
+      "title": "旅程 × 过滤 × 知识库交叉：节点集合 == 过滤后改动集合",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/matrix/m3-pairwise.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "PAIR-03",
+      "area": "组合覆盖",
+      "title": "UI 状态组合（主题×视口×抽屉×说明卡）无遮挡、无横向溢出",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "partial",
+      "cases": [
+        "tests/matrix/m3-pairwise.js"
+      ],
+      "note": "UI 状态组合 16 组显式跳过（抽屉/说明卡状态机不可编程），见 m3 的 UI_COMBOS_ENABLED。"
+    },
+    {
+      "id": "HIST-01",
+      "area": "仓库接入",
+      "title": "两条历史记录来回切换不串：文件树/diff/产物计数各自恢复",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "partial",
+      "cases": [
+        "tests/ui/u3-history.js"
+      ],
+      "note": "u3 实跑 65 条：两条历史来回切、删一条、目录不存在时给可行动提示。"
+    },
+    {
+      "id": "HIST-02",
+      "area": "仓库接入",
+      "title": "历史记录刷新后仍在；删除一条不影响另一条",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u3-history.js"
+      ],
+      "note": ""
+    },
+    {
+      "id": "RPT-07",
+      "area": "报告",
+      "title": "导出件自包含：不引用外网、不出现本地绝对路径与未替换占位符",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "partial",
+      "cases": [
+        "tests/checks/c4-report-export.js"
+      ],
+      "note": "c4 实跑 108 条：HTML 自包含（无外链/无本地绝对路径/无占位符）+ MD 结构规范。"
+    },
+    {
+      "id": "RPT-08",
+      "area": "报告",
+      "title": "导出件里的数字 == 源产物实际数字（改动处/覆盖/发现/讨论四处对账）",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "partial",
+      "cases": [
+        "tests/checks/c4-report-export.js"
+      ],
+      "note": "c4 对账四处：改动处总数 / 已覆盖 / 发现按严重度 / 讨论条数。"
+    },
+    {
+      "id": "RPT-09",
+      "area": "报告",
+      "title": "Markdown 导出：代码块成对闭合、表格列数一致、标题不跳级",
+      "type": "准确性",
+      "priority": "P2",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c4-report-export.js"
+      ],
+      "note": ""
     }
   ]
 }
