@@ -3586,6 +3586,8 @@
           }
           box.dataset.finished = '1';
           setTimeout(() => box.remove(), isCanceled ? 1500 : 5000);
+          // v2.15.7：接手后续被自动入队的任务（走读旅程就是这种），否则它的结果没人刷新
+          pickUpFollowUpJobs();
         }
       } catch (e) {
         // v2.7.0：断网 / 超时不许静默：保留进度框，告诉用户任务可能还在跑，并给重连入口
@@ -3617,15 +3619,34 @@
   // 进度框原本只由 pollJob 在提交时创建、只活在内存里，刷新即丢 —— 用户既看不到进度，
   // 也没有「停止 / 重跑」的入口，只能重启服务。现在按 key 拉一次 pending/running 的任务重建。
   const JOB_TYPE_LABEL = { generate: 'AI 说明', findings: 'AI 检查', journey: '走读旅程', critic: '审稿' };
-  async function resumeJobs() {
+  async function resumeJobs(opts) {
     if (!state.key) return 0;
     let r;
     try { r = await api('/api/jobs?key=' + encodeURIComponent(state.key) + '&active=1'); }
     catch (e) { return 0; }        // 旧版服务端没有该接口 → 静默跳过，不影响主流程
     const jobs = (r && r.jobs) || [];
+    // 已经在轮询的别重复建框（同一个 jobId 会复用同一个 DOM）
     jobs.forEach(j => pollJob(j.id, JOB_TYPE_LABEL[j.type] || j.label || '任务', state.key));
-    if (jobs.length) toast(`已恢复 ${jobs.length} 个进行中的任务（可继续看进度或停止）`);
+    if (jobs.length && !(opts && opts.silent)) toast(`已恢复 ${jobs.length} 个进行中的任务（可继续看进度或停止）`);
     return jobs.length;
+  }
+
+  // v2.15.7：一个任务结束后，同一评审里可能还有**自动串联**的后继任务（勾了「同时生成旅程」时，
+  // 说明任务收尾会自动入队 journey）。这类任务不是前端发起的，没人轮询它 —— 于是它跑完了
+  // 页面也不知道：抽屉一直显示「还没有旅程」，用户以为没生成（刷新后才出现）。
+  // 这里在任务收尾时接一把：有后继任务就交给它的进度框收尾；没有就刷一次产物兜底（防它跑得太快）。
+  async function pickUpFollowUpJobs() {
+    const n = await resumeJobs({ silent: true });
+    if (n > 0) return n;
+    await new Promise(r => setTimeout(r, 800));
+    const again = await resumeJobs({ silent: true });
+    if (again > 0) return again;
+    try {
+      state.coveredIds = null;
+      await refreshStore();
+      updateCoverage(); renderFileList(); updateReviewBar({});
+    } catch (e) { /* 忽略：下一轮交互还会再刷 */ }
+    return 0;
   }
 
   // ---------- 知识库 ----------
