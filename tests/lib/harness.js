@@ -154,6 +154,39 @@ function httpJson(port, method, p, body) {
 }
 function resetCookie() { COOKIE = null; }
 
+// ---------- 多身份调用 ----------
+// 为什么单独一份：权限矩阵要「同时」持有 owner/admin/reviewer/developer/viewer 五份会话，
+// 而 httpJson 用的是模块级单例 COOKIE，A 登录完 B 再登录就把 A 顶掉了 —— 那样测出来的 403
+// 可能是「没登录」而不是「角色不够」，是最容易假绿的一种。
+function httpJsonAs(port, method, p, body, cookie) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? null : JSON.stringify(body);
+    const headers = { 'Content-Type': 'application/json' };
+    if (cookie) headers.Cookie = cookie;
+    if (data) headers['Content-Length'] = Buffer.byteLength(data);
+    const req = http.request({ host: '127.0.0.1', port, path: p, method, headers, timeout: 30000 }, res => {
+      const sc = res.headers['set-cookie'];
+      let raw = '';
+      res.on('data', d => { raw += d; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(raw); } catch (e) { json = null; }
+        resolve({ status: res.statusCode, json, text: raw, cookie: sc && sc.length ? String(sc[0]).split(';')[0] : '' });
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('请求超时 ' + p)); });
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+// 登录并返回该身份的 cookie（失败返回 ''）
+async function login(port, username, password) {
+  const r = await httpJsonAs(port, 'POST', '/api/auth/login', { username, password });
+  return r.cookie || '';
+}
+
 // ---------- 版本/仓库信息 ----------
 function version() {
   try { return fs.readFileSync(path.join(ROOT, 'VERSION'), 'utf8').trim(); } catch (e) { return 'unknown'; }

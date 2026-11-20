@@ -453,10 +453,6 @@
 
     <h4 class="sec-title">并行评审</h4>
     <div class="agent-sec">
-      <label class="agent-switch">
-        <input type="checkbox" id="setMultiModelOn" checked>
-        <span><b>多模型并行评审</b>（评审发现时多个模型同时跑，相同问题合并并标注共识来源）</span>
-      </label>
       <p class="hint">在下方添加参与并行评审的副模型（主模型始终参与）。评审栏「AI 评审发现」旁可选择单模型/并行模式。</p>
       <p class="hint">每行右侧的「测试」只测<b>这一个</b>副模型——并行评审跑的是它们，<b>主模型测通不代表副模型能用</b>（各自的地址 / 模型名 / Key 互不相干）。</p>
       <div id="modelsBox">
@@ -481,10 +477,6 @@
     </div>
 
     <div class="agent-sec">
-      <label class="agent-switch">
-        <input type="checkbox" id="setAgentsReviewOn" checked>
-        <span><b>多本地 Agent 并行评审</b>（claude / codex / opencode…各自深读仓库找问题，与模型一起并行）</span>
-      </label>
       <p class="hint">每个 agent 可用不同的 CLI、模型与环境变量；并行评审时它们的发现与模型发现合并去重，<span style="color:var(--ai)">detectedBy 标注 agent 名</span>。agent 失败不影响其他评审器。需先开启上方「用本地 code agent 解读」的桥接服务（同一桥接，多 agent 共用）。</p>
       <div id="agentsBox">
         <div id="reviewAgentsList"></div>

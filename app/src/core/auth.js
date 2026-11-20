@@ -32,6 +32,10 @@ const ROUTE_PERMS = {
   // 人工顺序与阅读进度都是「改动本次评审产物」的写操作，同样 developer（避免 viewer 改写别人的顺序）。
   // GET /api/journey 是评审产物的只读视图，与 /api/store 同口径 → viewer 可看。
   'POST /api/journey/generate': 'developer',
+  // v2.15.20：改写类接口（重写建议稿 / 采用此稿 / 批量修正）此前漏配 → 落到缺省 viewer，
+  //           只读访客能触发模型调用并改写说明。与 /api/explain 同级，统一 developer。
+  'POST /api/explain/rewrite': 'developer', 'POST /api/explain/apply': 'developer',
+  'POST /api/critic/fix': 'developer',
   'POST /api/journey/order': 'developer',
   'POST /api/journey/progress': 'developer',
   'GET /api/journey': 'viewer',
@@ -73,7 +77,13 @@ const ROUTE_PERMS = {
   'POST /api/users/create': 'admin', 'POST /api/users/update': 'admin', 'POST /api/users/delete': 'owner',
   // v2.8.0 评测台：运营设施（勾选已有报告 + AI 评委打分），只归 owner；GET 接口在 api 层另有 owner+benchEnabled 双门禁
   // v2.8.1：/api/bench/copy（把当前评审现场存为报告副本，供多组合对比）同样只归 owner
-  'POST /api/bench/run': 'owner', 'POST /api/bench/judge': 'owner', 'POST /api/bench/delete': 'owner', 'POST /api/bench/copy': 'owner'
+  // v2.15.20：/api/bench/label（改报告名）此前漏配 → 落到缺省 viewer，任何登录用户都能改 owner 的评测台；
+  //           与同组接口对齐，归 owner（由 tests/checks/c6-wiring.js 的「写操作必须有显式权限」抓到）
+  'POST /api/bench/run': 'owner', 'POST /api/bench/judge': 'owner', 'POST /api/bench/delete': 'owner',
+  'POST /api/bench/copy': 'owner', 'POST /api/bench/label': 'owner',
+  // v2.15.20：/api/critic/run（审稿：批量修正说明并按分数写回）是写操作，此前漏配 → 缺省 viewer，
+  //           只读访客能触发模型调用并改写说明；与 /api/explain（改写说明）同级，归 developer
+  'POST /api/critic/run': 'developer'
 };
 function routePerm(method, pathname) {
   const k = method + ' ' + pathname;
