@@ -3,6 +3,12 @@
   "updatedAt": "2026-11-20",
   "knownIssues": [
     {
+      "id": "F-03",
+      "kind": "缺陷",
+      "scope": "ACC-07 目录选择弹窗",
+      "symptom": "点击输入框旁的「浏览…」（#btnPickRepo）后，fsMask 仍是 hidden，没有原生对话框，也没有 toast —— 完全没反应，用户不知道是没点到还是坏了。弹窗内部结构（上级/新建文件夹/选此目录）都在，说明只是打开链路断了。",
+      "suggestion": "在 btnPickRepo 的 click 里补：先 POST /api/fs/list 再 openMask(fsMask)；请求失败要给 toast 说明原因。"},
+    {
       "id": "F-01",
       "kind": "体验",
       "scope": "表单提交类按钮（15 个）",

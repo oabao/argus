@@ -1101,8 +1101,10 @@
       "title": "「浏览…」目录选择弹窗：上级 / 新建文件夹 / 选定路径",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "partial",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "服务端 /api/fs/list|mkdir 已实现，无 UI 用例。属 UI 交互，建议并入 tests/ui/u1-layout.js（guard-ui）或单独 ui_fs.js"
     },
     {
@@ -1136,8 +1138,10 @@
       "title": "首次引导：选站点工作目录 / 代码克隆目录 / 「用默认目录」，选完不再询问",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "只有 /api/site/init 的越界校验（security_test）；引导弹窗与「用默认目录」路径无 UI 用例。建议 u1-layout 或单独 ui_site.js"
     },
     {
@@ -1146,8 +1150,10 @@
       "title": "上下文行可继续展开（diff 折叠行加载更多）",
       "type": "功能",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "文档承诺「上下文行可继续展开」，无用例（含折叠行展开后行号是否连续）"
     },
     {
@@ -1156,8 +1162,10 @@
       "title": "diff 行右缘按最高严重度着色（红/橙/黄/蓝）",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "无断言 risk 着色 class 的用例（可用注入 findings 夹具，不必真跑模型）。建议 guard-ui u2 补"
     },
     {
@@ -1201,8 +1209,10 @@
       "title": "从旅程/说明卡跳到被排除文件时自动切到「显示已排除」",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "partial",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "跨组件联动无用例（skipdir 只测树与 diff 自身）。建议 guard-ui u1 补"
     },
     {
@@ -1211,8 +1221,10 @@
       "title": "说明卡：悬停预览 / 点击钉住 / 再点取消 / 拖选文本不误触发",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "partial",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "v2.6.30 行为，零 UI 用例。可用 Playwright 对 .card 断言显隐"
     },
     {
@@ -1266,8 +1278,10 @@
       "title": "发现跳转到说明卡后的「上一条/下一条/回到列表」与 n/p 一致",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "partial",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "ui_findings_fail 只测失败态，未测逐条走查导航；建议 guard-ui u2 或 ui_findings_fail 扩展"
     },
     {
@@ -1322,8 +1336,10 @@
       "title": "清除记录：列出全部范围、输入「删除」才执行、知识库与归档不受影响",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "危险操作无用例，且无前端确认断言。建议 guard-ui u1 补（输入错误文字时按钮不可用）"
     },
     {
@@ -1379,8 +1395,10 @@
       "title": "抽屉「⌖ 回到改动行」浮出条件；Esc 先清搜索再关抽屉",
       "type": "功能",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "键盘与锚点交互无用例"
     },
     {
@@ -1481,8 +1499,10 @@
       "title": "评审策略段控三档：「本地 agent」档仅在开启 agent 时出现",
       "type": "UI布局",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "按钮 display:none 的逻辑无断言；属权限/配置态可见性"
     },
     {
@@ -1562,8 +1582,10 @@
       "title": "评论弹窗三种关闭（右上 × / Esc / 点遮罩）",
       "type": "UI布局",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "无 UI 用例断言三种关闭路径"
     },
     {
@@ -1572,8 +1594,10 @@
       "title": "成员 chips 点一下插入 @用户名；被 @ 的人可见提及",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "@ 提及零用例（成员列表接口存在）。建议 guard-ui u1"
     },
     {
@@ -1873,8 +1897,10 @@
       "title": "页脚固定贴可视区底部：diff 再长也不把页脚顶出屏幕",
       "type": "UI布局",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "FAQ 明确承诺，零几何断言。建议 u1-layout 在 1440/768 两档断言 footer.bottom ≈ viewport.height"
     },
     {
@@ -1883,8 +1909,10 @@
       "title": "配置区 / 评审栏 / 文件树 收起展开后高度受控且选择被记住",
       "type": "UI布局",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "折叠记忆与折叠后主区高度无断言"
     },
     {
@@ -1893,8 +1921,10 @@
       "title": "窄屏（≤768）代码/旅程抽屉变底部浮层 + 遮罩；宽屏为非模态无遮罩",
       "type": "UI布局",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "u1 在 768 只验证「抽屉不覆盖文件树/diff、仍可点」（侧栏形态），未验证 docs 承诺的「窄屏变底部浮层 + 遮罩」。需按 CSS 断点断言遮罩存在与浮层位置"
     },
     {
@@ -1915,8 +1945,10 @@
       "title": "长列表（发现清单/评论/用户/报告）在弹窗内滚动，不撑破弹窗",
       "type": "UI布局",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "100+ 条发现/评论的弹窗高度无压测"
     },
     {
@@ -1925,8 +1957,10 @@
       "title": "主区内部滚动、工具条 sticky，长 diff 能滚到底且工具条始终可点",
       "type": "UI布局",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "滚动容器与 sticky 无断言；与 UI-02/UI-03 同属几何护栏"
     },
     {
@@ -1935,8 +1969,10 @@
       "title": "明暗主题切换生效并写入 localStorage(crv_theme)，刷新保持",
       "type": "UI布局",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "主题切换零用例（与 UI-04 对比度分开：这里测生效与持久化）"
     },
     {
@@ -1945,8 +1981,10 @@
       "title": "浮层不越出视口：toast / 成本确认窗 / 窄屏抽屉在小视口内可见可关",
       "type": "UI布局",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "768 高以下 toast 与弹窗底部按钮可点性无断言"
     },
     {
@@ -1955,8 +1993,10 @@
       "title": "顶栏「文档」新窗口不丢当前比对现场；页脚微信号点击复制并提示",
       "type": "UI布局",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "target=_blank 与复制回退（http 无剪贴板权限）无断言"
     },
     {
@@ -2109,8 +2149,10 @@
       "title": "服务进程不在时提示「无法连接本地服务（127.0.0.1:端口）」而非永久转圈",
       "type": "健壮性",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "前端断线文案无断言"
     },
     {
@@ -2168,8 +2210,10 @@
       "title": "前端资源 ?v= 与服务端 /api/version 不一致时版本徽标变黄；静态资源 no-cache",
       "type": "发布",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
+      "status": "covered",
+      "cases": [
+        "tests/ui/u7-gaps.js"
+      ],
       "note": "版本徽标一致性无断言（FAQ 承诺的排障入口）"
     },
     {
