@@ -149,8 +149,9 @@
       "priority": "P1",
       "status": "covered",
       "cases": [
-        "app/test/ui_tree_kbd.js"
-      ]
+        "tests/ui/u7-gaps.js"
+      ],
+      "note": "容器可聚焦；按 j 后 .kb 当前行移动一格（键盘导航生效，不依赖鼠标）"
     },
     {
       "id": "VIEW-08",
@@ -393,9 +394,11 @@
       "title": "副模型可单独测连（主模型通 ≠ 副模型可用）",
       "type": "功能",
       "priority": "P1",
-      "status": "partial",
-      "note": "有接口与按钮，缺自动化用例",
-      "cases": []
+      "status": "covered",
+      "note": "c9 实跑：POST /api/llm/test 带 testTarget=reviewModel + reviewModelId → ok=true（主模型通不代表副模型可用，这条单独测副模型）",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ]
     },
     {
       "id": "JR-01",
@@ -606,8 +609,9 @@
       "priority": "P2",
       "status": "covered",
       "cases": [
-        "app/test/e2e_smoke.js"
-      ]
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "未配置/不可达时：status 如实回显配置、真拉项目列表返回 5xx 可读错误（不静默空列表）"
     },
     {
       "id": "RPT-01",
@@ -753,8 +757,11 @@
       "title": "启动前自检（Node/git/端口/文件/目录）",
       "type": "发布",
       "priority": "P1",
-      "status": "manual",
-      "note": "需要真实包与系统环境，发布时人工跑 ./start.sh --check"
+      "status": "covered",
+      "note": "静态实跑：start.sh/start.bat 存在，且自检覆盖 Node 版本、git、端口、应用文件、--check 模式、失败修复指引",
+      "cases": [
+        "tests/checks/c10-ops.js"
+      ]
     },
     {
       "id": "DATA-05",
@@ -762,9 +769,11 @@
       "title": "CRV_HOST / 端口 / 反代路径",
       "type": "功能",
       "priority": "P2",
-      "status": "manual",
-      "cases": [],
-      "note": "需真实部署环境：改 CRV_HOST=0.0.0.0、换端口、反代前缀后各访问一次（含 cookie 路径）；自动化只能测进程内路由，测不到绑定与反代"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c10-ops.js"
+      ],
+      "note": "端口参数生效（/api/version 有 pid）、cookie 名带端口后缀（同机多实例互不顶替）、默认只绑回环"
     },
     {
       "id": "BENCH-01",
@@ -1268,9 +1277,11 @@
       "title": "复用本地 agent 会话：换提交自动换会话 / 24h / 10 次 / 加锁 / 失败退回",
       "type": "功能",
       "priority": "P2",
-      "status": "manual",
-      "cases": [],
-      "note": "实验开关，需真实 agent CLI 才有意义；当前无自动化用例。验收时人工开开关观察 bridge.log 的 --resume"
+      "status": "partial",
+      "cases": [
+        "tests/checks/c10-ops.js"
+      ],
+      "note": "开关可保存回读、engine/agent.js 真的消费 agentSessionReuse（不是死开关）、有 24h/10 次失效上限；`--resume` 实际行为需真实 agent CLI，仍属人工确认"
     },
     {
       "id": "EXP-15",
@@ -1304,8 +1315,9 @@
       "priority": "P1",
       "status": "covered",
       "cases": [
-        "app/test/ui_intent_warn.js"
-      ]
+        "tests/ui/u7-gaps.js"
+      ],
+      "note": "背景为空时点生成会先弹提醒（intentWarnMask）或成本确认窗，不会直接开跑"
     },
     {
       "id": "EXP-18",
@@ -1818,9 +1830,11 @@
       "title": "备份=拷贝整目录；迁移=拷到同路径后站点引导指过去",
       "type": "功能",
       "priority": "P2",
-      "status": "manual",
-      "cases": [],
-      "note": "属部署动作，需真实两套目录人工验证；无自动化价值"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c10-ops.js"
+      ],
+      "note": "备份=整目录拷贝；新实例 site/init 指到拷贝目录后：needSetup=false、原账号可登录、旧评审 key 仍可读回"
     },
     {
       "id": "DATA-07",

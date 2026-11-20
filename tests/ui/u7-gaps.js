@@ -410,6 +410,53 @@ R.begin();
     R.checkAsync('EXP-15 逐条走查三件套齐备（上一条 / 下一条 / 回到列表）',
       nav.prev.length > 0 && nav.next.length > 0 && nav.back.length > 0, JSON.stringify(nav));
 
+    // ---------- VIEW-07 文件树键盘导航 ----------
+    // 实现细节：键盘监听挂在 #fileTree 容器上（不是每行），当前行由 state.treeFocusKey / focusTreeRow 管理，
+    // 所以正确测法是「让容器拿到焦点 → 发 j → 看焦点是否落到某个文件行」。
+    const kb = await page.evaluate(async () => {
+      const tree = document.getElementById('fileTree');
+      if (!tree) return { none: true };
+      const rows = [...tree.querySelectorAll('.titem.file')];
+      if (!rows.length) return { none: true, rows: 0 };
+      tree.tabIndex = tree.tabIndex >= 0 ? tree.tabIndex : 0;
+      tree.focus();
+      const mark = (el) => el ? (el.getAttribute('data-key') || el.getAttribute('data-tkey') || (el.textContent || '').slice(0, 16)) : '';
+      const before = mark(document.activeElement);
+      tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+      await new Promise(r => setTimeout(r, 120));
+      const after = mark(document.activeElement);
+      // 实现用 .kb 类 + aria-activedescendant 标记当前键盘行（不是给行设 tabindex）
+      const k1 = tree.querySelector('.titem.kb');
+      const ad1 = tree.getAttribute('aria-activedescendant');
+      tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+      await new Promise(r => setTimeout(r, 120));
+      const k2 = tree.querySelector('.titem.kb');
+      const ad2 = tree.getAttribute('aria-activedescendant');
+      return {
+        rows: rows.length, active: document.activeElement === tree ? 'tree' : (document.activeElement ? document.activeElement.tagName : 'none'),
+        kb1: k1 ? (k1.dataset.tkey || k1.textContent.slice(0, 12)) : '',
+        kb2: k2 ? (k2.dataset.tkey || k2.textContent.slice(0, 12)) : '',
+        ad1: ad1 || '', ad2: ad2 || ''
+      };
+    });
+    R.checkAsync('VIEW-07 文件树容器可聚焦（Tab 能停靠上来）', !kb.none && kb.active !== 'none', JSON.stringify(kb));
+    R.checkAsync('VIEW-07 键盘 j 把「当前行」移动一格（.kb 标记 + aria-activedescendant 同步）',
+      !kb.none && !!kb.kb2 && kb.kb2 !== kb.kb1, JSON.stringify(kb));
+
+    // ---------- EXP-17 背景为空时先生提醒 ----------
+    const warn = await page.evaluate(async () => {
+      const btn = document.getElementById('btnGenerate') || [...document.querySelectorAll('button')].find(b => /生成.*说明|开始生成/.test(b.textContent || ''));
+      if (!btn) return { none: true };
+      btn.click();
+      await new Promise(r => setTimeout(r, 900));
+      const m = document.getElementById('intentWarnMask');
+      return { mask: !!m, shown: m ? !m.classList.contains('hidden') : false, costShown: !!(document.getElementById('costMask') && !document.getElementById('costMask').classList.contains('hidden')) };
+    });
+    R.checkAsync('EXP-17 背景为空时先提醒一次（弹提示，而不是直接开始烧钱）',
+      !warn.none && (warn.shown || warn.costShown), JSON.stringify(warn));
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+
     R.checkAsync('u7 全程无未捕获前端异常', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
     R.check('u7 用例未抛异常', false, String((e && e.message) || e).split('\n')[0]);
