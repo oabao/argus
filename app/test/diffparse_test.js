@@ -282,6 +282,113 @@ function bigHunkDiff(n) {
     assert.strictEqual(onlySkip.estCost, 0);
   });
 
+  // ---------- 5. v2.15.18（P0）：路径解析不能被「路径里自带 b/」带偏 ----------
+  // 真实报障：目录叫 db/（或 lib/、web/…）时，文件树显示 `x.py b/backend/onnx/db/x.py`，
+  // 点「加载差异」永远停在「加载中…」——因为拿这个假路径去 git 取 diff 一条都匹配不到。
+  // 根因是 /b\/(.+)$/ 没锚定，第一个 "b/" 出现在 db/ 上。
+  await okAsync('路径含 b/ 片段（db/、lib/、web/）时，path 必须解析正确', async () => {
+    const { parseUnifiedDiff } = require('../src/core/diffparse');
+    const diff = [
+      'diff --git a/backend/onnx/db/x.py b/backend/onnx/db/x.py',
+      'new file mode 100644',
+      'index 0000000..1111111',
+      '--- /dev/null',
+      '+++ b/backend/onnx/db/x.py',
+      '@@ -0,0 +1 @@',
+      '+y=2',
+      'diff --git a/web/lib/y.js b/web/lib/y.js',
+      'index 1111111..2222222 100644',
+      '--- a/web/lib/y.js',
+      '+++ b/web/lib/y.js',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b',
+      ''
+    ].join('\n');
+    const files = parseUnifiedDiff(diff);
+    assert.deepStrictEqual(files.map(f => f.path), ['backend/onnx/db/x.py', 'web/lib/y.js']);
+    assert.strictEqual(files[0].status, 'A');
+    assert.strictEqual(files[1].status, 'M');
+    // 旧实现会产出 `x.py b/backend/onnx/db/x.py` 这种带空格的假路径
+    assert.ok(files.every(f => !/\s/.test(f.path)), '路径里不该出现空格：' + JSON.stringify(files.map(f => f.path)));
+  });
+
+  await okAsync('重命名：path 取新路径、oldPath 取旧路径（即使两者都含 b/）', async () => {
+    const { parseUnifiedDiff } = require('../src/core/diffparse');
+    const diff = [
+      'diff --git a/src/db/a.py b/src/db/b.py',
+      'similarity index 90%',
+      'rename from src/db/a.py',
+      'rename to src/db/b.py',
+      'index 1111111..2222222 100644',
+      '--- a/src/db/a.py',
+      '+++ b/src/db/b.py',
+      '@@ -1 +1 @@',
+      '-x',
+      '+y',
+      ''
+    ].join('\n');
+    const [f] = parseUnifiedDiff(diff);
+    assert.strictEqual(f.path, 'src/db/b.py');
+    assert.strictEqual(f.oldPath, 'src/db/a.py');
+    assert.strictEqual(f.status, 'R');
+  });
+
+  await okAsync('删除文件（+++ /dev/null）不把 path 清空', async () => {
+    const { parseUnifiedDiff } = require('../src/core/diffparse');
+    const diff = [
+      'diff --git a/db/gone.py b/db/gone.py',
+      'deleted file mode 100644',
+      'index 1111111..0000000',
+      '--- a/db/gone.py',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-x',
+      ''
+    ].join('\n');
+    const [f] = parseUnifiedDiff(diff);
+    assert.strictEqual(f.path, 'db/gone.py');
+    assert.strictEqual(f.status, 'D');
+  });
+
+  await okAsync('路径含空格（git 会加引号）：a/x y b/x y → path 还原为带空格的原路径', async () => {
+    const { parseUnifiedDiff } = require('../src/core/diffparse');
+    const diff = [
+      'diff --git "a/db/a b.py" "b/db/a b.py"',
+      'index 1111111..2222222 100644',
+      '--- "a/db/a b.py"',
+      '+++ "b/db/a b.py"',
+      '@@ -1 +1 @@',
+      '-x',
+      '+y',
+      ''
+    ].join('\n');
+    const [f] = parseUnifiedDiff(diff);
+    assert.strictEqual(f.path, 'db/a b.py');
+  });
+
+  // 端到端复现「加载差异点了没用」：拿解析出的 path 去 git 取 diff，必须取得到内容
+  await okAsync('端到端：目录含 db/ 的真实仓库，用解析出的 path 能取回该文件的 diff', async () => {
+    const { parseUnifiedDiff } = require('../src/core/diffparse');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-dbpath-'));
+    const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+    const git = (...a) => execFileSync('git', a, { cwd: tmp, stdio: 'pipe', env }).toString();
+    fs.mkdirSync(path.join(tmp, 'backend/onnx/db'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'backend/onnx/db/base.py'), 'x=1\n');
+    git('init', '-q', '-b', 'main'); git('add', '.'); git('commit', '-q', '-m', 'init');
+    fs.writeFileSync(path.join(tmp, 'backend/onnx/db/base.py'), 'x=2\n');
+    fs.writeFileSync(path.join(tmp, 'backend/onnx/db/new.py'), 'y=2\n');
+    git('add', '.');
+    const raw = git('diff', 'HEAD', '--cached', '--', '.');
+    const files = parseUnifiedDiff(raw);
+    assert.ok(files.length === 2, '应解析出 2 个文件，实际 ' + files.length);
+    for (const f of files) {
+      const back = git('diff', 'HEAD', '--cached', '--', f.path);
+      assert.ok(back.length > 0, `用解析出的路径 ${JSON.stringify(f.path)} 取不回 diff（这正是「加载差异」点了没反应的原因）`);
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
   console.log(`\n结果：${passed} 通过，${failed} 失败`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

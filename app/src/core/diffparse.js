@@ -17,15 +17,52 @@ const MAX_DIFF_LINES = 120;
 // 这里用扩展名兜底，避免把二进制文件误标成「纯模式变更」。
 const BINARY_EXT_RE = /\.(png|jpe?g|gif|bmp|webp|ico|tiff?|psd|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|war|class|so|dylib|dll|exe|bin|woff2?|ttf|otf|eot|mp3|mp4|wav|ogg|webm|mov|avi|xlsx|xlsm|xlsb|xls|docx|doc|pptx|ppt|sqlite|db|pyc)$/i;
 
+// v2.15.18 修复（P0）：从 `diff --git` 行取路径此前用 /b\/(.+)$/ —— **没有锚定**，
+// 于是路径里第一个 "b/" 会先被吃掉：`a/backend/onnx/db/x.py b/...` 里 `db/` 就含 "b/"，
+// 解析出 `x.py b/backend/onnx/db/x.py`。后果不是「名字难看」而已：
+// 前端拿这个假路径去 /api/files 请求 → git 匹配不到 → 返回空 → 占位块永远停在「加载中…」，
+// 点「加载差异」只是把同一个假路径再请求一次，看起来就是「点了没反应」。
+// 且 hunkId 由 path 参与计算，路径一错锚点全错（说明/发现/评论都对不上）。
+// git 在路径含空格/特殊字符时会加引号并做 C 风格转义，这里一并还原。
+function unquotePath(t) {
+  const s = String(t == null ? '' : t).trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/\\(.)/g, '$1');
+  }
+  return s;
+}
+
+// 从 `--- a/x` / `+++ b/y` 的行尾取路径；/dev/null 返回 ''（新增/删除的另一侧）
+function pathAfterPrefix(t) {
+  const s = unquotePath(t);
+  if (!s || s === '/dev/null') return '';
+  return s.replace(/^[ab]\//, '');
+}
+
+function pathOfDiffGit(line) {
+  const s = String(line).slice('diff --git '.length);
+  // 形态 1：两侧都被引号包裹（路径含空格时 git 会这样输出）
+  const q = /^"a\/(.+)" "b\/(.+)"$/.exec(s);
+  if (q) return unquotePath(q[2]);
+  // 形态 2：a/P b/P（含重命名 a/old b/new）。从**最后一个** " b/" 切，
+  // 这样 a/db/x b/db/x 这类「路径自带 b/」也能正确切在分隔处。
+  const idx = s.lastIndexOf(' b/');
+  if (idx > 0) {
+    const right = unquotePath(s.slice(idx + 3));
+    if (right) return right;
+  }
+  // 兜底：取最后一段并剥掉 b/ 前缀
+  return unquotePath(s.split(' ').pop()).replace(/^b\//, '');
+}
+
 // 解析 unified diff：保留全部文件条目（含无 hunk 的二进制/纯模式变更），hunk 行原样收集
 function parseUnifiedDiff(diffText) {
   const files = [];
   let curFile = null, curHunk = null;
   for (const line of diffText.split('\n')) {
     if (line.startsWith('diff --git')) {
-      const m = /b\/(.+)$/.exec(line);
       curFile = {
-        path: m ? m[1] : line.split(' ').pop(),
+        path: pathOfDiffGit(line),
         hunks: [], status: 'M', oldPath: '',
         binary: false, modeChanged: false   // 内部标记，返回前删除（不污染对外契约）
       };
@@ -40,6 +77,15 @@ function parseUnifiedDiff(diffText) {
       // 扩展头里携带文件状态（git 与 GitLab changes 都会输出这些标记）
       if (curFile && /^rename from /.test(line)) { curFile.status = 'R'; curFile.oldPath = line.slice('rename from '.length); }
       else if (curFile && /^rename to /.test(line)) { curFile.path = line.slice('rename to '.length); }
+      // v2.15.18：`+++ b/x` / `--- a/x` 是路径的**权威来源**（比从 diff --git 行猜更可靠）；
+      // /dev/null 一侧（新增/删除）不覆盖，避免把 path 清成空。
+      else if (curFile && line.startsWith('+++ ')) {
+        const p = pathAfterPrefix(line.slice(4));
+        if (p) curFile.path = p;
+      } else if (curFile && line.startsWith('--- ')) {
+        const p = pathAfterPrefix(line.slice(4));
+        if (p) curFile.oldPath = p;
+      }
       continue;
     } else if (line === 'new file mode 100644' || line === 'new file mode 100755' || /^new file mode/.test(line)) {
       if (curFile) curFile.status = 'A';
