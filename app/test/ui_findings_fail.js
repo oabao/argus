@@ -140,6 +140,21 @@ const STUB_JOB_OK = {
   failedPaths: [],
   failureSummary: { total: 2, failed: 0, reasons: [] }
 };
+// 刷新后走的是落盘的 meta.findingsFailures.files（后端 slice(0,300) 有上限）：
+// 拿到的清单可能少于 failed —— 按钮文案必须降级成「重试前 N 个文件」，不能谎称「全部重试」
+const STUB_JOB_TRUNC = {
+  id: 'stubTrunc', status: 'done', done: true, error: null, canceled: false,
+  progress: [
+    '(1/5) 检查 a1.js …',
+    '  ✗ 未检查成功（2/2 评审器失败）：fake-1 — 连不上端点；fake-2 — 连不上端点',
+    '完成：新增 0 条发现；5/5 个文件未检查成功（原因：连不上端点 ×5）'
+  ],
+  failedPaths: ['a1.js', 'a2.js'],
+  failureSummary: {
+    total: 5, failed: 5,
+    reasons: [{ code: 'net', text: '连不上端点', count: 5, runners: ['fake-1', 'fake-2'] }]
+  }
+};
 
 (async () => {
   let server = null, fake = null, browser = null;
@@ -310,16 +325,18 @@ const STUB_JOB_OK = {
     await loadRepo(REPO_FAIL);
     const colors = await readColors();
     const genCalls = [];
+    let nextStubJob = 'stubFail';       // A3 用它把「落盘清单被截断」的 job 喂进来
     await page.route(/\/api\/findings\/generate$/, async route => {
       let body = {};
       try { body = route.request().postDataJSON() || {}; } catch (e) { body = {}; }
       genCalls.push(body);
-      const jobId = (body.paths && body.paths.length) ? 'stubRetry' : 'stubFail';
+      const jobId = (body.paths && body.paths.length) ? 'stubRetry' : nextStubJob;
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jobId }) });
     });
     await page.route(/\/api\/job\?id=/, async route => {
       const id = new URL(route.request().url()).searchParams.get('id');
-      const rec = id === 'stubRetry' ? STUB_JOB_OK : STUB_JOB_FAIL;
+      const rec = id === 'stubRetry' ? STUB_JOB_OK
+        : (id === 'stubTrunc' ? STUB_JOB_TRUNC : STUB_JOB_FAIL);
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rec) });
     });
 

@@ -3626,11 +3626,17 @@
       return `<div class="ff-reason"${r.code ? ` data-code="${esc(r.code)}"` : ''}>` +
         `<b>${esc(text)}</b> <span class="ff-count">×${count}</span>${who ? `<span class="ff-who">${esc(who)}</span>` : ''}</div>`;
     }).join('');
-    const retry = f.paths.length
-      ? `<button type="button" class="mini danger" id="ffRetry" title="只重跑这次没检查成功的 ${f.paths.length} 个文件">重试这 ${f.paths.length} 个文件</button>`
+    // 重试范围 = 我们手里有完整路径的那些文件。当场（job.failedPaths）永远是全量；
+    // 刷新后走落盘的 meta.findingsFailures.files（后端有 300 上限），极端情况下拿不全 ——
+    // 这时文案降级成「重试前 N 个文件」，绝不能让用户以为「全部都重试了」。
+    const listed = f.paths.length;
+    const shortList = listed < f.failed;
+    const retry = listed
+      ? `<button type="button" class="mini danger" id="ffRetry" title="只重跑这次没检查成功的文件（本次可重跑 ${listed} 个${shortList ? `，另有 ${f.failed - listed} 个未列入清单` : ''}）">` +
+        `${shortList ? '重试前' : '重试这'} ${listed} 个文件</button>`
       : '';
     el.innerHTML =
-      `<div class="ff-title"${f.paths.length ? ` title="${esc(fndFailedPathsTip(f))}"` : ''}>` +
+      `<div class="ff-title"${listed ? ` title="${esc(fndFailedPathsTip(f))}"` : ''}>` +
         `⛔ ${f.failed}/${f.total} 个文件未检查成功</div>` +
       '<div class="ff-reasons"><span class="ff-rlabel">原因：</span>' +
         `<span class="ff-rlist">${reasonHTML}</span></div>` +
