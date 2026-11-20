@@ -1120,6 +1120,8 @@ body > header, #cfgSection, #reviewBar { flex: 0 0 auto; }
 .fnd-fail .ff-count { color: var(--sev-blocker); font-weight: 600; }
 .fnd-fail .ff-who { color: var(--muted); }
 .fnd-fail .ff-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+/* 取消中断时的一句补充说明（没跑到的文件既不算通过也不算失败） */
+.fnd-fail .ff-hint { margin-top: 4px; color: var(--muted); }
 /* 发现面板的空态：失败态要和「没有问题」的灰字空态在视觉上分开 */
 .findings-list .empty.err {
   color: var(--text); border: 1px solid var(--sev-blocker); border-left: 3px solid var(--sev-blocker);

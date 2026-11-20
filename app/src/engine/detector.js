@@ -524,12 +524,16 @@ function createDetector(deps) {
         job.failureSummary = { total: files.length, failed: failCount, reasons: reasonsNow() };
         // 同步落盘：前端会用 meta.findingsFailures 水合「刷新后的失败面板」，
         // 取消时不写就会留下上一轮的旧记录（甚至是被这次取消推翻的「全成功」）。
+        // canceled/unchecked：刷新后必须还能说出「被停止、还有 N 个文件没检查到」——
+        // 否则 failed=0 的取消会被读成「2 个文件都检查过了，本次没有发现问题」（同一类假象）。
         try {
           await mergeSave(artifacts, key, {}, {
             findingsFailures: {
               at: new Date().toISOString(),
               total: files.length,
               failed: failCount,
+              canceled: true,
+              unchecked: files.length - i,
               reasons: reasonsNow(),
               files: fileFailures.slice(0, 300)
             }
@@ -675,10 +679,13 @@ function createDetector(deps) {
       intentFile: intentFile || '',
       findingsAt: new Date().toISOString(),
       // v2.16.0：本轮失败汇总落盘 —— 刷新页面后还能看到「上次检查为何失败」（不只活在进度框里）
+      // canceled/unchecked 每轮显式重置：否则「上次被停止」的标记会赖在下一轮成功的记录上
       findingsFailures: {
         at: new Date().toISOString(),
         total: files.length,
         failed: failCount,
+        canceled: false,
+        unchecked: 0,
         reasons,
         files: fileFailures.slice(0, 300)
       },

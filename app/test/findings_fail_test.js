@@ -224,6 +224,9 @@ async function run(handler, job) {
     assert.ok(meta.findingsFailures, '成功一轮也应刷新 meta.findingsFailures');
     assert.strictEqual(meta.findingsFailures.failed, 0);
     assert.deepStrictEqual(meta.findingsFailures.reasons, []);
+    // 上一轮「被停止」的标记必须被清掉，否则刷新后会把成功的一轮读成「中途取消」
+    assert.strictEqual(meta.findingsFailures.canceled, false);
+    assert.strictEqual(meta.findingsFailures.unchecked, 0);
   });
 
   // ---------- 7. 中途取消：已发生的失败要带住（含落盘，供刷新后水合） ----------
@@ -250,6 +253,28 @@ async function run(handler, job) {
     assert.ok(meta.findingsFailures, '取消也要落盘失败汇总（前端刷新后靠它水合面板）');
     assert.strictEqual(meta.findingsFailures.failed, 1);
     assert.deepStrictEqual(meta.findingsFailures.files.map(x => x.path), ['src/a.js']);
+    // 刷新后必须还能说出「被停止 + 还有几个没检查到」。没有这两个标记时，failed=0 的取消
+    // 会被前端读成「N 个文件都检查过了，本次没有发现问题」—— 同一类假象换个触发路径。
+    assert.strictEqual(meta.findingsFailures.canceled, true, '取消必须落盘 canceled 标记');
+    assert.strictEqual(meta.findingsFailures.unchecked, 1, '未检查到的文件数 = 总数 - 已处理');
+  });
+
+  // ---------- 8. 取消但零失败（慢模型下点停止）：不许落成「全检查过了」 ----------
+  await ok('取消且 failed=0：meta 仍标明 canceled 与未检查数（防止刷新后谎称「都检查过了」）', async () => {
+    const { handler, art } = mkDetector({
+      chat: async () => '{"findings":[]}',
+      agentChat: async () => '{"findings":[]}'
+    });
+    const job = mkJob(DIFF2);
+    let checks = 0;
+    await handler(job, { report: () => {}, touch: () => {}, isCanceled: () => (checks++ >= 1) });
+
+    assert.deepStrictEqual(job.failedPaths, [], '没有文件真失败时 failedPaths 为空');
+    assert.strictEqual(job.failureSummary.failed, 0);
+    assert.strictEqual(job.failureSummary.total, 2);
+    const meta = (art.current() || {}).meta || {};
+    assert.strictEqual(meta.findingsFailures.canceled, true, 'failed=0 的取消也必须留 canceled 标记');
+    assert.strictEqual(meta.findingsFailures.unchecked, 1, '还有 1 个文件没检查到');
   });
 
   // ---------- 5. 归类与脱敏单元 ----------

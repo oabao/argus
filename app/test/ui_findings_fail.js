@@ -40,6 +40,8 @@ const APP = path.join(WORK, 'app');
 const DATA = path.join(WORK, 'data');
 const REPO_FAIL = path.join(WORK, 'repo_fail');   // 假模型返 500 → 两个评审器都失败
 const REPO_OK = path.join(WORK, 'repo_ok');       // 假模型返 {"findings":[]} → 全成功
+const REPO_SLOW = path.join(WORK, 'repo_slow');   // 假模型慢 1.4s → 够时间点「停止」
+const REPO_SLOW_OK = path.join(WORK, 'repo_slow_ok'); // 慢 + 成功：取消时 failed=0，最容易被念成「没问题」
 const WANT_PORT = Number(process.env.PORT || 8893);
 const EXE = process.env.CHROME_PATH || '/Users/zmb/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell';
 
@@ -69,7 +71,8 @@ function buildRepo(dir, files, marker) {
   g('commit', '-q', '-am', 'change');
 }
 
-// 假 OpenAI 兼容端点：prompt 里带 OK_MARK 的仓库回「没问题」，其余一律 500（模拟端点连不上/服务端报错）
+// 假 OpenAI 兼容端点：prompt 里带 OK_MARK 的仓库回「没问题」，其余一律 500（模拟端点连不上/服务端报错）；
+// 带 SLOW_MARK 的仓库故意慢 1.4s —— 「点停止」的用例要能在文件跑完前点到按钮。
 function startFakeModel() {
   const srv = http.createServer((req, res) => {
     let raw = '';
@@ -78,7 +81,8 @@ function startFakeModel() {
       let body = {};
       try { body = JSON.parse(raw || '{}'); } catch (e) { body = {}; }
       const text = (body.messages || []).map(m => m.content || '').join('\n');
-      await sleep(60);
+      // SLOW_MARK / SLOW_OK_MARK 都含 “SLOW”；慢一点才点得到「停止」
+      await sleep(/SLOW/.test(text) ? 1400 : 60);
       if (/OK_MARK/.test(text)) {
         const payload = JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: '{"findings":[]}' } }] });
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
@@ -140,6 +144,34 @@ const STUB_JOB_OK = {
   failedPaths: [],
   failureSummary: { total: 2, failed: 0, reasons: [] }
 };
+// 取消（中点「停止」）：`canceled:true` 是判据的全部来源 —— failureSummary 里 failed 可能为 0，
+// 只看 failed 就会把「还有文件没查」念成「没有发现问题」。两条桩各覆盖一种：
+//   CANCEL0：取消前零失败（最容易被念成没问题）
+//   CANCEL1：取消前已失败 1 个（面板 + 空态都要说清「被中断」）
+const STUB_JOB_CANCEL0 = {
+  id: 'stubCancel0', status: 'canceled', done: true, error: '已取消：剩余 1 个文件未检查', canceled: true,
+  progress: [
+    '(1/2) 检查 a1.js …',
+    '  ✓ 未发现问题',
+    '已取消：剩余 1 个文件未检查，可重新发起续跑'
+  ],
+  failedPaths: [],
+  failureSummary: { total: 2, failed: 0, reasons: [] }
+};
+const STUB_JOB_CANCEL1 = {
+  id: 'stubCancel1', status: 'canceled', done: true, error: '已取消：剩余 1 个文件未检查', canceled: true,
+  progress: [
+    '(1/2) 检查 a1.js …',
+    '  ✗ 未检查成功（2/2 评审器失败）：fake-1 — 连不上端点；fake-2 — 请求超时',
+    '已取消：剩余 1 个文件未检查，可重新发起续跑'
+  ],
+  failedPaths: ['a1.js'],
+  failureSummary: {
+    total: 2, failed: 1,
+    reasons: [{ code: 'net', text: '连不上端点', count: 1, runners: ['fake-1', 'fake-2'] }]
+  }
+};
+
 // 刷新后走的是落盘的 meta.findingsFailures.files（后端 slice(0,300) 有上限）：
 // 拿到的清单可能少于 failed —— 按钮文案必须降级成「重试前 N 个文件」，不能谎称「全部重试」
 const STUB_JOB_TRUNC = {
@@ -163,6 +195,8 @@ const STUB_JOB_TRUNC = {
     console.log('AI 检查失败 → 不许显示成「未发现问题」（v2.16.0）');
     buildRepo(REPO_FAIL, ['a1.js', 'a2.js'], 'FAIL_MARK');
     buildRepo(REPO_OK, ['ok1.js', 'ok2.js'], 'OK_MARK');
+    buildRepo(REPO_SLOW, ['s1.js', 's2.js'], 'SLOW_MARK');
+    buildRepo(REPO_SLOW_OK, ['k1.js', 'k2.js'], 'SLOW_OK_MARK');
     fake = await startFakeModel();
     fs.mkdirSync(APP, { recursive: true });
     execFileSync('rsync', ['-a', '--exclude', 'data', APP_SRC + '/', APP + '/'], { stdio: 'pipe' });
@@ -338,7 +372,9 @@ const STUB_JOB_TRUNC = {
     await page.route(/\/api\/job\?id=/, async route => {
       const id = new URL(route.request().url()).searchParams.get('id');
       const rec = id === 'stubRetry' ? STUB_JOB_OK
-        : (id === 'stubTrunc' ? STUB_JOB_TRUNC : STUB_JOB_FAIL);
+        : (id === 'stubTrunc' ? STUB_JOB_TRUNC
+          : (id === 'stubCancel0' ? STUB_JOB_CANCEL0
+            : (id === 'stubCancel1' ? STUB_JOB_CANCEL1 : STUB_JOB_FAIL)));
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rec) });
     });
 
@@ -431,6 +467,36 @@ const STUB_JOB_TRUNC = {
       !!doneA3 && /5\/5 个文件未检查成功/.test(uiA5.panelText), uiA5.panelText.slice(0, 120));
     check('A3 清单少于失败数时：按钮降级成「重试前 2 个文件」',
       /重试前 2 个文件/.test(uiA5.retryLabel), uiA5.retryLabel || '(没有按钮)');
+
+    // ---------- A4/A5：取消（canceled:true）—— 用桩，不依赖慢模型时序 ----------
+    // failureSummary 只有 {total,failed}，取消的语义全靠 job.canceled；只看 failed 就会假绿。
+    nextStubJob = 'stubCancel0';
+    await runFindings();
+    await waitJobDone();
+    const uiA6 = await uiState();
+    check('A4 取消（failed=0）：不挂失败摘要块（没东西可重试）', !uiA6.panelExists, uiA6.panelText.slice(0, 80));
+    await openFindingsPanel();
+    const uiA7 = await uiState();
+    check('A4 取消（failed=0）：空态说「中途停止」，绝不说「没有发现问题」',
+      /中途停止/.test(uiA7.findingsText) && !/没有发现问题/.test(uiA7.findingsText) &&
+        /不代表没有问题/.test(uiA7.findingsText),
+      uiA7.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+    await closeFindingsPanel();
+
+    nextStubJob = 'stubCancel1';
+    await runFindings();
+    await waitJobDone();
+    const uiA8 = await uiState();
+    check('A5 取消（failed=1/2）：面板摘要 1/2 且带「中途停止」提示',
+      uiA8.panelExists && /1\/2 个文件未检查成功/.test(uiA8.panelText) && /中途停止/.test(uiA8.panelText),
+      uiA8.panelText.slice(0, 200));
+    check('A5 取消：重试按钮只覆盖那 1 个失败文件', /重试这 1 个文件/.test(uiA8.retryLabel), uiA8.retryLabel || '(没有按钮)');
+    await openFindingsPanel();
+    const uiA9 = await uiState();
+    check('A5 取消（failed=1/2）：空态说「中途停止」，绝不说「没有发现问题」',
+      /中途停止/.test(uiA9.findingsText) && !/没有发现问题/.test(uiA9.findingsText),
+      uiA9.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+    await closeFindingsPanel();
     nextStubJob = 'stubFail';
     await page.waitForTimeout(300);
 
@@ -563,6 +629,129 @@ const STUB_JOB_TRUNC = {
       skip('C 全成功：空态「本次没有发现问题」', '后端 GET /api/job 还没有 failureSummary（无法区分「没查」和「查过没问题」）');
     }
     await closeFindingsPanel();
+
+    // ============================================================
+    // 场景 E：点「停止」中断 —— 没跑到的文件既没通过也没失败
+    // 这是「把没查到说成没问题」的第二条触发路径：失败 1 个 / 共 2 个 + 用户点了停止，
+    // 若空态判据只看 failed===0 或 failed===total，就会漏掉「还有文件没检查」。
+    // 后端保证：取消也写 failureSummary/failedPaths 与 meta.findingsFailures（cancel-meta）。
+    // ============================================================
+    console.log('· 场景 E：点「停止」中断（慢模型 → 第 1 个文件跑完前点停止）…');
+    await loadRepo(REPO_SLOW);
+    await runFindings();
+    // 等任务真的开始（进度区出现第一个文件的行），再点停止
+    const started = await page.waitForFunction(() => {
+      const box = document.querySelector('#jobBar .progress .progress-lines');
+      return !!box && /\(\d+\/\d+\)/.test(box.textContent || '');
+    }, null, { timeout: 15000 }).catch(() => null);
+    const stopClicked = await page.evaluate(() => {
+      const btn = document.querySelector('#jobBar .progress .progress-head button');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    });
+    const doneE = await waitJobDone();
+    let jobRawE = null;
+    if (doneE && doneE.jobId) {
+      jobRawE = await page.evaluate(async id => {
+        const r = await fetch('/api/job?id=' + encodeURIComponent(id));
+        return r.ok ? r.json() : null;
+      }, doneE.jobId);
+    }
+    check('E 取消：任务真的被停下来了（进度框收尾 + 已点过停止按钮）', !!started && stopClicked && !!doneE,
+      JSON.stringify({ started: !!started, stopClicked, done: !!doneE }));
+    const canceledE = !!(jobRawE && (jobRawE.canceled || jobRawE.status === 'canceled'));
+    if (!canceledE) {
+      skip('E 取消场景的断言', '后端这次没把任务标成 canceled（可能模型跑太快，停止来晚了）');
+    } else {
+      const fsE = jobRawE.failureSummary || {};
+      check('E 取消：failureSummary 是「1/2」（未跑到的文件不算 failed、也不算通过）',
+        Number(fsE.failed) === 1 && Number(fsE.total) === 2, JSON.stringify(fsE));
+      check('E 取消：failedPaths 只含真失败的那个文件（没跑到的不能塞进重试）',
+        JSON.stringify(jobRawE.failedPaths || []) === JSON.stringify(['s1.js']), JSON.stringify(jobRawE.failedPaths));
+      const uiE = await uiState();
+      check('E 取消：面板摘要说「1/2 个文件未检查成功」（不是 2/2、也不是 0）',
+        uiE.panelExists && /1\/2 个文件未检查成功/.test(uiE.panelText), uiE.panelText.slice(0, 120));
+      check('E 取消：面板明确说「中途停止」且提醒其余文件要走整轮重跑',
+        /中途停止/.test(uiE.panelText) && /其余请用「运行 AI 检查」继续/.test(uiE.panelText), uiE.panelText.slice(0, 220));
+      check('E 取消：重试按钮只覆盖真失败的 1 个文件', /重试这 1 个文件/.test(uiE.retryLabel), uiE.retryLabel || '(没有按钮)');
+      await openFindingsPanel();
+      const uiE2 = await uiState();
+      check('E 取消：空态说「被停止 / 可能还没检查到」，绝不说「没有问题」',
+        /停止/.test(uiE2.findingsText) && /不代表没有问题/.test(uiE2.findingsText) &&
+          !/本次没有发现问题/.test(uiE2.findingsText),
+        uiE2.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+      await closeFindingsPanel();
+      // 重试请求体只带那 1 个文件（stub 掉 generate，避免再跑一轮慢模型）
+      const retryCalls = [];
+      await page.route(/\/api\/findings\/generate$/, async route => {
+        try { retryCalls.push(route.request().postDataJSON() || {}); } catch (e) { retryCalls.push({}); }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ jobId: 'stubE' }) });
+      });
+      await page.route(/\/api\/job\?id=/, async route => route.fulfill({
+        status: 200, contentType: 'application/json', body: JSON.stringify(STUB_JOB_OK)
+      }));
+      await page.click('#ffRetry');
+      await page.waitForTimeout(500);
+      check('E 取消：重试请求的 paths 恰好是 ["s1.js"]（没跑到的 s2.js 不被塞进去）',
+        retryCalls.length > 0 && JSON.stringify([...(retryCalls[0].paths || [])].sort()) === JSON.stringify(['s1.js']),
+        JSON.stringify(retryCalls[0] && retryCalls[0].paths));
+      await page.unroute(/\/api\/findings\/generate$/);
+      await page.unroute(/\/api\/job\?id=/);
+      // 刷新后（走 meta 水合；meta 里没有 canceled 标记，文案会退成「部分失败」，但仍不许说没问题）
+      await loadRepo(REPO_SLOW);
+      const uiE3 = await uiState();
+      check('E 取消：刷新后「1/2」与「重试这 1 个文件」仍在',
+        /1\/2 个文件未检查成功/.test(uiE3.panelText) && /重试这 1 个文件/.test(uiE3.retryLabel),
+        uiE3.panelText.slice(0, 120) + ' | ' + uiE3.retryLabel);
+      await openFindingsPanel();
+      const uiE4 = await uiState();
+      check('E 取消：刷新后空态仍不说「本次没有发现问题」',
+        !/本次没有发现问题/.test(uiE4.findingsText) && /未检查成功/.test(uiE4.findingsText),
+        uiE4.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+      await closeFindingsPanel();
+    }
+
+    // ============================================================
+    // 场景 F：取消 + failed === 0 —— 最容易被念成「没问题」的那一种
+    // 第 1 个文件查成功了（慢），第 2 个还没开始就点了停止 → failureSummary={total:2,failed:0}。
+    // 只看 failed===0 就会写「本次没有发现问题。2 个文件都检查过了」——纯属胡说。
+    // ============================================================
+    console.log('· 场景 F：取消时一个都没失败（failed=0）也不许说「没有问题」…');
+    await loadRepo(REPO_SLOW_OK);
+    await runFindings();
+    await page.waitForFunction(() => {
+      const box = document.querySelector('#jobBar .progress .progress-lines');
+      return !!box && /\(\d+\/\d+\)/.test(box.textContent || '');
+    }, null, { timeout: 15000 }).catch(() => null);
+    await page.evaluate(() => {
+      const btn = document.querySelector('#jobBar .progress .progress-head button');
+      if (btn) btn.click();
+    });
+    const doneF = await waitJobDone();
+    let jobRawF = null;
+    if (doneF && doneF.jobId) {
+      jobRawF = await page.evaluate(async id => {
+        const r = await fetch('/api/job?id=' + encodeURIComponent(id));
+        return r.ok ? r.json() : null;
+      }, doneF.jobId);
+    }
+    const canceledF = !!(jobRawF && (jobRawF.canceled || jobRawF.status === 'canceled'));
+    if (!canceledF) {
+      skip('F 取消 + failed=0 的空态断言', '这次没停成（模型跑太快或取消没落到该文件之后）');
+    } else {
+      const fsF = jobRawF.failureSummary || {};
+      check('F 取消 + 全成功那一路：failureSummary 是 failed=0', Number(fsF.failed) === 0, JSON.stringify(fsF));
+      const uiF = await uiState();
+      check('F 没有失败文件 → 不挂失败摘要块（也没东西可重试）', !uiF.panelExists, uiF.panelText.slice(0, 80));
+      await openFindingsPanel();
+      const uiF2 = await uiState();
+      check('F 取消且 failed=0：空态说「被停止 / 可能还没检查到」，绝不说「本次没有发现问题」',
+        /停止/.test(uiF2.findingsText) && !/本次没有发现问题/.test(uiF2.findingsText) &&
+          /不代表没有问题/.test(uiF2.findingsText),
+        uiF2.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+      await closeFindingsPanel();
+    }
 
     check('无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {

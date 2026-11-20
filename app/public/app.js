@@ -3561,10 +3561,13 @@
     if (!fs || typeof fs !== 'object') return false;   // 旧服务端：不推断，也不清掉别人的状态
     const total = Math.max(0, Number(fs.total) || 0);
     const failed = Math.max(0, Number(fs.failed) || 0);
+    // 用户点了「停止」：没跑到的文件既不算失败也不算通过 —— 这个事实必须一路带到文案里，
+    // 否则「2 个文件里 1 个没失败」会被念成「没有发现问题」（同一类假象，只是由取消触发）
+    const canceled = !!(j.canceled || j.status === 'canceled');
     const reasons = Array.isArray(fs.reasons) ? fs.reasons.filter(r => r && (r.text || r.code)) : [];
     const paths = Array.isArray(j.failedPaths) ? j.failedPaths.filter(p => typeof p === 'string' && p) : [];
-    state.fndLast = { failed, total };
-    state.fndFail = failed > 0 ? { failed, total, reasons, paths } : null;
+    state.fndLast = { failed, total, canceled };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled } : null;
     renderFindingsFailurePanel();
     return true;
   }
@@ -3593,8 +3596,10 @@
     const paths = Array.isArray(m.files)
       ? m.files.map(f => (f && typeof f.path === 'string' ? f.path : '')).filter(Boolean)
       : [];
-    state.fndLast = { failed, total };
-    state.fndFail = failed > 0 ? { failed, total, reasons, paths } : null;
+    // 取消标记后端只在 job 上给、meta 里暂时没有；有就顺着用（他们是同一个队列字段）
+    const canceled = !!(m.canceled || m.stopped);
+    state.fndLast = { failed, total, canceled };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled } : null;
     if (state.fndFail) renderFindingsFailurePanel();
     else { const el = $('fndFailPanel'); if (el) el.remove(); }
     return true;
@@ -3635,11 +3640,18 @@
       ? `<button type="button" class="mini danger" id="ffRetry" title="只重跑这次没检查成功的文件（本次可重跑 ${listed} 个${shortList ? `，另有 ${f.failed - listed} 个未列入清单` : ''}）">` +
         `${shortList ? '重试前' : '重试这'} ${listed} 个文件</button>`
       : '';
+    // 被「停止」打断时补一句：没跑到的文件既不算失败也不算通过，重试按钮只覆盖真失败的，
+    // 剩下的要走「运行 AI 检查」整轮重跑 —— 不说清楚，用户会以为重试完就齐了。
+    const cancelHint = f.canceled
+      ? '<div class="ff-hint">本次检查被中途停止：没跑到的文件既没通过也没失败，' +
+        '「重试」只补上面这些没成功的文件，其余请用「运行 AI 检查」继续（已完成的发现会保留）。</div>'
+      : '';
     el.innerHTML =
       `<div class="ff-title"${listed ? ` title="${esc(fndFailedPathsTip(f))}"` : ''}>` +
         `⛔ ${f.failed}/${f.total} 个文件未检查成功</div>` +
       '<div class="ff-reasons"><span class="ff-rlabel">原因：</span>' +
         `<span class="ff-rlist">${reasonHTML}</span></div>` +
+      cancelHint +
       `<div class="ff-acts">${retry}` +
         '<button type="button" class="mini" id="ffSettings" title="打开设置并滚到模型连通性测试">去设置里测试模型</button>' +
       '</div>';
@@ -5112,13 +5124,28 @@
     return `第 ${r.ns} 行附近`;
   }
 
-  // v2.16.0：发现面板的空态必须分清三种情况（这次投诉的核心）：
+  // v2.16.0：发现面板的空态必须分清四种情况（这次投诉的核心）：
+  //   ⓪ 用户点了「停止」→ 有文件压根没跑到，它们既没通过也没失败 → 绝不能说成「没问题」
   //   ① 全部文件都没检查成功 → 「本次检查未成功（原因见进度框），不代表没有问题」——绝不能说成「没问题」
-  //   ② 检查确实跑完了、没有发现 → 「本次没有发现问题」
+  //   ② 检查确实跑完了、没有发现 → 「本次没有发现问题（共 N 个文件）」
   //   ③ 还没检查过 → 引导去点「运行 AI 检查」
-  // ②③ 的区分只依据服务端 job.failureSummary（failed===0 才算跑完），没有该字段就退回 ③，不推断。
+  // ②③ 的区分只依据服务端 job.failureSummary（failed===0 **且没被取消**才算跑完），没有该字段就退回 ③，不推断。
+  //
+  // 措辞上的一个纪律：**「没有发现问题」这句绝不允许带绝对量词**（不能说「N 个文件都检查过了」）。
+  // 因为刷新后走的是落盘的 meta.findingsFailures —— 它只有 total/failed/reasons/files，**没有 canceled**，
+  // 也就是说「取消语义在刷新后就丢了」。宁可保守：「本次没有发现问题（共 N 个文件）」既真实，
+  // 也不会在「其实还有文件没查」时变成假绿。
   function findingsEmptyHTML() {
     const last = state.fndLast;
+    // ⓪ 必须排在最前面：取消时 failed 可能等于 0（前几个文件都查成功了才停的），
+    //    那种情况若落到 ② 就会写「本次没有发现问题…」—— 直接说谎
+    if (last && last.total > 0 && last.canceled) {
+      const failedPart = last.failed > 0
+        ? `${last.failed}/${last.total} 个文件未检查成功（原因见进度框），`
+        : '';
+      return '<div class="empty err">本次检查被中途停止：' + failedPart +
+        '其余文件可能还没检查到 —— 结果不代表没有问题。点「运行 AI 检查」可继续（已完成的发现会保留）。</div>';
+    }
     if (last && last.total > 0 && last.failed >= last.total) {
       return '<div class="empty err">本次检查未成功（原因见进度框），不代表没有问题。' +
         '修好模型/agent 后点进度框下方的「重试这 N 个文件」只重跑没成功的文件。</div>';
@@ -5126,10 +5153,11 @@
     // 部分失败：别把「其余文件没发现问题」说成「整次检查没问题」
     if (last && last.total > 0 && last.failed > 0) {
       return `<div class="empty err">${last.failed}/${last.total} 个文件未检查成功（原因见进度框）；` +
-        '已检查过的文件里没有发现问题。点进度框下方的「重试这 N 个文件」可以只补这些文件。</div>';
+        '已检查过的文件里没有发现问题。点进度框下方的重试按钮可以只补这些文件。</div>';
     }
+    // ② 全跑完且零发现。注意这里**不说**「都检查过了」：刷新后取消了也分不出来（见上面的注释）
     if (last && last.total > 0 && last.failed === 0) {
-      return `<div class="empty">本次没有发现问题。${last.total} 个文件都检查过了，可以点评审栏的「运行 AI 检查」再查一次。</div>`;
+      return `<div class="empty">本次没有发现问题（共 ${last.total} 个文件）。点评审栏的「运行 AI 检查」可以再查一次。</div>`;
     }
     return '<div class="empty">还没有 AI 评审发现。点评审栏的「运行 AI 检查」开始检查（按严重度/类别/置信度输出结构化问题）。</div>';
   }
