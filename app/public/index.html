@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.16">
+<link rel="stylesheet" href="/styles.css?v=2.15.17">
 </head>
 <body>
 <header>
@@ -204,6 +204,13 @@
       </div>
 
       <div id="jrBody" class="jr-body">
+        <!-- v2.15.17：用户反馈「旅程是一条线，人没法评估是否合理」——给的是判据 + 本次事实，不替他下结论；
+             默认收起（与下面两个 section 一致），展开状态进位置记忆（des） -->
+        <details class="jr-sect" id="jrDesignSect">
+          <summary><span class="jr-tw">▾</span>旅程是怎么设计的<span id="jrDesignCount" class="jr-num"></span></summary>
+          <div id="jrDesign" class="jr-design"></div>
+        </details>
+
         <details class="jr-sect" id="jrKnowSect" open>
           <summary><span class="jr-tw">▾</span>基础知识点<span id="jrKnowCount" class="jr-num"></span></summary>
           <div class="jr-tip">读懂这次改动要先补的理论与组件背景（概念 / 协议 / 组件）</div>
@@ -1049,7 +1056,7 @@
 </footer>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.16"></script>
-<script src="/app.js?v=2.15.16"></script>
+<script src="/preview.js?v=2.15.17"></script>
+<script src="/app.js?v=2.15.17"></script>
 </body>
 </html>

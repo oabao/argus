@@ -6763,6 +6763,7 @@
         kind: jr.kind,
         scrollTop: jr.scrollTop || 0,
         sections: {
+          des: !!($('jrDesignSect') && $('jrDesignSect').open),
           know: !!($('jrKnowSect') && $('jrKnowSect').open),
           mod: !!($('jrModSect') && $('jrModSect').open),
           flow: !!($('jrFlowSect') && $('jrFlowSect').open)
@@ -6779,6 +6780,7 @@
     if (typeof saved.tier === 'number' && saved.tier >= 0 && saved.tier < JR_TIERS.length) jr.tier = saved.tier;
     if (JR_KIND_ORDER.indexOf(saved.kind) >= 0) jr.kind = saved.kind;
     const sec = saved.sections || {};
+    if ($('jrDesignSect') && typeof sec.des === 'boolean') $('jrDesignSect').open = sec.des;
     if ($('jrKnowSect') && typeof sec.know === 'boolean') $('jrKnowSect').open = sec.know;
     if ($('jrModSect') && typeof sec.mod === 'boolean') $('jrModSect').open = sec.mod;
     if ($('jrFlowSect') && typeof sec.flow === 'boolean') $('jrFlowSect').open = sec.flow;
@@ -6935,7 +6937,7 @@
     if (!$('jrDrawer')) return;
     jrRenderHeader();
     const hasJourney = !!(jr.journey && jr.order.length);
-    ['jrKnowSect', 'jrModSect', 'jrFlowSect'].forEach(id => {
+    ['jrDesignSect', 'jrKnowSect', 'jrModSect', 'jrFlowSect'].forEach(id => {
       const el = $(id);
       if (el) el.classList.toggle('hidden', !hasJourney);
     });
@@ -6948,9 +6950,12 @@
       $('jrKnowCount').textContent = '';
       $('jrModCount').textContent = '';
       $('jrStepCount').textContent = '';
+      $('jrDesign').innerHTML = '';
+      $('jrDesignCount').textContent = '';
       jrRenderEmpty();
     } else {
       jrRenderEmpty();
+      jrRenderDesign();
       jrRenderKnows();
       jrRenderModules();
       jrRenderChips();
@@ -7121,15 +7126,175 @@
     if (reBtn) reBtn.addEventListener('click', () => jrLoad());
   }
 
+  // ---------- 旅程是怎么设计的（给判据 + 本次事实，不替用户下结论） ----------
+  // 用户反馈：「现在代码旅程是一条线，人没法评估旅程是否合理」。
+  // 所以这一块的核心不是再写一段解释，而是把「这次到底按什么排的、开头结尾各是什么、哪里跳了」
+  // 这些**可核对的事实**摆出来，让他自己判断对不对。数字一律实时算，不写死。
+  const JR_DESIGN_CHAIN = '6 段链路顺序';
+  const JR_DESIGN_PRINCIPLE =
+    '按「入口 → 数据层 → 领域逻辑 → 输出/UI → 配置、文档、测试」排；同一调用链的改动相邻。' +
+    '这个顺序来自模型对代码的判断，不是编译器级结论。';
+  const JR_KIND_CN = { biz: '业务代码', test: '测试代码', doc: '文档', comment: '注释', config: '配置', style: '样式' };
+
+  function jrKindLabel(k) { return JR_KIND_CN[k] || JR_KIND_CN.biz; }
+
+  // 一步的人话描述：标题（文件:行 · 类型）
+  function jrStepLine(id) {
+    const meta = jrMeta(id);
+    const where = meta.file ? (meta.file + (meta.line ? ':' + meta.line : '')) : '位置未知';
+    return (meta.t || '（未归类改动）') + '（' + where + ' · ' + jrKindLabel(meta.k) + '）';
+  }
+
+  // 有序列表（前 3 步 / 后 3 步）：每条可点，点了就走到那一步（复用 jrGo）
+  function jrDesignSteps(ids, from, which) {
+    if (!ids.length) return '';
+    return `<ol class="jr-design-list jr-design-${which || 'head'}" start="${Number(from) + 1}">` + ids.map((id, i) => {
+      const pos = Number(from) + i + 1;
+      return `<li><button class="jr-design-go" type="button" data-jr-design-go="${esc(id)}" ` +
+        `title="走到第 ${pos} 步">${esc(jrStepLine(id))}</button></li>`;
+    }).join('') + '</ol>';
+  }
+
+  function jrRenderDesign() {
+    const countEl = $('jrDesignCount');
+    const box = $('jrDesign');
+    if (!box) return;
+    const j = jr.journey;
+    const list = jr.order.slice();
+    if (!j || !list.length) {
+      box.innerHTML = '';
+      if (countEl) countEl.textContent = '';
+      return;
+    }
+    const st = j.stats || {};
+    const mods = jrModules();
+    const edges = jrEdges();
+    // 只统计「顺序里真实存在」的跳转，避免脏 edges 把数字吹大
+    const edgeIds = Object.keys(edges).filter(id => jrPosOf(id) > 0);
+    const knowN = jrKnowledge().length;
+    const n = list.length;
+
+    // ---- summary 一行（数字实时算） ----
+    if (countEl) {
+      countEl.textContent = ` · ${JR_DESIGN_CHAIN} · ${mods.length} 个模块 · ${edgeIds.length} 处跳转`;
+    }
+
+    // ---- ② 前 3 / 后 3 ----
+    const headIds = list.slice(0, Math.min(3, n));
+    const tailIds = n > 3 ? list.slice(-3) : [];
+
+    // ---- ③ 三条自检的「本次事实」 ----
+    const firstMeta = jrMeta(list[0]);
+    const tailThree = list.slice(-3);
+    const tailNonBiz = tailThree.filter(id => jrMeta(id).k !== 'biz').length;
+    // 跨文件跳转按**节点真实文件**算：模型写的 edges 文案里不一定出现「跨文件」三个字，不能拿它当判据
+    let crossFile = 0;
+    edgeIds.forEach(id => {
+      const pos = jrPosOf(id);
+      if (pos <= 0) return;
+      const prev = jrMeta(list[pos - 1]);
+      const cur = jrMeta(id);
+      if (prev.file && cur.file && prev.file !== cur.file) crossFile++;
+    });
+
+    // ---- ② 来源与批次 ----
+    const src = jrModeText(j) || '来源未知';
+    const b = (st.batches && typeof st.batches === 'object') ? st.batches : null;
+    const bTotal = b ? (Number(b.total) || 0) : 0;
+    const bFailed = b ? (Number(b.failed) || 0) : 0;
+    const batchHtml = bTotal > 0
+      ? ' · <span class="jr-design-batch' + (bFailed > 0 ? ' warn' : '') + '">骨架 ' + bTotal +
+        ' 次调用，失败 ' + bFailed + '</span>'
+      : '';
+
+    let html = '';
+    // ① 排序原则（静态）
+    html += '<div class="jr-design-h">① 排序原则</div>';
+    html += `<p class="jr-design-p">${esc(JR_DESIGN_PRINCIPLE)}</p>`;
+
+    // ② 本次实际怎么排的（全部来自本次产物）
+    html += '<div class="jr-design-h">② 本次实际是怎么排的</div>';
+    html += `<div class="jr-design-sub">前 3 步（共 ${n} 步）</div>` + jrDesignSteps(headIds, 0, 'head');
+    if (tailIds.length) {
+      html += '<div class="jr-design-sub">后 3 步</div>' + jrDesignSteps(tailIds, n - tailIds.length, 'tail');
+    } else {
+      html += `<p class="jr-design-p">本次共 ${n} 步，前后是同一批节点。</p>`;
+    }
+    html += '<div class="jr-design-sub">模块划分</div>';
+    if (mods.length) {
+      const names = mods.slice(0, 3).map(m => esc(String((m && m.n) || '（未命名模块）'))).join('、');
+      html += `<p class="jr-design-p">${mods.length} 个模块：${names}${mods.length > 3 ? ' 等' : ''}</p>`;
+    } else {
+      html += '<p class="jr-design-p">本次没有模块划分（模型没给）。</p>';
+    }
+    html += '<div class="jr-design-sub">跳转（跳过逻辑）</div>';
+    if (edgeIds.length) {
+      html += `<p class="jr-design-p">${edgeIds.length} 处跳过说明；点条目前往该节点。</p>`;
+      html += '<ul class="jr-design-list">' + edgeIds.slice(0, 3).map(id => {
+        const pos = jrPosOf(id) + 1;                       // 1-based：本节点
+        return `<li><button class="jr-design-jump" type="button" data-jr-design-go="${esc(id)}" ` +
+          `title="走到第 ${pos} 步">第 ${pos - 1} 步 → 第 ${pos} 步</button>：` +
+          `${esc(String(edges[id] || '').slice(0, 140))}</li>`;
+      }).join('') + '</ul>';
+      if (edgeIds.length > 3) html += `<p class="jr-design-p">还有 ${edgeIds.length - 3} 处未列出。</p>`;
+    } else {
+      html += '<p class="jr-design-p">相邻改动都在同一文件连续行，没有跳过。</p>';
+    }
+    html += '<div class="jr-design-sub">来源与批次</div>';
+    html += `<p class="jr-design-p">${esc(src)}${batchHtml}</p>`;
+    html += '<div class="jr-design-sub">知识点</div>';
+    html += `<p class="jr-design-p">${knowN} 条${knowN ? '' : '（为什么是 0 条见下方「基础知识点」）'}</p>`;
+
+    // ③ 怎么判断合不合理：给判据 + 本次事实，不下结论
+    html += '<div class="jr-design-h">③ 怎么判断这条线合不合理</div>';
+    html += '<table class="jr-design-tbl"><tbody>' +
+      '<tr><th>自检</th><th>本次情况</th></tr>' +
+      '<tr><td>入口（路由 / 命令 / 消费）是否在读实现之前？</td>' +
+      `<td>第 1 步是 <b>${esc(firstMeta.t || '（未归类改动）')}</b>（类型：${esc(jrKindLabel(firstMeta.k))}）</td></tr>` +
+      '<tr><td>数据层是否在读「用它的逻辑」之前？</td>' +
+      `<td>跨文件跳转 <b>${crossFile}</b> 处${crossFile ? '' : '（本次都在单文件内推进）'}</td></tr>` +
+      '<tr><td>测试 / 文档 / 配置是否在末尾？</td>' +
+      `<td>末尾 ${tailThree.length} 步里有 <b>${tailNonBiz}</b> 处非业务代码</td></tr>` +
+      '</tbody></table>';
+    html += '<p class="jr-design-act">不合意直接拖 ⋮⋮ 改顺序（松手即保存）；或点「重新生成」让模型重排。</p>';
+
+    box.innerHTML = html;
+  }
+
   // ---------- 基础知识点 ----------
+  // v2.15.17：空态不再武断说「没有必须补的组件 / 协议背景」（用户无法验证这种结论），
+  // 改为按 stats.knowledgeWhyEmpty 说原因。取值与后端 knowledgeWhyEmptyOf() 一一对应：
+  //   ''（有知识，不显示）/ 'no-llm'（压根没配模型）/ 'degraded'（降级路径）/ 'model-none'（模型给了但没内容）。
+  // 一个措辞边界：nodes-missing（骨架成功、只是逐处导语全缺）也算 'degraded'，
+  // 但那时**顺序并不是降级的**，说「顺序降级生成」会误导 —— 所以这里再看一眼 stats.degraded 细分。
+  function jrKnowledgeEmptyText(st) {
+    const why = (st && st.knowledgeWhyEmpty != null) ? String(st.knowledgeWhyEmpty) : '';
+    const code = (st && st.degraded) ? String(st.degraded) : '';
+    if (why === 'no-llm') return '本次没有配置模型 / 本地 agent，所以没有基础知识点；配置后重新生成即可。';
+    if (why === 'degraded') {
+      if (code === 'nodes-missing') {
+        return '本次逐处导语全部缺失（顺序来自模型），也没产出基础知识点；点「重新生成」可再试一次。';
+      }
+      return '本次走读顺序降级生成（见顶部降级条），没有产出基础知识点；原因同上。';
+    }
+    if (why === 'model-none') return '模型这次没有给出基础知识（可能只排了顺序）；点「重新生成」可再试一次。';
+    // 老数据没记原因：可以如实说「不知道」，但不能武断说「没有必须补的」
+    return '本次没有基础知识（旧数据未记录原因）。';
+  }
+
   function jrRenderKnows() {
     const list = jrKnowledge();
+    const st = (jr.journey && jr.journey.stats) || {};
+    const knowPatched = Number(st.knowledgePatched) || 0;
     const countEl = $('jrKnowCount');
-    if (countEl) countEl.textContent = list.length ? `${list.length} 条` : '0 条';
+    if (countEl) {
+      countEl.textContent = (list.length ? `${list.length} 条` : '0 条') +
+        (knowPatched > 0 ? `（其中 ${knowPatched} 条为补生成）` : '');
+    }
     const box = $('jrKnows');
     if (!box) return;
     if (!list.length) {
-      box.innerHTML = '<div class="jr-sect-empty">本次没有产出基础知识点（没有必须补的组件 / 协议背景）。</div>';
+      box.innerHTML = '<div class="jr-sect-empty">' + esc(jrKnowledgeEmptyText(st)) + '</div>';
       return;
     }
     box.innerHTML = list.map((k, i) => {
@@ -7752,7 +7917,7 @@
       if (body) jr.scrollTop = body.scrollTop;
       jrSavePosSoon();
     }, { passive: true });
-    ['jrKnowSect', 'jrModSect', 'jrFlowSect'].forEach(id => {
+    ['jrDesignSect', 'jrKnowSect', 'jrModSect', 'jrFlowSect'].forEach(id => {
       const el = $(id);
       if (el) el.addEventListener('toggle', jrSavePosSoon);
     });
@@ -7770,6 +7935,9 @@
       }
       const know = t.closest('[data-jr-know]');
       if (know) { jrOpenKnowledge(Number(know.dataset.jrKnow)); return; }
+      // 设计区块里的「前 3 步 / 后 3 步 / 跳转条目」：点了就走到那一步（与点节点同一套逻辑）
+      const desGo = t.closest('[data-jr-design-go]');
+      if (desGo) { jrGo(desGo.dataset.jrDesignGo); return; }
       const modBtn = t.closest('[data-jr-modbtn]');
       if (modBtn) { jrOpenModule(modBtn.dataset.jrModbtn); return; }
       const modRow = t.closest('[data-jr-mod]');

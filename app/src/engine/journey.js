@@ -249,14 +249,48 @@ function gapInfo(prevHunk, curHunk) {
 }
 
 // ---- knowledge 归一化（§2 字段 + §4/§5 上限） ----
+// v2.15.12：模型/agent 的字段名不统一（agent 尤其爱用 name/title/summary/desc），
+// 旧版只认 t/lv/short/... → 内容明明给了却被整条丢掉，用户看到的就是「本次没有产出基础知识点」。
+// 这里做**纯别名映射**（不改写内容、不做语义推断）：按顺序取第一个有值的别名字段。
+const KNOWLEDGE_T_KEYS = ['t', 'name', 'title'];
+const KNOWLEDGE_SHORT_KEYS = ['short', 'summary', 'desc', 'description'];
+const KNOWLEDGE_LV_KEYS = ['lv', 'level', 'kind', 'type'];
+const KNOWLEDGE_FULL_KEYS = ['full', 'sections', 'details'];
+const KNOWLEDGE_WHERE_KEYS = ['where', 'location', 'file'];
+const KNOWLEDGE_LINK_KEYS = ['link', 'doc', 'url'];
+
+// 取第一个「有内容」的别名字段（先做 cut 归一：去空白、超长截断）
+// 只认字符串/数字：对象/数组被 String() 化会变成 "[object Object]" 这种假名字，宁可当没给
+function pickField(obj, keys, maxLen) {
+  if (!obj || typeof obj !== 'object') return '';
+  for (const k of keys) {
+    const raw = obj[k];
+    if (typeof raw !== 'string' && typeof raw !== 'number') continue;
+    const v = cut(raw, maxLen);
+    if (v) return v;
+  }
+  return '';
+}
+
+// 取第一个「是数组」的别名字段（结构不对就当没给，绝不猜）
+function pickArray(obj, keys) {
+  if (!obj || typeof obj !== 'object') return [];
+  for (const k of keys) {
+    if (Array.isArray(obj[k])) return obj[k];
+  }
+  return [];
+}
+
 function normalizeKnowledge(raw) {
   const out = [];
   for (const it of Array.isArray(raw) ? raw : []) {
-    if (!it || typeof it !== 'object') continue;
-    const t = cut(it.t, 60);
+    if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+    // 名字是唯一硬要求：连名字都取不到就跳过（别把空对象塞进去凑数）
+    const t = pickField(it, KNOWLEDGE_T_KEYS, 60);
     if (!t) continue;
-    const lv = LEVELS.includes(String(it.lv || '')) ? String(it.lv) : '概念';
-    const full = (Array.isArray(it.full) ? it.full : [])
+    const lvRaw = pickField(it, KNOWLEDGE_LV_KEYS, 20);
+    const lv = LEVELS.includes(lvRaw) ? lvRaw : '概念';
+    const full = pickArray(it, KNOWLEDGE_FULL_KEYS)
       .filter(pair => Array.isArray(pair) && pair[0])
       .slice(0, 6)
       .map(pair => [cut(pair[0], 20), cut(pair[1], FULL_SECTION_MAX)]);
@@ -264,29 +298,52 @@ function normalizeKnowledge(raw) {
       .map(x => cut(x, 100)).filter(Boolean).slice(0, 4);
     out.push({
       lv, t,
-      short: cut(it.short, 40),
+      short: pickField(it, KNOWLEDGE_SHORT_KEYS, 40),
       full,
       ...(lv === '组件' ? { arch } : {}),
       why: cut(it.why, WHY_MAX),
-      where: cut(it.where, 120),
-      link: cut(it.link, 60)
+      where: pickField(it, KNOWLEDGE_WHERE_KEYS, 120),
+      link: pickField(it, KNOWLEDGE_LINK_KEYS, 60)
     });
     if (out.length >= KNOWLEDGE_MAX) break;
   }
   return out;
 }
 
+// 合并两批知识点：按 t（小写去空白）去重，先来的优先，总数仍受 KNOWLEDGE_MAX 约束
+function mergeKnowledge(base, extra) {
+  const out = [];
+  const seen = new Set();
+  const pushAll = (list) => {
+    for (const k of Array.isArray(list) ? list : []) {
+      if (!k || !k.t) continue;
+      const key = String(k.t).trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(k);
+      if (out.length >= KNOWLEDGE_MAX) return;
+    }
+  };
+  pushAll(base);
+  pushAll(normalizeKnowledge(extra));
+  return out.slice(0, KNOWLEDGE_MAX);
+}
+
 // ---- modules 归一化：只保留「有节点引用」的模块；summary 必须是完整句子 ----
+// v2.15.12：同 knowledge，模块名也吃别名（n | name | module | m），简介吃 summary | desc | description | text。
+// 注意：别名救回来的模块名如果与节点里的 m 对不上，仍然会被过滤 —— 这条不能放宽（否则会凭空造模块）。
+const MODULE_N_KEYS = ['n', 'name', 'module', 'm'];
+const MODULE_SUMMARY_KEYS = ['summary', 'desc', 'description', 'text'];
+
 function normalizeModules(raw, nodes) {
   const used = new Set(Object.values(nodes || {}).map(n => String((n && n.m) || '')));
   const out = [];
   for (const m of Array.isArray(raw) ? raw : []) {
-    if (!m || typeof m !== 'object') continue;
-    const n = cut(m.n, 24);
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const n = pickField(m, MODULE_N_KEYS, 24);
     if (!n || !used.has(n)) continue;
     if (out.some(x => x.n === n)) continue;
-    let summary = String(m.summary == null ? '' : m.summary).replace(/\s+/g, ' ').trim();
-    summary = summary.length > 200 ? summary.slice(0, 200) : summary;
+    let summary = pickField(m, MODULE_SUMMARY_KEYS, 200);
     if (summary && !/[。！？.!?）」』"]$/.test(summary)) summary += '。';
     if (!summary) summary = n + '：本次改动涉及该模块的若干处代码。';
     out.push({ n, summary });
@@ -360,7 +417,7 @@ function normalizeJourney(raw, hunks, meta) {
   const knowledge = normalizeKnowledge(r.knowledge);
 
   const coversAll = order.length === ids.length && inOrder.size === ids.length;
-  return {
+  const j = {
     v: JOURNEY_VERSION,
     at: m.at || new Date().toISOString(),
     // v2.14.0：mode 允许 agent | model | rule。
@@ -383,9 +440,27 @@ function normalizeJourney(raw, hunks, meta) {
       // v2.15.11：失败原因必须带出来（旧版解析失败时一句都不说，用户只能看到「逻辑顺序生成失败」）
       note: clampNote(m.note),
       // 骨架分批记账：单次调用时是 {total:1, ok:1, failed:0}；没调用过模型（no-llm 降级）是 {0,0,0}
-      batches: normalizeBatches(m.batches)
+      batches: normalizeBatches(m.batches),
+      // v2.15.12：补料记账（补了几条知识点）与「为什么没有知识点」的机器可读原因。
+      // knowledgePatched 由 runHandler 补料后回填；这里先给稳定的默认值，字段类型恒定是数字。
+      knowledgePatched: 0,
+      knowledgeWhyEmpty: ''
     }
   };
+  j.stats.knowledgeWhyEmpty = knowledgeWhyEmptyOf(j);
+  return j;
+}
+
+// v2.15.12：stats.knowledgeWhyEmpty —— 这次为什么没有基础知识点（'' = 有，不用解释）
+// 判定顺序（契约，前端按此显示不同提示）：有知识 → ''；mode==='rule' → 'no-llm'；
+// degraded 非空 → 'degraded'；否则 → 'model-none'（模型跑了、补料也试过，仍然没给）。
+function knowledgeWhyEmptyOf(journey) {
+  const j = journey && typeof journey === 'object' ? journey : {};
+  const st = (j && j.stats) || {};
+  if (Array.isArray(j.knowledge) && j.knowledge.length) return '';
+  if (j.mode === 'rule') return 'no-llm';
+  if (st.degraded) return 'degraded';
+  return 'model-none';
 }
 
 // 按文件聚合（文件顺序 = 首次出现顺序，即 git 的路径顺序），供骨架分批使用
@@ -472,6 +547,27 @@ const SKELETON_BATCH_RULES = [
 ].join('\n');
 
 const SKELETON_BATCH_SHAPE = '输出格式（严格 JSON）：\n{"order":["8位id","…"]}';
+
+// ---- v2.15.12 补料（只补知识点/模块，不重排顺序） ----
+// 骨架提示词里 knowledge 只是第 4 条规则，模型经常只排 order 就收工（实测 65 步 / 0 模块 / 0 知识点）。
+// 这里单独用**一次**便宜调用把「基础知识 + 模块划分」补上：不碰 order、不写节点文案。
+const PATCH_HUNK_MAX = 60;    // 补料最多列多少处改动（与骨架单批同量级，别把大 diff 整份塞进去）
+const PATCH_SYSTEM =
+  '你是资深代码走读向导。这次只需要补「读懂这次改动必须知道的基础知识」，以及（若缺）模块划分。\n' +
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
+const PATCH_RULES = [
+  '1. knowledge 给 3~4 条**读懂这次改动必须知道**的概念/组件/协议；不要写本次改动的实现理由（那是每个节点的 why），' +
+    '也不要复述代码改了什么。',
+  '2. 不要输出 order，也不要写任何节点文案 —— 阅读顺序已经排好，重排会让用户的人工顺序与阅读进度失效。',
+  '3. modules 用于补模块划分：n 只能用我列出的模块名，summary 用完整句子说清这个模块这次改了什么（不要写「优化了代码」）。',
+  '4. 组件介绍必须与官方文档一致；拿不准就不写 arch，不要编造模块名，抓不到出处就不写 link。',
+  '5. 内容确实拿不准就少给几条（宁可 2 条真的，也不要 6 条编的）；一条都给不出就给空数组。'
+].join('\n');
+const PATCH_SHAPE =
+  '输出格式（严格 JSON）：\n' +
+  '{"knowledge":[{"lv":"概念|组件|协议","t":"名称","short":"≤40字","full":[["定义","…"],["关键机制","…"]],' +
+  '"arch":["仅组件类：分层，≤4 层"],"why":"≤80字","where":"路径:行","link":"官方文档 · 某节"}],\n' +
+  ' "modules":[{"n":"模块名","summary":"完整句子"}]}';
 
 const MEAT_SYSTEM =
   '你是资深代码走读向导，正在为「走读顺序」里的每一处改动写节点文案。\n' +
@@ -1073,6 +1169,54 @@ function createJourney(deps) {
     return { nodes, edges, got, agentName };
   }
 
+  // ②-b 补料（最多 1 次）：骨架只排了顺序、没给知识点/模块时，单独补一次。
+  // 只补料：不碰 order、不写节点文案（重排会让用户的人工顺序与阅读进度失效）。
+  // 返回 { knowledge, modules } = 已合并好的最终值；失败返回 { error }（调用方只报一句，不让任务失败）。
+  async function buildKnowledgePatch(journey, hunks, payload, ctx) {
+    const needKnowledge = journey.knowledge.length === 0;
+    // 允许的模块名 = 节点里真实出现过的 m：补进来的 modules 只要能对上就会保留，
+    // 对不上会被 normalizeModules 过滤（这条不放宽，否则等于凭空造模块）。
+    const modNames = [];
+    for (const node of Object.values(journey.nodes || {})) {
+      const s = String((node && node.m) || '').trim();
+      if (s && s !== '未归类' && !modNames.includes(s)) modNames.push(s);
+    }
+    const list = hunks.slice(0, PATCH_HUNK_MAX);
+    const fileCount = new Set(hunks.map(h => h.file)).size;
+    const user = [
+      `本次改动共 ${hunks.length} 处、${fileCount} 个文件。请只补「基础知识」${modNames.length ? '与模块划分' : ''}：`,
+      list.map(skeletonLine).join('\n'),
+      hunks.length > list.length
+        ? `…（其余 ${hunks.length - list.length} 处改动未列出，模块划分可按文件路径与首处的说明推断）`
+        : '',
+      '',
+      modNames.length
+        ? `【可用模块名】modules.n 只能用这些之一：${modNames.join('、')}`
+        : '【本次没有可用模块名】modules 给空数组，只输出 knowledge',
+      needKnowledge
+        ? '【缺什么】knowledge 现在是空的，必须给 3~4 条；模块也还是空的，一并给出。'
+        : `【缺什么】knowledge 已经有 ${journey.knowledge.length} 条，这次只补模块划分：knowledge 给空数组。`,
+      '',
+      PATCH_RULES,
+      '',
+      PATCH_SHAPE
+    ].filter(Boolean).join('\n');
+    const r = await askJson({ system: PATCH_SYSTEM, user, repoPath: payload.repo, ctx });
+    const parsed = r.json;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { error: jsonReason(r.raw) };
+    }
+    // 容错：模型/agent 有时把单个条目当对象给（而不是数组），包一层再用，不为这种小事白丢内容
+    const asList = v => (Array.isArray(v) ? v : (v && typeof v === 'object' ? [v] : []));
+    return {
+      knowledge: mergeKnowledge(journey.knowledge, asList(parsed.knowledge)),
+      modules: normalizeModules(
+        (journey.modules || []).concat(asList(parsed.modules)),
+        journey.nodes
+      )
+    };
+  }
+
   async function runHandler(job, ctx) {
     const payload = job.payload || {};
     const { repo, base, target, key } = payload;
@@ -1211,10 +1355,49 @@ function createJourney(deps) {
         if (journey.stats.coversAll === false) {
           ctx.report(`⚠ 顺序未覆盖全部改动（${journey.order.length}/${journey.stats.hunks}），请重新生成`);
         }
+        // ④ 补料（最多 1 次，只补知识点/模块，不动顺序）：模型/agent 经常只排 order 就收工，
+        // 用户看到的就是「本次没有产出基础知识点」。这里只在「没有整份降级」时补
+        // （order-by-path / skeleton-invalid 走的是另一条分支，压根到不了这里）。
+        // 触发条件刻意用 modules.length === 0 而不是 <= 1：单模块的小评审很常见（一次改动只落在一个目录），
+        // 那种「1 个模块」是真实的划分，不该为此每次多烧一次调用；用户抱怨的「没有模块划分」就是 0 个。
+        if (journey.knowledge.length === 0 || journey.modules.length === 0) {
+          ctx.report(`④ 补知识点：知识 ${journey.knowledge.length} 条、模块 ${journey.modules.length} 个，` +
+            '单独补一次料（只补知识点与模块，不重排顺序）');
+          const before = journey.knowledge.length;
+          let patched = null;
+          try {
+            patched = await buildKnowledgePatch(journey, hunks, payload, ctx);
+          } catch (e) {
+            patched = { error: reasonText(e.message) };
+          }
+          if (!patched || patched.error) {
+            // 补料失败绝不让任务失败：没有知识点的旅程仍然可用（顺序与节点文案都是好的）
+            ctx.report(`⚠ 补知识点失败（${(patched && patched.error) || '模型输出不可用'}），本次不补基础知识`);
+          } else {
+            journey.knowledge = patched.knowledge;
+            journey.modules = patched.modules;
+            journey.stats.knowledge = journey.knowledge.length;
+            journey.stats.modules = journey.modules.length;
+            journey.stats.knowledgePatched = Math.max(0, journey.knowledge.length - before);
+            if (patched.knowledge.length > before || patched.modules.length) {
+              ctx.report(`④ 补知识点完成：+${Math.max(0, patched.knowledge.length - before)} 条知识点、` +
+                `${patched.modules.length} 个模块`);
+            } else {
+              ctx.report('④ 补知识点完成：模型这次也没给出可用内容（本次没有基础知识）');
+            }
+          }
+        }
         const wrote = writeTechCache(payload.repo, journey.knowledge, { at });
         if (wrote) ctx.report(`已缓存 ${wrote} 篇组件知识（data/kb/<repoHash>/tech/，下次同仓库生成直接复用）`);
       }
     }
+
+    // v2.15.12：知识点记账收尾（补料可能改了 knowledge，这里按最终产物统一判定，
+    // 保证 no-llm / 降级 / 正常三条路径都有稳定类型的字段）
+    journey.stats.knowledgePatched = Number.isFinite(Number(journey.stats.knowledgePatched))
+      ? Math.max(0, Math.floor(Number(journey.stats.knowledgePatched)))
+      : 0;
+    journey.stats.knowledgeWhyEmpty = knowledgeWhyEmptyOf(journey);
 
     // 落盘：重新 load 最新 store，只改 journey 字段（不回滚并发生成的说明/评论/发现）
     const fresh = ensureStoreShape((await artifacts.loadReview(key)) || {
@@ -1232,7 +1415,8 @@ function createJourney(deps) {
       ? (modes[journey.mode] || '本地规则') + (journey.stats.degraded === 'order-by-path' ? '（逻辑顺序失败，按代码顺序）' : '')
       : (journey.mode === 'agent' ? modes.agent : modes.model);
     ctx.report(`完成：${journey.order.length} 步走读顺序（${journey.stats.modules} 个模块、` +
-      `${journey.stats.knowledge} 条知识点，来源：${source}` +
+      `${journey.stats.knowledge} 条知识点` +
+      (journey.stats.knowledgePatched ? `（其中 ${journey.stats.knowledgePatched} 条为补料补齐）` : '') + '，来源：' + source +
       (journey.model ? ` ${journey.model}` : '') + '）' +
       (journey.stats.degraded ? `；本次降级：${journey.stats.degraded}` : '') +
       (journey.stats.note ? `（原因：${journey.stats.note}）` : '') + '，已保存');
@@ -1269,6 +1453,8 @@ module.exports = {
   changedLinesOf,
   normalizeKnowledge,
   normalizeModules,
+  mergeKnowledge,
+  knowledgeWhyEmptyOf,
   slugOf,
   // v2.15.11 骨架分批（纯函数，便于单测）
   groupByFile,
@@ -1278,8 +1464,9 @@ module.exports = {
   scanQuotedIds,
   skeletonBatchLimit,
   KINDS, LEVELS, GAP_LINES, BATCH_SIZE, KNOWLEDGE_MAX,
-  JOURNEY_VERSION, SKELETON_BATCH, SKELETON_BATCH_ENV, NOTE_MAX,
+  JOURNEY_VERSION, SKELETON_BATCH, SKELETON_BATCH_ENV, NOTE_MAX, PATCH_HUNK_MAX,
   SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS,
   SKELETON_SYSTEM, SKELETON_RULES, SKELETON_SHAPE, MEAT_SYSTEM, MEAT_RULES, MEAT_SHAPE,
-  SKELETON_FILE_RULES, SKELETON_FILE_SHAPE, SKELETON_BATCH_RULES, SKELETON_BATCH_SHAPE
+  SKELETON_FILE_RULES, SKELETON_FILE_SHAPE, SKELETON_BATCH_RULES, SKELETON_BATCH_SHAPE,
+  PATCH_SYSTEM, PATCH_RULES, PATCH_SHAPE
 };

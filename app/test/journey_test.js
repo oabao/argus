@@ -88,11 +88,11 @@ function makeBigRepo(nFiles) {
   return tmp;
 }
 
-// 假模型（不联网）：按提示词里的标记区分「文件级骨架 / 批内骨架 / 填肉」，
+// 假模型（不联网）：按提示词里的标记区分「文件级骨架 / 批内骨架 / 填肉 / 补知识点」，
 // truncateOver 模拟「一次要求太多 id 就被 max_tokens 截断」。
 function fakeModel(opts) {
   const o = opts || {};
-  const state = { calls: 0, stage1: 0, stage2: 0, single: 0, meat: 0, truncated: 0, maxIdsPerCall: 0, prompts: [] };
+  const state = { calls: 0, stage1: 0, stage2: 0, single: 0, meat: 0, patch: 0, truncated: 0, maxIdsPerCall: 0, prompts: [] };
   const order = o.modelOrder || (xs => xs.slice().reverse());
   const llm = {
     loadSettings: () => ({ model: o.model || 'fake-model', apiKey: o.apiKey || 'k' }),
@@ -109,6 +109,10 @@ function fakeModel(opts) {
         return '{"order":["' + ids.slice(0, Math.floor(ids.length / 2)).join('","') + '","';
       }
       if (o.alwaysGarbage) return o.alwaysGarbage;
+      if (text.includes('只补「基础知识」')) {                 // 补知识点（v2.15.12）
+        state.patch++;
+        return JSON.stringify({ knowledge: o.patchKnowledge || [], modules: [] });
+      }
       if (text.includes('请只对这')) {                       // 阶段一：文件级
         state.stage1++;
         const files = [...new Set([...text.matchAll(/\[FILE\] (\S+)/g)].map(m => m[1]))];
@@ -138,6 +142,46 @@ function fakeModel(opts) {
     }
   };
   return { llm, state };
+}
+
+// 「基础知识为空」这组的假模型：骨架/填肉/补料各自可配，用调用计数判断「补了几次」
+function knowledgeModel(opts) {
+  const o = opts || {};
+  const st = { calls: 0, stage1: 0, stage2: 0, skeleton: 0, meat: 0, patch: 0 };
+  const llm = {
+    loadSettings: () => ({ model: o.model || 'fake-model', apiKey: o.apiKey || 'k' }),
+    resolveLLM: () => ({ model: o.model || 'fake-model', endpoint: 'http://x', apiKey: o.apiKey || 'k' }),
+    llmChat: async (msgs) => {
+      st.calls++;
+      const text = msgs.map(m => m.content).join('\n');
+      const ids = [...new Set([...text.matchAll(/\[HUNK_ID\] ([0-9a-z]{8})/g)].map(m => m[1]))];
+      if (text.includes('只补「基础知识」')) {                   // 补料
+        st.patch++;
+        if (o.patchGarbage) return o.patchGarbage;
+        return JSON.stringify({ knowledge: o.patchKnowledge || [], modules: o.patchModules || [] });
+      }
+      if (text.includes('请只对这')) {                          // 阶段一：文件级
+        st.stage1++;
+        const files = [...new Set([...text.matchAll(/\[FILE\] (\S+)/g)].map(m => m[1]))];
+        return JSON.stringify({ files, modules: [], knowledge: [] });
+      }
+      if (text.includes('只排本批内部的阅读顺序')) {              // 阶段二：批内
+        st.stage2++;
+        if (Array.isArray(o.failStage2) && o.failStage2.includes(st.stage2)) return '这一批我先不排了。';
+        return JSON.stringify({ order: ids.slice().reverse() });
+      }
+      if (text.includes('必须全部出现在 order 里')) {             // 单次骨架
+        st.skeleton++;
+        if (o.skeletonGarbage) return o.skeletonGarbage;
+        return JSON.stringify(Object.assign({ order: ids.slice().reverse() }, o.skeleton || {}));
+      }
+      st.meat++;                                               // 填肉
+      const nodes = {};
+      for (const id of ids) nodes[id] = { t: '第 ' + id + ' 处', why: '按调用链顺序读', m: o.meatModule || 'src' };
+      return JSON.stringify({ nodes, edges: {} });
+    }
+  };
+  return { llm, state: st };
 }
 
 (async () => {
@@ -595,7 +639,7 @@ function fakeModel(opts) {
     assert.strictEqual(j.stats.batches.failed, 0, '单批不该有失败：' + JSON.stringify(j.stats.batches));
     assert.strictEqual(j.stats.degraded, null, '日志：' + logs.join(' | '));
     assert.strictEqual(j.stats.note, '', '成功时 note 必须是空串');
-    assert.strictEqual(state.calls, 2, '2 处改动 = 1 次骨架 + 1 次填肉，实际 ' + state.calls);
+    assert.strictEqual(state.calls, 3, '2 处改动 = 1 次骨架 + 1 次填肉 + 1 次补知识点（骨架只回了 order），实际 ' + state.calls);
   });
 
   await ok('骨架分批：只有 1 批失败 → degraded=partial-order（其余批照常排，note 说清哪批）', async () => {
@@ -648,6 +692,115 @@ function fakeModel(opts) {
 
   fs.rmSync(bigRepo, { recursive: true, force: true });
   if (envBatch != null) process.env.CRG_SKELETON_BATCH = envBatch;
+
+  // ---------- 5e. 基础知识为空（用户反馈「经常基础知识没有」） ----------
+  // 两个原因：① normalizeKnowledge/normalizeModules 只认 t / n，agent 与不少模型给的是
+  // name/title/summary/desc → 内容明明给了却被整条丢掉；② 骨架提示词里 knowledge 只是第 4 条规则，
+  // 模型经常只排 order 就收工（实测 65 步 / 0 模块 / 0 知识点）。
+  const kJourney = async (llm, keyChar) => {
+    const art = memArtifacts(null);
+    const jr = createJourney({ artifacts: art, llm, agent: null, queue: { on: () => {} } });
+    const logs = [];
+    await jr.handler({ payload: { repo, base: 'main', target: 'feature', key: keyChar.repeat(16) } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    return { art, logs, j: art.current().journey };
+  };
+
+  await ok('知识点别名容错：name/level/summary 与 modules.name/desc 也能救回来（不再整条丢）', async () => {
+    const { llm } = knowledgeModel({
+      skeleton: {
+        knowledge: [{ name: 'gRPC 流控', level: '协议', summary: '客户端与服务端之间的流量控制机制' }],
+        modules: [{ name: 'src', desc: '本次改动集中在 src 目录' }]
+      }
+    });
+    const { j } = await kJourney(llm, 'N');
+    assert.strictEqual(j.knowledge.length, 1, '别名必须救回来，实际 ' + JSON.stringify(j.knowledge));
+    assert.strictEqual(j.knowledge[0].t, 'gRPC 流控', 't 应取 name');
+    assert.strictEqual(j.knowledge[0].lv, '协议', 'lv 应取 level 且落在合法档位');
+    assert.ok(j.knowledge[0].short.indexOf('流量控制') >= 0, 'short 应取 summary：' + JSON.stringify(j.knowledge[0]));
+    assert.strictEqual(j.modules.length, 1, 'modules 别名也要救：' + JSON.stringify(j.modules));
+    assert.strictEqual(j.modules[0].n, 'src', 'n 应取 name');
+    assert.ok(/src/.test(j.modules[0].summary) && /。$/.test(j.modules[0].summary),
+      'summary 应取 desc 并补成完整句子：' + j.modules[0].summary);
+    assert.strictEqual(j.stats.knowledge, 1);
+    assert.strictEqual(j.stats.knowledgeWhyEmpty, '', '有知识点就不该给「为什么为空」');
+    assert.strictEqual(j.stats.knowledgePatched, 0, '已有知识就不该记补料');
+  });
+
+  await ok('知识点为空：只补一次料（知识 2 条 + 模块 1 个），总调用次数只多 1', async () => {
+    const { llm, state } = knowledgeModel({
+      skeleton: {},                                            // 只回 order，knowledge/modules 全空
+      patchKnowledge: [
+        { t: '模块作用域', lv: '概念', short: '模块顶层声明的绑定', where: 'src/app.js:1' },
+        { t: 'CommonJS 导出', lv: '协议', short: 'require/exports 的解析规则', where: 'src/util.js:1' }
+      ],
+      patchModules: [{ n: 'src', summary: '给 src 加了两处改动。' }]
+    });
+    const { j, logs } = await kJourney(llm, 'P');
+    assert.strictEqual(state.skeleton, 1, '骨架 1 次');
+    assert.strictEqual(state.meat, 1, '填肉 1 次');
+    assert.strictEqual(state.patch, 1, '补料只能调一次（不能循环补），实际 ' + state.patch);
+    assert.strictEqual(state.calls, 3, '2 处改动 = 1 骨架 + 1 填肉 + 1 补料，实际 ' + state.calls);
+    assert.strictEqual(j.knowledge.length, 2, '知识点：' + JSON.stringify(j.knowledge));
+    assert.strictEqual(j.stats.knowledge, 2);
+    assert.strictEqual(j.stats.knowledgePatched, 2, '补料记账：' + j.stats.knowledgePatched);
+    assert.strictEqual(j.stats.knowledgeWhyEmpty, '', '补到了就不能再说空');
+    assert.strictEqual(j.modules.length, 1, '模块也要一起补上：' + JSON.stringify(j.modules));
+    assert.ok(logs.some(l => /补知识点/.test(l)), '进度里要说补过：' + logs.join(' | '));
+  });
+
+  await ok('补料也失败：不抛错、任务仍完成，knowledgeWhyEmpty=model-none', async () => {
+    const { llm, state } = knowledgeModel({ skeleton: {}, patchGarbage: '我不太确定，先跳过这段。' });
+    const { j, logs } = await kJourney(llm, 'Q');            // handler 不 reject 即算「任务仍 done」
+    assert.strictEqual(state.patch, 1, '补过一次');
+    assert.strictEqual(j.knowledge.length, 0);
+    assert.strictEqual(j.stats.knowledgePatched, 0);
+    assert.strictEqual(j.stats.knowledgeWhyEmpty, 'model-none', '实际 ' + j.stats.knowledgeWhyEmpty);
+    assert.ok(logs.some(l => /补知识点失败/.test(l)), '日志要写清失败原因：' + logs.join(' | '));
+    assert.strictEqual(j.stats.degraded, null, '补料失败不能把整份任务标降级');
+  });
+
+  await ok('降级不补料：order-by-path 时补料 0 次，knowledgeWhyEmpty=degraded', async () => {
+    const { llm, state } = knowledgeModel({ skeletonGarbage: '抱歉，我无法完成这个任务。' });
+    const { j } = await kJourney(llm, 'R');
+    assert.strictEqual(j.stats.degraded, 'order-by-path', '实际 ' + j.stats.degraded);
+    assert.strictEqual(state.patch, 0, '降级时不该白烧一次补料调用');
+    assert.strictEqual(j.stats.knowledgePatched, 0);
+    assert.strictEqual(j.stats.knowledgeWhyEmpty, 'degraded', '实际 ' + j.stats.knowledgeWhyEmpty);
+  });
+
+  await ok('无模型：knowledgeWhyEmpty=no-llm，且一次模型调用都没有', async () => {
+    let calls = 0;
+    const llm = {
+      loadSettings: () => ({}),
+      resolveLLM: () => { throw new Error('未配置模型 API Key'); },
+      llmChat: async () => { calls++; return ''; }
+    };
+    const { j } = await kJourney(llm, 'T');
+    assert.strictEqual(calls, 0, 'no-llm 路径不该调用模型');
+    assert.strictEqual(j.mode, 'rule');
+    assert.strictEqual(j.stats.knowledgePatched, 0);
+    assert.strictEqual(j.stats.knowledgeWhyEmpty, 'no-llm', '实际 ' + j.stats.knowledgeWhyEmpty);
+  });
+
+  await ok('partial-order 下补料成功：knowledgeWhyEmpty 必须是空串（不是 degraded）', async () => {
+    // 阈值调到 1：2 处改动也走分批（1 次文件级 + 2 次批内），再让第 2 批失败
+    process.env.CRG_SKELETON_BATCH = '1';
+    try {
+      const { llm, state } = knowledgeModel({
+        failStage2: [2],
+        patchKnowledge: [{ t: '模块作用域', lv: '概念', short: '模块顶层声明的绑定' }]
+      });
+      const { j } = await kJourney(llm, 'V');
+      assert.strictEqual(j.stats.degraded, 'partial-order', '实际 ' + j.stats.degraded);
+      assert.strictEqual(state.patch, 1, '部分降级也要补一次料');
+      assert.ok(j.knowledge.length >= 1, '应补到知识点：' + JSON.stringify(j.knowledge));
+      assert.strictEqual(j.stats.knowledgePatched, j.knowledge.length);
+      assert.strictEqual(j.stats.knowledgeWhyEmpty, '', '补到了就是空串，实际 ' + j.stats.knowledgeWhyEmpty);
+    } finally {
+      delete process.env.CRG_SKELETON_BATCH;
+    }
+  });
 
   fs.rmSync(repo, { recursive: true, force: true });
 

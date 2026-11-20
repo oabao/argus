@@ -1522,3 +1522,45 @@ tr.err-row button.expander { color: var(--sev-major); }
 
 /* 走读顺序区的键盘提示：单独一行，颜色更淡（只写真正绑定的键，见 jr 段的 keydown 处理） */
 .jr-tip .jr-kb { display: block; margin-top: 2px; color: var(--faint); opacity: 0.9; }
+
+/* ---- 「旅程是怎么设计的」区块（v2.15.17）----
+   目的：让用户能自己核对「这条线按什么排」，所以排版按「标题 → 事实 → 判据」三段，
+   事实部分一律用可点的真实数据（前 3/后 3 步、跳转条目），不做结论、不写评估性形容词。 */
+.jr-design { font-size: 11.5px; line-height: 1.6; color: var(--text); }
+.jr-design-h {
+  font-weight: 600; font-size: 12px; color: var(--text);
+  margin: var(--sp-2) 0 4px; padding-top: var(--sp-1);
+  border-top: 1px solid var(--border);
+}
+.jr-design-h:first-child { border-top: 0; padding-top: 0; margin-top: 2px; }
+.jr-design-sub { color: var(--faint); font-size: 11px; margin: 6px 0 2px; }
+.jr-design-p { margin: 2px 0 4px; color: var(--faint); }
+.jr-design-list { margin: 2px 0 4px; padding-left: 18px; }
+.jr-design-list > li { margin: 2px 0; }
+/* 可点的事实条目：看起来像链接，但用按钮（键盘可达、不污染 diff 的 href 习惯） */
+.jr-design-go, .jr-design-jump {
+  font: inherit; font-size: 11.5px; text-align: left; line-height: 1.5;
+  background: none; border: 0; padding: 0; cursor: pointer;
+  color: var(--ai); text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+.jr-design-go:hover, .jr-design-jump:hover { color: var(--ai-dark); text-decoration: underline; }
+.jr-design-go:focus-visible, .jr-design-jump:focus-visible {
+  outline: 2px solid var(--ai); outline-offset: 1px; border-radius: 3px;
+}
+.jr-design-batch { color: var(--faint); }
+.jr-design-batch.warn { color: var(--sev-minor); font-weight: 600; }
+.jr-design-tbl {
+  width: 100%; border-collapse: collapse; margin: 4px 0 6px;
+  font-size: 11.5px;
+}
+.jr-design-tbl th, .jr-design-tbl td {
+  border: 1px solid var(--border); padding: 3px 6px; text-align: left; vertical-align: top;
+}
+.jr-design-tbl th { background: var(--panel-2); color: var(--faint); font-weight: 600; }
+.jr-design-tbl td:first-child { width: 46%; color: var(--faint); }
+.jr-design-act {
+  margin: 4px 0 2px; padding: 5px 8px; border-radius: 6px;
+  background: var(--ai-soft); color: var(--text);
+}
+.jr-sect > summary .jr-num .jr-design-warn { color: var(--sev-minor); }
