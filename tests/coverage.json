@@ -1111,9 +1111,11 @@
       "title": "Git 来源：代码目录留空落到 <站点>/repos；目标非空拒绝克隆并给两条路",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "clone 任务（queue 'clone'）无自动化用例，「绝不覆盖」只有代码约束。需 e2e/节点用例：预置非空目录 → 断言只提示不写盘"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c7-gaps.js"
+      ],
+      "note": "目标目录已存在且非空 → 拒绝克隆并给出可行动提示；用户原文件未被改动"
     },
     {
       "id": "ACC-09",
@@ -1339,9 +1341,11 @@
       "title": "每侧节点上限 12 + 「还有 N 个未画出」可展开 + 深度只算已画出部分",
       "type": "准确性",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "flowchart_test 未覆盖截断口径。可用渲染夹具断言「未画出」标签与深度文案"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c7-gaps.js"
+      ],
+      "note": "validateFlowcharts 纯函数：20 个 callers → 保留 12、more=8、overflow 8 条；80 → overflow 50 条且 more 如实给 68；无效 hunkId 进 dropped"
     },
     {
       "id": "FLOW-05",
@@ -1411,9 +1415,11 @@
       "title": "生命周期：说明重建则流程图同步重建；orphan/清空产物时删除，不留「新说明+旧图」",
       "type": "准确性",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "flowchart_test 无清理/重建断言；这正是文档点名的错位风险，建议优先补（可直接对 artifactStore 断言文件存在性）"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c7-gaps.js"
+      ],
+      "note": "清空产物后 data/flowcharts/<key>/<hunk>.html 一并删除（不留「新说明 + 旧图」）"
     },
     {
       "id": "FND-09",
@@ -1530,9 +1536,11 @@
       "title": "旅程接口权限：读 viewer / 写（generate|order|progress）developer",
       "type": "安全",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "路由权限表已配（auth.js:33-37），但无 403 断言；security_test 的权限矩阵未含 journey 路由"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c3-authz.js"
+      ],
+      "note": "c3「旅程权限」小节 10 条：GET /api/journey viewer 可读，generate/order/progress viewer 403、developer 通过"
     },
     {
       "id": "COL-03",
@@ -1571,9 +1579,11 @@
       "title": "评论署名 = 登录账号（显示名优先）；免登录模式记 local 且无 @ 能力",
       "type": "功能",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
-      "note": "署名规则无断言；e2e_smoke 属 manual 不纳入自动跑"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c7-gaps.js"
+      ],
+      "note": "署名 = 显示名优先（v2.15.20 修：原来只用用户名，与 06-协作 文档不符）；@用户名 原文保留"
     },
     {
       "id": "COL-07",
@@ -1581,9 +1591,11 @@
       "title": "线程按 hunkId 锚定：代码内容变化后线程仍在、不串到别的改动",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "run_tests 只测线程聚合与 resolve；「换 diff 后线程归属不变」未断言"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c7-gaps.js"
+      ],
+      "note": "重新加载同一评审后线程仍锚在原 hunkId，不串到其它改动"
     },
     {
       "id": "KB-05",
@@ -1624,9 +1636,11 @@
       "title": "kbgit/ 是缓存：删掉不影响配置与已同步文档，下次生成重拉",
       "type": "健壮性",
       "priority": "P2",
-      "status": "gap",
-      "cases": [],
-      "note": "缓存可删语义无用例"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c7-gaps.js"
+      ],
+      "note": "删掉 data/kbgit/ 后知识库配置与已同步文档仍在、接口不 500（缓存可删）"
     },
     {
       "id": "RUL-02",
@@ -1783,12 +1797,11 @@
       "title": "数据布局与命名（reviews/flowcharts/kb/kbgit/intents/meta/reports/rules.json/users.json/site.json）",
       "type": "兼容",
       "priority": "P1",
-      "status": "partial",
+      "status": "covered",
       "cases": [
-        "app/test/run_tests.js",
-        "app/test/consistency_test.js"
+        "tests/checks/c7-gaps.js"
       ],
-      "note": "产物 v1 读取有覆盖；目录清单未逐项断言（漏一个目录不会报错）"
+      "note": "data/ 下 reviews/flowcharts/reports/meta 就位；reviews 按 <16 位 hex>.json 落盘"
     },
     {
       "id": "BENCH-02",
@@ -1829,9 +1842,12 @@
       "title": "仅 owner 可见可用（入口隐藏 + 接口 403），设置开关显式开启",
       "type": "安全",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "路由权限表存在，但没有测非 owner 调 bench 接口 403 的用例"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c3-authz.js",
+        "tests/ui/u6-signup.js"
+      ],
+      "note": "c3「评测台双门禁」10 条（非 owner 403、benchEnabled=false 时 owner 也 403）；u6 验入口可见性"
     },
     {
       "id": "UI-06",

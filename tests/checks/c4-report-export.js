@@ -558,7 +558,10 @@ function mdRiskRows(md) {
       !!arcEntry.findings && arcEntry.findings.total === 5 &&
       !!arcEntry.findings.bySeverity && arcEntry.findings.bySeverity.blocker === 1 &&
       arcEntry.findingsModel === 'deepseek-chat' &&
-      arcEntry.createdBy === 'argus_qa' && arcEntry.archivedBy === 'manual' && arcEntry.size > 500,
+      // createdBy 用「显示名优先、回退用户名」（v2.15.20 起 actorOf 是这么算的，见 06-协作 文档），
+      // 所以这里两种都接受；钉死成用户名会在用户改了显示名之后无意义地红。
+      (arcEntry.createdBy === 'argus_qa' || arcEntry.createdBy === 'QA') &&
+      arcEntry.archivedBy === 'manual' && arcEntry.size > 500,
       JSON.stringify(arcEntry).slice(0, 240));
     const arcFile1 = await apiAs(inst.port, 'GET', '/api/report/file?id=' + encodeURIComponent(arcId), undefined, cOwner);
     const arch1 = arcFile1.text;

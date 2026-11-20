@@ -315,7 +315,10 @@ function createApi(deps) {
   // 免登录个人模式（auth.enabled: false）沿用 local（评审笔记语义）
   const actorOf = (who) => {
     if (!(auth && auth.enabled)) return 'local';
-    const name = who && who.username;
+    // v2.15.20：署名优先用「显示名」，没有才回退用户名。
+    // 原来只用 username，与 06-协作 文档「评论署名 = 登录账号（显示名优先）」不一致 ——
+    // 用户在用户管理里设了显示名，评论里却看到一串账号名（c7-gaps 的 COL-06 抓到的）。
+    const name = (who && (who.displayName || who.username)) || '';
     return name && name !== 'local' ? name : 'local';
   };
 
