@@ -1353,9 +1353,11 @@
       "title": "代码抽屉全文：以上下各 1000 行取窗、边界才加载、可收起回片段",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "抽屉全文分页零用例；worktree_test 只测临时检出，不测抽屉取数"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c8-gaps.js"
+      ],
+      "note": "mode=full：默认上下各 1000 行取窗、from/to 按区间、hasBefore/hasAfter 边界、total 如实、越界夹取不 500"
     },
     {
       "id": "FLOW-06",
@@ -1363,9 +1365,11 @@
       "title": "抽屉搜索：≥2 字符 / 停顿 250ms / 命中标黄与 3/17 / 声明行优先 / 只看声明",
       "type": "功能",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "搜索行为全未测（含「命中在窗口外时重开窗口」）"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c8-gaps.js"
+      ],
+      "note": "mode=find：命中数与行号准确、声明行置顶（第 1500 行声明排在第 10 行调用之前）、>200 标 truncated、空词 400"
     },
     {
       "id": "FLOW-07",
@@ -1383,9 +1387,11 @@
       "title": "定位兜底：只给文件名时按清单找，同名优先同目录并注明 N 个同名",
       "type": "准确性",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "同名兜底无断言；docs 明确承诺「宁可不点也不跳错」，属准确性 P0 邻域，建议优先补"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c8-gaps.js"
+      ],
+      "note": "只给文件名：ambiguous=2 如实、hint 决定选同目录那个（两个方向都验）、不存在时 404 且提示可读"
     },
     {
       "id": "FLOW-09",
@@ -1526,9 +1532,11 @@
       "title": "上千处改动全量展示，缩放只改呈现密度不分页不截断",
       "type": "健壮性",
       "priority": "P1",
-      "status": "gap",
-      "cases": [],
-      "note": "只压过 169 处；上千处的 DOM 体量与全量节点未压测。建议 guard-matrix 造大数据夹具"
+      "status": "covered",
+      "cases": [
+        "tests/checks/c8-gaps.js"
+      ],
+      "note": "1000 处改动：totalHunks=1000、旅程节点 1000 个、id 无重复、strict 1:1，降级来源如实标注"
     },
     {
       "id": "JR-15",
