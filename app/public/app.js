@@ -3566,8 +3566,10 @@
     const canceled = !!(j.canceled || j.status === 'canceled');
     const reasons = Array.isArray(fs.reasons) ? fs.reasons.filter(r => r && (r.text || r.code)) : [];
     const paths = Array.isArray(j.failedPaths) ? j.failedPaths.filter(p => typeof p === 'string' && p) : [];
-    state.fndLast = { failed, total, canceled };
-    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled } : null;
+    // unchecked（压根没跑到几个文件）只有落盘的 meta 里才有精确值；当场 job 上没这个字段，
+    // 所以按 0 记（=「不确定」），文案相应退成「其余文件可能还没检查到」，不编数字。
+    state.fndLast = { failed, total, canceled, unchecked: 0 };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled, unchecked: 0 } : null;
     renderFindingsFailurePanel();
     return true;
   }
@@ -3596,10 +3598,12 @@
     const paths = Array.isArray(m.files)
       ? m.files.map(f => (f && typeof f.path === 'string' ? f.path : '')).filter(Boolean)
       : [];
-    // 取消标记后端只在 job 上给、meta 里暂时没有；有就顺着用（他们是同一个队列字段）
+    // 取消语义：后端在 meta.findingsFailures 里落 canceled / unchecked（未跑到的文件数，精确值）。
+    // 老实例/历史记录没有这两个字段 → undefined → 按「非取消」处理（行为与之前一致，不猜）。
     const canceled = !!(m.canceled || m.stopped);
-    state.fndLast = { failed, total, canceled };
-    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled } : null;
+    const unchecked = Math.max(0, Number(m.unchecked) || 0);
+    state.fndLast = { failed, total, canceled, unchecked };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled, unchecked } : null;
     if (state.fndFail) renderFindingsFailurePanel();
     else { const el = $('fndFailPanel'); if (el) el.remove(); }
     return true;
@@ -3642,8 +3646,12 @@
       : '';
     // 被「停止」打断时补一句：没跑到的文件既不算失败也不算通过，重试按钮只覆盖真失败的，
     // 剩下的要走「运行 AI 检查」整轮重跑 —— 不说清楚，用户会以为重试完就齐了。
+    // 刷新后能拿到 unchecked（精确的「没跑到」数），就把它说明白；当场只有 job 字段，只能说「其余」。
     const cancelHint = f.canceled
-      ? '<div class="ff-hint">本次检查被中途停止：没跑到的文件既没通过也没失败，' +
+      ? '<div class="ff-hint">本次检查被中途停止：' +
+        (Math.max(0, Number(f.unchecked) || 0) > 0
+          ? `还有 ${Math.max(0, Number(f.unchecked) || 0)} 个文件没检查到，`
+          : '没跑到的文件既没通过也没失败，') +
         '「重试」只补上面这些没成功的文件，其余请用「运行 AI 检查」继续（已完成的发现会保留）。</div>'
       : '';
     el.innerHTML =
@@ -5140,11 +5148,18 @@
     // ⓪ 必须排在最前面：取消时 failed 可能等于 0（前几个文件都查成功了才停的），
     //    那种情况若落到 ② 就会写「本次没有发现问题…」—— 直接说谎
     if (last && last.total > 0 && last.canceled) {
+      // unchecked：后端落盘的「压根没跑到」的文件数（精确值）。当场（job 路径）没有这个数，
+      // 就只能保守地说「其余文件可能还没检查到」；刷新后走 meta 才有精确数，可以说清「还有 N 个」。
+      const unchecked = Math.max(0, Number(last.unchecked) || 0);
+      let scope;
+      if (unchecked > 0 && unchecked >= last.total) scope = `全部 ${last.total} 个文件都还没检查到`;
+      else if (unchecked > 0) scope = `还有 ${unchecked} 个文件没检查到`;
+      else scope = '其余文件可能还没检查到';
       const failedPart = last.failed > 0
-        ? `${last.failed}/${last.total} 个文件未检查成功（原因见进度框），`
+        ? `（${last.failed}/${last.total} 个文件未检查成功，原因见进度框）`
         : '';
-      return '<div class="empty err">本次检查被中途停止：' + failedPart +
-        '其余文件可能还没检查到 —— 结果不代表没有问题。点「运行 AI 检查」可继续（已完成的发现会保留）。</div>';
+      return '<div class="empty err">本次检查被中途停止：' + scope + failedPart +
+        ' —— 结果不代表没有问题。点「运行 AI 检查」可继续（已完成的发现会保留）。</div>';
     }
     if (last && last.total > 0 && last.failed >= last.total) {
       return '<div class="empty err">本次检查未成功（原因见进度框），不代表没有问题。' +

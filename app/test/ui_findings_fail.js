@@ -698,7 +698,8 @@ const STUB_JOB_TRUNC = {
         JSON.stringify(retryCalls[0] && retryCalls[0].paths));
       await page.unroute(/\/api\/findings\/generate$/);
       await page.unroute(/\/api\/job\?id=/);
-      // 刷新后（走 meta 水合；meta 里没有 canceled 标记，文案会退成「部分失败」，但仍不许说没问题）
+      // 刷新后走 meta 水合：后端在 meta.findingsFailures 里落了 canceled/unchecked，
+      // 所以「被停止」这层语义不该丢（老实例没有这两个字段时才退化成「部分失败」）
       await loadRepo(REPO_SLOW);
       const uiE3 = await uiState();
       check('E 取消：刷新后「1/2」与「重试这 1 个文件」仍在',
@@ -706,9 +707,12 @@ const STUB_JOB_TRUNC = {
         uiE3.panelText.slice(0, 120) + ' | ' + uiE3.retryLabel);
       await openFindingsPanel();
       const uiE4 = await uiState();
-      check('E 取消：刷新后空态仍不说「本次没有发现问题」',
-        !/本次没有发现问题/.test(uiE4.findingsText) && /未检查成功/.test(uiE4.findingsText),
-        uiE4.findingsText.replace(/\s+/g, ' ').slice(0, 160));
+      check('E 取消：刷新后空态仍说「被停止」且不说「本次没有发现问题」（吃到 meta.canceled）',
+        /中途停止/.test(uiE4.findingsText) && !/本次没有发现问题/.test(uiE4.findingsText) &&
+          /不代表没有问题/.test(uiE4.findingsText),
+        uiE4.findingsText.replace(/\s+/g, ' ').slice(0, 170));
+      check('E 取消：刷新后空态用 meta.unchecked 说出「还有 N 个没检查到」',
+        /还有 \d+ 个文件没检查到/.test(uiE4.findingsText), uiE4.findingsText.replace(/\s+/g, ' ').slice(0, 170));
       await closeFindingsPanel();
     }
 
@@ -752,6 +756,50 @@ const STUB_JOB_TRUNC = {
         uiF2.findingsText.replace(/\s+/g, ' ').slice(0, 160));
       await closeFindingsPanel();
     }
+
+    // ============================================================
+    // 场景 G：刷新后空态靠 meta.unchecked 说准「还有几个没检查到」（含极端值 unchecked===total）
+    // 用桩把 store 的 meta.findingsFailures 直接喂给前端（不依赖取消时序，跑得也快）：
+    //   ① canceled:true, unchecked:1, failed:1/total:2 → 「还有 1 个文件没检查到（1/2 个未检查成功）」
+    //   ② canceled:true, unchecked:3, failed:0/total:3 → 「全部 3 个文件都还没检查到」（点得极快那种）
+    // ============================================================
+    console.log('· 场景 G：刷新后用 meta.unchecked 说准「还有几个没检查到」…');
+    const stubStore = (meta) => ({
+      repo: REPO_FAIL, base: 'main', target: 'feature',
+      hunks: {}, contexts: {}, findings: {}, threads: {}, comments: {}, critic: {}, flowcharts: {},
+      meta: meta
+    });
+    const loadWithMeta = async (meta) => {
+      await page.route(/\/api\/store\?key=/, async route => route.fulfill({
+        status: 200, contentType: 'application/json', body: JSON.stringify(stubStore(meta))
+      }));
+      await loadRepo(REPO_FAIL);
+      await openFindingsPanel();
+      const s = await uiState();
+      await closeFindingsPanel();
+      await page.unroute(/\/api\/store\?key=/);
+      return s;
+    };
+    const g1 = await loadWithMeta({
+      findingsFailures: { at: new Date().toISOString(), total: 2, failed: 1, canceled: true, unchecked: 1, reasons: [], files: [] }
+    });
+    check('G 刷新后（unchecked=1/2）：空态说「中途停止」+「还有 1 个文件没检查到」+「1/2 个未检查成功」',
+      /中途停止/.test(g1.findingsText) && /还有 1 个文件没检查到/.test(g1.findingsText) &&
+        /1\/2 个文件未检查成功/.test(g1.findingsText) && !/没有发现问题/.test(g1.findingsText),
+      g1.findingsText.replace(/\s+/g, ' ').slice(0, 180));
+    const g2 = await loadWithMeta({
+      findingsFailures: { at: new Date().toISOString(), total: 3, failed: 0, canceled: true, unchecked: 3, reasons: [], files: [] }
+    });
+    check('G 刷新后（unchecked===total，点得极快）：空态说「全部 3 个文件都还没检查到」，绝不说「没有问题」',
+      /全部 3 个文件都还没检查到/.test(g2.findingsText) && /中途停止/.test(g2.findingsText) &&
+        !/没有发现问题/.test(g2.findingsText),
+      g2.findingsText.replace(/\s+/g, ' ').slice(0, 180));
+    const g3 = await loadWithMeta({
+      findingsFailures: { at: new Date().toISOString(), total: 2, failed: 0, canceled: false, unchecked: 0, reasons: [], files: [] }
+    });
+    check('G 刷新后（canceled:false 全成功）：文案不带「中途停止」，仍是「本次没有发现问题」',
+      !/中途停止/.test(g3.findingsText) && /本次没有发现问题/.test(g3.findingsText),
+      g3.findingsText.replace(/\s+/g, ' ').slice(0, 160));
 
     check('无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
