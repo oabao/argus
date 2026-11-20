@@ -134,7 +134,9 @@ const KNOWN_SILENT = new Set([
   'btnFindPrev', 'fsUp', 'fsMkdir', 'btnAgentTest', 'btnRmAdd', 'btnRaAdd',
   'btnKbAdd', 'btnKbGitAdd', 'btnTreeClear', 'btnKbBrSkip', 'btnLoginGo',
   'btnUserCreate', 'btnRuleAdd', 'btnBenchCopy', 'btnGlSearch', 'icCancel',  // 取消：浮层未激活时静默
-  'jrTab'           // 走读旅程标签：未加载差异时是 disabled 态，点击本就不该有反应
+  'jrTab',          // 走读旅程标签：未加载差异时是 disabled 态，点击本就不该有反应
+  // 详情面板的 4 个按钮：面板未打开时不可见/无反应（它们只在 openFindingDetail 之后才有意义）
+  'fdVerify', 'fdAdopt', 'fdDismiss', 'fdReopen', 'fdDone', 'fdClose'
 ]);
 
 // 已知失败但**不属于本组定位**的断言（几何归 u1、准确性归 u2、专项交互待补真实产物）。
