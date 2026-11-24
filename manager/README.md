@@ -36,22 +36,37 @@ node manager/manager.js 9000       # 换管理端口
 - **站点后台运行日志**：直接读 `<数据目录>/logs/run-*.jsonl`（v2.15.28 的功能），
   **站点挂了也能看**；支持类型 / 级别 / 关键字筛选。
 
-### 3) 开发
+### 3) 开发（仅本地 agent + TDD loop）
 
-P0 口径：**agent 只出「计划 + 补丁」**，管理服务在隔离工作区里应用并跑测试，人看完 diff 再合并。
+**前置条件：必须有本地 agent。** 桥接 `/status` 不通时，整个开发页签会被禁用并给出原因——
+模型直连读不到仓库，出不了可靠补丁，所以不做降级。
+
+流程是 **TDD 五步**，每步都要人点头：
 
 ```
-需求 → 新建隔离工作区（git worktree + dev/<id> 分支）
-     → 生成变更计划（agent，只读仓库）
-     → 生成补丁（agent 输出 unified diff）
-     → 应用补丁并提交（git apply --check → apply → commit，只在隔离分支）
-     → 跑测试（默认 tests/run-all.js --fast，可在 config.json 改 testCmd）
-     → 查看 diff
-     → 提升到主线（git merge --no-ff，要求主线干净）/ 丢弃并清理（删 worktree + 分支）
+需求
+ → 新建隔离工作区（git worktree + dev/<id> 分支）
+ → ① 生成用例补丁    agent 只写测试；守卫：补丁只许动 tests/ 与 app/test/
+ → ② 确认用例        人工确认后 git apply + commit（冻结，实现阶段不许再改测试）
+ → ③ 跑红            跑测试，**预期有用例失败**；全绿反而提示「新用例可能没断言到新行为」
+ → ④ 生成实现补丁    agent 照着刚提交的用例写实现；守卫：补丁不许动 tests/ 与 app/test/
+ → ⑤ 应用并跑绿      apply + commit + 跑测试
+ → 查看 diff → 提升到主线（git merge --no-ff）/ 丢弃并清理
 ```
 
-为什么不让 agent 直接写文件：本地 agent 桥接的白名单是只读的（`Read/Grep/Glob` + 只读 bash）。
-走「补丁 + git apply」既不需要放开写权限，也让每一步都可检查、可丢弃。
+两道路径守卫是这套流程的安全底线（`TEST_PATH_RE` / `IMPL_PATH_RE`）：
+
+| 步骤 | 允许改 | 拒绝 |
+|---|---|---|
+| ① 用例补丁 | `tests/`、`app/test/` | `app/src`、`app/public` …（写了实现就拒） |
+| ④ 实现补丁 | `app/`（不含 `app/data`、`app/test`）、`docs/`、`scripts/` | `tests/`、`app/test/`、`data/`、`VERSION` |
+
+> 「实现补丁不许动测试」是刻意设计：否则 agent 可以把断言改松来让测试变绿，TDD 就失效了。
+
+守卫可自测：`node manager/manager.js --selftest`（11 项，含「实现补丁动 tests/ → 拒绝」）。
+
+**为什么不让 agent 直接写文件**：桥接白名单是只读的（`Read/Grep/Glob` + 只读 bash）。
+走「补丁 + git apply」既不需要放开写权限，也让每一步都可检查、可丢弃，主线永远不受影响。
 
 ## 与站点发布流程的关系
 
@@ -80,3 +95,5 @@ manager/
 - 管理页本身没有登录：默认只监听 `127.0.0.1`。要对局域网开放，请自己加一层反向代理鉴权
   （它有权启动/停止站点，不能裸奔在公网）。
 - 「开发」页签的补丁质量取决于本地 agent 读仓库的能力；改坏了用「丢弃并清理」，主线不受影响。
+- 开发页签的完整链路（真实需求 → 用例 → 确认 → 红 → 实现 → 绿）尚未用真实需求跑通过一次，
+  当前只验证了：agent 门禁、路径守卫（--selftest 11 项）、工作区创建/补丁应用/回滚的接口路径。

@@ -176,37 +176,53 @@
     </div>
   </section>
 
-  <!-- ================= 开发 ================= -->
+  <!-- ================= 开发（仅本地 agent + TDD） ================= -->
   <section class="tab" id="tab-dev">
+    <div class="card" id="devGate" style="display:none">
+      <h2>开发功能不可用</h2>
+      <p class="hint" id="devGateMsg"></p>
+      <p class="hint">开发流程必须由 <b>本地 agent</b> 完成（它要能读整个仓库）。在站点「设置 → 用本地 code agent 解读」里开启并点「测试连接」，
+        或在下面填写正确的桥接地址。</p>
+      <div class="row">
+        <label class="f">桥接地址<input type="text" id="devBridgeUrl" style="min-width:260px"></label>
+        <button id="btnDevBridgeSave">保存并重试</button>
+      </div>
+    </div>
+
     <div class="card">
-      <h2>需求 → agent 改代码（隔离分支，人在最后确认）</h2>
-      <textarea id="devGoal" placeholder="例如：在「评审发现」面板加一个「只看人工确认过的问题」筛选，默认关闭；筛选状态要记住。&#10;约束：不要改 data/，不要引入 npm 依赖，必须过 tests 里的相关用例。"></textarea>
+      <h2>TDD 开发：先补用例 → 你确认 → 跑红 → 再写实现 → 跑绿</h2>
+      <textarea id="devGoal" placeholder="例如：在「评审发现」面板加一个「只看人工确认过的问题」筛选，默认关闭，筛选状态记住。&#10;约束：不要动 data/，不要引入 npm 依赖。"></textarea>
       <div class="row" style="margin-top:10px">
+        <span class="chip" id="devStage">未开工作区</span>
         <button id="btnDevOpen">新建隔离工作区</button>
-        <button id="btnDevPlan">生成变更计划</button>
-        <button id="btnDevPatch">生成补丁</button>
-        <button class="primary" id="btnDevApply">应用补丁并提交（隔离分支）</button>
-        <button id="btnDevTest">跑测试</button>
-        <button id="btnDevDiff">查看 diff</button>
+        <button id="btnDevTests">① 生成用例补丁</button>
+        <button class="primary" id="btnDevConfirm">② 确认用例（冻结并提交）</button>
+        <button id="btnDevRed">③ 跑红</button>
+        <button id="btnDevImpl">④ 生成实现补丁</button>
+        <button class="primary" id="btnDevGreen">⑤ 应用并跑绿</button>
+      </div>
+      <div class="row" style="margin-top:10px">
         <span style="flex:1"></span>
+        <button id="btnDevDiff">查看 diff</button>
         <button id="btnDevPromote">提升到主线</button>
         <button class="danger" id="btnDevClose">丢弃并清理</button>
       </div>
       <p class="hint" style="margin:8px 0 0" id="devMeta">未开工作区。</p>
       <p class="hint" style="margin:4px 0 0">
-        P0 口径：agent 只出「计划 + 补丁」，由管理服务在 <code>.devwt/&lt;id&gt;</code>（独立 git 分支）上
-        <code>git apply</code> 并跑测试；你看完 diff 再「提升到主线」。改坏了只需「丢弃并清理」，主线不受影响。
+        两道硬闸门：<b>① 用例补丁只许动 <code>tests/</code> 与 <code>app/test/</code></b>；<b>② 实现补丁不许动测试</b>（防止「改测试让它变绿」）。补丁由本服务在
+        <code>.devwt/&lt;id&gt;</code>（独立分支）上 <code>git apply</code>，主线不受影响，改坏了「丢弃」即可。
       </p>
     </div>
 
     <div class="grid2">
-      <div class="card"><h2>变更计划</h2><pre id="devPlan" style="min-height:120px">—</pre></div>
-      <div class="card"><h2>补丁</h2><pre id="devPatch" style="min-height:120px">—</pre></div>
+      <div class="card"><h2>① 用例补丁（tests/）</h2><pre id="devTestsPatch" style="min-height:130px">—</pre></div>
+      <div class="card"><h2>④ 实现补丁（app/）</h2><pre id="devImplPatch" style="min-height:130px">—</pre></div>
     </div>
     <div class="grid2">
-      <div class="card"><h2>测试输出</h2><pre id="devTest" style="min-height:120px">—</pre></div>
-      <div class="card"><h2>diff</h2><pre id="devDiff" style="min-height:120px">—</pre></div>
+      <div class="card"><h2>③ 跑红（预期失败）</h2><pre id="devRed" style="min-height:110px">—</pre></div>
+      <div class="card"><h2>⑤ 跑绿（预期通过）</h2><pre id="devGreen" style="min-height:110px">—</pre></div>
     </div>
+    <div class="card"><h2>变更计划 / diff</h2><pre id="devDiff" style="min-height:110px">—</pre></div>
   </section>
 </main>
 <div class="toast" id="toast"></div>
@@ -276,22 +292,8 @@
       pk.dataset.sig = (s.packages||[]).join(',');
     }
 
-    // 开发状态
-    const d = s.dev || {};
-    $('devMeta').textContent = d.id
-      ? ('工作区 ' + d.branch + ' · 状态 ' + d.status + (d.hasWorkspace ? '' : '（目录已不存在）'))
-      : '未开工作区。';
-    $('btnDevPlan').disabled = !d.id || d.status === 'planning' || d.status === 'patching';
-    $('btnDevPatch').disabled = !d.id || d.status === 'planning' || d.status === 'patching';
-    $('btnDevApply').disabled = !d.patch;
-    $('btnDevTest').disabled = !d.id;
-    $('btnDevDiff').disabled = !d.id;
-    $('btnDevPromote').disabled = !d.id;
-    $('btnDevClose').disabled = !d.id;
-    if (d.plan) $('devPlan').textContent = d.plan;
-    if (d.patch) $('devPatch').textContent = d.patch.length > 20000 ? (d.patch.slice(0,20000)+'\n…（已截断）') : d.patch;
-    if (d.testOut) $('devTest').textContent = d.testOut;
-    if (d.error) $('devMeta').textContent += ' · 错误：' + d.error;
+    // 开发状态（TDD）
+    renderDev(s.dev || {}, (s.dev && s.dev.stage) || 'idle');
   }
 
   async function refresh(){ try { renderState(await api('/api/state')); } catch(e){ $('chipRun').textContent='管理服务连接失败'; $('chipRun').className='chip err'; } }
@@ -369,44 +371,104 @@
   $('lgLevel').addEventListener('change', loadAppLog);
   let qT=0; $('lgQ').addEventListener('input', ()=>{ clearTimeout(qT); qT=setTimeout(loadAppLog, 400); });
 
-  // ---- 开发 ----
+  // ---- 开发（TDD，仅本地 agent）----
   const devGoal = () => $('devGoal').value.trim();
-  async function devOp(path, label, extra){
+  const agentOk = () => !!(S && S.bridge && S.bridge.ok);
+  const STAGE_LABEL = {
+    idle: '未开工作区', opened: '工作区已建 · 等生成用例', 'tests-drafting': '① 正在生成用例补丁…',
+    'tests-drafted': '① 用例补丁待你确认', 'tests-confirmed': '② 用例已冻结 · 可跑红/写实现',
+    'red-running': '③ 正在跑红…', 'red-ran': '③ 跑红完成', 'impl-drafting': '④ 正在生成实现补丁…',
+    'impl-drafted': '④ 实现补丁待应用', green: '⑤ 跑绿通过 · 可提升到主线', 'green-failed': '⑤ 跑绿失败',
+    error: '出错'
+  };
+  function renderDev(d, stage) {
+    const gate = $('devGate');
+    // 没有本地 agent：整页禁用并说明原因（用户明确要求）
+    gate.style.display = agentOk() ? 'none' : '';
+    if (!agentOk()) {
+      $('devGateMsg').textContent = (S && S.bridge && S.bridge.error) || '桥接不可用';
+      $('devBridgeUrl').value = (S && S.cfg && S.cfg.bridgeUrl) || '';
+    }
+    const dis = !agentOk();
+    ['btnDevOpen','btnDevTests','btnDevImpl','btnDevDiff','btnDevPromote','btnDevClose','btnDevRed','btnDevGreen','btnDevConfirm']
+      .forEach(id => { if ($(id)) $(id).disabled = false; });
+
+    const hasWs = !!(d && d.id);
+    const confirmed = !!(d && d.testsConfirmedAt);
+    $('btnDevOpen').disabled = dis || hasWs;
+    $('btnDevTests').disabled = dis || !hasWs || confirmed;
+    $('btnDevConfirm').disabled = dis || !(d && d.testsPatch) || confirmed;
+    $('btnDevRed').disabled = dis || !confirmed;
+    $('btnDevImpl').disabled = dis || !confirmed || !!(d && d.implPatch);
+    $('btnDevGreen').disabled = dis || !(d && d.implPatch) || (d && d.status === 'green');
+    $('btnDevDiff').disabled = dis || !hasWs;
+    $('btnDevPromote').disabled = dis || !(d && d.status === 'green');
+    $('btnDevClose').disabled = !hasWs;
+    if (dis) { $('btnDevOpen').disabled = true; $('btnDevTests').disabled = true; $('btnDevImpl').disabled = true; }
+
+    $('devStage').textContent = STAGE_LABEL[stage] || stage || '未开工作区';
+    $('devStage').className = 'chip ' + (stage === 'green' ? 'on' : (stage === 'error' || stage === 'green-failed' ? 'err' : (hasWs ? 'warn' : 'off')));
+    $('devMeta').textContent = hasWs
+      ? ('工作区 ' + d.branch + ' · 阶段 ' + (STAGE_LABEL[stage] || stage) +
+         (confirmed ? ' · 用例已于 ' + (d.testsConfirmedAt || '').slice(11, 19) + ' 冻结' : '') +
+         (d.error ? ' · 错误：' + d.error : ''))
+      : (agentOk() ? '未开工作区。先写需求 → 新建隔离工作区 → 生成用例补丁。' : '本地 agent 不可用，开发功能已禁用。');
+    if (d && d.testsPatch) $('devTestsPatch').textContent = d.testsPatch.length > 20000 ? d.testsPatch.slice(0,20000)+'\n…（已截断）' : d.testsPatch;
+    if (d && d.implPatch) $('devImplPatch').textContent = d.implPatch.length > 20000 ? d.implPatch.slice(0,20000)+'\n…（已截断）' : d.implPatch;
+    if (d && d.redOut) $('devRed').textContent = d.redOut;
+    if (d && d.greenOut) $('devGreen').textContent = d.greenOut;
+    if (d && d.plan) $('devDiff').textContent = d.plan;
+  }
+  async function devOp(path, label, extra) {
     $('devMeta').textContent = label + '…';
     try {
-      const r = await api(path, Object.assign({ goal: devGoal() }, extra||{}));
+      const r = await api(path, Object.assign({ goal: devGoal() }, extra || {}));
       if (r.ok === false) throw new Error(r.error || '失败');
       toast(label + '完成');
-      if (r.plan) $('devPlan').textContent = r.plan;
-      if (r.patch) $('devPatch').textContent = r.patch;
-      if (r.out) $('devTest').textContent = r.out;
-      if (r.stat || r.diff) $('devDiff').textContent = (r.stat||'') + '\n' + (r.diff||'');
-    } catch(e){ toast(label + '失败：' + e.message); }
+      if (r.patch) {
+        if (/^test|用例/.test(label)) $('devTestsPatch').textContent = r.patch;
+        else $('devImplPatch').textContent = r.patch;
+      }
+      if (r.out) {
+        if (/红/.test(label)) $('devRed').textContent = r.out; else $('devGreen').textContent = r.out;
+        if (/红/.test(label)) {
+          const failing = r.code !== 0;
+          toast(failing ? '跑红符合预期（有用例失败）' : '注意：全部通过 —— 新用例可能没断言到新行为');
+        }
+      }
+      if (r.stat || r.diff) $('devDiff').textContent = (r.stat || '') + '\n' + (r.diff || '');
+    } catch (e) { toast(label + '失败：' + e.message); }
     await refresh();
   }
-  $('btnDevOpen').addEventListener('click', async ()=>{
+  $('btnDevBridgeSave').addEventListener('click', async () => {
+    try { await api('/api/config', { bridgeUrl: $('devBridgeUrl').value.trim() }); toast('桥接地址已保存'); await refresh(); }
+    catch (e) { toast(e.message); }
+  });
+  $('btnDevOpen').addEventListener('click', async () => {
+    if (!agentOk()) return toast('本地 agent 不可用');
     if (!devGoal()) return toast('先写需求');
-    try { await api('/api/dev/open', { goal: devGoal() }); toast('工作区已建（隔离分支）'); } catch(e){ toast(e.message); }
+    try { await api('/api/dev/open', { goal: devGoal() }); toast('隔离工作区已建（分支 dev/<id>）'); } catch (e) { toast(e.message); }
     await refresh();
   });
-  $('btnDevPlan').addEventListener('click', ()=>devOp('/api/dev/plan','生成计划'));
-  $('btnDevPatch').addEventListener('click', ()=>devOp('/api/dev/patch','生成补丁'));
-  $('btnDevApply').addEventListener('click', async ()=>{
-    if (!confirm('把补丁应用到隔离分支并提交？主线不受影响，之后还能丢弃。')) return;
-    await devOp('/api/dev/apply','应用补丁');
+  $('btnDevTests').addEventListener('click', () => devOp('/api/dev/tests', '①生成用例补丁'));
+  $('btnDevConfirm').addEventListener('click', async () => {
+    if (!confirm('确认这批用例就是你要的行为？确认后冻结并提交，实现阶段不允许再改测试。')) return;
+    await devOp('/api/dev/confirm', '②确认用例');
   });
-  $('btnDevTest').addEventListener('click', async ()=>{
-    $('devMeta').textContent = '跑测试（可能要几分钟）…';
-    await devOp('/api/dev/test','跑测试');
+  $('btnDevRed').addEventListener('click', () => devOp('/api/dev/red', '③跑红'));
+  $('btnDevImpl').addEventListener('click', () => devOp('/api/dev/impl', '④生成实现补丁'));
+  $('btnDevGreen').addEventListener('click', async () => {
+    if (!confirm('应用实现补丁并跑测试？（只在隔离分支上）')) return;
+    await devOp('/api/dev/green', '⑤跑绿');
   });
-  $('btnDevDiff').addEventListener('click', ()=>devOp('/api/dev/diff','读取 diff'));
-  $('btnDevPromote').addEventListener('click', async ()=>{
-    if (!confirm('把隔离分支合并到当前分支（主线）？合并后需要重启站点才生效。')) return;
-    await devOp('/api/dev/promote','合并到主线');
+  $('btnDevDiff').addEventListener('click', () => devOp('/api/dev/diff', '读取 diff'));
+  $('btnDevPromote').addEventListener('click', async () => {
+    if (!confirm('把隔离分支合并到当前分支（主线）？合并后要重启站点才生效。')) return;
+    await devOp('/api/dev/promote', '合并到主线');
   });
-  $('btnDevClose').addEventListener('click', async ()=>{
-    if (!confirm('丢弃这个工作区与分支？所有未合并的改动都会消失。')) return;
-    await devOp('/api/dev/close','丢弃');
+  $('btnDevClose').addEventListener('click', async () => {
+    if (!confirm('丢弃工作区与分支？未合并的改动都会消失。')) return;
+    await devOp('/api/dev/close', '丢弃');
   });
 
   // ---- 轮询 ----

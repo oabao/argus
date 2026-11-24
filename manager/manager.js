@@ -278,17 +278,72 @@ function tailRunlog(opts) {
   return { entries: out.slice(-(Number(o.limit) || 300)), files };
 }
 
-// ---------------- 开发工作区（git worktree + 补丁） ----------------
-// P0 口径：agent 只出「计划」和「统一 diff 补丁」，由本服务在隔离分支上 `git apply` 并跑测试，
-// 人看完 diff 再「提升到主线」。这样不需要给 agent 写文件权限，改坏了也只需丢弃 worktree。
-const dev = { id: null, dir: null, branch: null, status: 'idle', plan: '', patch: '', testOut: '', error: '', startedAt: 0 };
+// ---------------- 开发工作区（git worktree + 补丁 + TDD 两段） ----------------
+// 硬约束（用户明确要求）：
+//   ① **必须有本地 agent**：没有 agent 就不给开发（模型直连读不到仓库，出不了可靠补丁）；
+//   ② **TDD loop**：先在 tests/（含 app/test/）补用例 → 人工确认用例 → 跑红 → 再生成实现 → 跑绿。
+//      用「补丁 + git apply」而不是放开 agent 写权限：每步可检查、可丢弃，主线不受影响。
+//   ③ 路径守卫：用例补丁只许动测试；实现补丁**不许动测试**（否则就成了「改测试让它变绿」）。
+const TEST_PATH_RE = /^(tests\/|app\/test\/)/;
+const IMPL_PATH_RE = /^(app\/(?!data\/|test\/)|docs\/|scripts\/)/;
+
+const dev = {
+  id: null, dir: null, branch: null, status: 'idle',
+  plan: '', testsPatch: '', implPatch: '', testOut: '', error: '', startedAt: 0,
+  testsConfirmedAt: '', redOut: '', greenOut: ''
+};
 
 function devState() {
   return {
     id: dev.id, dir: dev.dir, branch: dev.branch, status: dev.status,
-    plan: dev.plan, patch: dev.patch, testOut: dev.testOut, error: dev.error,
-    startedAt: dev.startedAt, hasWorkspace: !!(dev.dir && fs.existsSync(dev.dir))
+    plan: dev.plan, testsPatch: dev.testsPatch, implPatch: dev.implPatch,
+    testOut: dev.testOut, error: dev.error, startedAt: dev.startedAt,
+    testsConfirmedAt: dev.testsConfirmedAt, redOut: dev.redOut, greenOut: dev.greenOut,
+    hasWorkspace: !!(dev.dir && fs.existsSync(dev.dir))
   };
+}
+
+// 本地 agent 可用性：开发功能的前置条件
+async function bridgeReady() {
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 1800);
+    const r = await fetch(String(cfg.bridgeUrl).replace(/\/+$/, '') + '/status', { signal: ctrl.signal });
+    clearTimeout(t);
+    if (!r.ok) return { ok: false, error: '桥接返回 HTTP ' + r.status };
+    const j = await r.json().catch(() => ({}));
+    return { ok: true, agent: j.agent || '', version: j.version || '' };
+  } catch (e) {
+    return { ok: false, error: '连不上本地 agent 桥接（' + cfg.bridgeUrl + '）：开发功能必须有本地 agent，请在站点设置里开启并测试连接' };
+  }
+}
+
+// 从补丁里抽所有被改动的文件路径（兼容 a/ b/ 前缀与 /dev/null）
+function patchPaths(patch) {
+  const out = new Set();
+  for (const line of String(patch || '').split('\n')) {
+    const m = /^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\s]+)/.exec(line);
+    if (!m) continue;
+    const p = m[1].trim();
+    if (!p || p === '/dev/null') continue;
+    out.add(p.replace(/^[ab]\//, ''));
+  }
+  return [...out];
+}
+// 校验补丁只动允许的路径；返回 { ok, bad: [...] }
+function guardPaths(patch, allowRe, allowLabel) {
+  const paths = patchPaths(patch);
+  if (!paths.length) return { ok: false, bad: [], error: '补丁里没有识别到被改动的文件' };
+  const bad = paths.filter(p => !allowRe.test(p));
+  if (bad.length) return { ok: false, bad, error: '补丁动了不允许的路径（本步只允许 ' + allowLabel + '）：' + bad.slice(0, 6).join('、') };
+  return { ok: true, paths };
+}
+function stageOf() {
+  if (!dev.dir) return 'idle';
+  if (dev.status === 'tests-drafted') return 'tests-confirm';
+  if (dev.testsConfirmedAt && !dev.implPatch) return 'impl-needed';
+  if (dev.implPatch) return 'impl-drafted';
+  return dev.status;
 }
 
 async function devOpen(goal) {
@@ -299,7 +354,10 @@ async function devOpen(goal) {
   const branch = 'dev/' + id;
   const r = await sh('git', ['-C', ROOT, 'worktree', 'add', '-b', branch, dir, 'HEAD'], { cwd: ROOT });
   if (r.code !== 0) return { ok: false, error: '建隔离工作区失败：' + (r.err || r.out).slice(0, 300) };
-  Object.assign(dev, { id, dir, branch, status: 'opened', plan: '', patch: '', testOut: '', error: '', startedAt: Date.now() });
+  Object.assign(dev, {
+    id, dir, branch, status: 'opened', plan: '', testsPatch: '', implPatch: '',
+    testOut: '', error: '', startedAt: Date.now(), testsConfirmedAt: '', redOut: '', greenOut: ''
+  });
   return { ok: true, state: devState(), goal: String(goal || '') };
 }
 
@@ -309,7 +367,10 @@ async function devClose(discard) {
   await sh('git', ['-C', ROOT, 'worktree', 'remove', '--force', d]);
   try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) { /* silent-ok: 目录可能已被 worktree remove 清掉 */ }
   if (discard !== false && b) await sh('git', ['-C', ROOT, 'branch', '-D', b]);
-  Object.assign(dev, { id: null, dir: null, branch: null, status: 'idle', plan: '', patch: '', testOut: '', error: '' });
+  Object.assign(dev, {
+    id: null, dir: null, branch: null, status: 'idle', plan: '', testsPatch: '', implPatch: '',
+    testOut: '', error: '', testsConfirmedAt: '', redOut: '', greenOut: ''
+  });
   return { ok: true };
 }
 
@@ -360,7 +421,10 @@ const server = http.createServer(async (req, res) => {
     if (p === '/' || p === '/index.html') return text(res, 200, PAGE, 'text/html; charset=utf-8');
     if (p === '/api/state') {
       await probe();
-      return json(res, 200, stateOf());
+      const stt = stateOf();
+      stt.bridge = await bridgeReady();
+      stt.dev.stage = stageOf();
+      return json(res, 200, stt);
     }
     if (p === '/api/config' && req.method === 'POST') {
       const b = await readBody(req);
@@ -420,41 +484,119 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: false, error: e.message, state: devState() });
       }
     }
-    if (p === '/api/dev/patch' && req.method === 'POST') {
-      if (!dev.dir) return json(res, 400, { ok: false, error: '先「新建开发工作区」' });
+    // ---- TDD 第 1 步：先补测试用例（只许动 tests/ 与 app/test/） ----
+    if (p === '/api/dev/tests' && req.method === 'POST') {
+      const br = await bridgeReady();
+      if (!br.ok) return json(res, 400, { ok: false, error: br.error });
+      if (!dev.dir) return json(res, 400, { ok: false, error: '先「新建隔离工作区」' });
+      if (dev.testsPatch && dev.testsConfirmedAt) return json(res, 400, { ok: false, error: '用例已确认冻结，不能再改（要改用例就丢弃重开）' });
       const b = await readBody(req);
       const goal = String(b.goal || '').trim();
       if (!goal) return json(res, 400, { ok: false, error: '需求不能为空' });
-      dev.status = 'patching'; dev.error = '';
+      dev.status = 'tests-drafting'; dev.error = '';
       try {
-        const q = '你是「智鉴 Argus v2」的资深工程师。仓库就在你的工作目录里，请先 Read/Grep 核对真实代码，然后**只输出一个 unified diff 补丁**' +
-          '（git diff 格式，能直接被 `git apply` 应用；不要 markdown 围栏、不要解释文字）。\n' +
-          '硬约束：不要动 data/、不要动 dist/、不要引入 npm 依赖、不要改 VERSION；新增文件用 `--- /dev/null` 形式。\n' +
-          '需求：\n' + goal + (dev.plan ? '\n\n你之前的计划（可微调）：\n' + dev.plan : '');
+        const q = '你是「智鉴 Argus v2」的资深工程师，现在处于 **TDD 第一步：只写测试，不写实现**。\n' +
+          '仓库就在你的工作目录里，请先 Read/Grep 摸清现有测试的写法（tests/ 与 app/test/），然后**只输出一个 unified diff 补丁**' +
+          '（git diff 格式，能直接被 `git apply`；不要 markdown 围栏、不要解释）。\n' +
+          '硬约束：\n' +
+          '· 本步**只允许改 tests/ 与 app/test/ 下的文件**；绝不许改 app/src、app/public 等实现代码（改了会被拒绝）。\n' +
+          '· 用例必须能跑：沿用现有测试框架（零依赖 node 脚本，末尾输出「结果：N 通过，M 失败」）；文件名放在对应目录、命名与现有风格一致。\n' +
+          '· 用例要**先失败**（因为实现还不存在）：断言新行为，而不是断言现状。\n' +
+          '· 每条断言名称带上可检索的前缀（例如 FEAT-01 …），并在文件头注释里写清这条用例在验证什么。\n' +
+          '需求：\n' + goal;
         const raw = await askBridge(q, dev.dir);
         const patch = extractPatch(raw);
-        if (!patch) throw new Error('agent 没有给出可识别的补丁（需要 ```diff 或 diff --git 开头的内容）');
-        dev.patch = patch;
-        const chk = await applyPatch(true);
-        if (!chk.ok) throw new Error('补丁校验失败：' + chk.error);
-        dev.status = 'patched';
-        return json(res, 200, { ok: true, patch, state: devState() });
+        if (!patch) throw new Error('agent 没有给出可识别的补丁');
+        const guard = guardPaths(patch, TEST_PATH_RE, 'tests/ 与 app/test/（第一步只写测试）');
+        if (!guard.ok) throw new Error(guard.error);
+        dev.testsPatch = patch;
+        dev.implPatch = '';
+        dev.testsConfirmedAt = '';
+        const ap = await applyPatchText(patch, true);
+        if (!ap.ok) throw new Error('用例补丁校验失败：' + ap.error);
+        dev.status = 'tests-drafted';
+        return json(res, 200, { ok: true, patch, paths: guard.paths, state: devState() });
       } catch (e) {
         dev.status = 'error'; dev.error = e.message;
         return json(res, 200, { ok: false, error: e.message, state: devState() });
       }
     }
-    if (p === '/api/dev/apply' && req.method === 'POST') {
-      if (!dev.patch) return json(res, 400, { ok: false, error: '还没有补丁' });
-      const r = await applyPatch(false);
-      if (!r.ok) { dev.error = r.error; return json(res, 200, { ok: false, error: r.error }); }
-      const c = await sh('git', ['-C', dev.dir, 'add', '-A']);
-      if (c.code !== 0) return json(res, 200, { ok: false, error: 'git add 失败：' + c.err.slice(0, 200) });
-      const cm = await sh('git', ['-C', dev.dir, 'commit', '-m', 'dev: ' + (cfg.version === 'source' ? 'agent patch' : 'agent patch'), '--no-verify']);
-      dev.status = 'applied';
-      const diff = await sh('git', ['-C', dev.dir, 'show', '--stat', '--oneline', 'HEAD']);
-      return json(res, 200, { ok: true, commit: (cm.out || '').trim().split('\n')[0], stat: diff.out, state: devState() });
+
+    // ---- TDD 第 2 步：人工确认用例（冻结并提交到隔离分支） ----
+    if (p === '/api/dev/confirm' && req.method === 'POST') {
+      if (!dev.dir || !dev.testsPatch) return json(res, 400, { ok: false, error: '还没有用例补丁' });
+      const ap = await applyPatchText(dev.testsPatch, false);
+      if (!ap.ok) return json(res, 200, { ok: false, error: '应用用例补丁失败：' + ap.error });
+      await sh('git', ['-C', dev.dir, 'add', '-A']);
+      const cm = await sh('git', ['-C', dev.dir, 'commit', '-m', 'test: 先补用例（TDD 第 1 步，人工已确认）', '--no-verify']);
+      if (cm.code !== 0) return json(res, 200, { ok: false, error: '提交用例失败：' + (cm.err || cm.out).slice(0, 200) });
+      dev.testsConfirmedAt = new Date().toISOString();
+      dev.status = 'tests-confirmed';
+      return json(res, 200, { ok: true, commit: (cm.out || '').trim().split('\n')[0], state: devState() });
     }
+
+    // ---- TDD 第 3 步：跑红（复核「用例确实在断言新行为」，不是空跑） ----
+    if (p === '/api/dev/red' && req.method === 'POST') {
+      if (!dev.testsConfirmedAt) return json(res, 400, { ok: false, error: '先确认用例（第 2 步）' });
+      dev.status = 'red-running';
+      const cmd = String((cfg.redCmd || cfg.testCmd || 'node tests/run-all.js --fast'));
+      const parts = cmd.split(/\s+/);
+      const r = await sh(parts[0], parts.slice(1), { cwd: dev.dir });
+      dev.redOut = (r.out + '\n' + r.err).trim().slice(-8000);
+      dev.status = 'red-ran';
+      // 红是**预期**：code!==0 说明新用例确实在失败；code===0 反而要提醒（可能用例没断到东西）
+      return json(res, 200, { ok: true, expectFail: true, code: r.code, out: dev.redOut });
+    }
+
+    // ---- TDD 第 4 步：生成实现（只许动 app/，**不许动测试**） ----
+    if (p === '/api/dev/impl' && req.method === 'POST') {
+      const br = await bridgeReady();
+      if (!br.ok) return json(res, 400, { ok: false, error: br.error });
+      if (!dev.testsConfirmedAt) return json(res, 400, { ok: false, error: 'TDD 顺序：先补用例并确认，再生成实现' });
+      const b = await readBody(req);
+      const goal = String(b.goal || '').trim();
+      if (!goal) return json(res, 400, { ok: false, error: '需求不能为空' });
+      dev.status = 'impl-drafting'; dev.error = '';
+      try {
+        const q = '你是「智鉴 Argus v2」的资深工程师，现在处于 **TDD 第二步：让刚提交的用例变绿**。\n' +
+          '仓库就在你的工作目录里：先用 Read/Grep 看 git 最新提交里新加的测试（`git show --stat HEAD` + 读那些文件），' +
+          '再读相关实现，然后**只输出一个 unified diff 补丁**（git diff 格式，能直接被 `git apply`；不要围栏、不要解释）。\n' +
+          '硬约束：\n' +
+          '· **绝不许改测试文件**（tests/、app/test/ 下的一律不许动）——改了会被拒绝；只能改实现让它符合用例。\n' +
+          '· 不要动 data/、dist/、不要引入 npm 依赖、不要改 VERSION。\n' +
+          '· 修根因，不要为了让断言过而写特例。\n' +
+          '需求：\n' + goal;
+        const raw = await askBridge(q, dev.dir);
+        const patch = extractPatch(raw);
+        if (!patch) throw new Error('agent 没有给出可识别的补丁');
+        const guard = guardPaths(patch, IMPL_PATH_RE, 'app/（不含 app/data、app/test）、docs/、scripts/');
+        if (!guard.ok) throw new Error(guard.error);
+        dev.implPatch = patch;
+        const ap = await applyPatchText(patch, true);
+        if (!ap.ok) throw new Error('实现补丁校验失败：' + ap.error);
+        dev.status = 'impl-drafted';
+        return json(res, 200, { ok: true, patch, paths: guard.paths, state: devState() });
+      } catch (e) {
+        dev.status = 'error'; dev.error = e.message;
+        return json(res, 200, { ok: false, error: e.message, state: devState() });
+      }
+    }
+
+    // ---- TDD 第 5 步：应用实现并跑绿 ----
+    if (p === '/api/dev/green' && req.method === 'POST') {
+      if (!dev.implPatch) return json(res, 400, { ok: false, error: '还没有实现补丁' });
+      const ap = await applyPatchText(dev.implPatch, false);
+      if (!ap.ok) return json(res, 200, { ok: false, error: '应用实现补丁失败：' + ap.error });
+      await sh('git', ['-C', dev.dir, 'add', '-A']);
+      const cm = await sh('git', ['-C', dev.dir, 'commit', '-m', 'feat: 实现让用例变绿（TDD 第 2 步）', '--no-verify']);
+      const cmd = String(cfg.testCmd || 'node tests/run-all.js --fast');
+      const parts = cmd.split(/\s+/);
+      const r = await sh(parts[0], parts.slice(1), { cwd: dev.dir });
+      dev.greenOut = (r.out + '\n' + r.err).trim().slice(-8000);
+      dev.status = r.code === 0 ? 'green' : 'green-failed';
+      return json(res, 200, { ok: r.code === 0, code: r.code, commit: (cm.out || '').trim().split('\n')[0], out: dev.greenOut });
+    }
+
     if (p === '/api/dev/test' && req.method === 'POST') {
       if (!dev.dir) return json(res, 400, { ok: false, error: '没有工作区' });
       dev.status = 'testing'; dev.testOut = '';
@@ -498,10 +640,10 @@ function extractPatch(raw) {
   if (at < 0) return '';
   return body.slice(at).trim() + '\n';
 }
-async function applyPatch(checkOnly) {
-  if (!dev.dir || !dev.patch) return { ok: false, error: '没有补丁' };
+async function applyPatchText(patch, checkOnly) {
+  if (!dev.dir || !patch) return { ok: false, error: '没有补丁' };
   const pf = path.join(dev.dir, '.argus-dev.patch');
-  try { fs.writeFileSync(pf, dev.patch, 'utf8'); } catch (e) { return { ok: false, error: '补丁写盘失败' }; }
+  try { fs.writeFileSync(pf, patch, 'utf8'); } catch (e) { return { ok: false, error: '补丁写盘失败' }; }
   const args = ['-C', dev.dir, 'apply', checkOnly ? '--check' : ''].filter(Boolean).concat([pf]);
   const r = await sh('git', args);
   try { if (!checkOnly) fs.unlinkSync(pf); } catch (e) { /* silent-ok: 临时补丁文件删不掉不影响结果 */ }
@@ -540,4 +682,37 @@ function listen() {
     } catch (e) { /* silent-ok: 清理只是提示 */ }
   });
 }
+// ---------------- 自检（--selftest）：不联网、不起站点，只验路径守卫与补丁解析 ----------------
+// 为什么要有：TDD 两道闸门（用例补丁只能动 tests/、实现补丁不许动 tests/）是这套流程的
+// 安全底线，改一行正则就可能静默失效。这里用固定样本把它钉住，可随时 `node manager/manager.js --selftest`。
+if (process.argv.includes('--selftest')) {
+  const cases = [
+    ['用例补丁只动 tests/ → 通过', 'diff --git a/tests/checks/x.js b/tests/checks/x.js\n--- a/tests/checks/x.js\n+++ b/tests/checks/x.js', TEST_PATH_RE, true],
+    ['用例补丁动 app/ → 拒绝', 'diff --git a/app/public/app.js b/app/public/app.js\n--- a/app/public/app.js\n+++ b/app/public/app.js', TEST_PATH_RE, false],
+    ['用例补丁动 app/test/ → 通过', '+++ b/app/test/ui_x.js', TEST_PATH_RE, true],
+    ['实现补丁动 app/src → 通过', '+++ b/app/src/http/api.js', IMPL_PATH_RE, true],
+    ['实现补丁动 app/public → 通过', '+++ b/app/public/app.js', IMPL_PATH_RE, true],
+    ['实现补丁动 tests/ → 拒绝（禁止改测试让它变绿）', '+++ b/tests/checks/x.js', IMPL_PATH_RE, false],
+    ['实现补丁动 app/test/ → 拒绝', '+++ b/app/test/ui_x.js', IMPL_PATH_RE, false],
+    ['实现补丁动 app/data/ → 拒绝', '+++ b/app/data/settings.json', IMPL_PATH_RE, false],
+    ['实现补丁动 data/ → 拒绝', '+++ b/data/reviews/x.json', IMPL_PATH_RE, false],
+    ['实现补丁动 VERSION → 拒绝', '+++ b/VERSION', IMPL_PATH_RE, false]
+  ];
+  let bad = 0;
+  for (const [name, patch, re, expectOk] of cases) {
+    const r = guardPaths(patch, re, 'x');
+    const ok = (!!r.ok) === expectOk;
+    if (!ok) bad++;
+    console.log((ok ? '  ✓ ' : '  ✗ ') + name + (ok ? '' : '（实际 ' + (r.ok ? '通过' : '拒绝: ' + r.error) + '）'));
+  }
+  // 补丁抽取
+  const sample = '好的，补丁如下：\n```diff\n' + cases[0][1] + '\n```\n以上。';
+  const ex = extractPatch(sample);
+  const okEx = /^diff --git/.test(ex) && !/```/.test(ex);
+  if (!okEx) bad++;
+  console.log((okEx ? '  ✓ ' : '  ✗ ') + '从带围栏的回答里抽出纯补丁');
+  console.log(bad ? '\n自检失败：' + bad + ' 项' : '\n自检通过');
+  process.exit(bad ? 1 : 0);
+}
+
 listen();
