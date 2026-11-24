@@ -1,62 +1,70 @@
 {
-  "_comment": "u5 控件巡检登记在案的已知问题。命中者记为 skip（报告会列出），不算通过；修好后必须从 u5 的 KNOWN_SILENT / KNOWN_FAIL 与本文件同时删除。",
-  "updatedAt": "2026-11-20",
+  "_comment": "u5 控件巡检登记在案的已知问题。命中者记为 skip（报告会列出），不算通过；修好后必须从 u5 的 KNOWN_SILENT / KNOWN_FAIL 与本文件同时删除（u5 末尾有双向对账的棘轮断言）。（F-03 已于 2026-11-21 撤销：实测弹窗可正常打开，原登记是用例点到了隐藏按钮；F-01/F-02 已于 2026-11-21 修复，见 fixedIssues）",
+  "updatedAt": "2026-11-21",
   "knownIssues": [
-    {
-      "id": "F-03",
-      "kind": "缺陷",
-      "scope": "ACC-07 目录选择弹窗",
-      "symptom": "点击输入框旁的「浏览…」（#btnPickRepo）后，fsMask 仍是 hidden，没有原生对话框，也没有 toast —— 完全没反应，用户不知道是没点到还是坏了。弹窗内部结构（上级/新建文件夹/选此目录）都在，说明只是打开链路断了。",
-      "suggestion": "在 btnPickRepo 的 click 里补：先 POST /api/fs/list 再 openMask(fsMask)；请求失败要给 toast 说明原因。"},
-    {
-      "id": "F-01",
-      "kind": "体验",
-      "scope": "表单提交类按钮（15 个）",
-      "symptom": "空表单直接点提交，界面没有任何校验提示（不 toast、不标红、按钮也不置灰）。用户不知道是没生效还是要求没填。",
-      "controls": ["btnFindPrev","fsUp","fsMkdir","btnAgentTest","btnRmAdd","btnRaAdd","btnKbAdd","btnKbGitAdd","btnTreeClear","btnKbBrSkip","btnLoginGo","btnUserCreate","btnRuleAdd","btnBenchCopy","btnGlSearch"],
-      "suggestion": "统一改成「必填项未填 → 输入框标红 + 一行说明」；或在未满足时置灰并 title 写原因。"},
-    {
-      "id": "F-02",
-      "kind": "体验",
-      "scope": "前置未满足时静默的 9 个按钮",
-      "symptom": "没选仓库点「加载仓库」、没打开说明卡点「上一条/下一条/解读/提问」、没排队点「取消排队」、浮层未激活点「发布评论/取消」，全部无反馈。",
-      "controls": ["btnLoadRepo","btnFetch","btnFindNext","btnExplain","btnAsk","jrQueueCancel","icSend","selAskBtn","icCancel"],
-      "suggestion": "统一 toast 一句「请先…」，或按状态置灰。"},
     {
       "id": "Q-01",
       "kind": "判据",
       "scope": "[I] 代表控件几何",
       "symptom": "未加载 diff 时工具条区块 rect 全 0，几何断言无意义。",
-      "suggestion": "几何归 u1-layout（已覆盖三档视口），u5 不重复判。"},
+      "suggestion": "几何归 u1-layout（已覆盖三档视口），u5 不重复判。"
+    },
     {
       "id": "Q-02",
       "kind": "判据",
       "scope": "[G] 长列表弹窗滚动",
       "symptom": "注入 120 条产物后弹窗里 rows=0，注入方式未生效。",
-      "suggestion": "改成直接写 store 文件再打开弹窗（照 c4 的做法）。"},
+      "suggestion": "改成直接写 store 文件再打开弹窗（照 c4 的做法）。"
+    },
     {
       "id": "Q-03",
       "kind": "判据",
       "scope": "遮罩背景不可点 / 关闭后恢复可点",
       "symptom": "drawer 是非模态（宽屏无遮罩）；treeMask 中心命中的是遮罩内部行；关闭后命中 hint 被判成仍被盖。",
-      "suggestion": "判定改成 closest('.mask') === 该遮罩；drawer 单独按「不覆盖文件树」判（u1 已覆盖）。"},
+      "suggestion": "判定改成 closest('.mask') === 该遮罩；drawer 单独按「不覆盖文件树」判（u1 已覆盖）。"
+    },
     {
       "id": "Q-04",
       "kind": "判据",
       "scope": "[C] select#benchJudge 选项非空",
       "symptom": "benchEnabled=false 时评委下拉本就为空。",
-      "suggestion": "按 benchEnabled 条件化。"},
+      "suggestion": "按 benchEnabled 条件化。"
+    },
     {
       "id": "Q-05",
       "kind": "待补",
       "scope": "VIEW-09 / VIEW-13 / VIEW-14 / COL-04",
       "symptom": "依赖真实发现产物、排除状态、说明卡、成员列表，u5 未造出这些前置。",
-      "suggestion": "在 c4 的产物注入套路基础上补；或并入 u2-accuracy。"},
+      "suggestion": "在 c4 的产物注入套路基础上补；或并入 u2-accuracy。"
+    },
     {
       "id": "Q-06",
       "kind": "环境",
       "scope": "REL-06 版本徽标",
       "symptom": "隔离实例只拷 app/，没有 VERSION，服务端返回 unknown。",
-      "suggestion": "startInstance 时把 VERSION 一起写进临时根目录。"}
+      "suggestion": "startInstance 时把 VERSION 一起写进临时根目录。"
+    }
+  ],
+  "fixedIssues": [
+    {
+      "id": "F-01",
+      "kind": "体验",
+      "scope": "表单提交类按钮（15 个）",
+      "symptom": "空表单直接点提交，界面没有任何校验提示（不 toast、不标红、按钮也不置灰）。",
+      "rootCause": "**大部分是用例判据错，不是产品缺陷**：u5 的「有没有反馈」快照只哈希了 #reviewBar / #fileTree / #diffView / #sidebar，弹窗里的 #kbMsg / #setMsg / #fsHint 变化完全看不到 —— 表单一按就写校验文案，用例却说它静默。另外 4 个（清空排除清单、取消排队、存副本、知识库分支跳过）是真的静默 return。",
+      "fix": "① u5 的快照加上「被点控件所在容器的文字」(#cfgSection / 遮罩 / 说明卡 / 抽屉 / 浮层) 并单独记 ctxText；② 四处真静默补 toast / 面板内提示；③ 评测台存副本的失败文案加「存副本失败：」前缀 + toast（原本文案与面板静态提示一模一样，用户看不出这次点失败了）。",
+      "fixedAt": "2026-11-21",
+      "fixedIn": "2.15.23"
+    },
+    {
+      "id": "F-02",
+      "kind": "体验",
+      "scope": "前置未满足时静默的 9 个按钮",
+      "symptom": "没选仓库点「加载仓库」、没打开说明卡点「上一条/下一条/解读/提问」、没排队点「取消排队」、浮层未激活点「发布评论/取消」，全部无反馈。",
+      "rootCause": "产品侧：这些处理器用 `if (!前置) return;` 静默退出；「加载仓库/拉取更新」其实**有**提示（写进 #cfgMsg 并在输入框标红），但 #cfgMsg 在 #cfgSection 里，快照没算这一块，于是判成静默。",
+      "fix": "gotoFindOffset / runExplain / doAsk / askSel / icSend / jrClearQueue / btnKbBrSkip / btnTreeClear 一律改成「说清缺什么 + 下一步怎么做」；详情面板四个动作统一走 fdNeedFinding() 写 fdMsg；快照补 #cfgSection。",
+      "fixedAt": "2026-11-21",
+      "fixedIn": "2.15.23"
+    }
   ]
 }

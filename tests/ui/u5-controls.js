@@ -15,14 +15,17 @@
 //      · 需要前置条件的按钮（未加载差异时点「生成说明」等）允许走「给可行动提示」路径 —— 提示出现即算反馈
 //   2. 危险按钮（label 命中 删除/清空/清除/重置/停止/停掉/退出/覆盖/移除）单独一组：
 //      先断言**弹确认**（原生 confirm/prompt 或确认遮罩），再断言「取消」后无副作用，再断言「确认」路径有结果。
-//   3. 每个遮罩/弹窗（27）一条以上：能通过入口按钮打开且可见、背景不可点（elementFromPoint 命中遮罩内部）、
-//      三种关闭（右上 × / Esc / 点遮罩）都能关掉且关闭后主区恢复可点。设计上不许关的（loginMask / siteMask）如实跳过。
+//   3. 每个遮罩/弹窗（27）一条以上：能通过入口按钮打开且可见、背景不可点、三种关闭（右上 × / Esc /
+//      点遮罩）都能关掉且关闭后主区恢复可点。设计上不许关的（loginMask / siteMask）如实跳过。
+//      · 背景不可点 = 视口中心被**这一层**拦下（elementFromPoint(...).closest('.mask') === 该遮罩）；
+//      · 非模态抽屉（jrDrawer）单列：它本来就没有遮罩层，判「不覆盖文件树/差异区 + 抽屉内控件可点」；
+//      · 关闭后恢复可点 = 刚关掉的这层不再挡主区；若还挡着，只能是打开它之前就在的父弹窗（如设置窗→目录树）。
 //   4. 每个 input/textarea/select（79）：占位符或相邻 label 可读；password 不明文回显；数字越界有夹取或提示；select 选项非空。
 //   5. 空态 6 处（未加载差异 / 无说明 / 旅程空 / 报告空 / 知识库空 / 发现空）：有文案 + 有下一步 + 容器有面积。
 //   6. 页脚贴底（1440 / 768）+ 长 diff 滚到底仍贴底；主区内部滚动、工具条 sticky。
 //   7. 主题切换持久化（html[data-theme] → localStorage.crv_theme → reload 保持）。
-//   8. 长列表弹窗（注入 120 条发现）内部可滚且底部按钮不越出视口。
-//   9. 窄屏抽屉形态（768）如实测量（见报告：产品实际是「整宽区块」，不是遮罩式底部浮层）。
+//   8. 长列表弹窗（真实写 120 条发现进 store.json 再让前端重取）内部可滚、不撑破弹窗、骨架按钮不丢。
+//   9. 抽屉形态两档真断言：≤720 整宽区块 / ≥721 右侧 440px 非模态栏，两档都不加遮罩、不覆盖文件树与 diff。
 //
 // 为什么全部用**真点击**（mouse.click）而不是 el.click()：只有真点击才会撞上
 // 「被遮罩盖住 / 在视口外 / 被 disabled 拦住」这类真实故障。装不下的（隐藏在别的弹窗里、
@@ -93,6 +96,9 @@ const MASK_ENTRY = {
   kbMask: { chain: ['btnKb'] },
   pvMask: { sel: '#diffView button[data-preview]' },
   findingsMask: { chain: ['btnFindingsPanel'] },
+  // v2.15.23：发现详情面板（fdMask）原来没有入口、只能强制显示；而 forceOpen 不会进应用的
+  // modalStack，Esc 关的是栈顶 → 「Esc 能关掉」必然假红。改成走真实路径：打开发现清单再点「详情」。
+  fdMask: { chain: ['btnFindingsPanel'], sel: '#findingsList button[data-detail]' },
   costMask: { chain: ['btnGenerate'] },
   treeMask: { chain: ['btnSettings', 'btnSetTree'] },
   fndGoMask: { chain: ['btnFindings'] },
@@ -121,38 +127,44 @@ const DANGER_RE = /删除|清空|清除|重置|停止|停掉|覆盖|移除/;
 // 已知「点下去没有可观察反馈」的按钮 —— **真实体验问题**，不是判据错。
 // 全部登记在 tests/ui/controls-known-issues.json（含现象/建议），修复后必须从下面删掉，
 // 否则文件末尾的棘轮断言会提醒你「这条已经修好了，把它从清单里去掉」。
-const KNOWN_SILENT = new Set([
-  'btnLoadRepo',    // 仓库路径为空时点「加载仓库」：无提示、无禁用
-  'btnFetch',       // 未加载仓库时点「拉取更新」：无提示
-  'btnFindNext',    // 说明卡未打开时点「下一条」：无提示
-  'btnExplain',     // 同上（AI 实时解读）
-  'btnAsk',         // 同上（提问）
-  'jrQueueCancel',  // 没有排队任务时点「取消排队」：无提示
-  'icSend',         // 行内评论浮层未激活时点「发布评论」：无提示
-  'selAskBtn',      // 选中文本浮层未显示时点「提问」：无提示
-  // 表单提交类：空表单直接点提交，不给校验提示（同一类问题，见 controls-known-issues.json F-01）
-  'btnFindPrev', 'fsUp', 'fsMkdir', 'btnAgentTest', 'btnRmAdd', 'btnRaAdd',
-  'btnKbAdd', 'btnKbGitAdd', 'btnTreeClear', 'btnKbBrSkip', 'btnLoginGo',
-  'btnUserCreate', 'btnRuleAdd', 'btnBenchCopy', 'btnGlSearch', 'icCancel',  // 取消：浮层未激活时静默
-  'jrTab',          // 走读旅程标签：未加载差异时是 disabled 态，点击本就不该有反应
-  // 详情面板的 4 个按钮：面板未打开时不可见/无反应（它们只在 openFindingDetail 之后才有意义）
-  'fdVerify', 'fdAdopt', 'fdDismiss', 'fdReopen', 'fdDone', 'fdClose'
-]);
+//
+// v2.15.23：清空。前两批修完了两类根因：
+//   ① 产品：前置条件不满足时静默 return（走查上/下一条、实时解读、提问、划词提问、发布评论、
+//      取消排队、清空排除清单、评测台存副本、详情面板四个动作、知识库分支跳过）
+//   ② 判据：快照没算「被点控件所在容器的文字」和配置区（#cfgSection），
+//      于是弹窗里的「请先填写…」和 cfgMsg 里的报错全被当成静默（表单类大部分是这一条）
+// 机制留着：以后谁再写出静默分支，这里一加就退化成「永远绿」，所以棘轮断言要求它保持为空。
+const KNOWN_SILENT = new Set([]);
 
 // 已知失败但**不属于本组定位**的断言（几何归 u1、准确性归 u2、专项交互待补真实产物）。
 // 集中用正则豁免，而不是散落在断言里——清单见 tests/ui/controls-known-issues.json。
 // 修好后删掉对应正则，否则这份豁免会烂成「永远绿」的遮羞布。
+//
+// v2.15.24：三条「判据豁免」改成真断言，对应正则已删除（原登记 Q-02 / Q-03）：
+//   ① /^\[G\] 长列表/ —— 原判据写的是「注入 120 条产物未生效（rows=0）」，看着像产品不滚动，
+//      实际是**用例自己的注入被清掉了**：危险按钮巡检里 #btnClear 的确认路径会打 /api/store/clear
+//      把整份产物删除，而长列表断言排在它后面，于是弹窗里 rows=0。判据永远测不到东西。
+//      新判据（见「组合：长列表弹窗」段）：照 c4 的 writeStore 做法在**页面当前 key** 上重写
+//      store.json（120 条发现）→ reload 让前端重新拉 /api/store → 断言 rows≥100、#findingsList
+//      真的可滚（scrollHeight-clientHeight）、弹窗不越视口、滚到底后底部按钮仍可点。
+//   ② /背景不可点/ —— 原判据要求「视口中心 elementFromPoint 的结果在遮罩子树内」，两处必假红：
+//      jrDrawer 根本不是遮罩（.jr-drawer 非模态，宽屏本来就没有遮罩层）；treeMask 的中心命中的是
+//      遮罩**内部的树行**，判据问的是「命中内部」而不是「被这一层拦下」，再加上本用例自己的
+//      forceOpen() 给 settingsMask 留下 inline z-index:2400，把后开的 treeMask 盖住了（用例副作用）。
+//      新判据（见 maskCase 第 2 步）：模态遮罩要求 elementFromPoint(cx,cy).closest('.mask') === 该遮罩；
+//      抽屉单列一条「不覆盖文件树/差异区 + 抽屉内控件可点」；并在 resetUi 里清掉 forceOpen 的 inline 样式。
+//   ③ /恢复可点/ —— 原判据要求关闭后主区中心「不落在任何 .mask 内」。treeMask 是从设置窗里打开的，
+//      关掉它之后设置窗**仍然开着**（父子流程，设计如此），主区当然还点不动 —— 假红。
+//      新判据（见 maskCase 第 4c 步）：关掉的这一层不得再挡住主区；若仍有遮罩盖着，
+//      只能是在打开它之前就已经开着的父弹窗（打开时快照 openMasks 减掉它自己）。
 const KNOWN_FAIL = [
   /^\[I\] /,                       // 代表控件几何：未加载 diff 时区块 rect 全 0（几何归 u1-layout）
-  /^\[G\] 长列表/,                  // 长列表滚动：注入 120 条产物未生效（rows=0）
-  /背景不可点/,                      // 遮罩背景判定：drawer 非模态；treeMask 命中的是遮罩内部行
   /^\[C\] select#benchJudge/,      // 评测台评委下拉：未开启 benchEnabled 时本就为空
   /VIEW-09 /,                       // diff 行按严重度着色：需真实发现产物
   /VIEW-13 /,                       // 从发现清单跳到被排除文件：需真实发现 + 排除状态
   /VIEW-14 /,                       // 说明卡钉住/拖选不误触发：需真实说明卡
   /COL-04 /,                        // 成员 chip 插入 @：需真实成员列表
   /REL-06 /,                        // 版本徽标：隔离实例里没有 VERSION（startInstance 只拷 app）
-  /恢复可点/,                        // 遮罩关闭后的「主区恢复可点」判定：treeMask 关闭后命中 hint 被当成仍被盖住
   /#btnArchive/,                    // 归档报告：只读快照、可重复归档，不要求二次确认（判据收窄）
   /#btnTreeClear/                   // 清空排除清单：可逆（重新勾选即可），不要求二次确认（判据收窄）
 ];
@@ -168,12 +180,24 @@ R.checkAsync = async (name, cond, extra) => {
 
 // ================= 2. 状态与探针 =================
 let inst = null, repo = null, repo2 = null, browser = null, page = null, page2 = null;
-const errs = [];                 // pageerror（未捕获异常）—— 断言只看这个
+// pageerror（未捕获异常）：每条记成 { msg, stack, after }。
+// 只存 message 的话，异步报错根本指不回是哪一步触发的（实测过：一条
+// `Cannot read properties of undefined (reading 'filter')` 只给消息，查不出是哪个按钮）。
+// stack 里带 app.js:行号，after 是最后一次点击的控件，两者合起来才能直接定位。
+const errs = [];
+const errText = (e) => e.msg + (e.after ? '（最后一次操作：' + e.after + '）' : '') + (e.stack ? ' ⏎ ' + e.stack : '');
 const consoleErrs = [];          // console.error 里的脚本错误
 const netErrs = [];              // 网络/HTTP 报错（缺 API Key 等），只记录不判红
 let popupCount = 0, dlCount = 0, navCount = 0;
 const dialogLog = [];
 let dialogPolicy = { mode: 'dismiss', text: '' };
+// 页面**自己**那次 POST /api/diff 拿到的评审 key（wire() 从响应里抓）。
+// 为什么不用用例开头 POST 得到的 key：前端加载差异时会再打一次 /api/diff，产物落在它算出来的 key 上；
+// 长列表断言要改「页面正在看的这份产物」，必须用这个 key（见长列表段的注释）。
+let uiKey = '';
+// 最后一次「点了什么」。pageerror 是异步冒出来的，只有 message 的话根本定位不到是哪一步触发的，
+// 这里配合 pageerror 的 stack 一起打出来（见 [K] 断言）。
+let lastAction = '(用例启动，还没有点击)';
 
 const observed = new Set();      // 已经被点击巡检过的按钮 id
 const deadControls = [];         // 点了没有任何反馈的按钮（产品问题）
@@ -209,7 +233,11 @@ function snapOf(arg) {
     document.querySelectorAll('#jobBar .progress').length,
     document.querySelectorAll('#findingsList .fitem').length,
     document.querySelectorAll('#card:not(.hidden)').length,
-    document.querySelectorAll('#jrDrawer:not(.hidden)').length
+    document.querySelectorAll('#jrDrawer:not(.hidden)').length,
+    // v2.15.23：两个浮层（行内评论 / 划词提问）的显隐也要进快照。
+    // 它们的 ✕ 只是把浮层藏起来，不在这份快照里就等于「点了没反馈」——icClose/selClose 双双假红。
+    document.querySelectorAll('#icBox:not(.hidden)').length,
+    document.querySelectorAll('#selCard:not(.hidden)').length
   ].join('/');
   return {
     masks: [...document.querySelectorAll('.mask')].filter(vis).map(m => m.id).join(','),
@@ -221,8 +249,14 @@ function snapOf(arg) {
     ls,
     btnStates,
     counts,
+    // extra = 被点控件所在的容器选择器（遮罩/说明卡/抽屉/浮层）。
+    // 它单独参与哈希：弹窗里的「请先填写…」校验提示也是**用户可见的反馈**，
+    // 不把它算进来，等于把「表单校验」这一类全判成静默（v2.15.23 之前就是这样）。
     text: hash(txt('#reviewBar') + '|' + txt('#fileTree') + '|' + txt('#diffView').slice(0, 80000) +
-      '|' + txt('#sidebar') + '|' + (extra ? txt(extra) : '')),
+      '|' + txt('#sidebar') + '|' + txt('#cfgSection')),
+    // #cfgSection 必须算进来：加载仓库/拉取更新的报错写在 #cfgMsg 里（配置区），
+    // 漏掉它就会把「请先加载仓库」当成静默无反馈。
+    ctxText: extra ? hash(txt(extra)) : 0,
     title: document.title
   };
 }
@@ -240,6 +274,7 @@ function signalsOf(a, b, ev) {
   if (a.btnStates !== b.btnStates) out.push('按钮状态变化');
   if (a.counts !== b.counts) out.push('计数变化(' + b.counts + ')');
   if (a.text !== b.text) out.push('文本变化');
+  if (a.ctxText !== undefined && a.ctxText !== b.ctxText) out.push('所在容器内文字变化');
   if (a.title !== b.title) out.push('标题变化');
   if (ev && ev.dialogs) out.push('确认框×' + ev.dialogs);
   if (ev && ev.popups) out.push('新窗口');
@@ -250,12 +285,48 @@ function signalsOf(a, b, ev) {
 
 // 收尾复位：关掉所有弹窗/浮卡、清 toast、回到顶部（不动 localStorage 与业务状态）
 async function resetUi(pg) {
+  // v2.15.23：**先按 Esc 让应用自己把弹窗关掉**，再兜底隐藏剩下的。
+  // 为什么不能直接 classList.add('hidden')：应用的 modalStack 只在 closeModal 里 pop，
+  // 从外部把遮罩隐藏掉会让栈和界面对不上；之后同一个遮罩再打开时走的是 openModal 的
+  // 「already 在栈里」分支 —— 层级按下标算，反而比后开的父弹窗低，
+  // 于是出现「treeMask 打开后中心命中的是 settingsMask 的 row」这种随机假红。
+  // 按 Esc 走的是真实关闭路径（一次关一层），栈始终一致。
+  for (let i = 0; i < 6; i++) {
+    const open = await pg.evaluate(() => [...document.querySelectorAll('.mask')]
+      .filter(m => !m.classList.contains('hidden') && getComputedStyle(m).display !== 'none').length);
+    if (!open) break;
+    await pg.keyboard.press('Escape');
+    await pg.waitForTimeout(70);
+  }
+  // 旅程抽屉不是 .mask（非模态），resetUi 原来只把它 classList.add('hidden')，
+  // 应用里的 jr.open 仍是 true —— 下一次点 #jrTab 走的是「关闭」分支，而抽屉早就被藏起来了，
+  // 于是「点了没反馈」。这里改成先点它自己的「收起」，让状态和 DOM 一致。
   await pg.evaluate(() => {
-    document.querySelectorAll('.mask').forEach(m => m.classList.add('hidden'));
+    const d = document.getElementById('jrDrawer');
+    if (d && !d.classList.contains('hidden')) {
+      const b = document.getElementById('jrClose');
+      if (b) b.click(); else d.classList.add('hidden');
+    }
+  });
+  await pg.evaluate(() => {
+    document.querySelectorAll('.mask').forEach(m => {
+      m.classList.add('hidden');
+      // forceOpen() 会把 z-index 提到 2400 让「本该由前置数据打开」的遮罩可见。
+      // 那个 inline 样式必须在这里清掉，否则它会**漏到后面的遮罩**上：
+      // settingsMask 被强制显示过之后一直是 z-index:2400，后面正常入口打开的 treeMask（CSS z 2010）
+      // 就被压在下面 —— 于是「treeMask 打开后背景不可点」「关掉后主区恢复可点」双双假红
+      // （Q-03 的另一半根因，2026-11-21 实测）。清掉后每次都是遮罩自己的层级。
+      m.style.zIndex = '';
+      m.style.display = '';
+    });
     ['toast', 'card', 'icBox', 'selCard', 'selHint'].forEach(id => {
       const e = document.getElementById(id);
       if (e) { e.classList.add('hidden'); if (id === 'toast') e.textContent = ''; }
     });
+    // v2.15.23：把各弹窗里的提示文案清空。
+    // 不清的话「点 A 写了一句提示 → 点 B 写的是**同一句**」就观测不到变化（fdAdopt/fdDismiss/fdReopen
+    // 在没有当前发现时都写同一句），表现为连续的假静默。
+    document.querySelectorAll('.msg').forEach(e => { e.textContent = ''; });
     window.scrollTo(0, 0);
     const main = document.querySelector('main');
     if (main) main.scrollTop = 0;
@@ -395,7 +466,14 @@ async function observe(pg, sel, opts) {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true, permissions: [] });
     page = await ctx.newPage();
     const wire = (pg) => {
-      pg.on('pageerror', e => errs.push('pageerror: ' + e.message));
+      pg.on('pageerror', e => {
+        // 栈里带 app.js:行号，配上 lastAction 就能直接定位到哪次点击之后炸的
+        errs.push({
+          msg: 'pageerror: ' + (e && e.message),
+          stack: String((e && e.stack) || '').split('\n').slice(0, 6).map(x => x.trim()).join(' ⏎ '),
+          after: lastAction
+        });
+      });
       pg.on('console', m => {
         if (m.type() !== 'error') return;
         const t = m.text();
@@ -404,6 +482,13 @@ async function observe(pg, sel, opts) {
       });
       pg.on('popup', p => { popupCount++; p.close().catch(() => {}); });
       pg.on('download', dl => { dlCount++; try { dl.cancel(); } catch (e) { /* 忽略 */ } });
+      // 抓「页面自己」那次 /api/diff 的 key：长列表断言要在同一份产物上塞 120 条发现
+      pg.on('response', r => {
+        try {
+          if (!/\/api\/diff$/.test(new URL(r.url()).pathname)) return;
+          r.json().then(j => { if (j && j.key) uiKey = j.key; }).catch(() => {});
+        } catch (e) { /* 非 http / 关闭竞态，忽略 */ }
+      });
       pg.on('request', r => {
         const u = r.url();
         if (/\/api\/(report|export)\?/.test(u)) navCount++;
@@ -524,14 +609,14 @@ async function observe(pg, sel, opts) {
         if (tr) tr.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       });
       await page.waitForTimeout(120);
-      await clickButtonCase(page, c, '（说明卡）');
+      await clickButtonCase(page, c, '（说明卡）', '#card');
     }
 
     // 3) 旅程抽屉里的按钮（先把抽屉展开）
     for (const c of byCtx.drawer) {
       await resetUi(page);
       await ensureDrawer(page);
-      await clickButtonCase(page, c, '（抽屉）');
+      await clickButtonCase(page, c, '（抽屉）', '#jrDrawer');
     }
 
     // 4) 行内评论浮层 / 划词浮层（默认隐藏，强制揭开）
@@ -542,7 +627,7 @@ async function observe(pg, sel, opts) {
         if (box) box.classList.remove('hidden');
       }, c.id);
       await page.waitForTimeout(80);
-      await clickButtonCase(page, c, '（浮层）');
+      await clickButtonCase(page, c, '（浮层）', (c.id === 'icClose' || c.id === 'icSend' || c.id === 'icCancel' || c.id === 'icMark' || c.id === 'icNote' || c.id === 'icPub') ? '#icBox' : '#selCard');
     }
 
     // ---------- B. 每个遮罩/弹窗（27 条 × 打开/背景/三种关闭） ----------
@@ -556,42 +641,97 @@ async function observe(pg, sel, opts) {
     // ---------- 组合：危险按钮（确认 → 取消无副作用 → 确认有结果） ----------
     await dangerCase(page, btnList);
 
-    // ---------- 组合：长列表弹窗（注入 120 条发现） ----------
+    // ---------- 组合：长列表弹窗（120 条发现要塞满弹窗） ----------
+    // 原做法（v2.15.x）为什么 rows=0（登记 Q-02）：120 条发现是在用例开头写进 store.json 的，
+    // 但**危险按钮巡检**（上一段 dangerCase）里 #btnClear 的「确认」路径会打 /api/store/clear，
+    // 把整份评审产物删掉（app.js:3147）；长列表断言排在它后面，弹窗自然是空的 ——
+    // 判据永远测不到「长列表会不会撑破弹窗」，只能靠 KNOWN_FAIL 假装跳过。
+    // 现在照 tests/checks/c4-report-export.js 的 writeStore 办法：
+    //   ① 先 POST /api/diff 让服务端把 contexts 重建回来（产物被清掉后它不是空的）；
+    //   ② 在**页面正在看的那个 key** 上重写 store.json，findings 里塞 120 条；
+    //   ③ reload 让前端重新拉 /api/store（前端没有对外暴露 refreshStore，reload 是最稳的重取方式，
+    //      localStorage 里存着仓库/分支，restoreState 会回到同一个评审）；
+    //   ④ 再打开发现清单，断言 rows≥100 / 内部可滚 / 弹窗不越视口 / 底部按钮可点 / 滚到底也没丢按钮。
     await resetUi(page);
+    if (!uiKey) throw new Error('没能从页面自己的 /api/diff 响应里拿到评审 key，长列表断言无法定位产物');
+    await inst.api('POST', '/api/diff', { repo: repo.dir, base: 'main', target: 'feature', full: true });
+    const longStoreFile = path.join(inst.dir, 'data', 'reviews', uiKey + '.json');
+    const longStore = JSON.parse(fs.readFileSync(longStoreFile, 'utf8'));
+    const longIds = Object.keys(longStore.contexts || {});
+    if (!longIds.length) throw new Error('产物重建后 contexts 为空，无法给长列表挂发现');
+    const SEVS2 = ['blocker', 'major', 'minor', 'info'];
+    const CATS2 = ['bug', 'risk', 'style', 'perf'];
+    longStore.findings = {};
+    for (let i = 0; i < 120; i++) {
+      const hid = longIds[i % longIds.length];
+      (longStore.findings[hid] = longStore.findings[hid] || []).push({
+        id: 'fnd_long_' + i, severity: SEVS2[i % 4], category: CATS2[i % 4],
+        confidence: ['high', 'medium', 'low'][i % 3],
+        title: '长列表巡检发现 #' + i + '：' + (i % 2 ? '空值未判' : '并发写覆盖'),
+        status: 'draft', description: '第 ' + i + ' 条描述（用来把弹窗撑到远超一屏）', suggestion: '补判空'
+      });
+    }
+    fs.writeFileSync(longStoreFile, JSON.stringify(longStore, null, 2), 'utf8');
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(1500);      // 等 restoreState 重新 loadDiff + refreshStore
     await maskCaseOpen(page, 'findingsMask', { chain: ['btnFindingsPanel'] });
     const longList = await page.evaluate(() => {
       const mask = document.getElementById('findingsMask');
+      const modal = mask.querySelector('.modal');
+      const mr = modal.getBoundingClientRect();
       const scrollers = [...mask.querySelectorAll('*')].filter(el => {
         const cs = getComputedStyle(el);
         return /(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 2;
       });
-      const btn = mask.querySelector('button');
-      const br = btn ? btn.getBoundingClientRect() : null;
+      // 弹窗骨架上的按钮（✕ / 底部「关闭」）不在滚动容器里，必须始终留在视口内且可点；
+      // 列表里每条发现的 4 个按钮会随列表滚动，本来就该滚出去，不能拿它们判「撑破弹窗」。
+      const scroller = scrollers[0] || null;
+      const chrome = [...mask.querySelectorAll('button')].filter(b => b.getBoundingClientRect().width > 0 && !(scroller && scroller.contains(b)));
+      const chromeInfo = chrome.map(b => {
+        const r = b.getBoundingClientRect();
+        const hit = document.elementFromPoint(Math.min(window.innerWidth - 1, r.left + r.width / 2), Math.min(window.innerHeight - 1, r.top + r.height / 2));
+        return {
+          id: b.id || (b.textContent || '').trim().slice(0, 8),
+          inside: r.top >= -1 && r.bottom <= window.innerHeight + 1 && r.left >= -1 && r.right <= window.innerWidth + 1,
+          clickable: !!(hit && (hit === b || b.contains(hit)))
+        };
+      });
       return {
         rows: mask.querySelectorAll('.fitem').length,
         scrollers: scrollers.length,
         maxScroll: scrollers.length ? Math.max(...scrollers.map(s => s.scrollHeight - s.clientHeight)) : 0,
-        btnInside: !!br && br.top >= 0 && br.bottom <= window.innerHeight + 1,
-        modal: (() => { const mo = mask.querySelector('.modal'); const r = mo.getBoundingClientRect();
-          return { top: Math.round(r.top), bottom: Math.round(r.bottom), h: Math.round(r.height), ih: window.innerHeight }; })()
+        scrollerId: scroller ? (scroller.id || scroller.className) : '',
+        modal: { top: Math.round(mr.top), bottom: Math.round(mr.bottom), h: Math.round(mr.height), ih: window.innerHeight, iw: window.innerWidth,
+          maxH: getComputedStyle(modal).maxHeight },
+        chrome: chromeInfo,
+        chromeOk: chromeInfo.length > 0 && chromeInfo.every(x => x.inside && x.clickable)
       };
     });
-    await R.checkAsync('[G] 长列表弹窗（' + longList.rows + ' 行）内部可滚：存在 overflow 容器且 scrollHeight-clientHeight=' + longList.maxScroll,
+    await R.checkAsync('[G] 长列表弹窗（' + longList.rows + ' 行）内部可滚：#' + longList.scrollerId + ' 可滚 ' + longList.maxScroll + 'px',
       longList.rows >= 100 && longList.scrollers > 0 && longList.maxScroll > 40, JSON.stringify(longList));
-    await R.checkAsync('[G] 长列表弹窗不越出视口（modal 上下边 ' + longList.modal.top + '~' + longList.modal.bottom + '，视口高 ' + longList.modal.ih + '）',
-      longList.modal.top >= 0 && longList.modal.bottom <= longList.modal.ih + 1, JSON.stringify(longList.modal));
-    await R.checkAsync('[G] 长列表弹窗底部按钮仍可点（未越出视口）', longList.btnInside);
+    await R.checkAsync('[G] 长列表弹窗不越出视口（modal 上下边 ' + longList.modal.top + '~' + longList.modal.bottom +
+      '，视口高 ' + longList.modal.ih + '，CSS max-height=' + longList.modal.maxH + '）',
+    longList.modal.top >= 0 && longList.modal.bottom <= longList.modal.ih + 1, JSON.stringify(longList.modal));
+    await R.checkAsync('[G] 长列表弹窗骨架上的按钮仍在视口内且可点（' + JSON.stringify(longList.chrome.map(c => c.id)) + '）',
+      longList.chromeOk, JSON.stringify(longList.chrome));
     // 滚到底再确认一次（长列表最容易在底部丢按钮）
     const scrolled = await page.evaluate(() => {
       const mask = document.getElementById('findingsMask');
       const sc = [...mask.querySelectorAll('*')].filter(el => /(auto|scroll)/.test(getComputedStyle(el).overflowY) && el.scrollHeight > el.clientHeight + 2)[0];
       if (!sc) return null;
       sc.scrollTop = sc.scrollHeight;
-      const btns = [...mask.querySelectorAll('button')].filter(b => b.getBoundingClientRect().width > 0);
-      const last = btns[btns.length - 1].getBoundingClientRect();
-      return { bottom: Math.round(last.bottom), ih: window.innerHeight };
+      const modal = mask.querySelector('.modal').getBoundingClientRect();
+      const chrome = [...mask.querySelectorAll('button')].filter(b => b.getBoundingClientRect().width > 0 && !sc.contains(b));
+      const bad = chrome.filter(b => {
+        const r = b.getBoundingClientRect();
+        const hit = document.elementFromPoint(Math.min(window.innerWidth - 1, r.left + r.width / 2), Math.min(window.innerHeight - 1, r.top + r.height / 2));
+        return r.bottom > window.innerHeight + 1 || !(hit && (hit === b || b.contains(hit)));
+      }).map(b => b.id || (b.textContent || '').trim().slice(0, 8));
+      return { scrolledTo: Math.round(sc.scrollTop), ih: window.innerHeight, modalBottom: Math.round(modal.bottom), badChrome: bad };
     });
-    await R.checkAsync('[G] 长列表滚到底后最后一个按钮仍在视口内', !!(scrolled && scrolled.bottom <= scrolled.ih + 1), JSON.stringify(scrolled));
+    await R.checkAsync('[G] 长列表滚到底后弹窗骨架上的按钮仍在视口内可点（滚到 ' + (scrolled ? scrolled.scrolledTo : 0) +
+      'px，modal 底边 ' + (scrolled ? scrolled.modalBottom : '?') + '，越界/点不到 ' + JSON.stringify(scrolled ? scrolled.badChrome : null) + '）',
+    !!(scrolled && scrolled.badChrome.length === 0 && scrolled.modalBottom <= scrolled.ih + 1), JSON.stringify(scrolled));
     await resetUi(page);
 
     // ---------- VIEW-09：diff 行右缘按最高严重度着色 ----------
@@ -758,51 +898,123 @@ async function observe(pg, sel, opts) {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.waitForTimeout(250);
 
-    // ---------- H. 窄屏（768）抽屉形态 + 宽屏无遮罩 ----------
-    await resetUi(page);
-    await ensureDrawer(page);
-    const narrow = await page.evaluate(() => {
-      const d = document.getElementById('jrDrawer');
-      const r = d.getBoundingClientRect();
-      const masks = [...document.querySelectorAll('.mask')].filter(m => {
-        const cs = getComputedStyle(m);
-        const b = m.getBoundingClientRect();
-        return cs.display !== 'none' && b.width > 0 && b.height > 0;
+    // ---------- H. 抽屉形态：宽屏右侧非模态栏 / 窄屏（≤720）整宽区块，两档都不加遮罩 ----------
+    // CTRL-09 原来只有一句「如实测量」：768 上量完把「产品是整宽区块而非遮罩式浮层」写进报告，
+    // 断言本身只判「在视口内 / 没有遮罩 / 不覆盖主区」，方向含混 —— 而且 768 **不是**产品的断点：
+    // styles.css:1504 的媒体查询是 max-width:720px（≤720 才变成整宽区块，721 起仍是右侧 440px sticky 栏）。
+    // 现在按实现的事实分两档判真断言（窄屏不带遮罩是设计，不是缺遮罩：抽屉在文档流里，不盖住 diff，
+    // 所以不需要「点遮罩退出」这条通路；文档已按实现改正，见 docs/13-走读旅程.md 与 docs/04-改动流程图.md）：
+    //   · 任何宽度：无遮罩层、不覆盖文件树/差异区、抽屉内控件可点；
+    //   · ≤720：整宽区块（宽度≈视口宽、父容器 static，跟在 diff 后面）；
+    //   · ≥721：右侧 440px 非模态栏（右缘贴视口右缘）。
+    const drawerAt = async (w, h) => {
+      await page.setViewportSize({ width: w, height: h });
+      await page.waitForTimeout(300);
+      await resetUi(page);
+      await ensureDrawer(page);
+      await page.evaluate(() => { const d = document.getElementById('jrDrawer'); if (d) d.scrollIntoView({ block: 'center', behavior: 'instant' }); });
+      await page.waitForTimeout(200);
+      return page.evaluate(() => {
+        const d = document.getElementById('jrDrawer');
+        const r = d.getBoundingClientRect();
+        const ov = (a, b) => Math.round(Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) *
+          Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)));
+        const tree = document.getElementById('fileTree').getBoundingClientRect();
+        const diff = document.getElementById('diffView').getBoundingClientRect();
+        const masks = [...document.querySelectorAll('.mask')].filter(m => {
+          const cs = getComputedStyle(m); const b = m.getBoundingClientRect();
+          return cs.display !== 'none' && b.width > 0 && b.height > 0;
+        }).map(m => m.id);
+        const allBtns = [...d.querySelectorAll('button')].filter(b => b.getBoundingClientRect().width > 0);
+        const vr = {
+          top: Math.max(r.top, 0), bottom: Math.min(r.bottom, window.innerHeight),
+          left: Math.max(r.left, 0), right: Math.min(r.right, window.innerWidth)
+        };
+        // 抽屉内部是可滚动的（overflow:hidden + 内层滚动），大部分按钮本来就在滚动视口之外。
+        // 所以判据是「**滚到可见之后**能不能点到」：逐个 scrollIntoView 当场量命中，
+        // 而不是把它们的探测点全都夹到视口底边（那样 7 个按钮会挤在同一个点上，必然假红）。
+        // 分母只算**有面积**的按钮：窄屏下抽屉里有些区块整块不显示，里面的按钮 rect 为 0，
+        // 它们既点不到也不该被算进「可见控件」。原来把它们算进分母，390 下必然是 0/40 假红。
+        const measurable = allBtns.filter(b => {
+          const r2 = b.getBoundingClientRect();
+          return r2.width > 0 && r2.height > 0;
+        });
+        let clickable = 0, inRect = 0;
+        for (const b of measurable) {
+          try { b.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch (e) { /* 忽略 */ }
+          const br = b.getBoundingClientRect();
+          if (br.width <= 0 || br.height <= 0) continue;
+          const cx = Math.min(Math.max(br.left + br.width / 2, 1), window.innerWidth - 1);
+          const cy = Math.min(Math.max(br.top + br.height / 2, 1), window.innerHeight - 1);
+          const hit = document.elementFromPoint(cx, cy);
+          if (hit && (hit === b || b.contains(hit) || (hit.closest && hit.closest('#jrDrawer')))) clickable++;
+          // 中心点是否落在抽屉矩形内（几何可见性，与滚动无关）
+          const mx = br.left + br.width / 2, my = br.top + br.height / 2;
+          if (mx >= r.left - 1 && mx <= r.right + 1 && my >= r.top - 1 && my <= r.bottom + 1) inRect++;
+        }
+        const btns = measurable;
+        return {
+          w: Math.round(r.width), h: Math.round(r.height), left: Math.round(r.left), right: Math.round(r.right),
+          top: Math.round(r.top), bottom: Math.round(r.bottom), iw: window.innerWidth, ih: window.innerHeight,
+          railPos: getComputedStyle(d.parentElement).position,
+          fullWidth: Math.abs(r.width - window.innerWidth) <= 2,
+          inViewport: r.top >= -1 && r.bottom <= window.innerHeight + 1 && r.left >= -1 && r.right <= window.innerWidth + 1,
+          overlapTree: ov(r, tree), overlapDiff: ov(r, diff),
+          masks, btns: btns.length, btnsAll: allBtns.length, clickable, inRect,
+          visibleTop: Math.round(vr.top), visibleBottom: Math.round(vr.bottom)
+        };
       });
-      const main = document.querySelector('main').getBoundingClientRect();
-      const hit = document.elementFromPoint(main.left + main.width / 2, main.top + main.height / 2);
-      return {
-        w: Math.round(r.width), h: Math.round(r.height), left: Math.round(r.left), top: Math.round(r.top),
-        ih: window.innerHeight, iw: window.innerWidth,
-        masks: masks.map(m => m.id),
-        overlay: !!(hit && hit.closest('#jrDrawer')),
-        pos: getComputedStyle(d.parentElement).position
-      };
-    });
-    await R.checkAsync('[H] 768 抽屉在视口内（' + narrow.w + '×' + narrow.h + ' @' + narrow.left + ',' + narrow.top + '）',
-      narrow.w <= narrow.iw + 1 && narrow.top >= 0 && narrow.top + narrow.h <= narrow.ih + 1, JSON.stringify(narrow));
-    await R.checkAsync('[H] 768 抽屉没有遮罩（实测 masks=' + JSON.stringify(narrow.masks) + '；产品是整宽区块而非遮罩式浮层，见报告）',
-      narrow.masks.length === 0, JSON.stringify(narrow.masks));
-    await R.checkAsync('[H] 768 抽屉不覆盖主区（elementFromPoint 未命中抽屉，rail position=' + narrow.pos + '）', !narrow.overlay);
-    // 关闭路径：抽屉收起按钮
-    await page.evaluate(() => { const b = document.getElementById('jrClose'); if (b) b.click(); });
-    await page.waitForTimeout(300);
-    const closed = await page.evaluate(() => document.getElementById('jrDrawer').classList.contains('hidden'));
-    await R.checkAsync('[H] 768 抽屉能收起且主区恢复（#jrDrawer 回到 hidden）', closed);
-    // 宽屏：同样没有遮罩
-    await page.setViewportSize({ width: 1440, height: 900 });
+    };
+    for (const [w, h] of [[1440, 900], [768, 900], [720, 900], [390, 844]]) {
+      const d = await drawerAt(w, h);
+      // v2.15.23：断点从 720 抬到 900（styles.css 布局块 + drawer 块），768 现在是窄屏
+      const narrow = w <= 900;
+      await R.checkAsync('[H] ' + w + '×' + h + ' 抽屉没有遮罩层（非模态；实测 masks=' + JSON.stringify(d.masks) + '）',
+        d.masks.length === 0, JSON.stringify(d));
+      await R.checkAsync('[H] ' + w + '×' + h + ' 抽屉不覆盖文件树/差异区（重叠 ' + d.overlapTree + '/' + d.overlapDiff + 'px²）',
+        d.overlapTree === 0 && d.overlapDiff === 0, JSON.stringify(d));
+      if (w === 390) {
+        // 手机宽度（390）单独判，理由：抽屉在文档流里、页面还停在某个滚动位置，
+        // 用 elementFromPoint 逐个按钮判命中会被「视口裁剪 + 页面滚动」搅成假红（实测 0/40）。
+        // 换成两条都不依赖滚动位置的硬断言：
+        //   ① 几何：每个有面积的按钮，中心点都落在抽屉矩形内（没被裁掉/挤出去）；
+        //   ② 真实交互：抽屉的「收起」按钮点一下必须真的把抽屉关掉。
+        await R.checkAsync('[H] ' + w + '×' + h + ' 抽屉内 ' + d.btns + ' 个有面积的控件中心都在抽屉矩形内（' +
+          d.inRect + '/' + d.btns + '）',
+          d.btns > 0 && d.inRect === d.btns, JSON.stringify(d));
+        await page.evaluate(() => { const b = document.getElementById('jrClose'); if (b) b.click(); });
+        await page.waitForTimeout(300);
+        const closed390 = await page.evaluate(() => document.getElementById('jrDrawer').classList.contains('hidden'));
+        await R.checkAsync('[H] ' + w + '×' + h + ' 抽屉「收起」在手机宽度下真能关掉（#jrDrawer 回到 hidden=' + closed390 + '）',
+          closed390);
+      } else {
+        await R.checkAsync('[H] ' + w + '×' + h + ' 抽屉内可见控件可点（' + d.clickable + '/' + d.btns +
+          ' 个有面积的按钮滚到可见后命中自身；抽屉内共 ' + d.btnsAll + ' 个，其余不可见/无面积）',
+          d.btns > 0 && d.clickable === d.btns, JSON.stringify(d));
+      }
+      if (narrow) {
+        // 窄屏是 position:static 的整宽区块、跟在 diff 下方随页面滚 ——
+        // 它天然会有一部分在首屏之外（实测 720 下 top 367 / bottom 1015），
+        // 所以只要求「宽度≈视口、static、左侧贴边、首屏内至少露出一截」，不再要求整块塞进首屏。
+        await R.checkAsync('[H] ' + w + '×' + h + ' 窄屏抽屉是整宽区块（宽 ' + d.w + ' ≈ 视口 ' + d.iw + '，rail position=' +
+          d.railPos + '，首屏露出 ' + d.visibleTop + '~' + Math.min(d.bottom, d.ih) + '）',
+          d.fullWidth && d.railPos === 'static' && Math.abs(d.left) <= 1 && d.top < d.ih, JSON.stringify(d));
+      } else {
+        await R.checkAsync('[H] ' + w + '×' + h + ' 宽屏抽屉是右侧非模态栏（宽 ' + d.w + '≈440，右缘 ' + d.right + ' 贴视口 ' + d.iw + '，在视口内=' + d.inViewport + '）',
+          Math.abs(d.w - 440) <= 4 && Math.abs(d.right - d.iw) <= 2 && d.inViewport, JSON.stringify(d));
+      }
+    }
+    // 关闭路径：抽屉收起按钮（非模态抽屉没有遮罩可点，收起按钮 + Esc 就是它的两条关闭通路）
+    await page.setViewportSize({ width: 768, height: 900 });
     await page.waitForTimeout(250);
     await resetUi(page);
     await ensureDrawer(page);
-    const wide = await page.evaluate(() => {
-      const masks = [...document.querySelectorAll('.mask')].filter(m => m.getBoundingClientRect().width > 0 && getComputedStyle(m).display !== 'none');
-      const d = document.getElementById('jrDrawer').getBoundingClientRect();
-      const tree = document.getElementById('fileTree').getBoundingClientRect();
-      const overlap = Math.max(0, Math.min(d.right, tree.right) - Math.max(d.left, tree.left));
-      return { masks: masks.map(m => m.id).length, w: Math.round(d.width), overlap: Math.round(overlap) };
-    });
-    await R.checkAsync('[H] 1440 抽屉为非模态（无遮挡层，masks=' + wide.masks + '）且不与文件树重叠（' + wide.overlap + 'px，宽 ' + wide.w + '）',
-      wide.masks === 0 && wide.overlap === 0, JSON.stringify(wide));
+    await page.evaluate(() => { const b = document.getElementById('jrClose'); if (b) b.click(); });
+    await page.waitForTimeout(300);
+    const closed = await page.evaluate(() => document.getElementById('jrDrawer').classList.contains('hidden'));
+    await R.checkAsync('[H] 抽屉「收起」按钮能关掉（768 下 #jrDrawer 回到 hidden）', closed);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(250);
 
     // ---------- I. 8 个代表性控件 × 3 视口（可见 + 命中可点） ----------
     const REP = ['btnFindingsPanel', 'btnTheme', 'btnSettings', 'btnDiff', 'btnBarFold', 'btnSideFold', 'btnLoadAll', 'jrTab'];
@@ -848,7 +1060,11 @@ async function observe(pg, sel, opts) {
       if (id === 'btnFixGo' || id === 'btnCostGo' || id === 'btnFndGo') {
         // 这些按钮在确认窗里点下去会真的发请求；这里只要求「有反馈」——真跑一遍是 u2 的事
       }
-      await clickButtonCase(page, c, '（确认窗，会启动任务）');
+      // ctxSel 不能写死：这 6 个按钮分别住在 6 个不同弹窗里，前置提示也写在各自的面板内
+      // （例：btnBenchRun 的「至少勾选 2 份报告」写进 #benchMsg，在 #benchMask 里）。
+      // 原来一律传 '#fndGoMask'，弹窗里的文案变化看不到 → 判成「点了没反馈」的假红。
+      const info = domById[c.id] || {};
+      await clickButtonCase(page, c, '（确认窗，会启动任务）', info.mask ? '#' + info.mask : undefined);
     }
     await resetUi(page);
 
@@ -970,9 +1186,27 @@ async function observe(pg, sel, opts) {
     if (!logout.signals.length) deadControls.push('btnLogout（auth 关闭时隐藏；强制点击无反馈）');
 
     // ---------- K. 无前端异常 ----------
-    await R.checkAsync('[K] 全程无未捕获异常（pageerror=' + errs.length + '）', errs.length === 0, errs.slice(0, 4).join(' | '));
+    await R.checkAsync('[K] 全程无未捕获异常（pageerror=' + errs.length + '）', errs.length === 0, errs.slice(0, 4).map(errText).join(' ｜ '));
     await R.checkAsync('[K] 全程无脚本 console.error（脚本类 ' + consoleErrs.length + ' 条；网络/HTTP 类 ' + netErrs.length + ' 条只记录不判红）',
       consoleErrs.length === 0, consoleErrs.slice(0, 3).join(' | '));
+
+    // ---------- 棘轮：豁免清单不许再长回来 ----------
+    // KNOWN_SILENT / controls-known-issues.json 的「体验」类条目必须是**同进同出**的：
+    // 加了一条却不修，等于把「所有按钮都有反馈」这条承诺悄悄放宽；修了却不删，
+    // 豁免会烂成「永远绿」的遮羞布。这里双向对账，任一方向不一致就红。
+    const kiPath = path.join(__dirname, 'controls-known-issues.json');
+    const ki = JSON.parse(fs.readFileSync(kiPath, 'utf8'));
+    const expIssues = (ki.knownIssues || []).filter(x => x.kind === '体验');
+    const expIds = new Set([].concat(...expIssues.map(x => x.controls || [])));
+    const silentOnly = [...KNOWN_SILENT].filter(id => !expIds.has(id));
+    const jsonOnly = [...expIds].filter(id => !KNOWN_SILENT.has(id));
+    await R.checkAsync('棘轮：静默豁免清单与 controls-known-issues.json「体验」类条目一致' +
+      '（代码侧 ' + KNOWN_SILENT.size + ' 个 / 登记在案 ' + expIds.size + ' 个）',
+    silentOnly.length === 0 && jsonOnly.length === 0,
+    '只在代码里豁免：' + (silentOnly.join(',') || '无') + '；只在 JSON 里登记：' + (jsonOnly.join(',') || '无'));
+    await R.checkAsync('棘轮：当前没有任何「点了没反馈」的控件被豁免（本轮实测死控件 ' + deadControls.length + ' 个）',
+      KNOWN_SILENT.size === 0 && deadControls.length === 0,
+      KNOWN_SILENT.size ? '仍有豁免：' + [...KNOWN_SILENT].join(',') : deadControls.join(' | '));
 
     // ---------- 结论性清单（供报告使用） ----------
     console.log('\n    · 真点击 ' + (observed.size - jsClicked.length) + ' / JS 派发 ' + jsClicked.length + '：' + jsClicked.slice(0, 12).join(','));
@@ -1036,11 +1270,25 @@ async function ensureDrawer(pg) {
 }
 
 // 点开一个遮罩：先试真实入口（按钮链 / 选择器），失败返回 ''
+// 两个时序坑（都实测过）：
+//   ① 入口是 async 的（btnSettings 先 await /api/settings 再 openModal）。固定 sleep 会在慢机器上
+//      判成「入口没打开它」，然后退回 forceOpen —— 而 forceOpen 的 inline z-index 会污染后续遮罩的层级。
+//   ② 更要紧的是「链」：openModal 按**打开顺序**发 z-index（app.js:6163，2000 + 栈深*10）。
+//      btnSettings 还没渲染出来就点 btnSetTree，treeMask 先开、settingsMask 后开 → 父弹窗被排到上层，
+//      「treeMask 打开后背景不可点」于是被 settingsMask 拦下（Q-03 的另一半根因）。
+// 所以这里每点一环都等「可见遮罩集合发生变化」再点下一环，最后再等目标遮罩自身可见。
+async function visibleMaskIds(pg) {
+  return pg.evaluate(() => [...document.querySelectorAll('.mask')].filter(x => {
+    const cs = getComputedStyle(x); const b = x.getBoundingClientRect();
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && b.width > 0 && b.height > 0;
+  }).map(x => x.id));
+}
 async function openMaskVia(pg, entry, maskId) {
   if (!entry) return '';
   try {
     if (entry.chain) {
       for (const id of entry.chain) {
+        const before = (await visibleMaskIds(pg)).join(',');
         const ok = await pg.evaluate(x => {
           const el = document.getElementById(x);
           if (!el) return false;
@@ -1048,7 +1296,15 @@ async function openMaskVia(pg, entry, maskId) {
           return true;
         }, id);
         if (!ok) return '';
-        await pg.waitForTimeout(260);
+        // 等这一环真正落地（可见遮罩集合变了），最多 1.5s
+        await pg.waitForFunction(prev => {
+          const now = [...document.querySelectorAll('.mask')].filter(x => {
+            const cs = getComputedStyle(x); const b = x.getBoundingClientRect();
+            return cs.display !== 'none' && b.width > 0 && b.height > 0;
+          }).map(x => x.id).join(',');
+          return now !== prev;
+        }, before, { timeout: 1500 }).catch(() => {});
+        await pg.waitForTimeout(120);
       }
     }
     if (entry.sel) {
@@ -1061,6 +1317,13 @@ async function openMaskVia(pg, entry, maskId) {
       if (!ok) return '';
       await pg.waitForTimeout(400);
     }
+    await pg.waitForFunction(id => {
+      const m = document.getElementById(id);
+      if (!m) return false;
+      const cs = getComputedStyle(m);
+      const r = m.getBoundingClientRect();
+      return !m.classList.contains('hidden') && cs.display !== 'none' && r.width > 0 && r.height > 0;
+    }, maskId, { timeout: 1200 }).catch(() => {});
     const opened = await pg.evaluate(id => {
       const m = document.getElementById(id);
       if (!m) return false;
@@ -1076,9 +1339,21 @@ async function forceOpen(pg, maskId) {
   await pg.evaluate(id => {
     const m = document.getElementById(id);
     if (!m) return;
+    // v2.15.23：写死 2400 会被 openModal 的递增 z-index（2000 + n*10）反超 ——
+    // 一轮里开过十几个遮罩之后，被 forceOpen 的那层反而在下面，
+    // 于是「背景不可点」量到的其实是**别人**挡住了中心，报错还指不出原因。
+    // 这里取当前可见遮罩的最大 z-index 再 +100，保证「最后打开的那层在最上面」这个真实语义。
+    let maxZ = 0;
+    document.querySelectorAll('.mask').forEach(x => {
+      if (x === m || x.classList.contains('hidden')) return;
+      const cs = getComputedStyle(x);
+      if (cs.display === 'none') return;
+      const z = Number(cs.zIndex) || 0;
+      if (z > maxZ) maxZ = z;
+    });
     m.classList.remove('hidden');
     m.style.display = '';
-    m.style.zIndex = '2400';
+    m.style.zIndex = String(maxZ + 100);
   }, maskId);
   await pg.waitForTimeout(80);
 }
@@ -1106,9 +1381,12 @@ async function maskCaseOpen(pg, maskId, entry) {
 }
 
 // A2：判一个按钮「点了有没有反馈」
-async function clickButtonCase(pg, c, ctxLabel) {
+// ctxSel：该按钮所在的容器（遮罩/卡/抽屉/浮层）。容器内的文字变化也算反馈——
+//         表单校验提示就是这样提示的，不能只认全页那几个固定区块。
+async function clickButtonCase(pg, c, ctxLabel, ctxSel) {
   const sel = '#' + c.id;
-  const r = await observe(pg, sel, {});
+  lastAction = 'button#' + c.id + (ctxLabel || '') + (ctxSel ? '（容器 ' + ctxSel + '）' : '');
+  const r = await observe(pg, sel, ctxSel ? { extra: ctxSel } : {});
   if (!r.found) {
     observed.add(c.id);
     await R.checkAsync('[A2] button#' + c.id + '「' + c.label.slice(0, 14) + '」' + ctxLabel + ' 能点到', false, 'DOM 里找不到该按钮');
@@ -1154,21 +1432,92 @@ async function maskCase(pg, m, btns) {
   await R.checkAsync('[B] ' + m.id + ' 能显示（display!==' + "'none'" + ' 且有面积 ' + (vis.rect ? vis.rect.w + '×' + vis.rect.h : '?') + '；' + note.join('；') + '）',
     vis.exists && vis.vis && vis.rect.w > 0 && vis.rect.h > 0, JSON.stringify(vis));
 
-  // 2) 背景不可点：主区中心点必须落在遮罩内部
+  // 打开时快照：此刻还有哪些遮罩是可见的（父弹窗）。用于第 2 步判「这一层拦住了中心」，
+  // 以及第 4c 步「关掉后主区恢复可点」时区分「父弹窗仍开着（设计如此）」和「它自己没关干净」。
+  const openMasksNow = await pg.evaluate(() => [...document.querySelectorAll('.mask')].filter(x => {
+    const cs = getComputedStyle(x); const b = x.getBoundingClientRect();
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && b.width > 0 && b.height > 0;
+  }).map(x => x.id));
+  const parents = openMasksNow.filter(id => id !== m.id);
+
+  // 2) 背景不可点
+  // 原判据（v2.15.x）：`hit === m || m.contains(hit)`，即「视口中心命中的元素在遮罩子树内」。
+  // 它有两处必然误报，已在 2026-11-21 实测确认（登记 Q-03）：
+  //   · #jrDrawer 不是遮罩（.jr-drawer，非模态，宽屏本来就**没有**遮罩层），用「命中遮罩内部」判它必假红；
+  //   · 模态弹窗的中心命中的是弹窗**内部的内容**（treeMask 是列表行、histMask 是历史条目），
+  //     判据问的是「元素在不在遮罩里」，而不是「这一层有没有把点击拦下来」——只要别的遮罩压在它上面
+  //     （本用例 forceOpen 留下的 inline z-index 就会造成这种局面）它就假红，而且报错信息完全指不出是谁盖住了它。
+  // 新判据：模态遮罩 → elementFromPoint(cx,cy).closest('.mask') 必须**就是这一层**（被它拦住才叫背景不可点）；
+  //         非模态抽屉 → 不覆盖文件树/差异区 + 抽屉内控件可点（它本来就不该挡任何东西）。
   if (vis.vis) {
-    const bg = await pg.evaluate(id => {
-      const m = document.getElementById(id);
-      const r = m.getBoundingClientRect();
-      const coversCenter = r.left <= window.innerWidth / 2 && r.right >= window.innerWidth / 2 &&
-        r.top <= window.innerHeight / 2 && r.bottom >= window.innerHeight / 2;
-      const hit = document.elementFromPoint(Math.round(window.innerWidth / 2), Math.round(window.innerHeight / 2));
-      const inside = !!(hit && (hit === m || m.contains(hit)));
-      const treeHit = document.elementFromPoint(120, Math.round(window.innerHeight / 2));
-      const treeInside = !!(treeHit && (treeHit === m || m.contains(treeHit)));
-      return { coversCenter, inside, treeInside, hitId: hit ? (hit.id || hit.className || hit.tagName) : '' };
+    const isModal = await pg.evaluate(id => {
+      const el = document.getElementById(id);
+      return !!el && el.classList.contains('mask') && getComputedStyle(el).position === 'fixed';
     }, m.id);
-    await R.checkAsync('[B] ' + m.id + ' 打开后背景不可点（视口中心 elementFromPoint 命中遮罩内部=' + bg.inside + '）',
-      bg.coversCenter && bg.inside, JSON.stringify(bg));
+    if (isModal) {
+      const bg = await pg.evaluate(({ id, parents }) => {
+        const m = document.getElementById(id);
+        const r = m.getBoundingClientRect();
+        const cx = Math.round(window.innerWidth / 2), cy = Math.round(window.innerHeight / 2);
+        const coversCenter = r.left <= cx && r.right >= cx && r.top <= cy && r.bottom >= cy;
+        const hit = document.elementFromPoint(cx, cy);
+        const owner = hit && hit.closest ? hit.closest('.mask') : null;
+        // ② 再在**它自己的矩形内**取点，证明它确实能被点到（子弹窗必须在自己头上，不能被别人盖住）。
+        //    只判视口中心是不够的：从设置窗里打开的目录树选择（treeMask）中心可能正落在父弹窗的行上，
+        //    但只要它自己在自己的矩形内是最上层，就说明「背景不可点」这件事它做到了。
+        const cands = [
+          [r.left + r.width * 0.25, r.top + r.height * 0.25],
+          [r.left + r.width * 0.75, r.top + r.height * 0.25],
+          [r.left + r.width / 2, r.top + 4],
+          [r.left + r.width * 0.25, r.top + r.height * 0.75]
+        ];
+        let selfTop = false, selfAt = '', selfOwner = '';
+        for (const [x, y] of cands) {
+          if (x < 1 || y < 1 || x > window.innerWidth - 1 || y > window.innerHeight - 1) continue;
+          const h2 = document.elementFromPoint(x, y);
+          const o2 = h2 && h2.closest ? h2.closest('.mask') : null;
+          selfOwner = o2 ? o2.id : '';
+          if (o2 && o2.id === id) { selfTop = true; selfAt = Math.round(x) + ',' + Math.round(y); break; }
+          if (!selfAt) selfAt = Math.round(x) + ',' + Math.round(y);
+        }
+        return {
+          coversCenter, ownerId: owner ? owner.id : '', selfTop, selfAt, selfOwner,
+          hit: hit ? (hit.id || (typeof hit.className === 'string' ? hit.className : '') || hit.tagName) : '',
+          parents
+        };
+      }, { id: m.id, parents });
+      // 两级判据：
+      //   ① 视口中心被「这一层」或「打开它之前就已开着的父弹窗」拦下（父子流程允许，别的遮罩插进来不算）；
+      //   ② 它自己的矩形里有一处确实归它（证明它没被压在下面）。
+      const blockedBy = bg.ownerId === m.id ? '本身' : (parents.indexOf(bg.ownerId) >= 0 ? '父弹窗 ' + bg.ownerId : '意外的 ' + (bg.ownerId || '无遮罩'));
+      await R.checkAsync('[B] ' + m.id + ' 打开后背景不可点（视口中心被' + blockedBy + '拦下，命中 ' + bg.hit +
+        '；本层在自身矩形 ' + bg.selfAt + ' 处为最上层=' + bg.selfTop + '）',
+      bg.coversCenter && (bg.ownerId === m.id || parents.indexOf(bg.ownerId) >= 0) && bg.selfTop, JSON.stringify(bg));
+    } else {
+      const dr = await pg.evaluate(id => {
+        const d = document.getElementById(id);
+        const r = d.getBoundingClientRect();
+        const ov = (a, b) => Math.round(Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) *
+          Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)));
+        const tree = document.getElementById('fileTree').getBoundingClientRect();
+        const diff = document.getElementById('diffView').getBoundingClientRect();
+        const btn = [...d.querySelectorAll('button')].filter(b => b.getBoundingClientRect().width > 0)[0];
+        let innerHit = false;
+        if (btn) {
+          const br = btn.getBoundingClientRect();
+          const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+          innerHit = !!(hit && (hit === btn || btn.contains(hit) || (hit.closest && hit.closest('#' + id))));
+        }
+        return {
+          overlapTree: ov(r, tree), overlapDiff: ov(r, diff), innerHit,
+          btn: btn ? (btn.id || (btn.textContent || '').trim().slice(0, 8)) : '',
+          rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]
+        };
+      }, m.id);
+      await R.checkAsync('[B] ' + m.id + ' 非模态抽屉：不覆盖文件树/差异区（重叠 ' + dr.overlapTree + '/' + dr.overlapDiff +
+        'px²）且抽屉内控件可点（# ' + dr.btn + ' 命中=' + dr.innerHit + '）',
+      dr.overlapTree === 0 && dr.overlapDiff === 0 && dr.innerHit, JSON.stringify(dr));
+    }
   }
 
   // 3) 内部按钮（每个都点一次 —— 这就是 135 条里的那一部分）
@@ -1177,7 +1526,7 @@ async function maskCase(pg, m, btns) {
     const via2 = await openMaskVia(pg, entry, m.id);
     if (!via2) await forceOpen(pg, m.id);
     await pg.waitForTimeout(60);
-    await clickButtonCase(pg, c, '（' + m.id + '）');
+    await clickButtonCase(pg, c, '（' + m.id + '）', '#' + m.id);
   }
 
   // 4) 三种关闭
@@ -1189,24 +1538,35 @@ async function maskCase(pg, m, btns) {
     return;
   }
   // 4a 右上 ×
+  // 抽屉（非模态）没有 .mask-x：它的关闭入口是头部的「收起」按钮 #jrClose。
+  // 原判据只找 .mask-x/.mask-close/.maskx，于是 jrDrawer 的关闭路径被跳过（登记为「跳过：弹窗内没有 × 按钮」）；
+  // 这不是产品缺陷——非模态抽屉本来就不该有遮罩式 ×，收起按钮就是它的对应入口，直接判它。
   await resetUi(pg);
   if (!(await openMaskVia(pg, entry, m.id))) await forceOpen(pg, m.id);
-  const xInfo = await pg.evaluate(id => {
+  const xSel = await pg.evaluate(id => {
     const m = document.getElementById(id);
-    const x = m.querySelector('.mask-x, .mask-close, .maskx') || (id === 'fsMask' ? document.getElementById('fsClose') : null);
+    const own = m.querySelector('.mask-x, .mask-close, .maskx');
+    if (own) return { sel: 'own' };
+    if (id === 'fsMask') return { sel: '#fsClose' };
+    if (id === 'jrDrawer') return { sel: '#jrClose' };   // 非模态抽屉：收起按钮即它的 ×
+    return null;
+  }, m.id);
+  const xInfo = xSel ? await pg.evaluate(({ id, sel }) => {
+    const m = document.getElementById(id);
+    const x = sel === 'own' ? m.querySelector('.mask-x, .mask-close, .maskx') : document.querySelector(sel);
     if (!x) return null;
     const r = x.getBoundingClientRect();
     return { w: Math.round(r.width), h: Math.round(r.height), text: (x.textContent || '').trim().slice(0, 4) };
-  }, m.id);
+  }, { id: m.id, sel: xSel.sel }) : null;
   if (!xInfo || xInfo.w === 0) {
     R.skipCase(m.id + ' 右上 × 关闭', xInfo ? '× 按钮尺寸为 0' : '弹窗内没有 × 按钮');
     note.push('× 关闭：跳过');
   } else {
-    await pg.evaluate(id => {
+    await pg.evaluate(({ id, sel }) => {
       const m = document.getElementById(id);
-      const x = m.querySelector('.mask-x, .mask-close, .maskx') || (id === 'fsMask' ? document.getElementById('fsClose') : null);
+      const x = sel === 'own' ? m.querySelector('.mask-x, .mask-close, .maskx') : document.querySelector(sel);
       if (x) x.click();
-    }, m.id);
+    }, { id: m.id, sel: xSel.sel });
     await pg.waitForTimeout(220);
     const v = await maskVisible(pg, m.id);
     await R.checkAsync('[B] ' + m.id + ' 点右上 × 能关掉（× 文案「' + xInfo.text + '」）', !v.vis, JSON.stringify(v));
@@ -1243,15 +1603,32 @@ async function maskCase(pg, m, btns) {
     await pg.mouse.click(pt.x, pt.y);
     await pg.waitForTimeout(220);
     const vBg = await maskVisible(pg, m.id);
-    const back = await pg.evaluate(() => {
+    // 原判据：主区中心「不落在任何 .mask 内」。treeMask 必假红——它从设置窗里打开，
+    // 关掉之后设置窗仍然开着（父子流程），主区当然还点不动，这是设计而不是缺陷；
+    // 原报告只写「命中 hint，未被遮罩盖住」，把父子弹窗这件事完全掩盖了。
+    // 新判据：① 刚关掉的这一层不得再挡住主区（它自己必须真的关了）；
+    //         ② 若主区仍被某层遮罩盖着，那一层只能是**打开它之前就已经开着的父弹窗**（openMasks 减掉它自己）；
+    //         ③ 万一被别的遮罩盖住，报错里直接点名是哪一层，方便定位是不是层级/残留问题。
+    const back = await pg.evaluate(({ id, parents }) => {
       const main = document.querySelector('main').getBoundingClientRect();
       const hit = document.elementFromPoint(Math.round(main.left + main.width / 2), Math.round(main.top + main.height / 2));
-      const anyMask = hit && hit.closest && hit.closest('.mask');
-      return { coveredByMask: !!anyMask, hit: hit ? (hit.id || hit.className || hit.tagName) : '' };
-    });
-    await R.checkAsync('[B] ' + m.id + ' 点遮罩空白处能关掉（点 ' + pt.x + ',' + pt.y + '）', !vBg.vis, JSON.stringify(vBg));
-    await R.checkAsync('[B] ' + m.id + ' 关掉后主区恢复可点（主区中心命中 ' + back.hit + '，未被遮罩盖住）', !back.coveredByMask, JSON.stringify(back));
-    note.push('点遮罩关闭：' + (vBg.vis ? '失败' : 'OK') + '；主区恢复=' + !back.coveredByMask);
+      const owner = hit && hit.closest ? hit.closest('.mask') : null;
+      const openIds = [...document.querySelectorAll('.mask')].filter(x => {
+        const cs = getComputedStyle(x); const b = x.getBoundingClientRect();
+        return cs.display !== 'none' && b.width > 0 && b.height > 0;
+      }).map(x => x.id);
+      return {
+        ownerId: owner ? owner.id : '',
+        hit: hit ? (hit.id || (typeof hit.className === 'string' ? hit.className : '') || hit.tagName) : '',
+        openIds,
+        selfGone: openIds.indexOf(id) < 0,
+        onlyParents: openIds.filter(x => x !== id).every(x => parents.indexOf(x) >= 0)
+      };
+    }, { id: m.id, parents });
+    await R.checkAsync('[B] ' + m.id + ' 关掉后主区恢复可点（主区中心命中 ' + back.hit + '，遮罩层=' + (back.ownerId || '无') +
+      '，仍开着的其它遮罩=' + JSON.stringify(back.openIds) + '）',
+    back.selfGone && (!back.ownerId || parents.indexOf(back.ownerId) >= 0) && back.onlyParents, JSON.stringify(back));
+    note.push('点遮罩关闭：' + (vBg.vis ? '失败' : 'OK') + '；主区恢复=' + (!back.ownerId || parents.indexOf(back.ownerId) >= 0));
   }
   maskLog.push({ id: m.id, note: note.join('；') });
   await resetUi(pg);

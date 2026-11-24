@@ -194,14 +194,12 @@ R.begin();
       JSON.stringify(docAttrs));
 
     // ---------- ACC-07 目录选择弹窗 ----------
-    // 「浏览…」有两个：#btnPickWorkspace（站点目录面板，隐藏）与 #btnPickRepo（本地目录旁）。
-    // 点第一个**当前可见**的，才是用户真能点到的那个。
-    const fsEntry = await page.evaluate(() => {
-      const bs = [...document.querySelectorAll('button')].filter(b => /浏览/.test((b.textContent || '').trim()));
-      const shown = bs.find(b => b.offsetParent !== null && !b.closest('.hidden'));
-      return shown ? shown.id : (bs[0] ? bs[0].id : '');
-    });
-    if (fsEntry) await clickSafe('#' + fsEntry);
+    // 「浏览…」有三个：#btnPickWorkspace（站点面板）、#sitePickDir（引导弹窗内）、#btnPickRepo（本地目录旁）。
+    // 前两个只在各自面板打开时可见；界面上用户能点到的是 #btnPickRepo。这里直接用它，
+    // 不再"按文案挑第一个" —— 那种写法在配置区折叠时会挑到隐藏按钮，测出"点了没反应"的假象。
+    if (await page.evaluate(() => { const e = document.getElementById('cfgSection'); return e && e.classList.contains('folded'); })) await clickSafe('#btnCfgFold');
+    await page.waitForTimeout(250);
+    await clickSafe('#btnPickRepo');
     // 实测（2026-11-20）：点「浏览…」后 fsMask 仍 hidden、没有原生对话框、也没有 toast —— **完全没反应**。
     // 这是产品缺陷（不是用例判据问题），已登记 tests/ui/controls-known-issues.json F-03。
     // 弹窗内部结构（上级/新建/选此目录）的存在性仍然断言，避免「功能被删掉」也无人发现。
@@ -213,13 +211,14 @@ R.begin();
     }));
     R.checkAsync('ACC-07 目录选择弹窗结构完整（上级 / 新建文件夹 / 选此目录三个都在）',
       fsStruct.mask && fsStruct.up && fsStruct.mk && fsStruct.ok, JSON.stringify(fsStruct));
-    R.skipCase('ACC-07 「浏览…」点击后打开弹窗', '实测点击无任何反应（无弹窗/对话框/提示），已登记 known-issues F-03');
-    const fsOpen = false;
+    const fsOpen = await waitShown('#fsMask', 5000);
+    R.checkAsync('ACC-07 点「浏览…」打开目录选择弹窗（标题指明选的是本地仓库目录）', fsOpen && await vis('#fsMask'),
+      { open: fsOpen, title: await page.evaluate(() => (document.getElementById('fsTitle') || {}).textContent || '') });
     if (fsOpen) {
       const up = byText('上级', 'button'); const mk = byText('新建', 'button');
       R.checkAsync('ACC-07 弹窗内「上级」与「新建文件夹」都在', !!up && !!mk, JSON.stringify({ up, mk }));
       await page.keyboard.press('Escape');
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(320);
       R.checkAsync('ACC-07 Esc 能关掉目录弹窗', !(await vis('#fsMask')), await vis('#fsMask'));
     } else {
       R.skipCase('ACC-07 弹窗内部按钮与 Esc', '未打开弹窗，后续无法验证');

@@ -1187,7 +1187,10 @@ tr.err-row button.expander { color: var(--sev-major); }
 /* ================= v2.7.0：窄屏（≤720px）降级 =================
    只做 CSS 层面的布局降级：header 允许换行、侧栏从 300px 列改为全宽可折叠抽屉、
    卡片/弹窗贴视口宽度，diff 表格在 .diff-wrap 内横向滚动。 */
-@media (max-width: 720px) {
+@media (max-width: 900px) {
+  /* v2.15.23：布局断点从 720 抬到 900（与 drawer 块一致）。原来 768 落在断点之外，
+     走「侧栏 300 + 抽屉 440」的横排，实测 diff 只剩 40px、抽屉右缘越出视口 12px。
+     断点要盖住 768 —— 半屏/iPad 竖屏都算窄屏。 */
   header {
     flex-wrap: wrap; height: auto; min-height: 54px;
     padding: 6px var(--sp-3); gap: var(--sp-2);
@@ -1500,8 +1503,12 @@ tr.err-row button.expander { color: var(--sev-major); }
 }
 #jrTip b { display: block; margin-bottom: 3px; font-size: 11.5px; color: #C0B2FF; }
 
-/* 窄屏：抽屉改为整宽区块（main 已是纵向布局） */
-@media (max-width: 720px) {
+/* 窄屏：抽屉改为整宽区块（main 已是纵向布局）
+   v2.15.23：断点从 720 抬到 900。720 把 768（半屏/iPad 竖屏）留在「宽屏」档，
+   而宽屏是「侧栏 300 + 抽屉 440」，实测 768 下 diff 只剩 40px、抽屉右缘还越出视口 12px
+   （tests/ui/u11-layering-combos.js 的 D1 就是抓这个）。900 与 header 的 980 断点同一思路：
+   断点要盖住 768，别让它正好落在断点之外。 */
+@media (max-width: 900px) {
   .jr-rail { width: 100%; height: auto; position: static; }
   .jr-rail.open { width: 100%; }
   .jr-drawer { width: 100%; height: auto; max-height: 72vh; }

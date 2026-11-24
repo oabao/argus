@@ -2262,6 +2262,31 @@
   // ---------- 悬浮卡片 ----------
   let card = $('card'), hideTimer = null;
 
+  // v2.15.23：视口变了（缩窗 / 转屏 / 移动端工具栏收放）要把已打开的说明卡收回视口内。
+  // 原来只在 showCard / reanchorCard 时算一次位置，且全库唯一的 resize 监听只管划词小按钮，
+  // 于是 1440 打开的卡在缩到 768 后 left 仍是 1012 —— 整张卡在视口外，用户看不到内容、
+  // 也点不到它的 ✕，只能靠 Esc 救（u11-layering-combos 的 D2 就是实测这个）。
+  let cardClampTimer = 0;
+  function clampCardToViewport() {
+    if (!card || card.classList.contains('hidden')) return;
+    if (!state.currentHunkId) return;
+    const curL = parseFloat(card.style.left);
+    const curT = parseFloat(card.style.top);
+    const pos = clampFloatPos(card, isFinite(curL) ? curL : card.offsetLeft, isFinite(curT) ? curT : card.offsetTop);
+    card.style.left = pos.left + 'px';
+    card.style.top = pos.top + 'px';
+  }
+  window.addEventListener('resize', () => {
+    clearTimeout(cardClampTimer);
+    cardClampTimer = setTimeout(clampCardToViewport, 120);
+  }, { passive: true });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => {
+      clearTimeout(cardClampTimer);
+      cardClampTimer = setTimeout(clampCardToViewport, 120);
+    }, { passive: true });
+  }
+
   function scheduleHide() {
     if (state.pinned || state.switching) return;
     // 触发时再查一次：定时的 250ms 里用户可能已点按钮/输入把卡片钉住
@@ -2463,7 +2488,7 @@
   // presetId：重试时解读原来失败的那一处（不读当前卡片 —— 用户可能已经换到别处了）
   async function runExplain(presetId) {
     const id = arguments.length ? String(presetId) : state.currentHunkId;
-    if (!id) return;
+    if (!id) { toast('先点一处改动打开说明卡，再用「实时解读」'); return; }
     state.pinned = true;
     $('cardErr').textContent = '';
     if (!state.threads[id]) state.threads[id] = [];
@@ -2471,7 +2496,7 @@
     state.threads[id].push(entry);
     // 失败后原地显示「点击重试」：重试 = 移除本条并针对同一处改动重发
     entry.retry = () => {
-      state.threads[id] = state.threads[id].filter(x => x !== entry);
+      state.threads[id] = (state.threads[id] || []).filter(x => x !== entry);   // v2.15.23：产物换过/被清空时 threads[id] 可能还不存在，裸 .filter 会把异常抛进 unhandledrejection（页面无提示、卡在「思考中…」）
       runExplain(id);
     };
     renderThread(id);
@@ -2493,7 +2518,7 @@
         entry.a = e.code === 'TIMEOUT' ? '请求超时' : '无法连接本地服务';
         renderThread(id);
       } else {
-        state.threads[id] = state.threads[id].filter(x => x !== entry);
+        state.threads[id] = (state.threads[id] || []).filter(x => x !== entry);   // v2.15.23：产物换过/被清空时 threads[id] 可能还不存在，裸 .filter 会把异常抛进 unhandledrejection（页面无提示、卡在「思考中…」）
         renderThread(id);
         $('cardErr').textContent = e.message;
       }
@@ -2504,7 +2529,8 @@
   async function doAsk(presetQ) {
     const id = state.currentHunkId;
     const q = arguments.length ? String(presetQ) : $('askInput').value.trim();
-    if (!id || !q) return;
+    if (!id) { toast('先点一处改动打开说明卡，再提问'); return; }
+    if (!q) { toast('请先输入要问的问题'); return; }
     state.pinned = true;
     $('cardErr').textContent = '';
     if (!arguments.length) $('askInput').value = '';
@@ -2525,7 +2551,7 @@
         entry.failed = true;
         entry.a = e.code === 'TIMEOUT' ? '请求超时' : '无法连接本地服务';
         entry.retry = () => {
-          state.threads[id] = state.threads[id].filter(x => x !== entry);
+          state.threads[id] = (state.threads[id] || []).filter(x => x !== entry);   // v2.15.23：产物换过/被清空时 threads[id] 可能还不存在，裸 .filter 会把异常抛进 unhandledrejection（页面无提示、卡在「思考中…」）
           doAsk(q);
         };
       } else {
@@ -2847,7 +2873,8 @@
   // presetQ：重试时用同一问题重发（不读输入框、不清空输入框）
   async function askSel(presetQ) {
     const q = arguments.length ? String(presetQ) : $('selAskInput').value.trim();
-    if (!selId || !q) return;
+    if (!selId) { toast('先选中一段代码，再提问'); return; }
+    if (!q) { toast('请先输入要问的问题'); return; }
     const id = selId;
     selPinned = true;
     $('selErr').textContent = '';
@@ -3858,7 +3885,7 @@
     jrRenderQueueBar();
   }
   function jrClearQueue(reason) {
-    if (!jrQueue) return;
+    if (!jrQueue) { toast('当前没有排队的任务'); return; }
     jrQueue = null;
     jrRenderQueueBar();
     if (reason) toast(reason);
@@ -4225,12 +4252,15 @@
   }
 
   $('btnKbBrSkip').addEventListener('click', () => {
+    if (!kbBrPending || kbBrPending.sent) { toast('当前没有待确认的知识库分支，无需跳过'); return; }
     const need = (kbBrPending && kbBrPending.need) || [];
     const plan = {};
     need.forEach(it => { plan[it.id] = null; });   // null = 本次该源完全不参与检索
     kbBranchSend(plan);
   });
   $('btnKbBrUse').addEventListener('click', () => {
+    // v2.15.23：与「本次不使用 git 知识」同口径 —— 没有待确认的分支就明说，不要静默 return
+    if (!kbBrPending || kbBrPending.sent) { toast('当前没有待确认的知识库分支，无需选择'); return; }
     const plan = {};
     $('kbBrList').querySelectorAll('select[data-br-id]').forEach(sel => {
       plan[sel.dataset.brId] = sel.value || null;
@@ -4510,7 +4540,10 @@
 
   $('treeSearch').addEventListener('input', () => { TREE.q = $('treeSearch').value; renderTree(); });
   $('btnTreeCancel').addEventListener('click', () => closeModal($('treeMask')));
-  $('btnTreeClear').addEventListener('click', () => { TREE.sel.clear(); renderTree(); });
+  $('btnTreeClear').addEventListener('click', () => {
+    if (!TREE.sel || TREE.sel.size === 0) { toast('排除清单已经是空的，没有可清空的内容'); return; }
+    TREE.sel.clear(); renderTree();
+  });
   $('btnTreeOk').addEventListener('click', () => {
     const list = [...TREE.sel].sort();
     const el = $(TREE.target);
@@ -5042,20 +5075,26 @@
   $('fdClose').addEventListener('click', () => closeModal($('fdMask')));
   $('fdDone').addEventListener('click', () => closeModal($('fdMask')));
   $('fdVerify').addEventListener('click', fdVerifyOne);
+  // 面板里四个动作都需要「当前有一条发现」；缺了就明说，不要静默 return
+  function fdNeedFinding() {
+    const f = allFindings()[fdCur];
+    if (!f) $('fdMsg').textContent = '先从「发现清单」点一条发现打开详情，再操作这条按钮';
+    return f || null;
+  }
   $('fdAdopt').addEventListener('click', async () => {
-    const f = allFindings()[fdCur]; if (!f) return;
+    const f = fdNeedFinding(); if (!f) return;
     await actFinding(f._hid, f._li, 'adopt');
     renderFindingsPanelIfOpen(); renderRiskBadges();
     closeModal($('fdMask'));
   });
   $('fdDismiss').addEventListener('click', async () => {
-    const f = allFindings()[fdCur]; if (!f) return;
+    const f = fdNeedFinding(); if (!f) return;
     await actFinding(f._hid, f._li, 'dismiss');
     renderFindingsPanelIfOpen(); renderRiskBadges();
     closeModal($('fdMask'));
   });
   $('fdReopen').addEventListener('click', async () => {
-    const f = allFindings()[fdCur]; if (!f) return;
+    const f = fdNeedFinding(); if (!f) return;
     await actFinding(f._hid, f._li, 'reopen');
     renderFindingsPanelIfOpen(); renderRiskBadges();
     closeModal($('fdMask'));
@@ -5335,8 +5374,7 @@
   }
   // 复核单条：调 /api/findings/verify，慢也没关系（用户能在面板里看到结果）
   async function fdVerifyOne() {
-    const all = allFindings();
-    const f = all[fdCur];
+    const f = fdNeedFinding();
     if (!f) return;
     const btn = $('fdVerify');
     btn.disabled = true; $('fdMsg').textContent = '复核中：请复核方去仓库取证（可能要几十秒）…';
@@ -5592,9 +5630,12 @@
   }
   function gotoFindOffset(d) {
     const n = state.findNav;
-    if (!n) return;
+    // v2.15.23：以前这几处直接 return，用户点了「上一条/下一条」毫无反应。
+    // 现在给一句可执行的下一步（提示本身就是需要审查的"反馈"）。
+    if (!n) { toast('先从「发现清单」点一条发现，或用「跳到代码」进入逐条走查'); return; }
     const i = n.i + d;
-    if (i < 0 || i >= n.ids.length) return;
+    if (i < 0) { toast('已经是第一条了'); return; }
+    if (i >= n.ids.length) { toast('已经是最后一条了'); return; }
     n.i = i; renderFindNav();
     jumpToHunk(n.ids[i]);
   }
@@ -6011,7 +6052,9 @@
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('icSend').click();
   });
   $('icSend').addEventListener('click', async () => {
-    if (!icHunkId || !state.key) return;
+    // v2.15.23：以前这里静默 return，用户点「发布评论」毫无反应、也不知道缺什么
+    if (!state.key) { toast('还没加载评审产物，先加载仓库并查看一次差异'); return; }
+    if (!icHunkId) { toast('先在代码行上打开行内评论框（点行尾的评论图标），再发布'); return; }
     const text = $('icBody').value.trim();
     if (!text) { toast('评论内容为空'); return; }
     try {
@@ -6576,7 +6619,12 @@
 
   // 把当前评审现场冻结为一份报告副本（同一比对的产物只有一份、重跑会覆盖，副本是保留多组合的唯一途径）
   $('btnBenchCopy').addEventListener('click', async () => {
-    if (!(state.repo && state.base && state.target)) return;
+    if (!(state.repo && state.base && state.target)) {
+      // 双通道：toast 立刻可见（面板里 benchMsg 在这些位置上很靠下，容易被忽略）
+      toast('还没有可比对的评审：先回主界面加载仓库、看一眼差异，再回来存副本');
+      $('benchMsg').textContent = '还没有可比对的评审：先回主界面加载仓库、看一眼差异，再回来存副本';
+      return;
+    }
     try {
       const r = await api('/api/bench/copy', { repo: state.repo, base: state.base, target: state.target });
       toast(`已存为报告副本：${r.label}（可在上方列表改名）`);
@@ -6584,7 +6632,13 @@
       const rv = await api('/api/bench/reviews' + qs);
       benchReviews = rv.reviews || [];
       renderBenchReviews();
-    } catch (e) { $('benchMsg').textContent = e.message; }
+    } catch (e) {
+      // v2.15.23：以前只写 benchMsg，文案可能和面板头部的静态提示（评测台未开启）一模一样，
+      // 用户看不出「这次点击失败了」。加前缀 + toast 双通道。
+      const m = '存副本失败：' + (e.message || String(e));
+      toast(m);
+      $('benchMsg').textContent = m;
+    }
   });
 
   // 报告勾选：同名可内联修改（失焦保存）；勾选第一份后，不同仓库/比对的报告置灰

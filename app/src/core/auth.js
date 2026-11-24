@@ -385,16 +385,18 @@ class Auth {
     if (u.id === actor.id) {
       // 处置自己只许改密码/显示名；给自己提权一律拒绝
       if (patch.role !== undefined && rank(targetRole) > rank(u.role)) {
-        return { ok: false, error: '不能给自己提权' };
+        return { ok: false, error: '不能给自己提权', code: 'FORBIDDEN' };
       }
     } else if (rank(actor.role) >= rank('owner')) {
       // 所有者全权（含处置其他 owner）
     } else if (rank(actor.role) >= rank('admin')) {
       if (rank(u.role) >= rank('admin')) {
-        return { ok: false, error: '管理员不能处置同级或更高权限的账号（需要所有者操作）' };
+        // v2.15.23：越权拒绝改用 403（code=FORBIDDEN），与路由门禁口径一致。
+        // 原来一律 400，前端/调用方无法区分「请求不合法」与「你没权限」。
+        return { ok: false, error: '管理员不能处置同级或更高权限的账号（需要所有者操作）', code: 'FORBIDDEN' };
       }
     } else {
-      return { ok: false, error: '需要管理员或所有者权限' };
+      return { ok: false, error: '需要管理员或所有者权限', code: 'FORBIDDEN' };
     }
 
     // ② 再判「能授予什么角色」——任何人不能把与自己同级或更高的角色授出去
@@ -402,7 +404,7 @@ class Auth {
     if (err && rank(targetRole) !== rank(u.role)) return { ok: false, error: err };
     if (err && u.id !== actor.id && rank(u.role) >= rank(actor.role)) return { ok: false, error: err };
     if (u.id === actor.id && patch.role !== undefined && rank(patch.role) < rank('owner') && rank(u.role) >= rank('owner')) {
-      return { ok: false, error: '所有者不能降级自己（先用另一个所有者操作）' };
+      return { ok: false, error: '所有者不能降级自己（先用另一个所有者操作）', code: 'FORBIDDEN' };
     }
     if (patch.password !== undefined) {
       if (String(patch.password).length < 6) return { ok: false, error: '密码至少 6 位' };

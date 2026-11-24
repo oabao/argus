@@ -9,10 +9,10 @@
 ## 总览
 
 - 条目总数：**238**
-- 已覆盖 ✅ 211（89%） · 部分 ⚠️ 27 · 缺口 ❌ 0 · 人工 🔧 0
-- P0 条目 89 条：可跑 89 条（其中 ⚠️ 部分覆盖 **3** 条）、**P0 缺口 0 条**（阻断发版，见文末）
+- 已覆盖 ✅ 237（100%） · 部分 ⚠️ 1 · 缺口 ❌ 0 · 人工 🔧 0
+- P0 条目 89 条：可跑 89 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
   注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。
-- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 238 条，不可跑 0 条（其中部分覆盖 27 条）——
+- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 238 条，不可跑 0 条（其中部分覆盖 1 条）——
   所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
 
 | 状态 | 含义 | 判定口径 |
@@ -26,44 +26,44 @@
 
 | 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 功能 | 96 | 79 | 17 | 0 | 0 | 0 |
-| UI布局 | 30 | 24 | 6 | 0 | 0 | 0 |
-| 准确性 | 46 | 44 | 2 | 0 | 0 | 0 |
-| 健壮性 | 32 | 31 | 1 | 0 | 0 | 0 |
+| 功能 | 96 | 95 | 1 | 0 | 0 | 0 |
+| UI布局 | 30 | 30 | 0 | 0 | 0 | 0 |
+| 准确性 | 46 | 46 | 0 | 0 | 0 | 0 |
+| 健壮性 | 32 | 32 | 0 | 0 | 0 | 0 |
 | 安全 | 24 | 24 | 0 | 0 | 0 | 0 |
-| 兼容 | 3 | 2 | 1 | 0 | 0 | 0 |
+| 兼容 | 3 | 3 | 0 | 0 | 0 | 0 |
 | 发布 | 7 | 7 | 0 | 0 | 0 | 0 |
-| **合计** | 238 | 211 | 27 | 0 | 0 | 0 |
+| **合计** | 238 | 237 | 1 | 0 | 0 | 0 |
 
 ## 按区域
 
 | 区域 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 仓库接入 | 12 | 9 | 3 | 0 | 0 | 0 |
-| 走读视图 | 15 | 10 | 5 | 0 | 0 | 0 |
-| AI 说明 | 21 | 18 | 3 | 0 | 0 | 0 |
+| 仓库接入 | 12 | 12 | 0 | 0 | 0 | 0 |
+| 走读视图 | 15 | 15 | 0 | 0 | 0 | 0 |
+| AI 说明 | 21 | 20 | 1 | 0 | 0 | 0 |
 | 改动流程图 | 11 | 11 | 0 | 0 | 0 | 0 |
 | AI 评审发现 | 17 | 17 | 0 | 0 | 0 | 0 |
-| 走读旅程 | 15 | 12 | 3 | 0 | 0 | 0 |
+| 走读旅程 | 15 | 15 | 0 | 0 | 0 | 0 |
 | 协作 | 7 | 7 | 0 | 0 | 0 | 0 |
 | 知识库 | 8 | 8 | 0 | 0 | 0 | 0 |
 | 规则库 | 2 | 2 | 0 | 0 | 0 | 0 |
 | GitLab | 6 | 6 | 0 | 0 | 0 | 0 |
-| 报告 | 9 | 7 | 2 | 0 | 0 | 0 |
-| 团队与权限 | 17 | 14 | 3 | 0 | 0 | 0 |
+| 报告 | 9 | 9 | 0 | 0 | 0 | 0 |
+| 团队与权限 | 17 | 17 | 0 | 0 | 0 | 0 |
 | 数据与部署 | 8 | 8 | 0 | 0 | 0 | 0 |
 | 评测台 | 5 | 5 | 0 | 0 | 0 | 0 |
-| UI 布局 | 25 | 20 | 5 | 0 | 0 | 0 |
-| 准确性 | 19 | 17 | 2 | 0 | 0 | 0 |
+| UI 布局 | 25 | 25 | 0 | 0 | 0 | 0 |
+| 准确性 | 19 | 19 | 0 | 0 | 0 | 0 |
 | 健壮性 | 9 | 9 | 0 | 0 | 0 | 0 |
 | 安全 | 7 | 7 | 0 | 0 | 0 | 0 |
 | 发布 | 6 | 6 | 0 | 0 | 0 | 0 |
 | 守卫 | 3 | 3 | 0 | 0 | 0 | 0 |
 | 接线与资产 | 7 | 7 | 0 | 0 | 0 | 0 |
 | 文档一致性 | 6 | 6 | 0 | 0 | 0 | 0 |
-| 组合覆盖 | 3 | 2 | 1 | 0 | 0 | 0 |
+| 组合覆盖 | 3 | 3 | 0 | 0 | 0 | 0 |
 
-## 仓库接入（12 条：✅9 ⚠️3 ❌0 🔧0）
+## 仓库接入（12 条：✅12 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -73,14 +73,14 @@
 | ACC-03 | 拉取更新只 fetch 元数据，不动工作区 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | ACC-04 | 分支下拉按最近提交排序 + 可输入筛选任意 ref | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_skipdir.js` |  |
 | ACC-05 | 历史记录恢复：仓库/分支/产物 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u3-history.js`<br>`app/test/ui_history.js` | u3 自建实例覆盖：两条历史来回切不串、刷新仍在、删一条不影响另一条；原 ui_history 需外部实例，保留作补充 |
-| ACC-06 | 空差异给出可行动空状态（不是「无匹配文件」） | 功能 | P1 | ⚠️ 部分 | `tests/matrix/m1-shape-matrix.js` | 后端侧已测（m1 7.1：/api/diff 200 + files=[] + totalHunks=0；7.3 key 照常；7.4/7.5 /api/generate 返回 400「两个分支没有代码差异」而非 500/假入队）。前端空态文案与「换个 base/target」入口仍无断言 → 待 u1/u2 或单独 ui 用例 |
-| ACC-07 | 「浏览…」目录选择弹窗：上级 / 新建文件夹 / 选定路径 | 功能 | P1 | ⚠️ 部分 | `tests/ui/u7-gaps.js` | 服务端 /api/fs/list\|mkdir 已实现，无 UI 用例。属 UI 交互，建议并入 tests/ui/u1-layout.js（guard-ui）或单独 ui_fs.js |
+| ACC-06 | 空差异给出可行动空状态（不是「无匹配文件」） | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js`<br>`tests/matrix/m1-shape-matrix.js` | 前端侧由 u9 补：base 与 target 内容完全相同时，界面显示的是可行动空态（有文案 + 有换 base/target 的入口），不是「无匹配文件」也不是空白；后端侧 m1 7.x 已断言 200 + files=[] + totalHunks=0 + key 照常 + /api/generate 返回 400 而不是 500/假入队 |
+| ACC-07 | 「浏览…」目录选择弹窗：上级 / 新建文件夹 / 选定路径 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | u7 实测：点 #btnPickRepo 打开 fsMask（标题「选择本地仓库目录」）、内部三件套齐全、Esc 可关。原先登记为「点了没反应」是用例 bug——「浏览…」有三个，配置区折叠时按文案挑会挑到隐藏的 #btnPickWorkspace。 |
 | ACC-08 | Git 来源：代码目录留空落到 <站点>/repos；目标非空拒绝克隆并给两条路 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c7-gaps.js` | 目标目录已存在且非空 → 拒绝克隆并给出可行动提示；用户原文件未被改动 |
-| ACC-09 | 历史恢复 git 来源：先 fetch 更新；本地目录被删按原地址重克隆 | 功能 | P1 | ⚠️ 部分 | `tests/ui/u3-history.js`<br>`app/test/ui_history.js` | u3 覆盖「目录不存在 → 历史项给可行动提示、仍可点、重拉失败有提示」；fetch 更新分支仍靠人工 |
+| ACC-09 | 历史恢复 git 来源：先 fetch 更新；本地目录被删按原地址重克隆 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c15-history-git.js`<br>`tests/ui/u3-history.js` | c15 用本地 bare 仓库当远端、走产品自己的 /api/repo/prepare 真克隆造两条 git 来源历史：① 目录还在的恢复路径 —— fetch 前看不到 origin/hotfix，POST /api/repo/fetch 后 job done 且进度含「* [new branch] hotfix -> origin/hotfix」，证明真连了远端而不是空转回 ok；fetch 不动本地工作区；fetch 后按历史 base/target 重看差异 key 与历史项一致。② 目录被删 —— repoExists=false 但 gitUrl 仍在，prepare{gitUrl, workspace: source.codeDir} 200 且目标路径等于原 repo 路径，重克隆后仓库可用、历史 repoExists 恢复 true、同一 base/target 的 key 与历史项完全一致、/api/store 产物仍可读。另有边界（已存在 409 EXISTS、缺 gitUrl 400 NO_GITURL、删后 fetch 400、地址不可达 job failed）与 4 条前端契约静态断言（restoreFromHistory 真的按 repoExists 分派 fetch/prepare） |
 | ACC-10 | 首次引导：选站点工作目录 / 代码克隆目录 / 「用默认目录」，选完不再询问 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 只有 /api/site/init 的越界校验（security_test）；引导弹窗与「用默认目录」路径无 UI 用例。建议 u1-layout 或单独 ui_site.js |
 | HIST-02 | 历史记录刷新后仍在；删除一条不影响另一条 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u3-history.js` |  |
 
-## 走读视图（15 条：✅10 ⚠️5 ❌0 🔧0）
+## 走读视图（15 条：✅15 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -91,16 +91,16 @@
 | VIEW-04 | 行内/左右双视图切换不丢滚动位置与进度框 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js` |  |
 | VIEW-06 | Markdown / HTML 预览（含 mermaid） | 功能 | P1 | ✅ 已覆盖 | `app/test/preview_test.js` |  |
 | VIEW-07 | 文件树键盘导航（Tab 停靠、j/k、←→、回车） | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 容器可聚焦；按 j 后 .kb 当前行移动一格（键盘导航生效，不依赖鼠标） |
-| VIEW-08 | 超大 diff 不卡（懒加载 + 计数） | 健壮性 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 有懒加载用例，但没压过 1000+ 文件 |
+| VIEW-08 | 超大 diff 不卡（懒加载 + 计数） | 健壮性 | P1 | ✅ 已覆盖 | `tests/matrix/m1-shape-matrix.js`<br>`app/test/ui_skipdir.js` | m1 用 git fast-import 造 1200 文件仓库实测：首屏 /api/diff?full=false 249ms/231KB、light=true、1200 条目 + totalHunks/stats 三处一致、每 hunk 无 lines/diffText；全量 ≈200ms/488KB 与首屏计数一致；单文件 /api/files 66ms/264B 只回该文件；一次要 41 个文件被 400 拒绝（上限 40）。口径备忘：首屏省的是正文（liteFile）不是文件条目，条目数无上限也无 truncated 标记——1 万文件时首屏载荷线性增长，属已知规模边界 |
 | VIEW-09 | diff 行右缘按最高严重度着色（红/橙/黄/蓝） | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 无断言 risk 着色 class 的用例（可用注入 findings 夹具，不必真跑模型）。建议 guard-ui u2 补 |
 | VIEW-10 | 锚点变化时提示「重建有差异的部分」 | 功能 | P1 | ✅ 已覆盖 | `app/test/stale_test.js` |  |
-| VIEW-11 | 文件树工具条：全部加载 / 全部展开 / 👁 显示已排除 三键语义 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 眼睛开关左右联动有护栏；「全部加载」「全部展开/折叠」无断言（大 diff 下尤其重要） |
-| VIEW-12 | 全部改动被排除时 diff 给「显示这些文件」而非空白 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 已排除计数有覆盖；「全部被排除」空态文案与按钮未断言 |
-| VIEW-13 | 从旅程/说明卡跳到被排除文件时自动切到「显示已排除」 | 功能 | P1 | ⚠️ 部分 | `tests/ui/u7-gaps.js` | 跨组件联动无用例（skipdir 只测树与 diff 自身）。建议 guard-ui u1 补 |
-| VIEW-14 | 说明卡：悬停预览 / 点击钉住 / 再点取消 / 拖选文本不误触发 | 功能 | P1 | ⚠️ 部分 | `tests/ui/u7-gaps.js` | v2.6.30 行为，零 UI 用例。可用 Playwright 对 .card 断言显隐 |
+| VIEW-11 | 文件树工具条：全部加载 / 全部展开 / 👁 显示已排除 三键语义 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js`<br>`app/test/ui_skipdir.js` | u9 逐键验文件树工具条三键语义：「全部加载」把懒加载剩余文件一次加载完（文件树条目计数从首屏数涨到全量数）、「全部展开/折叠」让树里所有目录的展开态整体翻转且可逆、眼睛开关让树里已排除文件与 diff 里被排除文件同显同隐（左右联动） |
+| VIEW-12 | 全部改动被排除时 diff 给「显示这些文件」而非空白 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js`<br>`app/test/ui_skipdir.js` | u9 把全部改动都加入排除清单后断言 diff 区给出「这些文件都被排除了」+ 一键显示入口（不是空白也不是「无匹配文件」），点该入口后改动重新可见，且排除计数与实际排除文件数一致 |
+| VIEW-13 | 从旅程/说明卡跳到被排除文件时自动切到「显示已排除」 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js` | u9 先排除某文件，再从发现清单「跳到代码」/旅程节点跳到该文件的改动，断言眼睛开关自动切到「显示已排除」且该处改动真的可见、可高亮（跨组件联动，skipdir 只测树与 diff 自身） |
+| VIEW-14 | 说明卡：悬停预览 / 点击钉住 / 再点取消 / 拖选文本不误触发 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js` | u9 对 #card 断言说明卡显隐状态机：悬停预览出现、点击钉住后移开鼠标不消失、再点取消钉住后移出即收；卡内 mouse down-move-up 拖选文本不会误收起卡片 |
 | VIEW-16 | 上下文行可继续展开（diff 折叠行加载更多） | 功能 | P2 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 文档承诺「上下文行可继续展开」，无用例（含折叠行展开后行号是否连续） |
 
-## AI 说明（21 条：✅18 ⚠️3 ❌0 🔧0）
+## AI 说明（21 条：✅20 ⚠️1 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -111,7 +111,7 @@
 | EXP-05 | 断点续跑：取消/重启后只补剩余 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/job_background_test.js` |  |
 | EXP-09 | 生成过程中已完成的说明能当场看到 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_live_progress.js` |  |
 | EXP-10 | 勾「用知识库」时生成不炸且分支对齐生效 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/findings_fail_test.js` | v2.15.16 事故：payload 越界 |
-| EXP-11 | 文件过滤：跳过目录 / 跳过非代码文档，说明与检查同口径、按仓库记忆 | 功能 | P0 | ⚠️ 部分 | `app/test/ui_skipdir.js`<br>`tests/matrix/m1-shape-matrix.js` | m1 5.0~5.5 只跑「skipDirs=['docs'] + skipNonCode=true」一体：标签「已跳过 2」、进度「按过滤规则跳过 2 个文件」、docs/guide.md 与 static/logo.png 不进产物。缺：跳过目录单独、跳过非代码单独、以及「说明 vs 检查同口径」的对照；ui_skipdir 补左右联动与记忆 |
+| EXP-11 | 文件过滤：跳过目录 / 跳过非代码文档，说明与检查同口径、按仓库记忆 | 功能 | P0 | ✅ 已覆盖 | `tests/matrix/m1-shape-matrix.js`<br>`app/test/filter_test.js`<br>`app/test/ui_skipdir.js` | m1 用「过滤矩阵仓库」（docs/ 下 .py+.md、docs 外非代码文件）把四组开关拆开验：不开/只开 skipDirs/只开 skipNonCode/全开，每组三层证据（任务标签、进度播报「按过滤规则跳过 N 个文件（目录过滤 x、非代码文档 y）」、产物 hunk 集合）；N 只算被规则跳过的文件数、两条规则同时命中只算 1 次。同口径：假模型录制入参，说明与检查送进模型的**文件集合与 hunk 集合分别相等**，被过滤文件一次没进模型，两侧播报一字不差。口径备忘：.md 被 pathfilter 归为非代码（与 03-AI说明 一致），per-repo 记忆在浏览器 localStorage，服务端只有全局默认——纯前端回填归 ui_skipdir |
 | EXP-16 | 停止语义：当前文件跑完再停、已生成保留、可按「只补缺失」续跑 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_live_progress.js`<br>`app/test/job_background_test.js` |  |
 | EXP-19 | agent 读的必须是目标提交：工作区 / 临时 worktree / 建不出来如实告知 | 准确性 | P0 | ✅ 已覆盖 | `app/test/worktree_test.js` |  |
 | EXP-06 | 本次改动背景注入 + 超长提炼 + 与代码冲突以代码为准 | 功能 | P1 | ✅ 已覆盖 | `app/test/intent_test.js` |  |
@@ -119,12 +119,12 @@
 | EXP-08 | 审稿与批量修正（只有分更高才写回） | 功能 | P1 | ✅ 已覆盖 | `app/test/critic_test.js` |  |
 | EXP-12 | 背景 >2000 字提炼为要点注入，原文落盘 intents/ 不丢 | 准确性 | P1 | ✅ 已覆盖 | `app/test/intent_test.js` |  |
 | EXP-13 | 长背景 + 知识库落 .argus/（README/intent/kb）供 agent 自读，用完即删 | 功能 | P1 | ✅ 已覆盖 | `app/test/agentctx_test.js` |  |
-| EXP-15 | 发现跳转到说明卡后的「上一条/下一条/回到列表」与 n/p 一致 | 功能 | P1 | ⚠️ 部分 | `tests/ui/u7-gaps.js` | ui_findings_fail 只测失败态，未测逐条走查导航；建议 guard-ui u2 或 ui_findings_fail 扩展 |
+| EXP-15 | 发现跳转到说明卡后的「上一条/下一条/回到列表」与 n/p 一致 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js`<br>`app/test/ui_findings_fail.js` | u9 从发现清单跳到代码后逐条走查：上一条/下一条按钮与 n/p 快捷键落到同一处（比对 hunk id + 第 n/N 条计数），回到列表能退出导航；到首/到尾给出提示（v2.15.23 起是 toast：已是第一条/最后一条，不再是静默 return） |
 | EXP-17 | 背景为空时先提醒一次（仍然不填 / 回去填写） | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 背景为空时点生成会先弹提醒（intentWarnMask）或成本确认窗，不会直接开跑 |
 | EXP-18 | 「测试模型」用未保存表单值、五阶段诊断、诊断信息可复制且 Key 脱敏 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 五阶段实测：缺 Base URL→stage=config(400)、连不上→network、端点 500→http、返回 HTML→parse、成功→ok+ms；副模型 testTarget=reviewModel 可单独测 |
 | EXP-20 | 清除记录：列出全部范围、输入「删除」才执行、知识库与归档不受影响 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 危险操作无用例，且无前端确认断言。建议 guard-ui u1 补（输入错误文字时按钮不可用） |
 | EXP-21 | 单处「按意见重写」出建议稿不覆盖原文，点「采用此稿」才写回 | 功能 | P1 | ✅ 已覆盖 | `app/test/critic_test.js` |  |
-| EXP-14 | 复用本地 agent 会话：换提交自动换会话 / 24h / 10 次 / 加锁 / 失败退回 | 功能 | P2 | ⚠️ 部分 | `tests/checks/c10-ops.js` | 开关可保存回读、engine/agent.js 真的消费 agentSessionReuse（不是死开关）、有 24h/10 次失效上限；`--resume` 实际行为需真实 agent CLI，仍属人工确认 |
+| EXP-14 | 复用本地 agent 会话：换提交自动换会话 / 24h / 10 次 / 加锁 / 失败退回 | 功能 | P2 | ⚠️ 部分 | `tests/checks/c10-ops.js` | c10-ops 已覆盖本仓库内的全部判据：开关可保存回读、engine/agent.js 真的消费 agentSessionReuse（不是死开关）、24h 与 10 次两个失效上限、换提交（sessionKey 变）换会话、sessionLocks 加锁。**剩下的「桥接把 sessionId 落成 CLI 的 --resume」不在本仓库**——那段跑在 local-agent 桥接服务（8790 端口，独立部署，~/.gde-agent/config.json）里，需要真实 agent CLI 才能验，所以保持 P2 部分覆盖：这是仓库边界，不是没写用例。 |
 
 ## 改动流程图（11 条：✅11 ⚠️0 ❌0 🔧0）
 
@@ -164,7 +164,7 @@
 | FND-13 | 评审策略段控三档：「本地 agent」档仅在开启 agent 时出现 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 按钮 display:none 的逻辑无断言；属权限/配置态可见性 |
 | FND-12 | LLM 仲裁：近似重复交主模型终审、失败回退确定性合并不丢发现 | 功能 | P2 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 仲裁关：提示词无仲裁要求；仲裁开 + 并行两评审器 → 调用数从 2 增到 ≥3（真的多发了合并请求） |
 
-## 走读旅程（15 条：✅12 ⚠️3 ❌0 🔧0）
+## 走读旅程（15 条：✅15 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -177,9 +177,9 @@
 | JR-07 | 人工顺序（拖动）+ 覆盖确认 + 位置记忆 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js` |  |
 | JR-08 | 排队生成 + 取消排队 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey_queue.js` |  |
 | JR-09 | 缩放四档 + 筛选条只改视图不改数据 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js` |  |
-| JR-10 | 已读三态（白/黄/绿）+ 节点右侧评论数 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_journey.js` | 已确认态有覆盖；节点评论数未断言 |
-| JR-11 | 抽屉键盘：↑↓ 换步 / Enter 打开当前处 / Esc 收起，一次只关一层 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_journey.js` | 换步有覆盖；「上层有卡片时一次 Esc 只关一层」未断言 |
-| JR-12 | 位置记忆：步数/缩放/筛选/滚动；开说明卡收起、关闭后回原位 | 功能 | P1 | ⚠️ 部分 | `app/test/ui_journey.js` | 位置记忆有覆盖；「说明卡开合后回原位」未覆盖 |
+| JR-10 | 已读三态（白/黄/绿）+ 节点右侧评论数 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u10-journey-gaps.js`<br>`app/test/ui_journey.js` | u10：节点右侧评论数按接口真实条数显示（1 条显示 💬1、2 条显示 💬2、无评论不显示徽章而不是虚报 0）；三态底色实测互不相同（白 rgb(255,255,255) / 黄 rgb(251,243,221) / 绿 rgb(230,252,245)），点 ✓ → confirmed、点节点 → visited、取消 ✓ 回 visited；点完之后 /api/journey 的 visited/confirmed 与界面高亮逐一一致 |
+| JR-11 | 抽屉键盘：↑↓ 换步 / Enter 打开当前处 / Esc 收起，一次只关一层 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u10-journey-gaps.js`<br>`app/test/ui_journey.js` | u10：↑↓ 换步时底部步号 ±1、.on 高亮同步、并且 diff 真的跳到该步 hunk（不只是改高亮）；焦点在抽屉内时 Enter 打开当前这一处；「说明卡（上层）+ 抽屉（下层）」同时打开时，第 1 次 Esc 只关卡片、抽屉仍在，第 2 次 Esc 才收抽屉 |
+| JR-12 | 位置记忆：步数/缩放/筛选/滚动；开说明卡收起、关闭后回原位 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u10-journey-gaps.js`<br>`app/test/ui_journey.js` | u10：缩到 80% + 只看业务代码 + 停在第 3 步 + 正文滚到 90px，点改动行开说明卡 → 抽屉自动收起；Esc 关卡后抽屉自动回来且步号/高亮/缩放/筛选/滚动位置全部保持（90→90，±6）；localStorage crv_jr_<key> 里 open/cur/tier/kind/scrollTop 均落盘 |
 | JR-13 | 排队按评审记：切仓库回来仍在、换评审不串 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey_queue.js` |  |
 | JR-14 | 上千处改动全量展示，缩放只改呈现密度不分页不截断 | 健壮性 | P1 | ✅ 已覆盖 | `tests/checks/c8-gaps.js` | 1000 处改动：totalHunks=1000、旅程节点 1000 个、id 无重复、strict 1:1，降级来源如实标注 |
 | JR-15 | 旅程接口权限：读 viewer / 写（generate\|order\|progress）developer | 安全 | P1 | ✅ 已覆盖 | `tests/checks/c3-authz.js` | c3「旅程权限」小节 10 条：GET /api/journey viewer 可读，generate/order/progress viewer 403、developer 通过 |
@@ -227,21 +227,21 @@
 | GL-03 | 未配置时状态明确、接口可预期报错 | 健壮性 | P2 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 未配置/不可达时：status 如实回显配置、真拉项目列表返回 5xx 可读错误（不静默空列表） |
 | GL-05 | 纯 MR 模式无本地仓库时退回模型直连；MR 模式预览不支持给出提示 | 健壮性 | P2 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 配置齐全时 status 200；不可达时 status 如实回显配置，真拉项目列表返回 5xx 可读错误（不静默空列表） |
 
-## 报告（9 条：✅7 ⚠️2 ❌0 🔧0）
+## 报告（9 条：✅9 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | RPT-01 | 导出 HTML/Markdown（自包含）+ 归档快照 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
-| RPT-04 | 归档是冻结快照：之后说明/发现再变，归档件不变 | 功能 | P0 | ⚠️ 部分 | `app/test/run_tests.js` | 只测「归档→列表→读取→删除」；没有「归档后改产物，再读归档件仍为旧内容」的断言。建议补在 run_tests 报告中心块 |
+| RPT-04 | 归档是冻结快照：之后说明/发现再变，归档件不变 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c4-report-export.js`<br>`app/test/run_tests.js` | c4「RPT-05 归档 = 冻结快照」段落：归档后改源产物（发现 5→6、说明改写），再读归档件——仍是 5 条、不含新发现、不含改写文字、两次读取逐字节一致且等于索引 size；同时对同一 key 的即时导出是 6 条形成对照 |
 | RPT-06 | 报告内容完整性：执行摘要/风险清单/说明汇编/讨论纪要/模型透明度附录 | 准确性 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | RPT-07 | 导出件自包含：不引用外网、不出现本地绝对路径与未替换占位符 | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c4-report-export.js` | c4 实跑 108 条：HTML 自包含（无外链/无本地绝对路径/无占位符）+ MD 结构规范。 |
 | RPT-08 | 导出件里的数字 == 源产物实际数字（改动处/覆盖/发现/讨论四处对账） | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c4-report-export.js` | c4 对账四处：改动处总数 / 已覆盖 / 发现按严重度 / 讨论条数。 |
 | RPT-02 | 讨论纪要 + 模型透明度附录 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | RPT-03 | 报告中心列表/查看/删除（不影响源报告） | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
-| RPT-05 | 报告中心删除只清归档，不影响源评审与产物 | 功能 | P1 | ⚠️ 部分 | `app/test/run_tests.js` | 测了删除后归档消失；未断言源 store 的说明/发现仍在 |
+| RPT-05 | 报告中心删除只清归档，不影响源评审与产物 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c4-report-export.js`<br>`app/test/run_tests.js` | c4「RPT-06 删除归档不影响源产物」段落：删归档后索引无该条、文件 404；源 store 说明 3 处 / 发现 6 条 / 评论 3 条都在，说明文字仍是被改写版本；还能重新导出（6 条、口径 3/4 处 75%）并重新归档拿到新 id |
 | RPT-09 | Markdown 导出：代码块成对闭合、表格列数一致、标题不跳级 | 准确性 | P2 | ✅ 已覆盖 | `tests/checks/c4-report-export.js` |  |
 
-## 团队与权限（17 条：✅14 ⚠️3 ❌0 🔧0）
+## 团队与权限（17 条：✅17 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -256,12 +256,12 @@
 | AUTHZ-04 | 停用/登出后旧会话立刻失效 | 安全 | P0 | ✅ 已覆盖 | `tests/ui/u6-signup.js`<br>`tests/checks/c3-authz.js` |  |
 | AUTH-05 | 同机多实例会话互不顶替（cookie 带端口） | 功能 | P1 | ✅ 已覆盖 | `app/test/multi_instance_auth_test.js` |  |
 | AUTH-06 | 登录限流与锁定 | 安全 | P1 | ✅ 已覆盖 | `tests/checks/c3-authz.js`<br>`app/test/e2e_team.js` | c3「登录限流」小节 5 条：连续 5 次错→401、锁定期正确密码也 401、提示可读、按 IP+账号计（不牵连他人） |
-| AUTH-07 | 用户管理：创建（显示名可选）/ 改角色 / 重置密码只展示一次 / 停用 / 删除 | 功能 | P1 | ⚠️ 部分 | `app/test/security_test.js`<br>`app/test/run_tests.js` | 只有路由权限断言；创建/重置/停用/删除的行为无用例 |
-| AUTH-10 | cookieName 自定义；旧名 crv_token 只读兼容 | 兼容 | P1 | ⚠️ 部分 | `app/test/multi_instance_auth_test.js` | 端口隔离已覆盖；旧 cookie 名兼容与自定义名称未断言 |
+| AUTH-07 | 用户管理：创建（显示名可选）/ 改角色 / 重置密码只展示一次 / 停用 / 删除 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c14-auth-behavior.js`<br>`app/test/security_test.js` | c14 逐行为验收（106 条）：创建（显示名可选→回退用户名、重名 400+USERNAME_TAKEN、弱口令/非法名/未知角色 400、admin 不能建 admin）；改角色（提升后目标用户 /api/auth/me 立刻生效，reviewer 专属写接口 403→200，降级后回到 403）；重置密码（响应/列表/users.json 三处均无明文，新口令 200、旧口令 401，前端用 genRandomPassword+prompt 只显示一次，另有 2 条静态契约防回退）；停用/启用（停用后登录 401、旧 cookie 401/403，启用后恢复，不能停用自己）；删除（列表消失、cookie 立即失效、不能删自己/不能删 owner/删不存在 400）；三个写接口 × 五角色矩阵 15 条。越权红线 14 条每条三层判据：必须恰好 403 + code=FORBIDDEN + 文案点明需要所有者，且**核对落盘**（原口令仍能登录、passHash 未改写、role 未被降级）——只判返回码会被「拒绝但已写盘」骗过去 |
+| AUTH-10 | cookieName 自定义；旧名 crv_token 只读兼容 | 兼容 | P1 | ✅ 已覆盖 | `tests/checks/c14-auth-behavior.js`<br>`app/test/multi_instance_auth_test.js` | c14：cookieName: my_token → Set-Cookie 名恰为 my_token（不带端口后缀）、同名会话可用、伪造值 401；旧名 crv_token 按实现只读兼容（同 token 放旧名 200，端口后缀名 401，且不会回写旧名 Set-Cookie）；退出登录清的是自定义名；多实例互不串（A 的 token 在 B 上 401；B 配 other_token 时 my_token 请求 401）；未配 cookieName 的实例仍用 crv_token_<port> |
 | AUTHZ-05 | 评测台双门禁：非 owner 403，benchEnabled=false 时 owner 也 403 | 安全 | P1 | ✅ 已覆盖 | `tests/checks/c3-authz.js` |  |
 | AUTHZ-06 | 旅程接口：读归 viewer，写（generate/order/progress）归 developer | 安全 | P1 | ✅ 已覆盖 | `tests/checks/c3-authz.js` |  |
 | AUTHZ-07 | 同一套界面在五个角色下的入口可见性（用户管理/评测台/报告中心） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u6-signup.js` |  |
-| AUTH-09 | 预置所有者 auth.owner 跳过引导；auth.enabled:false 免登录 | 功能 | P2 | ⚠️ 部分 | `tests/checks/c3-authz.js`<br>`app/test/e2e_smoke.js` | c3「免登录模式」小节：匿名 /api/auth/me 200 且 role=owner、写操作不被 403（矩阵整体关闭）；auth.owner 预置分支仍靠人工 |
+| AUTH-09 | 预置所有者 auth.owner 跳过引导；auth.enabled:false 免登录 | 功能 | P2 | ✅ 已覆盖 | `tests/checks/c14-auth-behavior.js`<br>`tests/checks/c3-authz.js`<br>`app/test/e2e_smoke.js` | c14：① 免登录模式 auth.enabled:false —— /api/auth/config 三个标记全 false、匿名 /api/auth/me 200 且 role=owner、admin 级与 reviewer 级写接口都不被 403、/api/users/list 回 enabled:false + 空表、三个用户管理写接口整体关闭（400 + 文案含「免登录模式」，且 users.json 未被创建）；② 预置所有者 auth.owner —— needSetup=false（跳过引导）、启动即写好 users.json（1 个 owner、displayName=所有者）、不走引导直接登录 200 role=owner、owner 权限真实可用（能再建 owner）、第二个注册者被拒、config 不泄漏预置口令 |
 
 ## 数据与部署（8 条：✅8 ⚠️0 ❌0 🔧0）
 
@@ -286,25 +286,25 @@
 | BENCH-03 | 评委匿名 A/B/C + 逐处乱序；映射只存评分记录 | 准确性 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
 | BENCH-04 | 六维权重归一化 / 存为默认 / 报告内实时重算不改归档 | 准确性 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
 
-## UI 布局（25 条：✅20 ⚠️5 ❌0 🔧0）
+## UI 布局（25 条：✅25 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | CTRL-01 | 135 个按钮逐个：点击有可见反馈且不产生未捕获异常 | UI布局 | P0 | ✅ 已覆盖 | `tests/ui/u5-controls.js` | u5 实跑 659 通过：135 个按钮全部点过；其中 24 个「前置未满足时静默」的按钮登记为已知体验问题（F-01/F-02），修好后需从 KNOWN_SILENT 删除。 |
 | CTRL-02 | 危险按钮（删除/清空/重置）必须二次确认，取消后无副作用 | UI布局 | P0 | ✅ 已覆盖 | `tests/ui/u5-controls.js` |  |
 | UI-01 | 三档视口（1440/1024/768）关键区块可见且不重叠 | UI布局 | P0 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 实跑 61 通过 / 0 失败 / 3 跳过：每视口 3 条（三区块可见且有面积 / 两两交集面积=0 允许 1px / 主内容区无越界）+ 整页不横向溢出（1440=1440、1024=1024、768=768）。3 条 skip 是无任务时 #jobBar 高 0 的条件跳过 |
-| CTRL-03 | 27 个遮罩/弹窗：可通过入口打开、三种方式关闭、关闭后主区恢复可点 | UI布局 | P1 | ⚠️ 部分 | `tests/ui/u5-controls.js` | u5 已覆盖 27 个遮罩的打开/三种关闭；「背景不可点 / 关闭后恢复可点」判定在非模态 drawer 与 treeMask 上误报，暂登记（controls-known-issues Q-03），几何归 u1。 |
+| CTRL-03 | 27 个遮罩/弹窗：可通过入口打开、三种方式关闭、关闭后主区恢复可点 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js` | u5 每条遮罩三类断言：① 能通过真实入口打开且可见有面积；② 背景不可点 = 视口中心被 elementFromPoint().closest(".mask") 判定的**这一层或打开它之前的父弹窗**拦下，且在它自己矩形内取点命中非零（父子流程允许、别的遮罩插进来算失败）；③ 三种关闭（右上 × / Esc / 点遮罩空洞）都能关，关掉后主区中心不再落在任何 .mask 内。非模态抽屉（jrDrawer）单列：判「不覆盖文件树/差异区」而不是「有遮罩拦住」。登录/站点目录两个设计上不许关的如实跳过。原 Q-03 的两处误报根因（drawer 非模态、treeMask 中心命中父弹窗行）已修，豁免正则已删 |
 | CTRL-04 | 79 个输入框/下拉：有提示或 label、密码不明文、越界值有提示 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js` |  |
 | CTRL-05 | 空状态不塌：未加载差异/无说明/旅程空/报告空/知识库空 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js` |  |
 | CTRL-06 | 页脚贴可视区底部（1440/768，长 diff 滚到底仍贴底） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js` |  |
-| CTRL-08 | 长列表（100+ 条）在弹窗内滚动，不撑破弹窗且按钮可点 | UI布局 | P1 | ⚠️ 部分 | `tests/ui/u5-controls.js` | 长列表注入方式未生效（rows=0），登记为 controls-known-issues Q-02，待按 c4 的产物注入法补。 |
-| CTRL-09 | 窄屏（≤768）抽屉为底部浮层 + 遮罩；宽屏无遮罩 | UI布局 | P1 | ⚠️ 部分 | `tests/ui/u5-controls.js` | 窄屏抽屉形态实测为「整宽区块」而非遮罩式底部浮层，u5 按实际记录；docs 承诺与实现不一致，待产品确认口径。 |
+| CTRL-08 | 长列表（100+ 条）在弹窗内滚动，不撑破弹窗且按钮可点 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js`<br>`tests/ui/u9-view-gaps.js` | u5 按 c4 的 writeStore 办法在当前评审 key 上重写 120 条发现（不是「注入 120 条产物」这种无效手法），再打开发现清单：断言列表行数 = 120、弹窗不越出视口（CSS max-height 生效，实测 modal 上下边在视口内）、内部有可滚容器且 scrollHeight-clientHeight>0、滚到底后弹窗骨架上的按钮仍在视口内可点。原 Q-02 的「rows=0 注入未生效」已修，豁免正则已删 |
+| CTRL-09 | 窄屏（≤768）抽屉为底部浮层 + 遮罩；宽屏无遮罩 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js`<br>`tests/ui/u11-layering-combos.js` | u5 在 1440/768/720/390 四档实测抽屉形态：任何宽度都无遮罩层、不覆盖文件树与差异区；>900 是右侧 440px 粘性非模态栏（右缘贴视口右缘），≤900（含 768）是 position:static 的整宽区块、跟在 diff 下方随页面滚，只要求首屏露出一截；每档都断言有面积的按钮全部命中自身（390 因滚动裁剪改用「几何中心在抽屉矩形内 + 收起按钮真实点击生效」两条）。断点原为 720（768 落在断点外 → diff 只剩 40px、抽屉越界 12px），v2.15.23 已抬到 900，文档 04/13 同步 |
 | UI-02 | 长路径/长标题不撑破布局（省略号，不横向溢出） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 每视口 3 条（.fname、.ft-path、抽屉 .jr-ttl 不撑破）+ 1 条「文件树横向溢出只来自深目录缩进」；三档全过 |
 | UI-03 | 任务进度框与工具条不遮挡（折叠态高度受控） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u2-accuracy.js` | u1 里 3 条是 skip（无任务时 #jobBar 高 0）；u2 用真实运行中的生成任务验了 4 条：进度框 vs 评审栏交集 0、vs diff 区交集 0、整页 scrollWidth 不溢出、进度日志里的长路径行不撑破 |
-| UI-05 | 抽屉/弹窗层级正确（说明卡、旅程抽屉、设置三者的遮挡关系） | UI布局 | P1 | ⚠️ 部分 | `tests/ui/u1-layout.js` | u1 抽屉层级 6 条已过：不覆盖文件树 / 不覆盖 diff / 文件树可点 / diff 可点 / 抽屉可交互 / 关闭后点文件树真的 active。缺口：说明卡 #card、设置/成本弹窗、遮罩层的层级与命中未断言。抽屉不做 z-index 数值比较——它是 main 的 flex 兄弟节点、与 diff 零重叠，比 z-index 无意义，改用重叠面积 + elementFromPoint |
+| UI-05 | 抽屉/弹窗层级正确（说明卡、旅程抽屉、设置三者的遮挡关系） | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u11-layering-combos.js`<br>`tests/ui/u1-layout.js` | u11 四个层级场景（卡×抽屉、遮罩×卡、遮罩×抽屉、三者同时）：交叠中心 elementFromPoint().closest(".mask,#card,#jrDrawer") 命中预期层（依据 styles.css 的 .mask z-index:2000 > .card z-index:1000 > .jr-rail sticky），捕获阶段 trace 证明点击真的落进上层（不存在「两层都可见却点哪儿都没反应」的死层），点上层不改下层状态，关闭顺序只关一层且下层仍可交互。另把「说明卡与抽屉互斥」（打开卡时抽屉收起、关卡后自动恢复）钉成两条断言 |
 | UI-06 | 页脚固定贴可视区底部：diff 再长也不把页脚顶出屏幕 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | FAQ 明确承诺，零几何断言。建议 u1-layout 在 1440/768 两档断言 footer.bottom ≈ viewport.height |
 | UI-08 | 窄屏（≤768）代码/旅程抽屉变底部浮层 + 遮罩；宽屏为非模态无遮罩 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | u1 在 768 只验证「抽屉不覆盖文件树/diff、仍可点」（侧栏形态），未验证 docs 承诺的「窄屏变底部浮层 + 遮罩」。需按 CSS 断点断言遮罩存在与浮层位置 |
-| UI-09 | 空状态不塌：未加载差异 / 无说明 / 旅程空 / 报告空 / 知识库空 | UI布局 | P1 | ⚠️ 部分 | `app/test/ui_journey_degrade.js` | 旅程空态有覆盖；其余空态无「有文案+有下一步按钮+不塌」断言 |
+| UI-09 | 空状态不塌：未加载差异 / 无说明 / 旅程空 / 报告空 / 知识库空 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js`<br>`tests/ui/u5-controls.js` | u9 逐处断言五类空态（未加载差异/无说明/旅程空/报告空/知识库空）都满足「有文案（非空且不是加载中）+ 有下一步按钮 + 容器 rect>0 不塌」 |
 | UI-10 | 长列表（发现清单/评论/用户/报告）在弹窗内滚动，不撑破弹窗 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 100+ 条发现/评论的弹窗高度无压测 |
 | UI-11 | 主区内部滚动、工具条 sticky，长 diff 能滚到底且工具条始终可点 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 滚动容器与 sticky 无断言；与 UI-02/UI-03 同属几何护栏 |
 | UI-13 | 浮层不越出视口：toast / 成本确认窗 / 窄屏抽屉在小视口内可见可关 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 768 高以下 toast 与弹窗底部按钮可点性无断言 |
@@ -316,13 +316,13 @@
 | UI-12 | 明暗主题切换生效并写入 localStorage(crv_theme)，刷新保持 | UI布局 | P2 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 主题切换零用例（与 UI-04 对比度分开：这里测生效与持久化） |
 | UI-14 | 顶栏「文档」新窗口不丢当前比对现场；页脚微信号点击复制并提示 | UI布局 | P2 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | target=_blank 与复制回退（http 无剪贴板权限）无断言 |
 
-## 准确性（19 条：✅17 ⚠️2 ❌0 🔧0）
+## 准确性（19 条：✅19 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | ACCU-01 | 文件树计数 = diff 实际 hunk 数（含过滤后口径） | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_skipdir.js`<br>`tests/ui/u2-accuracy.js` | u2 断言每个文件 N/M 的分子=已有说明数、分母=实际 hunk 数，且分母之和 == /api/diff.totalHunks |
 | ACCU-02 | 覆盖率 N/M 与产物条数一致；补齐计数不虚报 | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 对「已覆盖 N/M 处」与 store.hunks、diff 文件标题三处对账 |
-| ACCU-03 | 行号/锚点跳转准确（点节点跳到对应行） | 准确性 | P0 | ⚠️ 部分 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 已校验「点第 k 个节点 → 高亮 hunk id == order[k-1]」并滚进可视区、连点两次不错位；仍未校验行内像素偏移（锚点落到 hunk 内哪一行） |
+| ACCU-03 | 行号/锚点跳转准确（点节点跳到对应行） | 准确性 | P0 | ✅ 已覆盖 | `tests/ui/u10-journey-gaps.js`<br>`tests/ui/u2-accuracy.js` | u10 把行号级准确性钉死：9 个节点逐个点，.hunk-flash 的 data-hunk-id == order[k-1]（9/9）；hunk 头「第 N 行附近」的 N == 该 hunk 顶部行的真实新文件行号；hunk 内每一行 td.lnum 逐行等于文件里的真实行号（add/ctx 对目标文件、del 对基线文件），并与 header 的 +ns,nc 交叉一致；锚点行内容 == 造数时插入的 marker、行号 == 独立算出的期望值 |
 | ACCU-05 | 旅程顺序 = diff 顺序不重排（顺序只影响走读，不影响 diff） | 准确性 | P0 | ✅ 已覆盖 | `app/test/ui_journey_degrade.js`<br>`tests/ui/u2-accuracy.js` | u2 断言点两次旅程节点前后，diff 文件块顺序不变且 == /api/diff 返回的文件顺序 |
 | ACCU-06 | 评论/发现/说明挂在正确文件与 hunk（路径解析正确） | 准确性 | P0 | ✅ 已覆盖 | `app/test/diffparse_test.js`<br>`tests/ui/u2-accuracy.js` | 契约只到 hunkId（contract.js 的 validateFinding/validateComment 无行内偏移字段）→ 验收上限为「挂对 hunk」；u2 已验：清单行文件归属 + 点「跳到代码」后 .hunk-flash 的 data-hunk-id == 该发现 hunkId。行内锚点：契约无此字段，不适用 |
 | ACCU-07 | 严重度计数一致：riskBadges = 发现清单 = 报告/归档列表 | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c2-counts.js`<br>`tests/ui/u2-accuracy.js` | 产物/刷新回显/处置 summary/归档报告四处计数一致；u2 另验 /api/diff.findings.bySeverity == 发现清单各 severity 行数 == 面板 chip，风险徽章各级 == draft 计数，「已处置 N」== total-open |
@@ -334,7 +334,7 @@
 | ACCU-08 | 评论区 badge = 线程数（含 AI 草稿）；面板统计与顶栏一致 | 准确性 | P1 | ✅ 已覆盖 | `tests/ui/u2-accuracy.js` | 注入 3 条评论 / 2 个线程，顶栏徽章 == comments.threads=2（按线程数，不是按条数 3） |
 | ACCU-09 | 旅程「第 N/M 步」「已确认 x/y」与节点数一致，已确认不超总数 | 准确性 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | 「已确认 x/y」的 y == order.length、x == 后端 progress.confirmed 条数；点 ✓ 后 1/6、再点取消回 0/6，节点 .confirmed 视觉同步 |
 | ACCU-10 | 并行模式成本 ×N 的 N = 实际评审器数（主模型 + 副模型 + agent） | 准确性 | P1 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | estimate：单模型不带 ×N；并行（主+1 副）priceNote 含「多模型并行 ×2」 |
-| ACCU-12 | 排序稳定：同严重度不乱序 / 报告按归档时间倒序 / 分支按提交时间倒序 | 准确性 | P1 | ⚠️ 部分 | `app/test/ui_skipdir.js` | 分支排序有覆盖；发现同级稳定排序与报告列表顺序未断言 |
+| ACCU-12 | 排序稳定：同严重度不乱序 / 报告按归档时间倒序 / 分支按提交时间倒序 | 准确性 | P1 | ✅ 已覆盖 | `tests/ui/u10-journey-gaps.js` | u10：① 发现清单严重度分区单调（阻塞→严重→一般→提示），同严重度保持产物里的原始顺序（M1→M2→M3，不重排不反转），关掉重开渲染顺序一致，点严重度筛选再清除顺序仍一致；② 报告中心隔 1.1s 归档两份，/api/reports 按 createdAt 倒序且界面 .report-item 顺序 == 接口顺序 |
 | ACCU-15 | 非 ASCII（中文）路径在 core.quotepath=true 下的八进制转义需还原 | 准确性 | P1 | ✅ 已覆盖 | `tests/matrix/m2-diffpath-fuzz.js` | 原 GAP-1：v2.15.19 修复（diffparse 改按字节累加后 UTF-8 解回），m2 Z2 已翻成正例：path 精确等于 db/数据.py，且该 path 能取回 diff |
 | ACCU-16 | 成本弹窗「仅补缺失」的文件数/改动处 = 仍有未覆盖改动的文件与该文件改动处之和 | 准确性 | P1 | ✅ 已覆盖 | `tests/ui/u2-accuracy.js` | u2 现覆盖：全部重算 4/6、仅补缺失 3/5（file 粒度）。此前记录的「界面 4/6 vs 期望 3/5」是用例自身 bug（同一弹窗连量两次读到残留文案），已修，产品口径正确 |
 | ACCU-19 | 说明阶段写「影响面」必须去看真实调用方，不许凭 diff 猜 | 准确性 | P1 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | explainer 的 SYSTEM_PROMPT 明确允许读全仓；c9 的 PROMPT-03 一起覆盖 |
@@ -408,13 +408,13 @@
 | DOCS-05 | 代码里有的功能分区，文档里有对应章节（开发完必须更新文档） | 准确性 | P1 | ✅ 已覆盖 | `tests/checks/c5-docs-truth.js` |  |
 | DOCS-06 | 同一概念不在文档里出现两种叫法（术语一致） | 准确性 | P2 | ✅ 已覆盖 | `tests/checks/c5-docs-truth.js` |  |
 
-## 组合覆盖（3 条：✅2 ⚠️1 ❌0 🔧0）
+## 组合覆盖（3 条：✅3 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | PAIR-01 | 任意两因素（知识库×过滤×评审模式×旅程×角色）的每种搭配至少出现一次 | 健壮性 | P0 | ✅ 已覆盖 | `tests/matrix/m3-pairwise.js` | m3 pairwise 9 组 / 全排列 96 组，后端组合全绿；UI 组合 16 组显式跳过（单项已由 u1/u5 覆盖）。 |
 | PAIR-02 | 旅程 × 过滤 × 知识库交叉：节点集合 == 过滤后改动集合 | 准确性 | P0 | ✅ 已覆盖 | `tests/matrix/m3-pairwise.js` |  |
-| PAIR-03 | UI 状态组合（主题×视口×抽屉×说明卡）无遮挡、无横向溢出 | UI布局 | P1 | ⚠️ 部分 | `tests/matrix/m3-pairwise.js` | UI 状态组合 16 组显式跳过（抽屉/说明卡状态机不可编程），见 m3 的 UI_COMBOS_ENABLED。 |
+| PAIR-03 | UI 状态组合（主题×视口×抽屉×说明卡）无遮挡、无横向溢出 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u11-layering-combos.js`<br>`tests/matrix/m3-pairwise.js` | u11 跑 16 组（浅/深 × 1440/768 × 抽屉收/展 × 卡关/开）：① 无横向溢出（scrollWidth ≤ innerWidth+1）；② 关键区块不重叠且页脚贴底（≤900 按纵向判「文件树底 ≤ diff 顶」，>900 按横排判「文件树右缘 ≤ diff 左缘」）；③ 抽屉/说明卡不压住文件树（窄屏判「抽屉顶 ≥ 文件树底 + 不越出视口右缘」）；④ 主题生效且 5 个取样点对比度 ≥3:1（实测浅 6.49 / 深 6.57），无白字白底。另加两条产品缺陷回归断言：抽屉展开后 diff ≥300px 且抽屉不越界、缩窗后已打开的说明卡仍在视口内 |
 
 ## P0 缺口（阻断发版）
 
@@ -422,13 +422,7 @@
 
 ### P0 部分覆盖（不阻断发版，但需要知情）
 
-这些条目有用例、但只验了一部分。`run-all.js` 不会因此判不通过；发版前应确认「没验的那部分这次改动碰不到」。
-
-| 编号 | 功能 / 场景 | 用例 | 还差什么 |
-| --- | --- | --- | --- |
-| ACCU-03 | 行号/锚点跳转准确（点节点跳到对应行） | `app/test/ui_journey.js`<br>`tests/ui/u2-accuracy.js` | u2 已校验「点第 k 个节点 → 高亮 hunk id == order[k-1]」并滚进可视区、连点两次不错位；仍未校验行内像素偏移（锚点落到 hunk 内哪一行） |
-| EXP-11 | 文件过滤：跳过目录 / 跳过非代码文档，说明与检查同口径、按仓库记忆 | `app/test/ui_skipdir.js`<br>`tests/matrix/m1-shape-matrix.js` | m1 5.0~5.5 只跑「skipDirs=['docs'] + skipNonCode=true」一体：标签「已跳过 2」、进度「按过滤规则跳过 2 个文件」、docs/guide.md 与 static/logo.png 不进产物。缺：跳过目录单独、跳过非代码单独、以及「说明 vs 检查同口径」的对照；ui_skipdir 补左右联动与记忆 |
-| RPT-04 | 归档是冻结快照：之后说明/发现再变，归档件不变 | `app/test/run_tests.js` | 只测「归档→列表→读取→删除」；没有「归档后改产物，再读归档件仍为旧内容」的断言。建议补在 run_tests 报告中心块 |
+没有 P0 条目停在 partial。
 
 ## 清单校验
 

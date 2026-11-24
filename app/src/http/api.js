@@ -584,19 +584,26 @@ function createApi(deps) {
       if (!(auth && auth.enabled)) return json(res, 200, { users: [], enabled: false });
       return json(res, 200, { users: auth.listUsers(), enabled: true });
     }
+    // v2.15.23：
+    //  ① 免登录模式（auth.enabled:false）下用户管理写接口一律拒绝 —— 原来照样写盘，
+    //     而 /api/users/list 在免登录模式返回空表，于是写进去的账号「界面看不见、users.json 里真实存在」，
+    //     哪天把 auth 打开就突然多出一个账号。与 /api/auth/register 同口径（400 + 同一句文案）。
+    //  ② 越权拒绝（code=FORBIDDEN）改用 403，与路由门禁一致；其余业务校验仍 400。
+    const usersDeny = (r) => json(res, r.ok ? 200 : (r.code === 'FORBIDDEN' ? 403 : 400), r);
+    const AUTH_OFF_MSG = '当前为免登录模式（auth.enabled: false），用户管理不可用';
     if (req.method === 'POST' && pathname === '/api/users/create') {
-      const r = auth.createUser(me, body);
-      return json(res, r.ok ? 200 : 400, r);
+      if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: AUTH_OFF_MSG });
+      return usersDeny(auth.createUser(me, body));
     }
     if (req.method === 'POST' && pathname === '/api/users/update') {
-      const r = auth.updateUser(me, body.id, {
+      if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: AUTH_OFF_MSG });
+      return usersDeny(auth.updateUser(me, body.id, {
         role: body.role, displayName: body.displayName, password: body.password, disabled: body.disabled
-      });
-      return json(res, r.ok ? 200 : 400, r);
+      }));
     }
     if (req.method === 'POST' && pathname === '/api/users/delete') {
-      const r = auth.deleteUser(me, body.id);
-      return json(res, r.ok ? 200 : 400, r);
+      if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: AUTH_OFF_MSG });
+      return usersDeny(auth.deleteUser(me, body.id));
     }
 
     // ================= 设置（+ 多模型 reviewModels） =================
