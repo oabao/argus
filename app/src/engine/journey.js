@@ -610,6 +610,113 @@ function extractJson(content) {
   return ej(content);
 }
 
+// ---- v2.15.36：模型/agent 输出的容错（两块，都只做「照抄已有内容」，不推断、不造数据） ----
+//
+// 背景（实测）：33 处改动的评审里，
+//   ① 骨架那一次回答被 max_tokens 截断 → JSON 不完整 → 整条链路降级成「按代码顺序」，
+//      33 个节点标题全部退回改动摘要 —— 可 order 明明就在那段文本里（前 20 个 id 都闭合了）；
+//   ② 填肉那 12 条节点文案其实给了，但键名被改写成 "5cc0c136（src/app.js:12）" 之类，
+//      旧代码只认严格相等的键 → 0/12，白花一次调用还把标题降级。
+// 这两处都不该判死：能从文本里捞回来的就捞回来，捞不到再如实降级。
+
+// 从（可能被截断的）文本里按出现顺序捡出属于 idSet 的 hunkId。
+// 只认 idSet 里已有的 id：模型编造的、文件路径里的 8 位串都不会混进来。
+function pickIds(text, idSet) {
+  const s = String(text == null ? '' : text);
+  const set = new Set([...(idSet || [])].map(String));
+  if (!set.size) return { ids: [], all: false };
+  const lower = new Map([...set].map(id => [id.toLowerCase(), id]));
+  const out = [];
+  const seen = new Set();
+  const re = /([0-9a-f]{8})/gi;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const id = lower.get(m[1].toLowerCase());
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return { ids: out, all: out.length === set.size };
+}
+
+// 把「不合法但含 order 文本」的回答救回成可用顺序：返回 null 表示没什么可救的
+function salvageOrder(raw, idSet) {
+  const { ids, all } = pickIds(raw, idSet);
+  if (!ids.length) return null;
+  return { order: ids, complete: all, rescued: ids.length, total: (idSet || []).length };
+}
+
+// 节点键名的容错解析：严格键 → 去空白引号 → 值里的 id/hunkId 字段 → 键里抠 8 位 id（大小写不敏感）
+function resolveHunkKey(rawKey, value, idSet) {
+  const set = idSet instanceof Set ? idSet : new Set((idSet || []).map(String));
+  const exact = (c) => (set.has(c) ? c : '');
+  const cands = [String(rawKey == null ? '' : rawKey)];
+  cands.push(String(rawKey == null ? '' : rawKey).trim().replace(/^[\s"'`]+|[\s"'`]+$/g, ''));
+  if (value && typeof value === 'object') {
+    for (const k of ['id', 'hunkId', 'hunk_id', 'hunk', 'key', 'hid']) {
+      if (value[k] != null) cands.push(String(value[k]));
+    }
+  }
+  for (const c of cands) { const hit = exact(c); if (hit) return hit; }
+  // 键被改写（带路径/行号/说明）时，从里面抠出 8 位 id 再按大小写不敏感比对
+  const lower = new Map([...set].map(id => [String(id).toLowerCase(), String(id)]));
+  for (const c of cands) {
+    const m = /([0-9a-f]{8})/i.exec(c);
+    if (!m) continue;
+    const hit = lower.get(m[1].toLowerCase());
+    if (hit) return hit;
+  }
+  return '';
+}
+
+// 填肉回答 → 以 hunkId 为键的节点表。
+// 兼容：nodes 是对象（键被改写 / 大小写不同）、nodes 是数组（[{id,t,why,m}]）、
+// 整个回答直接就是 id→节点的对象。返回 matched/entries/sampleKeys 供日志如实说明。
+function normalizeNodesPayload(parsed, batchIds) {
+  const set = batchIds instanceof Set ? new Set([...batchIds].map(String)) : new Set((batchIds || []).map(String));
+  const src = (parsed && typeof parsed === 'object' && parsed.nodes != null) ? parsed.nodes : parsed;
+  const pairs = Array.isArray(src)
+    ? src.map(v => ['', v])
+    : (src && typeof src === 'object' ? Object.entries(src) : []);
+  const nodes = {};
+  let matched = 0;
+  const sampleKeys = [];
+  for (const [k, v] of pairs) {
+    if (!v || typeof v !== 'object') continue;
+    if (sampleKeys.length < 3) {
+      const inner = (v.id != null ? v.id : (v.hunkId != null ? v.hunkId : ''));
+      sampleKeys.push(inner && inner !== k ? String(k) + '→' + String(inner) : String(k));
+    }
+    const id = k ? resolveHunkKey(k, v, set) : resolveHunkKey('', v, set);
+    if (!id) continue;
+    matched++;
+    nodes[id] = {
+      t: v.t != null ? v.t : (v.title != null ? v.title : (v.name != null ? v.name : '')),
+      why: v.why != null ? v.why : (v.reason != null ? v.reason : ''),
+      m: v.m != null ? v.m : (v.module != null ? v.module : '')
+    };
+  }
+  // 序数键兜底：键是 "0"/"1"/"node_1" 这种按位置编号、且条目数正好等于本批大小
+  // → 模型显然按输入顺序逐个回，按位置对齐；只在**完全没有一条能对上**时才用。
+  let positional = false;
+  if (!matched && pairs.length && pairs.length === set.size) {
+    const looksOrdinal = pairs.every(([k], i) => /(^|[^0-9])(0|[1-9][0-9]*)($|[^0-9])/.test(String(k)) || String(k) === '');
+    const order = [...set];
+    if (looksOrdinal) {
+      let okAll = true;
+      const tmp = {};
+      pairs.forEach(([, v], i) => {
+        if (!v || typeof v !== 'object') { okAll = false; return; }
+        const t = v.t != null ? v.t : (v.title != null ? v.title : (v.name != null ? v.name : ''));
+        if (!t) { okAll = false; return; }
+        tmp[order[i]] = { t, why: v.why != null ? v.why : (v.reason != null ? v.reason : ''), m: v.m != null ? v.m : (v.module != null ? v.module : '') };
+      });
+      if (okAll) { Object.assign(nodes, tmp); matched = order.length; positional = true; }
+    }
+  }
+  return { nodes, entries: pairs.length, matched, sampleKeys, positional };
+}
+
 // ---- 组件知识缓存：data/kb/<repoHash>/tech/<slug>.md（最小版：先落文件，下次生成时读回拼进提示词） ----
 function slugOf(name) {
   return String(name == null ? '' : name).trim().toLowerCase()
@@ -889,6 +996,22 @@ function createJourney(deps) {
     const r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: payload.repo, ctx });
     // 解析失败时把原因一并带出（旧版这里什么都不说，任务日志里只剩一句「逻辑顺序生成失败」）
     const bad = !r.json || typeof r.json !== 'object' || !Array.isArray(r.json.order);
+    if (bad) {
+      // v2.15.36：先试着从文本里把 order 救回来。被 max_tokens 截断的回答里，
+      // 前半段 id 通常是完整的 —— 救回来就能保住「模型给的逻辑顺序」，标题也不至于全丢。
+      const sv = salvageOrder(r.raw, hunks.map(h => h.id));
+      if (sv) {
+        return Object.assign({}, r, {
+          json: { order: sv.order, modules: [], knowledge: [] },
+          note: clampNote('骨架回答不是合法 JSON（' + jsonReason(r.raw) + '），' +
+            '已从文本里救回 ' + sv.rescued + '/' + sv.total + ' 步顺序' +
+            (sv.complete ? '' : '，其余按「文件路径 + 行号」补到末尾')),
+          batches: { total: 1, ok: 1, failed: 0 },
+          degraded: sv.complete ? null : 'partial-order',
+          salvaged: sv
+        });
+      }
+    }
     return Object.assign({}, r, {
       note: bad ? jsonReason(r.raw) : '',
       batches: bad ? { total: 1, ok: 0, failed: 1 } : { total: 1, ok: 1, failed: 0 },
@@ -1037,7 +1160,14 @@ function createJourney(deps) {
       if (!r) {
         failReason = `调用失败（${batchErr || '未知错误'}）`;
       } else if (!parsed || !Array.isArray(parsed.order)) {
-        failReason = jsonReason(r.raw);
+        // v2.15.36：同上，先从文本里救回本批的顺序，再判这批失败
+        const sv = salvageOrder(r.raw, batch.map(h => h.id));
+        if (sv) {
+          okIds = sv.order;
+          if (!sv.complete) failReason = '顺序被截断，已救回 ' + sv.rescued + '/' + sv.total + ' 步（其余按代码顺序补到批末）';
+        } else {
+          failReason = jsonReason(r.raw);
+        }
       } else {
         const seen = new Set();
         for (const rawId of parsed.order) {
@@ -1141,7 +1271,10 @@ function createJourney(deps) {
         continue;
       }
       let parsed = r.json;
-      const countNodes = (p) => (p && p.nodes && typeof p.nodes === 'object' ? Object.keys(p.nodes).filter(id => batchIds.has(id)).length : 0);
+      // v2.15.36：键名容错 —— 模型常把 hunkId 改写成 "5cc0c136（src/app.js:12）" 或改用数组，
+      // 旧代码只认严格相等的键 → 明明给了文案也判 0/12。这里统一归一化后再计数。
+      const nodesOf = (p) => normalizeNodesPayload(p, batchIds);
+      const countNodes = (p) => nodesOf(p).matched;
       if (!parsed || countNodes(parsed) < batch.length) {
         try {
           const r2 = await askJson({
@@ -1153,25 +1286,37 @@ function createJourney(deps) {
         } catch (e) { /* 重试失败保留首轮结果 */ }
       }
       agentName = agentName || (r && r.model) || '';
+      const norm = nodesOf(parsed);
       let n = 0;
-      for (const [id, node] of Object.entries((parsed && parsed.nodes) || {})) {
+      for (const [id, node] of Object.entries(norm.nodes)) {
         if (!batchIds.has(id) || !node || typeof node !== 'object') continue;
         nodes[id] = { t: node.t, why: node.why, m: node.m };
         n++;
       }
       for (const [id, text] of Object.entries((parsed && parsed.edges) || {})) {
-        if (!batchIds.has(id)) continue;
+        if (!batchIds.has(id)) {
+          // edges 的键也可能被改写（和 nodes 同样的问题）
+          const fixed = resolveHunkKey(id, null, batchIds);
+          if (fixed) edges[fixed] = text;
+          continue;
+        }
         edges[id] = text;
       }
       got += n;
+      if (norm.positional) {
+        ctx.report(`  · 填肉 第 ${bi + 1}/${total} 批：键名是序数，已按本批顺序对齐 ${n} 处`);
+      }
       if (ctx) {
         if (n) ctx.report(`  ③ 填肉 第 ${bi + 1}/${total} 批：${n}/${batch.length} 处`);
         else {
           // v2.15.28：0 处必须说清为什么 —— 原来只有一句笼统的「逐处导语全部缺失」，
           // 用户和我们都被引到「模型没给」上，其实是解析失败（agent 回答混着工具轨迹里的花括号）。
+          // v2.15.36：再把「模型到底给了哪些键」带出来，下次不用猜「键名被改写」改成了什么。
+          const keys = (norm.sampleKeys || []).filter(Boolean).slice(0, 3).join('、');
           const why = !parsed
             ? '模型输出不是合法 JSON：' + cut(redact(r && r.raw || ''), 60)
-            : '模型给了 JSON，但 nodes 里没有本批的 hunkId（键名被改写）';
+            : ('模型给了 ' + norm.entries + ' 条 nodes，但没有一条能对上本批的 hunkId' +
+              (keys ? '（它用的键是：' + keys + '…）' : '（nodes 为空）'));
           ctx.report(`  ⚠ 填肉 第 ${bi + 1}/${total} 批：0/${batch.length} 处（${why}）`);
         }
       }
@@ -1293,6 +1438,12 @@ function createJourney(deps) {
       const skMode = (skeleton && skeleton.via === 'agent') ? 'agent' : 'model';
       const skModel = (skeleton && skeleton.model) || (skMode === 'agent' ? '' : modelReady().label) || '';
       const skNote = (skeleton && skeleton.note) || '';
+      // v2.15.36：骨架回答被截断但救回了顺序 —— 必须让用户看到「这不是模型没给，是回答不完整」
+      if (skeleton && skeleton.salvaged) {
+        const sv = skeleton.salvaged;
+        ctx.report(`⚠ 骨架回答不完整（常见原因：输出被 max_tokens 截断）：已从文本里救回 ` +
+          `${sv.rescued}/${sv.total} 步逻辑顺序` + (sv.complete ? '' : '，其余按「文件路径 + 行号」补到末尾'));
+      }
       let skBatches = (skeleton && skeleton.batches) || { total: 1, ok: 1, failed: 0 };
       if (!sk || !Array.isArray(sk.order) || skValid.length === 0) {
         // §4：②失败 → 降级为按路径排序（顺序仍完整）
@@ -1472,6 +1623,11 @@ module.exports = {
   normalizeBatches,
   clampNote,
   scanQuotedIds,
+  // v2.15.36 输出容错（纯函数，便于单测）
+  pickIds,
+  salvageOrder,
+  resolveHunkKey,
+  normalizeNodesPayload,
   skeletonBatchLimit,
   KINDS, LEVELS, GAP_LINES, BATCH_SIZE, KNOWLEDGE_MAX,
   JOURNEY_VERSION, SKELETON_BATCH, SKELETON_BATCH_ENV, NOTE_MAX, PATCH_HUNK_MAX,

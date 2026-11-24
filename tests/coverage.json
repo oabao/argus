@@ -3022,6 +3022,18 @@
         "tests/checks/c22-lan-exposure.js"
       ],
       "note": "两个独立开关：站点侧 manager 启动时把 appHost 作为 CRV_HOST 传给子进程（server.js 读 CRV_HOST，默认 127.0.0.1）；管理页侧 managerHost + allowRemote。c22 用 lsof 判断「真的绑到哪张网卡」——站点默认只见 127.0.0.1:port，CRV_HOST=0.0.0.0 时见 *:port；管理页 allowRemote=true 启动后同样 *:port，且回环仍可访问。保存链路：非法地址 400（不再静默改成 127.0.0.1）、填 0.0.0.0 不勾 allowRemote 400、非法端口 400 且不动内存配置（先校验副本再提交）、勾选后 200 + needRestart + 落盘、取消勾选自动回落 127.0.0.1。展示地址 0.0.0.0 换成具体网卡 IP（内网优先、最多 3 个），因为浏览器打不开 http://0.0.0.0。UI：启动页新增「管理服务监听」卡片（IP/端口/允许局域网访问/保存）与「当前实际监听 + 需重启」提示。--selftest 34 项含 listenUrls/回环判定。"
+    },
+    {
+      "id": "JR-16",
+      "area": "走读旅程",
+      "title": "模型/agent 输出容错：骨架回答被截断时救回顺序、填肉节点键名被改写仍能对上",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_test.js"
+      ],
+      "note": "真实故障（33 处改动的评审）：① 骨架回答被 max_tokens 截断 → JSON 不完整 → 整条链路降级 order-by-path，33 个节点标题全退回改动摘要，可 order 明明就在那段文本里；② 填肉两批都 0/12，因为模型把 hunkId 写成 \"5cc0c136（src/app.js:12）\"，旧代码只认严格相等的键。修法：salvageOrder() 用 pickIds() 按出现顺序捡出「属于本次的」id（只照抄、不推断），救回后标 partial-order 而非 order-by-path，进度里写「已从文本里救回 N/M 步」；normalizeNodesPayload() 依次尝试严格键→去空白引号→值里的 id/hunkId/hunk→键内 8 位 id（大小写不敏感），nodes 为数组/序数键也能对齐，全批对不上时把模型实际用的键名带进进度。journey_test 38 条（新增 4 组）。"
     }
   ]
 }

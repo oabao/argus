@@ -11,7 +11,9 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const {
-  createJourney, classifyKind, normalizeJourney, gapInfo, validateOrder, moduleOf, sortByPath
+  createJourney, classifyKind, normalizeJourney, gapInfo, validateOrder, moduleOf, sortByPath,
+  // v2.15.36 输出容错（模型/agent 的 JSON 被截断、键名被改写时的兜底）
+  pickIds, salvageOrder, resolveHunkKey, normalizeNodesPayload
 } = require('../src/engine/journey');
 
 let pass = 0, fail = 0;
@@ -958,6 +960,116 @@ function knowledgeModel(opts) {
     assert.ok(again.json().jobId, '无 manual 时第二次也应直接入队：' + again.body);
     fs.rmSync(repo2, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  // ---------- 5f. v2.15.36 输出容错：截断的骨架 / 被改写的键名 ----------
+  // 真实故障（33 处改动的评审）：
+  //   ① 骨架回答被 max_tokens 截断 → 整条链路降级成「按代码顺序」，33 个标题全退回改动摘要；
+  //   ② 填肉明明给了 12 条文案，但键名被改写成 "id（文件:行）"，旧代码严格相等比对 → 0/12。
+  await ok('容错纯函数：pickIds 只捡本次的 id、salvageOrder 能标出「救回但不完整」', async () => {
+    const ids = ['5cc0c136', '1eadc45a', '0f00d580'];
+    const text = '工具轨迹 {}\n{"order":["5cc0c136","1eadc45a","ffffffff",';
+    const p = pickIds(text, ids);
+    assert.deepStrictEqual(p.ids, ['5cc0c136', '1eadc45a'], '只保留本次存在的 id，且按出现顺序');
+    assert.strictEqual(p.all, false);
+    const sv = salvageOrder(text, ids);
+    assert.deepStrictEqual(sv, { order: ['5cc0c136', '1eadc45a'], complete: false, rescued: 2, total: 3 });
+    assert.strictEqual(salvageOrder('完全无关的一段话', ids), null, '没有可救的 id 时返回 null');
+    const full = salvageOrder('{"order":["5cc0c136","1eadc45a","0f00d580"]}', ids);
+    assert.strictEqual(full.complete, true, '全部救回时要标 complete');
+  });
+
+  await ok('容错纯函数：键名被改写 / nodes 是数组 / 序数键三种形态都能对上 hunkId', async () => {
+    const ids = new Set(['5cc0c136', '1eadc45a']);
+    assert.strictEqual(resolveHunkKey('5cc0c136 (src/app.js:12)', null, ids), '5cc0c136', '带路径后缀的键');
+    assert.strictEqual(resolveHunkKey('5CC0C136', null, ids), '5cc0c136', '大小写不同');
+    assert.strictEqual(resolveHunkKey('hunk_1', { hunkId: '1eadc45a' }, ids), '1eadc45a', '键没用但值里有 hunkId');
+    assert.strictEqual(resolveHunkKey('nonsense', null, ids), '', '真对不上就返回空（不猜）');
+
+    const arr = normalizeNodesPayload({ nodes: [{ id: '5cc0c136', t: 'A' }, { hunkId: '1eadc45a', title: 'B' }] }, ids);
+    assert.strictEqual(arr.matched, 2, '数组形态要能取 id / hunkId 字段');
+    assert.strictEqual(arr.nodes['1eadc45a'].t, 'B', 'title 是 t 的别名');
+
+    const suf = normalizeNodesPayload({ nodes: { '5cc0c136（src/a.js:3）': { t: 'X', why: 'w', m: 'src' } } }, ids);
+    assert.strictEqual(suf.matched, 1);
+    assert.strictEqual(suf.nodes['5cc0c136'].t, 'X');
+
+    const ord = normalizeNodesPayload({ nodes: { 0: { t: '一' }, 1: { t: '二' } } }, ids);
+    assert.strictEqual(ord.matched, 2);
+    assert.strictEqual(ord.positional, true, '序数键 + 条目数正好等于本批 → 按位置对齐');
+    assert.strictEqual(ord.nodes['5cc0c136'].t, '一');
+
+    const empty = normalizeNodesPayload({ nodes: {} }, ids);
+    assert.strictEqual(empty.matched, 0);
+    assert.deepStrictEqual(empty.sampleKeys, [], '空 nodes 不要编出键名');
+  });
+
+  await ok('骨架回答被截断：从文本救回顺序 → 不整体降级，节点文案仍由填肉给出', async () => {
+    const art = memArtifacts(null);
+    const repoX = makeRepo();
+    let skIds = [];
+    let half = 0;
+    const llm = {
+      loadSettings: () => ({}),
+      resolveLLM: () => ({ model: 'fake-model', endpoint: 'http://x', apiKey: 'k' }),
+      llmChat: async (msgs) => {
+        const text = msgs.map(m => m.content).join('\n');
+        const ids = [...new Set([...text.matchAll(/\[HUNK_ID\] ([0-9a-z]{8})/g)].map(m => m[1]))];
+        if (text.includes('必须全部出现在 order 里')) {
+          skIds = ids;
+          half = Math.max(1, Math.ceil(ids.length / 2));
+          // 模拟 max_tokens 截断：前一半 id 完整，最后一个字符串没闭合、没有收尾的 }]
+          return '{"order":["' + ids.slice(0, half).join('","') + '","';
+        }
+        if (text.includes('只补「基础知识」')) return JSON.stringify({ knowledge: [], modules: [] });
+        const nodes = {};
+        ids.forEach(id => { nodes[id] = { t: '模型标题 ' + id, why: '按链路读', m: 'src' }; });
+        return JSON.stringify({ nodes, edges: {} });
+      }
+    };
+    const jr = createJourney({ artifacts: art, llm, agent: null, queue: { on: () => {} } });
+    const logs = [];
+    await jr.handler({ payload: { repo: repoX, base: 'main', target: 'feature', key: 'T'.repeat(16) } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    const j = art.current().journey;
+    assert.strictEqual(j.order.length, skIds.length, '救回后顺序仍覆盖全部改动');
+    assert.deepStrictEqual(j.order.slice(0, half), skIds.slice(0, half),
+      '救回的那部分必须严格保持模型给的顺序');
+    assert.notStrictEqual(j.stats.degraded, 'order-by-path', '不该再整体降级（实际 ' + j.stats.degraded + '）');
+    assert.ok(logs.some(l => l.includes('救回')), '进度里要说清是「回答不完整」而不是「模型没给」：' + logs.join(' | '));
+    assert.ok(Object.keys(j.nodes).some(id => /模型标题/.test(j.nodes[id].t)),
+      '填肉仍应生效（标题来自模型，而不是全部退回 header 摘要）');
+    fs.rmSync(repoX, { recursive: true, force: true });
+  });
+
+  await ok('填肉键名被改写（带路径后缀）：不再判 0/12，文案照常采纳', async () => {
+    const art = memArtifacts(null);
+    const repoX = makeRepo();
+    const llm = {
+      loadSettings: () => ({}),
+      resolveLLM: () => ({ model: 'fake-model', endpoint: 'http://x', apiKey: 'k' }),
+      llmChat: async (msgs) => {
+        const text = msgs.map(m => m.content).join('\n');
+        const ids = [...new Set([...text.matchAll(/\[HUNK_ID\] ([0-9a-z]{8})/g)].map(m => m[1]))];
+        if (text.includes('必须全部出现在 order 里')) {
+          return JSON.stringify({ order: ids, modules: [{ n: 'src', summary: '给 src 加改动。' }], knowledge: [] });
+        }
+        if (text.includes('只补「基础知识」')) return JSON.stringify({ knowledge: [], modules: [] });
+        // 真故障形态：把 hunkId 写成了「id + 文件行号」
+        const nodes = {};
+        ids.forEach(id => { nodes[id + '（src/app.js:12）'] = { t: '改写键 ' + id, why: '按链路读', m: 'src' }; });
+        return JSON.stringify({ nodes, edges: {} });
+      }
+    };
+    const jr = createJourney({ artifacts: art, llm, agent: null, queue: { on: () => {} } });
+    const logs = [];
+    await jr.handler({ payload: { repo: repoX, base: 'main', target: 'feature', key: 'U'.repeat(16) } },
+      { report: l => logs.push(l), touch: () => {}, isCanceled: () => false });
+    const j = art.current().journey;
+    assert.strictEqual(j.stats.patched, 0, '键名能对上就不该有「服务端补齐」，实际 patched=' + j.stats.patched +
+      '；日志：' + logs.join(' | '));
+    assert.ok(Object.keys(j.nodes).every(id => /改写键/.test(j.nodes[id].t)), '每个节点标题都应来自模型');
+    fs.rmSync(repoX, { recursive: true, force: true });
   });
 
   console.log(`\n结果：${pass} 通过，${fail} 失败`);
