@@ -75,6 +75,19 @@ const bodyText = (r) => String((r && r.text) || '').slice(0, 240);
       keep.status === 200 && keep.json && keep.json.hunk && keep.json.hunk.cur === 4 &&
       keep.json.hunk.versions.length === 4, bodyText(keep));
 
+    // 回归（v2.15.32）：外部直接改 store 里的 body（脚本/测试/工具，绕过 appendNoteVersion）
+    // 不能被「当前版本正文」覆盖掉 —— 之前会静默丢弃，读出来还是旧文本。
+    const storeNow = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+    const hNow = storeNow.hunks['3f2a91c0'];
+    hNow.body = '**改动逻辑**：外部脚本直接写进来的正文';
+    fs.writeFileSync(storeFile, JSON.stringify(storeNow), 'utf8');
+    const stX = await httpJsonAs(inst.port, 'GET', '/api/store?key=' + key, null, owner);
+    const hX = (stX.json && stX.json.hunks && stX.json.hunks['3f2a91c0']) || {};
+    await R.checkAsync('VER-01 外部直接改 body 会被折成一条 external 版本（不再静默丢弃）',
+      /外部脚本/.test(String(hX.body)) &&
+      (hX.versions || []).some(v => v.via === 'external' && /外部脚本/.test(String(v.body))),
+      JSON.stringify({ body: hX.body, via: (hX.versions || []).map(v => v.via) }).slice(0, 240));
+
     // ---------- VER-02 发现版本 ----------
     const fe = await httpJsonAs(inst.port, 'POST', '/api/finding/edit',
       { key, hunkId: '3f2a91c0', index: 0, title: '人工改写后的标题', description: '人工补充的说明', evidence: 'a.cpp:3-5' }, owner);

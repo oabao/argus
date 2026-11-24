@@ -142,17 +142,29 @@ function listPackages() {
   } catch (e) { return []; }
 }
 
-function ensureSitePointer(appDir) {
-  // 站点从自己目录的 data/site.json 读数据目录指针；切换版本时不写它 = 新版本用空数据。
+// v1.1（线上事故）：**绝对不能**改写「源码工作区」自己的 data/site.json。
+// 事故经过：管理页用 source 版本启动过一遍（dataDir 配的是演示目录），结果把 app/data/site.json
+// 指向了演示目录 —— 生产的账号/产物"消失"（其实还在 app/data 里，只是指针被改了），登录直接 401。
+// 现在的口径：
+//   · kind=source：站点用它自己的 app/data（= 生产数据），一个字节都不动；
+//     若操作者把 dataDir 配成别的目录，直接拒绝启动并说清楚（要隔离数据就用版本副本）。
+//   · kind=version：站点是 manager/versions/<名>/app 的一次性副本，才允许写指针到共享数据目录。
+function ensureSitePointer(appDir, kind) {
+  const ownData = path.join(appDir, 'data');
+  if (kind === 'source') {
+    return { ok: true, note: '源码工作区使用自己的 app/data，不改写指针' };
+  }
   try {
-    const d = path.join(appDir, 'data');
-    fs.mkdirSync(d, { recursive: true });
-    const p = path.join(d, 'site.json');
+    fs.mkdirSync(ownData, { recursive: true });
+    const p = path.join(ownData, 'site.json');
     const want = { dataDir: cfg.dataDir, codeDir: path.join(cfg.dataDir, 'repos'), createdAt: new Date().toISOString() };
     let cur = null;
     try { cur = JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { /* silent-ok: 首次启动没有这个文件 */ }
     if (!cur || cur.dataDir !== want.dataDir) fs.writeFileSync(p, JSON.stringify(want, null, 2), 'utf8');
-  } catch (e) { /* silent-ok: 指针写失败时站点会用它自己的 data/，启动日志里能看到 */ }
+    return { ok: true, note: '已写入共享数据目录指针' };
+  } catch (e) {
+    return { ok: false, error: '写数据目录指针失败：' + e.message };
+  }
 }
 
 async function portBusy(port) {
@@ -175,7 +187,19 @@ async function startApp() {
     busy = await portBusy(cfg.appPort);
   }
   if (busy) return { ok: false, error: '端口 ' + cfg.appPort + ' 已被其他进程占用（先停掉占用的实例，或换端口）' };
-  ensureSitePointer(e.dir);
+  // 源码工作区若被配了别的数据目录 → 拒绝（避免再次把生产指针改走）
+  if (e.kind === 'source') {
+    const own = path.resolve(path.join(e.dir, 'data'));
+    if (path.resolve(cfg.dataDir) !== own) {
+      return {
+        ok: false,
+        error: '拒绝启动：当前数据目录是 ' + cfg.dataDir + '，而源码工作区固定使用 ' + own +
+          '。要隔离数据请改用「版本副本」（导入发布包），或把数据目录改回 ' + own + '。'
+      };
+    }
+  }
+  const ptr = ensureSitePointer(e.dir, e.kind);
+  if (!ptr.ok) return { ok: false, error: ptr.error };
   try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch (e2) { /* silent-ok: 日志目录建不出来时后续 append 会失败并被吞掉 */ }
   st.logFile = path.join(LOG_DIR, 'app-' + dayStr() + '.log');
   const env = Object.assign({}, process.env, { CRV_HOST: cfg.appHost, CRV_PORT: String(cfg.appPort) });
@@ -290,7 +314,7 @@ const IMPL_PATH_RE = /^(app\/(?!data\/|test\/)|docs\/|scripts\/)/;
 const dev = {
   id: null, dir: null, branch: null, status: 'idle',
   plan: '', testsPatch: '', implPatch: '', testOut: '', error: '', startedAt: 0,
-  testsConfirmedAt: '', redOut: '', greenOut: ''
+  testsConfirmedAt: '', redOut: '', greenOut: '', rawAnswer: ''
 };
 
 function devState() {
@@ -298,7 +322,7 @@ function devState() {
     id: dev.id, dir: dev.dir, branch: dev.branch, status: dev.status,
     plan: dev.plan, testsPatch: dev.testsPatch, implPatch: dev.implPatch,
     testOut: dev.testOut, error: dev.error, startedAt: dev.startedAt,
-    testsConfirmedAt: dev.testsConfirmedAt, redOut: dev.redOut, greenOut: dev.greenOut,
+    testsConfirmedAt: dev.testsConfirmedAt, redOut: dev.redOut, greenOut: dev.greenOut, rawAnswer: dev.rawAnswer,
     hasWorkspace: !!(dev.dir && fs.existsSync(dev.dir))
   };
 }
@@ -377,11 +401,17 @@ async function devClose(discard) {
 // 调桥接（只读 agent）问一次，收集 SSE 里的文本
 async function askBridge(question, projectPath) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 300000);
+  const timer = setTimeout(() => ctrl.abort(), 900000);
   try {
     const res = await fetch(String(cfg.bridgeUrl).replace(/\/+$/, '') + '/explain', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'dev', projectPath, repoPath: projectPath, filePath: '', header: '', diffText: '', question, agentOptions: { agent: 'auto' } }),
+      // 桥接的 /explain 契约要求 diffText 非空（它原本是「审 diff」的入口）；开发任务没有 diff，
+      // 给一句占位说明，真正的需求在 question 里。实测：空 diffText 会被桥接 400 拒绝。
+      body: JSON.stringify({
+        kind: 'dev', projectPath, repoPath: projectPath, filePath: '', header: '',
+        diffText: '（开发任务：没有 diff。请按 question 里的需求，在你的工作目录里读代码并产出补丁。）',
+        question, agentOptions: { agent: 'auto' }
+      }),
       signal: ctrl.signal
     });
     if (!res.ok) {
@@ -499,14 +529,22 @@ const server = http.createServer(async (req, res) => {
           '仓库就在你的工作目录里，请先 Read/Grep 摸清现有测试的写法（tests/ 与 app/test/），然后**只输出一个 unified diff 补丁**' +
           '（git diff 格式，能直接被 `git apply`；不要 markdown 围栏、不要解释）。\n' +
           '硬约束：\n' +
+          '【工作范围硬约束 —— 违反会被拒绝，也会让你超时】\n' +
+          '· 只允许读：app/src/**、tests/**、app/test/**、docs/**；要看前端最多读 app/public/index.html，**不要读 app/public/app.js**（40 万字节）。\n' +
+          '· 严禁读取或搜索：app/data/、dist/、.devwt/、node_modules/（app/data 里有 43MB 的产物 JSON，一读就卡死）。\n' +
+          '· 最多读 6 个文件：先 Glob 看目录，再精读 1~2 个同类文件当模板。\n' +
+          '· 不要运行任何命令（不跑测试、不 git、不 npm）。\n' +
           '· 本步**只允许改 tests/ 与 app/test/ 下的文件**；绝不许改 app/src、app/public 等实现代码（改了会被拒绝）。\n' +
-          '· 用例必须能跑：沿用现有测试框架（零依赖 node 脚本，末尾输出「结果：N 通过，M 失败」）；文件名放在对应目录、命名与现有风格一致。\n' +
+          '· **只新增一个测试文件**（放在 tests/checks/ 下，命名参考同目录既有文件），不要新增多个、不要改现有测试。\n' +
+          '· 用例必须能跑：零依赖 node 脚本，末尾输出「结果：N 通过，M 失败」。\n' +
+          '· 不要在这个阶段运行测试（跑起来会超时），只输出补丁。\n' +
           '· 用例要**先失败**（因为实现还不存在）：断言新行为，而不是断言现状。\n' +
           '· 每条断言名称带上可检索的前缀（例如 FEAT-01 …），并在文件头注释里写清这条用例在验证什么。\n' +
           '需求：\n' + goal;
         const raw = await askBridge(q, dev.dir);
+        dev.rawAnswer = String(raw || '').slice(0, 8000);
         const patch = extractPatch(raw);
-        if (!patch) throw new Error('agent 没有给出可识别的补丁');
+        if (!patch) throw new Error('agent 没有给出可识别的补丁（回答前 200 字：' + String(raw || '').slice(0, 200).replace(/\s+/g, ' ') + '）');
         const guard = guardPaths(patch, TEST_PATH_RE, 'tests/ 与 app/test/（第一步只写测试）');
         if (!guard.ok) throw new Error(guard.error);
         dev.testsPatch = patch;
@@ -562,13 +600,19 @@ const server = http.createServer(async (req, res) => {
           '仓库就在你的工作目录里：先用 Read/Grep 看 git 最新提交里新加的测试（`git show --stat HEAD` + 读那些文件），' +
           '再读相关实现，然后**只输出一个 unified diff 补丁**（git diff 格式，能直接被 `git apply`；不要围栏、不要解释）。\n' +
           '硬约束：\n' +
+          '【工作范围硬约束 —— 违反会被拒绝，也会让你超时】\n' +
+          '· 只允许读：app/src/**、tests/**、app/test/**、docs/**；要看前端最多读 app/public/index.html，**不要读 app/public/app.js**（40 万字节）。\n' +
+          '· 严禁读取或搜索：app/data/、dist/、.devwt/、node_modules/（app/data 里有 43MB 的产物 JSON，一读就卡死）。\n' +
+          '· 最多读 6 个文件：先 Glob 看目录，再精读 1~2 个同类文件当模板。\n' +
+          '· 不要运行任何命令（不跑测试、不 git、不 npm）。\n' +
           '· **绝不许改测试文件**（tests/、app/test/ 下的一律不许动）——改了会被拒绝；只能改实现让它符合用例。\n' +
           '· 不要动 data/、dist/、不要引入 npm 依赖、不要改 VERSION。\n' +
           '· 修根因，不要为了让断言过而写特例。\n' +
           '需求：\n' + goal;
         const raw = await askBridge(q, dev.dir);
+        dev.rawAnswer = String(raw || '').slice(0, 8000);
         const patch = extractPatch(raw);
-        if (!patch) throw new Error('agent 没有给出可识别的补丁');
+        if (!patch) throw new Error('agent 没有给出可识别的补丁（回答前 200 字：' + String(raw || '').slice(0, 200).replace(/\s+/g, ' ') + '）');
         const guard = guardPaths(patch, IMPL_PATH_RE, 'app/（不含 app/data、app/test）、docs/、scripts/');
         if (!guard.ok) throw new Error(guard.error);
         dev.implPatch = patch;
@@ -634,11 +678,32 @@ const server = http.createServer(async (req, res) => {
 
 function extractPatch(raw) {
   const s = String(raw || '');
-  const fence = /```(?:diff|patch)?\s*([\s\S]*?)```/.exec(s);
-  const body = fence ? fence[1] : s;
-  const at = body.search(/^(diff --git |--- )/m);
-  if (at < 0) return '';
-  return body.slice(at).trim() + '\n';
+  // 候选：所有围栏块 + 全文。模型有时把补丁整段缩进 2~4 空格（没加围栏），或围栏语言标成 text/plain。
+  const blocks = [];
+  const re = /```[a-zA-Z]*\s*([\s\S]*?)```/g;
+  let m;
+  while ((m = re.exec(s)) !== null) blocks.push(m[1]);
+  blocks.push(s);
+  const deindent = (text) => {
+    const lines = text.split('\n');
+    const ind = lines.filter(l => l.trim()).reduce((min, l) => {
+      const n = (/^ */.exec(l) || [''])[0].length;
+      return n < min ? n : min;
+    }, 1e9);
+    if (ind > 0 && ind < 1e9) return lines.map(l => l.slice(Math.min(ind, (/^ */.exec(l) || [''])[0].length))).join('\n');
+    return text;
+  };
+  for (const b of blocks) {
+    for (const body of [b, deindent(b)]) {
+      const at = body.search(/^(diff --git |--- )/m);
+      if (at < 0) continue;
+      const out = body.slice(at).trim();
+      // 必须包含 hunk 头或 +++ 行，否则不是可用补丁
+      if (!/^\+\+\+ /m.test(out) && !/^@@ /m.test(out)) continue;
+      return out + '\n';
+    }
+  }
+  return '';
 }
 async function applyPatchText(patch, checkOnly) {
   if (!dev.dir || !patch) return { ok: false, error: '没有补丁' };
