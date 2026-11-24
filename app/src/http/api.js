@@ -313,6 +313,19 @@ function truncatedNote(truncated, shown) {
   return `（该处改动共 ${total} 行，以上仅为前 ${shown || 120} 行，后半部分未提供给你；如判断需要请说明「看不到后半部分」）`;
 }
 
+// settings.askHistoryMax：追问带上多少轮历史。未配置 / 非法 / <1 回落 6；上限 20。
+function askHistoryMaxOf(llm) {
+  let n = NaN;
+  try {
+    n = Number(((llm && llm.loadSettings()) || {}).askHistoryMax);
+  } catch (e) {
+    // silent-ok: settings.json 读不出来或字段不可解析时按默认 6 轮追问，不能因为一条历史配置让追问整体失败
+    n = NaN;
+  }
+  if (!Number.isFinite(n) || n < 1) return 6;
+  return Math.min(20, Math.floor(n));
+}
+
 function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
   // v2.15.31：说明 / 发现的版本操作（core/versions.js 纯函数，接口层只做分派与落盘）
@@ -2387,7 +2400,7 @@ function createApi(deps) {
       if (!ctx) return json(res, 400, { error: '找不到该处改动的上下文，请先生成或重新加载 diff' });
       const pre = store.hunks && store.hunks[hunkId];
       const threads = store.threads || {};
-      const history = (threads[hunkId] || []).slice(-6)
+      const history = (threads[hunkId] || []).slice(-askHistoryMaxOf(llm))
         .map(t => `${t.q ? '问：' + t.q : '（实时解读）'}\n答：${t.a}`).join('\n\n');
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, ctx.file + '\n' + ctx.diffText + '\n' + question, 2) : { block: '', used: 0 };
@@ -2493,7 +2506,7 @@ function createApi(deps) {
       if (!sel) return json(res, 400, { error: '找不到这段选区，请重新选中代码' });
       if (!question || !String(question).trim()) return json(res, 400, { error: '问题为空' });
       const repo = store.repo || body.repo;
-      const history = (sel.thread || []).slice(-6)
+      const history = (sel.thread || []).slice(-askHistoryMaxOf(llm))
         .map(t => `${t.q ? '问：' + t.q : '（首次解读）'}\n答：${t.a}`).join('\n\n');
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, `${sel.file || ''}\n${sel.code}\n${question}`, 2) : { block: '', used: 0 };
       const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
