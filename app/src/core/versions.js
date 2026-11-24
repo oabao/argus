@@ -88,7 +88,9 @@ function noteView(h) {
   const hunk = ensureNote(h);
   if (!hunk) return { versions: [], cur: 0, body: '' };
   const cur = findVersion(hunk.versions, hunk.bodyV);
-  return { versions: hunk.versions.slice(), cur: hunk.bodyV, body: cur ? cur.body : (hunk.body || '') };
+  // bodyV 与 cur 都给：前端按 bodyV 取当前版本（早先只返回 cur，前端读 bodyV 拿到旧值，
+  // 表现是「保存后正文还是旧的」，靠这一步对齐字段名）。
+  return { versions: hunk.versions.slice(), cur: hunk.bodyV, bodyV: hunk.bodyV, body: cur ? cur.body : (hunk.body || '') };
 }
 
 function setNoteView(h, v) {

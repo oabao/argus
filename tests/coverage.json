@@ -2962,6 +2962,18 @@
         "tests/checks/c18-versions.js"
       ],
       "note": "finding/edit 只允许改 title/description/evidence/suggestion（严重度/分类属模型结论不动），追加 manual 版本；finding/version、finding/restore 同说明口径；序号越界 400（列表刷新后不会改错条目）。重查时 mergeFindingList 按「标题归一化」把新旧发现对上，同一问题续链、新问题从 v1 起。权限：说明编辑 developer（与追问同），发现编辑 reviewer（与处置同）—— c18 覆盖 developer 可改说明但改发现 403、viewer 改说明 403。"
+    },
+    {
+      "id": "VER-03",
+      "area": "UI 布局",
+      "title": "说明卡的版本交互：编辑态/历史只读态/恢复的浏览器级验收（含「保存后正文不更新」字段对齐回归）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u13-versions.js"
+      ],
+      "note": "u13 7 条：老产物打开即 v1 且头部出现下拉+✎；点 ✎ 正文变 textarea 并出现保存/取消；保存后版本 +1、来源「人工」、正文立刻更新（本轮实测踩到服务端返回 cur、前端读 bodyV 导致「保存成功但正文还是旧的」，已对齐字段）；切历史 → 黄条出现、正文回旧、✎ 禁用；恢复 → 再 +1 且来源「恢复」；全程无前端异常。"
     }
   ]
 }

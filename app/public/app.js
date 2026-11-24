@@ -2695,7 +2695,11 @@
   function applyNoteResult(r) {
     const id = state.currentHunkId;
     if (!id || !state.store || !state.store.hunks) return;
-    state.store.hunks[id] = Object.assign({}, state.store.hunks[id], r.hunk);
+    const merged = Object.assign({}, state.store.hunks[id], r.hunk);
+    // 服务端 noteView 返回 cur（当前查看的版本号），前端渲染读 bodyV —— 两个字段对齐，
+    // 否则保存成功后正文还停在旧版本（实测过的坑）。
+    if (r.hunk && r.hunk.bodyV == null && r.hunk.cur != null) merged.bodyV = r.hunk.cur;
+    state.store.hunks[id] = merged;
     noteEditing = false;
     renderCardBody(id);
     if (card.classList.contains('expanded')) { renderExpCode('card', false); }
