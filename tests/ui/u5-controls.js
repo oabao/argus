@@ -240,7 +240,9 @@ function snapOf(arg) {
     document.querySelectorAll('#selCard:not(.hidden)').length,
     // v2.15.24：放大态也是可观察反馈（点 ⤢ 只改类名，不加进快照就会被判「死控件」）
     document.querySelectorAll('#card.expanded').length,
-    document.querySelectorAll('#selCard.expanded').length
+    document.querySelectorAll('#selCard.expanded').length,
+    // 引用条（选中原文后出现的那条）：它的 ✕ 只是把这条藏起来，不进快照同样会被判静默
+    document.querySelectorAll('#cardRefBar:not(.hidden)').length
   ].join('/');
   return {
     masks: [...document.querySelectorAll('.mask')].filter(vis).map(m => m.id).join(','),
@@ -612,6 +614,15 @@ async function observe(pg, sel, opts) {
         if (tr) tr.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       });
       await page.waitForTimeout(120);
+      // v2.15.24：引用条的 ✕ 只有在「已经选中一段原文」时才可见可点。
+      // 这里先造出这个前置（让引用条出现），否则等于要求一个用户看不到的按钮有反应。
+      if (c.id === 'cardRefClear') {
+        await page.evaluate(() => {
+          const bar = document.getElementById('cardRefBar');
+          if (bar) bar.classList.remove('hidden');
+        });
+        await page.waitForTimeout(80);
+      }
       await clickButtonCase(page, c, '（说明卡）', '#card');
     }
 
