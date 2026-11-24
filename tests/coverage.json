@@ -2840,6 +2840,18 @@
         "tests/ui/u12-card-expand.js"
       ],
       "note": "线上事故：放大态用 left:50%+translate(-50%,-50%) 居中时，任何一条路径写入内联 left/top 都会让卡片先移到该坐标再被 translate 拉走半个身位 → 整卡跑到视口左上角外，标题栏（含 ✕ / 收回）不可见，且放大态按设计禁止拖动 → 用户拖不回来也关不掉。修法三条腿：① styles.css 用 inset:0+margin:auto 居中并 !important 锁死位置（不再依赖位移变换）；② 隐藏统一走 hideCard()，隐藏前先收回放大态（划词小按钮压卡片 / 钉住取消后鼠标移开 / 点 ✕ / 仅生成此文件 / 清除记录 / 评论此改动 等 8 处调用点）；③ showCard 与 reanchorCard 在放大态下绝不写内联 left/top。EXP-46/47/48 从结果验：强写脏内联仍居中（120,36 1200×828）、隐藏再叫回 inline 为空、✕ 关闭不残留 expanded。"
+    },
+    {
+      "id": "UI-19",
+      "area": "UI 布局",
+      "title": "常态说明卡（420px 浮层）长正文可滚动，不被 overflow:hidden 裁断",
+      "type": "修复",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u12-card-expand.js"
+      ],
+      "note": "线上事故：v2.15.24 为放大态加了 .card-split 骨架，但常态把它写成 display:block —— .card-main 高度变成内容高度，.card-body 的 flex:1 1 auto + overflow:auto 全部失效，且 #card 是 overflow:hidden：长说明既没有滚动条又被一裁到底，用户看到「无法滚动」。修法：常态 .card-split 保持 flex column（min-height:0/min-width:0），放大态显式 flex-direction:row，保证 card→split→main→body 的 flex 高度链完整。u12 EXP-49：塞 30 段正文后 scrollHeight>clientHeight 且滚轮能改 scrollTop，卡片自身溢出为 0。"
     }
   ]
 }

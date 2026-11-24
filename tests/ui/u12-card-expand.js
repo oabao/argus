@@ -571,6 +571,43 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
       closed.hidden && !closed.expanded && !normalAgain.expanded && normalAgain.w === 420 && fits(normalAgain),
       JSON.stringify({ closed, normalAgain }));
 
+    // EXP-49：常态 420px 浮层里，长说明必须能滚（v2.15.26 修正）
+    // 事故：.card-split 一度写成 display:block，height 链断掉 —— .card-main 高度变成「内容高度」，
+    // .card-body 的 flex:1 1 auto + overflow:auto 全部失效，既没有滚动条，又被 #card 的
+    // overflow:hidden 一裁到底：用户看到「无法滚动」，正文停在半截。
+    await page.mouse.move(6, 6);
+    await page.waitForTimeout(150);
+    const longBody = await page.evaluate(() => {
+      const c = document.getElementById('card');
+      if (c.classList.contains('hidden')) return { skip: true };
+      if (c.classList.contains('expanded')) document.getElementById('cardExpand').click();
+      const b = document.getElementById('cardBody');
+      b.innerHTML = Array.from({ length: 30 }, (_, i) =>
+        '<div class="card-sec">第 ' + (i + 1) + ' 段：一段足够长、会把正文撑出可视高度的说明文字，用来验证常态浮层能不能滚动。</div>').join('');
+      return { skip: false };
+    });
+    await page.waitForTimeout(400);
+    if (!longBody.skip) {
+      const before = await page.evaluate(() => {
+        const b = document.getElementById('cardBody');
+        const c = document.getElementById('card');
+        const rb = b.getBoundingClientRect();
+        return {
+          scrollH: b.scrollHeight, clientH: b.clientHeight, scrollTop: b.scrollTop,
+          cardOverflow: c.scrollHeight - c.clientHeight,
+          x: Math.round(rb.left + rb.width / 2), y: Math.round(rb.top + Math.min(60, rb.height / 2))
+        };
+      });
+      await page.mouse.move(before.x, before.y);
+      await page.mouse.wheel(0, 500);
+      await page.waitForTimeout(400);
+      const scrolled = await page.evaluate(() => document.getElementById('cardBody').scrollTop);
+      await R.checkAsync('EXP-49 常态浮层里长说明可滚（正文 ' + before.scrollH + 'px / 可视 ' + before.clientH +
+        'px，滚轮后 scrollTop=' + scrolled + '，卡片自身溢出 ' + before.cardOverflow + 'px）',
+        before.scrollH > before.clientH + 20 && scrolled > 50 && before.cardOverflow <= 1,
+        JSON.stringify(Object.assign({}, before, { scrolled })));
+    }
+
     await R.checkAsync('EXP-25 全程无未捕获前端异常（' + errs.length + ' 条）', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
     const where = String((e && e.stack) || '').split('\n').slice(0, 3).join(' ⏎ ');

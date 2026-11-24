@@ -439,9 +439,13 @@ button.expander:hover { background: var(--primary-soft); }
    max-height 用 dvh，且由 JS 按实际高度把卡片收进视口（底部不再被系统任务栏压住）。 */
 #card { display: flex; flex-direction: column; overflow: hidden; max-height: min(560px, calc(100dvh - 24px)); }
 #card .card-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
-/* v2.15.24：卡片内部多了一层「放大用的双栏骨架」。正常态它是普通块级容器，视觉与之前一致；
-   放大态才变成 左代码 / 右对话。这条 wrapper 必须能收缩（min-height:0），否则子区滚不动。 */
-.card-split { display: block; flex: 1 1 auto; min-height: 0; }
+/* v2.15.24：卡片内部多了一层「放大用的双栏骨架」。正常态它是**纵向 flex**（只有右栏这一列内容）；
+   放大态才变成 左代码 / 右对话。
+   v2.15.26 修正（线上事故）：这里一度写成 display:block —— 那样 .card-main 的高度就是「内容高度」，
+   .card-body 拿不到确定高度，flex:1 1 auto + overflow:auto 全都不生效：长说明既没有滚动条，
+   又被 #card 的 overflow:hidden 一裁到底（用户看到「无法滚动」，正文停在半截）。
+   必须保持 flex 布局链：card(flex column) → card-split(flex column, min-height:0) → card-main(flex column, min-height:0) → card-body(flex:1 1 auto, overflow:auto)。 */
+.card-split { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; min-width: 0; }
 .card-main { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
 .card-exp { display: none; }
 /* 头部的小方钮（放大 ⤢ / 关闭 ✕ 同款尺寸，但放大钮常态可见、关闭钮靠右） */
@@ -547,7 +551,7 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
   cursor: default; flex: none;
 }
 #card.expanded .card-split, #selCard.expanded .card-split {
-  display: flex; align-items: stretch; min-height: 0; flex: 1 1 auto;
+  display: flex; flex-direction: row; align-items: stretch; min-height: 0; flex: 1 1 auto;
 }
 #card.expanded .card-exp, #selCard.expanded .card-exp {
   display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1 1 auto;
