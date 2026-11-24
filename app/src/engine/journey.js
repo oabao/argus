@@ -651,7 +651,9 @@ function resolveHunkKey(rawKey, value, idSet) {
   const set = idSet instanceof Set ? idSet : new Set((idSet || []).map(String));
   const exact = (c) => (set.has(c) ? c : '');
   const cands = [String(rawKey == null ? '' : rawKey)];
-  cands.push(String(rawKey == null ? '' : rawKey).trim().replace(/^[\s"'`]+|[\s"'`]+$/g, ''));
+  // 注意：这里的反引号写成 \x60 而不是字面量 —— tests/guards/g1-scope.js 的词法掩码不识别
+  // 正则字面量，遇到字符类里的 ` 会误判成模板字符串开头，进而把括号计数搞错（实测踩到）。
+  cands.push(String(rawKey == null ? '' : rawKey).trim().replace(/^[\s"'\x60]+|[\s"'\x60]+$/g, ''));
   if (value && typeof value === 'object') {
     for (const k of ['id', 'hunkId', 'hunk_id', 'hunk', 'key', 'hid']) {
       if (value[k] != null) cands.push(String(value[k]));
