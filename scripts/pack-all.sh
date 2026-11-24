@@ -60,6 +60,24 @@ done
 grep -q "app.js?v=${VERSION}" app/public/index.html || { echo "[中止] index.html 的 ?v= 不是 ${VERSION}"; exit 1; }
 echo "  ✓ 版本号一致（VERSION + index.html ?v=）"
 
+# ---- 管理服务也要逐字节比（v2.15.34）----
+# 起因：只比 app/ 的话，「改了 manager/ 但没重打包」能一路绿灯 —— 我这次就差点把旧 manager
+# 交付出去（闸门只看 app/**，而 manager 是独立进程、进包但不进 app/）。
+echo
+echo "== 校验：包内 manager/ 必须与工作区逐字节一致 =="
+MGR_BAD=""
+for f in manager.js ui.html login.html README.md; do
+  S="$(shasum -a256 "manager/$f" | awk '{print $1}')"
+  L="$(tar xzOf "$TGZ" "argus-v${VERSION}-linux/manager/$f" 2>/dev/null | shasum -a256 | awk '{print $1}')"
+  W="$(unzip -p "$ZIP" "argus-v${VERSION}-windows/manager/$f" 2>/dev/null | shasum -a256 | awk '{print $1}')"
+  if [ "$S" != "$L" ] || [ "$S" != "$W" ]; then MGR_BAD="${MGR_BAD} manager/$f"; fi
+done
+if [ -n "$MGR_BAD" ]; then
+  echo "[中止] 包内 manager/ 与工作区不一致：${MGR_BAD} —— 改了管理端就要重新打包，别交付旧的那份"
+  exit 1
+fi
+echo "  ✓ 四件（manager.js / ui.html / login.html / README.md）三方一致"
+
 echo
 echo "== 产物 =="
 ls -lh "$TGZ" "$ZIP" | awk '{print "  " $5, $9}'
