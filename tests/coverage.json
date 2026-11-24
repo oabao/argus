@@ -2902,6 +2902,18 @@
         "app/test/journey_test.js"
       ],
       "note": "线上事故：原实现取「第一个 { 到最后一个 }」，而 agent 回答会混出 [Claude Code] Bash：find … {} 之类轨迹 → 恒为 null → 走读旅程「填肉每批 0 处」「逐处导语全部缺失」，模型其实答得完整。改为围栏优先 + 括号配对扫描取最大可解析对象；整段是数组时返回 null（契约只认对象）。extractjson_test 10 条含事故原文；journey_test 34 条保持绿；填肉 0 处时进度日志会写出原因（非法 JSON / hunkId 被改写）。"
+    },
+    {
+      "id": "AI-FIND-02",
+      "area": "AI 评审发现",
+      "title": "发现「依据」的长度契约：上限 600 字符，超长截断必须留痕（末尾 … + 界面提示），不静默切半句",
+      "type": "修复",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/diffparse_test.js"
+      ],
+      "note": "线上反馈：发现详情的「原始依据」停在「…明确写『等」，用户以为界面没渲染完。根因是契约层 evidence 按 200 字符 cleanStr 硬切、不加省略号。修法：新增 cleanText（截断补 …），evidence 上限 600、提示词口径 200→300 字（给模型留超写空间）；description/suggestion/title 同样改为留痕截断；界面在依据以 … 结尾时显示「依据超长，已截断（悬停可看全部）」并加 title。diffparse_test 断言：300 字完整保留、900 字截到 600 且以 … 结尾。"
     }
   ]
 }

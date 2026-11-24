@@ -1777,6 +1777,8 @@ tr.err-row button.expander { color: var(--sev-major); }
 .fd-ev{border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;background:var(--bg)}
 .fd-ev .fd-ev-t{font-size:13px;margin-bottom:4px}
 .fd-ev .fd-ev-src{font:11px/1.5 ui-monospace,Menlo,monospace;color:var(--muted);margin-bottom:6px;word-break:break-all}
+/* v2.15.29：依据被契约层截断时要能看出来（原来静默切半句，用户以为界面没渲染完） */
+.fd-ev .fd-ev-note{font-size:11.5px;color:var(--warn);margin-top:4px}
 .fd-cmd{font:11.5px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code-bg,#0f1722);color:#c8d3e0;border-radius:6px;padding:8px 10px;white-space:pre-wrap;word-break:break-all;max-height:220px;overflow:auto}
 .fd-code{border:1px solid var(--border);border-radius:8px;overflow:auto;max-height:340px;background:var(--code-bg,#0f1722)}
 .fd-code .cd-row{display:flex;font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c8d3e0;white-space:pre}

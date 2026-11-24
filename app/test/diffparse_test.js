@@ -223,9 +223,14 @@ function bigHunkDiff(n) {
     assert.strictEqual(f.evidence, '第 2 行 typeof 只挡了 a，b 仍可能为 undefined');
   });
 
-  ok('契约：evidence 超长截断到 200 字', () => {
-    const f = validateFinding({ ...base, evidence: '证'.repeat(500) });
-    assert.strictEqual(f.evidence.length, 200);
+  ok('契约：evidence 上限 600 字，且截断必须留痕（末尾 …，不能静默切半句）', () => {
+    // v2.15.29：原来 200 字硬切、不加省略号 —— 用户看到「…明确写『等」以为界面没渲染完。
+    const short = validateFinding({ ...base, evidence: '证'.repeat(300) });
+    assert.strictEqual(short.evidence.length, 300, '300 字以内应完整保留');
+    assert.ok(!short.evidence.endsWith('…'), '未截断不该有省略号');
+    const f = validateFinding({ ...base, evidence: '证'.repeat(900) });
+    assert.strictEqual(f.evidence.length, 600, '超过 600 才截断');
+    assert.ok(f.evidence.endsWith('…'), '截断必须以省略号留痕');
   });
 
   ok('契约：老格式（无 evidence 字段）不拒收，落为空串', () => {
@@ -246,7 +251,7 @@ function bigHunkDiff(n) {
 
   ok('Detector 提示词：要求 evidence 且禁止编造依据', () => {
     const { FINDINGS_SYSTEM } = require(path.join(APP, 'src/engine/detector'));
-    assert.ok(FINDINGS_SYSTEM.includes('evidence（判断依据：引用相关代码或行为事实，≤200字）'),
+    assert.ok(FINDINGS_SYSTEM.includes('evidence（判断依据：引用相关代码或行为事实，≤300字）'),
       '字段清单里要有 evidence 及其长度约束');
     const tail = FINDINGS_SYSTEM.split('\n').pop();
     assert.ok(tail.includes('evidence') && tail.includes('禁止'), '第 4 条要强调依据必须来自给定材料');

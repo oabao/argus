@@ -2344,7 +2344,7 @@
       const label = SEV_LABEL[sev] || sev;
       const st = f.status && f.status !== 'draft' ? '<span class="exp-find-st">' + esc(ST_LABEL[f.status] || f.status) + '</span>' : '';
       const cat = f.category ? esc(CAT_LABEL[f.category] || f.category) + ' · ' : '';
-      const ev = f.evidence ? '<div class="exp-find-ev">' + esc(f.evidence) + '</div>'
+      const ev = f.evidence ? '<div class="exp-find-ev" title="' + esc(f.evidence) + '">' + esc(f.evidence) + '</div>'
         : (f.description ? '<div class="exp-find-ev">' + esc(f.description) + '</div>' : '');
       return '<div class="exp-find sev-' + esc(sev) + '">' +
         '<div class="exp-find-h"><span class="exp-find-sev" style="background:var(--sev-' + esc(sev) + '-soft);color:var(--sev-' + esc(sev) + ')">' +
@@ -5683,7 +5683,8 @@
         `<div class="fd-ev"><div class="fd-ev-t">${esc(f.description || '（无说明）')}</div>` +
         (v && v.note ? `<div class="fd-ev-src">复核结论：${esc(v.note)}</div>` : '') + `</div></section>` +
       `<section class="fd-sec" id="fd-facts"><h4>② 原始依据 <span class="fd-badge">原判断给的</span></h4>` +
-        (f.evidence ? `<div class="fd-ev"><div class="fd-ev-t">${esc(f.evidence)}</div></div>` : '<div class="fd-empty">（没有写依据 —— 这本身值得警惕）</div>') +
+        (f.evidence ? `<div class="fd-ev" title="${esc(f.evidence)}"><div class="fd-ev-t">${esc(f.evidence)}</div>` +
+          (/…$/.test(f.evidence) ? '<div class="fd-ev-note">依据超长，已截断（悬停可看全部）</div>' : '') + '</div>' : '<div class="fd-empty">（没有写依据 —— 这本身值得警惕）</div>') +
         (f.suggestion ? `<div class="fd-ev"><div class="fd-ev-t"><b>建议：</b>${esc(f.suggestion)}</div></div>` : '') + `</section>` +
       `<section class="fd-sec" id="fd-counter"><h4>③ 反例搜索 <span class="fd-badge">能推翻它的证据</span></h4>` +
         fdEvHtml(v && v.counter, 'counter') + `</section>` +
@@ -5880,7 +5881,7 @@
         `<div class="fi-file" title="锚点 ${esc(f._hid)}">${esc(file)} · ${esc(findingPosText(f._hid))}${f.detectedBy ? ' · ' + esc(f.detectedBy) : ''}</div>` +
         (f.description ? `<div class="fi-desc">${esc(f.description)}</div>` : '') +
         // v2.7.0（5.3）：「依据」（evidence）与描述/建议同级展示，只读
-        (f.evidence ? `<div class="fi-desc"><b>依据：</b>${esc(f.evidence)}</div>` : '') +
+        (f.evidence ? `<div class="fi-desc" title="${esc(f.evidence)}"><b>依据：</b>${esc(f.evidence)}</div>` : '') +
         (f.suggestion ? `<div class="fi-sug"><b>建议：</b>${esc(f.suggestion)}</div>` : '') +
         '<div class="fi-acts">' +
           (f.status === 'draft'

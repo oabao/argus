@@ -16,6 +16,15 @@ function cleanStr(v, maxLen) {
   return s.slice(0, maxLen || 4000);
 }
 
+// v2.15.29：给「会展示给用户」的长文本用 —— 超长要留痕（末尾加 …），不能静默切半句。
+// 线上反馈：发现详情的「原始依据」停在一句「…明确写『等」，看着像界面没渲染完，其实是
+// 这里按 200 字符硬切且不加省略号。契约层的截断必须让人看得出来，否则用户会怀疑功能坏了。
+function cleanText(v, maxLen) {
+  const s = String(v == null ? '' : v).trim();
+  const n = maxLen || 4000;
+  return s.length <= n ? s : s.slice(0, n - 1) + '…';
+}
+
 // 校验并规范化单条 Finding；返回 null 表示不可救药（拒收）
 // v2.6.32：新增可选字段 evidence（判断依据，≤200 字）。产品文档与面板文案一直承诺「依据」，
 // 但契约里没有承载字段 —— 现在补上。缺省空串、不因缺失而拒收（老模型不输出该字段，产物仍要能落库）。
@@ -26,16 +35,17 @@ function validateFinding(raw) {
   const severity = String(raw.severity || '').toLowerCase();
   const category = String(raw.category || '').toLowerCase();
   const confidence = String(raw.confidence || 'medium').toLowerCase();
-  const title = cleanStr(raw.title, 120);
+  const title = cleanText(raw.title, 120);
   if (!SEVERITIES.includes(severity) || !CATEGORIES.includes(category) || !CONFIDENCES.includes(confidence)) return null;
   if (!title) return null;
   return {
     hunkId,
     severity, category, confidence,
     title,
-    description: cleanStr(raw.description, 3000),
-    evidence: cleanStr(raw.evidence, 200),
-    suggestion: cleanStr(raw.suggestion, 3000),
+    description: cleanText(raw.description, 3000),
+    // 依据是「能不能复核这条发现」的关键，200 字符经常把一句带引用的推理切半（v2.15.29 上调到 600）
+    evidence: cleanText(raw.evidence, 600),
+    suggestion: cleanText(raw.suggestion, 3000),
     detectedBy: String(raw.detectedBy || 'model'),
     // v2.15.22：对抗验证结果（质疑 + 仲裁）。可选：老的产物/未验证的发现没有这个字段。
     // 只保留结构化字段并逐项限长——模型输出可能很长，也可能是 HTML，直接落盘会撑大产物或注入面板。
@@ -171,6 +181,7 @@ function findingsSummary(store) {
 }
 
 module.exports = {
+  cleanText,
   SEVERITIES, CATEGORIES, CONFIDENCES, FINDING_STATUS, COMMENT_TYPES, COMMENT_STATUS,
   validateFinding, validateFindings, validateComment, severityRank,
   ensureStoreShape, findingsSummary, threadComments, commentsSummary

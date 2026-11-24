@@ -45,7 +45,7 @@ const FINDINGS_SYSTEM =
   '2. 每条 finding 字段：hunkId（8 位十六进制，原样使用我给的 ID）、severity（blocker=必须修才能合并 / major=严重应修 / ' +
   'minor=一般可后补 / info=仅提示）、category（bug|security|performance|concurrency|style|design|test-missing）、' +
   'confidence（high|medium|low）、title（≤40 字）、description（问题说明，必须引用相关代码作依据）、' +
-  'evidence（判断依据：引用相关代码或行为事实，≤200字）、suggestion（建议修法，可给代码片段）\n' +
+  'evidence（判断依据：引用相关代码或行为事实，≤300字）、suggestion（建议修法，可给代码片段）\n' +
   // 说明：「必须带 文件:行号」的要求写在下面的取证要求 c) 里；字段清单这段字符串有单测钉着，别改。
 
   '3. 没有值得报告的问题就输出 {"findings":[]}，宁缺毋滥；拿不准的问题 severity 不升级、confidence 用 low\n' +
