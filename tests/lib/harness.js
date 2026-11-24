@@ -128,7 +128,11 @@ async function startInstance(opts) {
     run('rsync', ['-a', '--exclude', 'data', '--exclude', 'node_modules', APP + '/', dir + '/']);
     fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
     if (o.config) fs.appendFileSync(path.join(dir, 'config.yaml'), '\n' + o.config + '\n');
-    const child = spawn(NODE, ['server.js', String(port)], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+    // o.env：给实例注入环境变量（v2.15.35 起用于验证 CRV_HOST=0.0.0.0 的监听范围）
+    const child = spawn(NODE, ['server.js', String(port)], {
+      cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],
+      env: Object.assign({}, process.env, o.env || {})
+    });
     let log = '';
     child.stdout.on('data', d => { log += d; });
     child.stderr.on('data', d => { log += d; });

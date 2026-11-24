@@ -130,6 +130,31 @@
     </div>
 
     <div class="card">
+      <h2>管理服务监听（这个页面自己的地址）</h2>
+      <div class="row">
+        <label class="f">监听 IP
+          <input type="text" id="mgrHost" placeholder="127.0.0.1" style="min-width:140px">
+        </label>
+        <label class="f">端口
+          <input type="number" id="mgrPort" min="1" max="65535" style="min-width:110px">
+        </label>
+        <label class="f" style="flex-direction:row;align-items:center;gap:6px;margin-top:12px">
+          <input type="checkbox" id="mgrAllowRemote"> 允许局域网访问
+        </label>
+        <button id="btnMgrSave">保存监听设置</button>
+        <span class="hint" id="mgrMsg"></span>
+      </div>
+      <p class="hint" id="mgrNow" style="margin:10px 0 0"></p>
+      <p class="hint" style="margin:4px 0 0">
+        · 默认 <code>127.0.0.1</code>：只有本机能打开。填 <code>0.0.0.0</code> 会监听全部网卡，
+          <b>必须先勾「允许局域网访问」</b>，否则保存会被拒绝、启动时也会被拒绝（退出码 2）。<br>
+        · 改这两项要<b>重启管理服务</b>才生效（保存后这里会提示怎么重启）。<br>
+        · 登录口令走 HTTP 明文：只建议在内网 / VPN 里用，对外请套一层 HTTPS 反向代理。<br>
+        · 站点自己的监听在上面「启动参数」里，两处可以不一致（例如管理只给本机、站点对外开放）。
+      </p>
+    </div>
+
+    <div class="card">
       <h2>导入发布包为新版本</h2>
       <div class="row">
         <select id="pkgSel" style="min-width:320px"></select>
@@ -299,6 +324,19 @@
     if (document.activeElement !== $('appPort')) $('appPort').value = s.cfg.appPort;
     if (document.activeElement !== $('dataDir')) $('dataDir').value = s.cfg.dataDir;
 
+    // 管理服务自己的监听：当前实际生效值 vs 配置值，不一致就提示要重启
+    if (document.activeElement !== $('mgrHost')) $('mgrHost').value = s.cfg.managerHost;
+    if (document.activeElement !== $('mgrPort')) $('mgrPort').value = s.cfg.managerPort;
+    $('mgrAllowRemote').checked = !!s.cfg.allowRemote;
+    const L = s.listen || {};
+    const want = (s.cfg.managerHost || '') + ':' + (s.cfg.managerPort || '');
+    const now = (L.host || '') + ':' + (L.port || '');
+    const pending = want !== now;
+    $('mgrNow').innerHTML = '当前实际监听 <b>' + esc(now) + '</b> · 打开地址 ' +
+      (L.urls || []).map(u => '<code>' + esc(u) + '</code>').join(' ') +
+      (pending ? ' · <b style="color:var(--warn)">配置已改为 ' + esc(want) + '，重启管理服务后生效</b>' : '') +
+      (L.loopback ? ' · 仅本机' : ' · <b style="color:var(--warn)">已对局域网开放</b>');
+
     const pk = $('pkgSel');
     if (pk.dataset.sig !== (s.packages||[]).join(',')) {
       pk.innerHTML = (s.packages||[]).map(f=>'<option>'+esc(f)+'</option>').join('') || '<option value="">（dist/ 里没有 tar.gz）</option>';
@@ -333,6 +371,29 @@
       toast('参数已保存' + (S && S.running ? '（改监听/端口需重启生效）' : ''));
       refresh();
     } catch(e){ toast('保存失败：' + e.message); }
+  });
+
+  // 管理服务监听：0.0.0.0 必须先勾「允许局域网访问」，而且这一项改了要重启本进程
+  $('btnMgrSave').addEventListener('click', async ()=>{
+    const host = $('mgrHost').value.trim() || '127.0.0.1';
+    const port = Number($('mgrPort').value);
+    const allow = $('mgrAllowRemote').checked;
+    const loopback = /^(127\.0\.0\.1|localhost|::1)$/i.test(host);
+    if (!loopback && !allow) {
+      $('mgrMsg').textContent = '要对局域网开放必须勾选「允许局域网访问」，否则会被拒绝保存。';
+      return;
+    }
+    if (!loopback && !confirm('确定让管理页对局域网开放？\n\n它能启停站点、能往主线合并代码；登录口令走 HTTP 明文。\n只建议在内网 / VPN 里使用，或前面套一层 HTTPS 反向代理。')) return;
+    $('btnMgrSave').disabled = true;
+    try {
+      const r = await api('/api/config', { managerHost: host, managerPort: port, allowRemote: allow });
+      $('mgrMsg').textContent = r.needRestart
+        ? ('已保存。重启管理服务后生效：' + (r.urls || []).join(' / '))
+        : '已保存（监听地址未变，无需重启）';
+      toast(r.needRestart ? '已保存，需重启管理服务生效' : '已保存');
+      await refresh();
+    } catch(e){ $('mgrMsg').textContent = '保存失败：' + e.message; }
+    finally { $('btnMgrSave').disabled = false; }
   });
   $('btnImport').addEventListener('click', async ()=>{
     const f = $('pkgSel').value; if (!f) return toast('没有可导入的包');

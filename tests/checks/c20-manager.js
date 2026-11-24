@@ -26,8 +26,8 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
   // ---------- 1. 自检（路径闸门 + 补丁抽取 + 进度采集 + 鉴权） ----------
   const st = run(NODE, ['manager/manager.js', '--selftest']);
   const selfCount = (st.out.match(/✓/g) || []).length;
-  await R.checkAsync('MGR-01 --selftest 全部通过（当前 ' + selfCount + ' 项：路径闸门 / 补丁抽取 / 进度采集 / 鉴权）',
-    st.code === 0 && /自检通过/.test(st.out) && !/✗/.test(st.out) && selfCount >= 29,
+  await R.checkAsync('MGR-01 --selftest 全部通过（当前 ' + selfCount + ' 项：路径闸门 / 补丁抽取 / 进度采集 / 鉴权 / 监听地址）',
+    st.code === 0 && /自检通过/.test(st.out) && !/✗/.test(st.out) && selfCount >= 33,
     st.code === 0 ? (st.out.match(/✗.*/) || ['自检项数偏少：' + selfCount])[0] : '退出码 ' + st.code + '：' + st.out.slice(-300));
 
   // 自检里必须**同时**包含两道闸门的拒绝样本，否则「改成永远放行」也能自检通过

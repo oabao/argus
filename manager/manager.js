@@ -351,7 +351,7 @@ async function startApp() {
   for (let i = 0; i < 40; i++) {
     await new Promise(r => setTimeout(r, 500));
     const h = await probe();
-    if (h.ok) return { ok: true, pid: child.pid, addr: 'http://' + cfg.appHost + ':' + cfg.appPort };
+    if (h.ok) return { ok: true, pid: child.pid, addr: listenUrls(cfg.appHost, cfg.appPort)[0], urls: listenUrls(cfg.appHost, cfg.appPort) };
     if (!st.child) break;
   }
   return { ok: false, error: '进程已启动但未通过健康检查，看「日志 → 站点进程输出」' };
@@ -388,7 +388,17 @@ async function probe() {
 
 function stateOf() {
   return {
-    cfg: { appHost: cfg.appHost, appPort: cfg.appPort, dataDir: cfg.dataDir, version: cfg.version, bridgeUrl: cfg.bridgeUrl, testCmd: cfg.testCmd, autoRestart: !!cfg.autoRestart },
+    cfg: {
+      appHost: cfg.appHost, appPort: cfg.appPort, dataDir: cfg.dataDir, version: cfg.version,
+      bridgeUrl: cfg.bridgeUrl, testCmd: cfg.testCmd, autoRestart: !!cfg.autoRestart,
+      // 管理服务自己的监听（v2.15.35 起可在页面里改）：改 host/port 需要重启管理服务生效
+      managerHost: cfg.managerHost, managerPort: cfg.managerPort, allowRemote: !!cfg.allowRemote
+    },
+    listen: {
+      host: MGR_HOST_NOW, port: MGR_PORT_NOW,
+      loopback: isLoopbackHost(MGR_HOST_NOW),
+      urls: listenUrls(MGR_HOST_NOW, MGR_PORT_NOW)
+    },
     running: !!st.child,
     pid: st.child ? st.child.pid : null,
     uptimeSec: st.startedAt ? Math.round((Date.now() - st.startedAt) / 1000) : 0,
@@ -716,12 +726,35 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/config' && req.method === 'POST') {
       const b = await readBody(req);
-      for (const k of ['appHost', 'appPort', 'dataDir', 'version', 'bridgeUrl', 'testCmd']) {
-        if (b[k] !== undefined && b[k] !== '') cfg[k] = (k === 'appPort') ? Math.round(Number(b[k])) : String(b[k]);
+      // 先在副本上改、校验通过再落到 cfg：否则「端口非法」这种 400 也会把内存里的配置改脏
+      // （实测过：`/api/config {managerPort:99999}` 返回 400，但 /api/state 已经显示 99999）
+      const next = Object.assign({}, cfg);
+      for (const k of ['appHost', 'appPort', 'dataDir', 'version', 'bridgeUrl', 'testCmd', 'managerHost', 'managerPort']) {
+        if (b[k] !== undefined && b[k] !== '') next[k] = (k === 'appPort' || k === 'managerPort') ? Math.round(Number(b[k])) : String(b[k]);
       }
-      if (b.autoRestart !== undefined) cfg.autoRestart = !!b.autoRestart;
+      if (b.autoRestart !== undefined) next.autoRestart = !!b.autoRestart;
+      // allowRemote 是「对局域网开放」的硬开关：非回环监听没有它直接拒绝启动（见 listen()）。
+      if (b.allowRemote !== undefined) next.allowRemote = !!b.allowRemote;
+      // 「取消勾选」= 要求关闭：把地址一并拉回回环（用户没同时指定地址时），不留半吊子配置。
+      // 但「填了 0.0.0.0 却没勾」属于明确错误，下面单独报 400，不能悄悄改。
+      const hostGiven = b.managerHost !== undefined && b.managerHost !== '';
+      if (b.allowRemote === false && !hostGiven && !isLoopbackHost(next.managerHost)) next.managerHost = '127.0.0.1';
+      for (const k of ['appPort', 'managerPort']) {
+        const n = Number(next[k]);
+        if (!Number.isFinite(n) || n < 1 || n > 65535) return json(res, 400, { ok: false, error: k + ' 必须是 1~65535 的端口' });
+      }
+      // 先验地址格式，再验「非回环必须显式 allowRemote」。
+      // 这两步都不能省：只做回退会把「手滑打了个错的地址」静默改成 127.0.0.1，用户以为保存成功了。
+      if (!/^[0-9a-zA-Z_.:-]+$/.test(String(next.managerHost || ''))) return json(res, 400, { ok: false, error: '监听地址不合法：' + next.managerHost + '（填 127.0.0.1 或 0.0.0.0）' });
+      if (!isLoopbackHost(next.managerHost) && !next.allowRemote) {
+        return json(res, 400, { ok: false, error: '监听 ' + next.managerHost + ' 属于对局域网开放，必须同时勾选「允许局域网访问」（allowRemote: true）' });
+      }
+      cfg = next;
       writeCfg(cfg);
-      return json(res, 200, { ok: true, cfg });
+      // 管理端自己的 host/port 改了必须重启本进程才生效（env 覆盖时也要重启），如实告诉页面
+      const needRestart = String(cfg.managerHost) !== String(MGR_HOST_NOW) || Number(cfg.managerPort) !== Number(MGR_PORT_NOW);
+      if (needRestart) pushLine('[配置] 管理服务监听改为 ' + listenUrls(cfg.managerHost, cfg.managerPort).join(' / ') + '，重启管理服务后生效');
+      return json(res, 200, { ok: true, cfg, needRestart, urls: listenUrls(cfg.managerHost, cfg.managerPort) });
     }
     if (p === '/api/start' && req.method === 'POST') return json(res, 200, await startApp());
     if (p === '/api/stop' && req.method === 'POST') return json(res, 200, stopApp());
@@ -1032,6 +1065,40 @@ function adoptExisting() {
 
 const isLoopbackHost = (h) => /^(127\.0\.0\.1|localhost|::1)$/i.test(String(h || '').trim());
 
+// 当前进程实际监听的地址（env 覆盖优先）。/api/state 会回传，页面据此显示「改配置后要重启」。
+let MGR_HOST_NOW = '';
+let MGR_PORT_NOW = 0;
+
+const isPrivateV4 = (ip) => /^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+
+function lanIPv4() {
+  const all = [];
+  try {
+    const nets = require('os').networkInterfaces();
+    for (const name of Object.keys(nets)) {
+      for (const a of nets[name] || []) {
+        if (a && (a.family === 'IPv4' || a.family === 4) && !a.internal) all.push(a.address);
+      }
+    }
+  } catch (e) { /* silent-ok: 拿不到网卡就只给回环地址，不影响监听本身 */ }
+  // 内网地址优先（virtual 网卡 / VPN 常量地址经常也在列表里，排后面免得误导），最多列 3 个
+  const priv = all.filter(isPrivateV4), other = all.filter(ip => !isPrivateV4(ip));
+  return [...new Set([...priv, ...other])].slice(0, 3);
+}
+
+// 把「监听地址」翻成「浏览器能打开的地址」：0.0.0.0 / :: 本身不能访问，得换成具体网卡 IP。
+// 这个函数只做展示（页面提示、启动成功回执），不参与绑定。
+function listenUrls(host, port) {
+  const h = String(host || '').trim();
+  if (isLoopbackHost(h)) return ['http://127.0.0.1:' + port];
+  if (h === '0.0.0.0' || h === '::') {
+    const ips = lanIPv4();
+    return ips.length ? ips.map(ip => 'http://' + ip + ':' + port) : ['http://127.0.0.1:' + port];
+  }
+  return ['http://' + h + ':' + port];
+}
+const displayAddr = (host, port) => listenUrls(host, port)[0].replace(/^http:\/\//, '');
+
 function listen() {
   adoptExisting();
   loadDev();
@@ -1042,15 +1109,22 @@ function listen() {
   if (!isLoopbackHost(host) && !cfg.allowRemote) {
     console.error('拒绝监听 ' + host + '：管理服务默认只允许回环地址（能启停站点、能合并代码）。');
     console.error('确实要对局域网开放，请在 ' + CFG_FILE + ' 里加 "allowRemote": true，并自己加一层反向代理鉴权。');
+    console.error('（也可以先以回环启动，在管理页「管理服务监听」里勾选开放——同样需要 allowRemote。）');
     process.exit(2);
   }
+  MGR_HOST_NOW = host;
+  MGR_PORT_NOW = port;
   server.listen(port, host, () => {
     // 首次启动落盘默认配置：README 说了「首次启动会生成 config.json」，用户要改 allowRemote
     // 也得先有文件可改。只在缺失时写，不覆盖已有配置。
     try { if (!fs.existsSync(CFG_FILE)) writeCfg(cfg); }
     catch (e) { /* silent-ok: 配置写不了不影响启动（内存里有一份默认值），只是没法手改 allowRemote */ }
-    console.log('智鉴 Argus 平台管理服务已启动：http://' + host + ':' + port);
-    console.log('  站点：' + cfg.appHost + ':' + cfg.appPort + ' · 版本 ' + cfg.version + ' · 数据 ' + cfg.dataDir);
+    console.log('智鉴 Argus 平台管理服务已启动：' + listenUrls(host, port).join('  |  '));
+    if (!isLoopbackHost(host)) {
+      console.log('  ⚠ 已对局域网开放（' + host + '）：登录走 HTTP 明文，请只在内网/VPN 内使用，');
+      console.log('    或在前置反向代理上做 HTTPS + 额外鉴权。管理页能启停站点、能合并代码。');
+    }
+    console.log('  站点：' + listenUrls(cfg.appHost, cfg.appPort)[0] + ' · 版本 ' + cfg.version + ' · 数据 ' + cfg.dataDir);
     console.log('  日志（站点进程输出）：' + LOG_DIR);
     const owners = activeOwners();
     console.log('  登录：只允许所有者账号（读取 ' + usersFile() + '）· 当前所有者 ' + owners.length + ' 个');
@@ -1156,6 +1230,13 @@ if (process.argv.includes('--selftest')) {
 
   say(isLoopbackHost('127.0.0.1') && isLoopbackHost('localhost') && !isLoopbackHost('0.0.0.0') && !isLoopbackHost('192.168.1.5'),
     '监听地址：只认回环（0.0.0.0 / 局域网 IP 需要显式 allowRemote）');
+  say(listenUrls('127.0.0.1', 8795).length === 1 && listenUrls('127.0.0.1', 8795)[0] === 'http://127.0.0.1:8795',
+    '展示地址：回环 → http://127.0.0.1:<port>');
+  const lanU = listenUrls('0.0.0.0', 8795);
+  say(lanU.length >= 1 && !lanU.some(u => /0\.0\.0\.0/.test(u)),
+    '展示地址：0.0.0.0 不会被当成可访问地址（换成具体网卡 IP，没有网卡时回落 127.0.0.1）');
+  say(listenUrls('192.168.1.9', 8795)[0] === 'http://192.168.1.9:8795', '展示地址：明确 IP 原样使用');
+  say(displayAddr('0.0.0.0', 8795).indexOf('http://') < 0, '展示地址去掉协议头（用于「已在 <addr> 启动」这类句子）');
 
   console.log(bad ? '\n自检失败：' + bad + ' 项' : '\n自检通过');
   process.exit(bad ? 1 : 0);
