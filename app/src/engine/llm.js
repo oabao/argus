@@ -40,6 +40,10 @@ const PROVIDERS = {
   custom: { baseUrl: '', model: '' }
 };
 
+// v2.15.28：运行日志注入点（server.js 装配时 setRunLog）；没装就静默不记，测试不受影响
+let runlog = null;
+function setRunLog(rl) { runlog = rl; }
+
 function createLlm(dataDir) {
   let settingsFile = path.join(dataDir, 'settings.json');
 
@@ -120,7 +124,24 @@ function createLlm(dataDir) {
     return llmChatRaw(cfg.endpoint, cfg.model, cfg.apiKey, messages, resolveTimeoutMs(loadSettings()));
   }
 
+  // v2.15.28：模型调用的日志外壳 —— 记端点主机、模型名、prompt/回答长度、耗时、失败原因，
+  // 以及（截断后的）原始回答，方便排查「模型到底回了什么」。
   async function llmChatRaw(endpoint, model, apiKey, messages, timeoutMs) {
+    const t0 = Date.now();
+    let host = endpoint;
+    try { host = new URL(endpoint).host; } catch (e) { /* silent-ok: endpoint 不是合法 URL 时原样记录，日志不需要更精确 */ }
+    const promptChars = (messages || []).reduce((n, m) => n + String((m && m.content) || '').length, 0);
+    try {
+      const out = await llmChatInner(endpoint, model, apiKey, messages, timeoutMs);
+      if (runlog) runlog.model({ ok: true, model, host, promptChars, resChars: String(out || '').length, ms: Date.now() - t0, raw: out });
+      return out;
+    } catch (e) {
+      if (runlog) runlog.model({ ok: false, level: 'warn', model, host, promptChars, ms: Date.now() - t0, err: (e && e.message) || String(e) });
+      throw e;
+    }
+  }
+
+  async function llmChatInner(endpoint, model, apiKey, messages, timeoutMs) {
     const tm = Number(timeoutMs) > 0 ? Number(timeoutMs) : llmTimeoutMs;
     let lastErr = null;
     // 网络层错误（ECONNRESET/ETIMEDOUT/AbortError 等）重试 1 次；其余错误立即抛出
@@ -171,4 +192,4 @@ function createLlm(dataDir) {
   return { loadSettings, saveSettings, resolveLLM, llmChat, llmChatWith, reviewModelsInUse, reviewAgentsInUse, setRoot, PROVIDERS };
 }
 
-module.exports = { createLlm, setLlmTimeoutMs, getLlmTimeoutMs, resolveTimeoutMs };
+module.exports = { createLlm, setRunLog, setLlmTimeoutMs, getLlmTimeoutMs, resolveTimeoutMs };

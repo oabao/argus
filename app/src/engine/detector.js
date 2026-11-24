@@ -52,15 +52,74 @@ const FINDINGS_SYSTEM =
   '4. 用中文，客观克制，禁止编造仓库里不存在的代码与行号。evidence 必须来自你实际读到的 diff、参考资料与仓库文件：' +
   '引用不到就留空串，禁止臆测函数行为、禁止虚构行号或调用关系 —— 依据造假比漏报更严重';
 
-// 从模型回复里抽 JSON（容忍代码围栏与前后杂话）
+// 从模型回复里抽 JSON（容忍代码围栏、前后杂话、**以及工具调用轨迹里的花括号**）
+//
+// v2.15.28（线上事故）：原来是「第一个 { 到最后一个 }」整段 parse。本地 agent（claude / cs）
+// 的回答里会把工具调用轨迹一起流出来，形如
+//   [Claude Code] Bash：find be/src -name "*.cpp" -exec grep -l foo {} \; | head -5; echo "=== {"nodes":{…}}
+// 第一个 { 落在 shell 的 `{}` 里、最后一个 } 落在真正的 JSON 末尾，中间根本不是合法 JSON →
+// 解析恒为 null。表现就是「填肉每批 0 处」「逐处导语全部缺失」，而模型其实答得好好的。
+// 现在改成：优先取代码围栏；否则**扫描每个 { 做括号配对**（跳过字符串与转义），把所有能 parse 的
+// 候选收集起来取「最大」的那个 —— 杂话里的 `{}` 也能 parse，但只有 2 个字符，永远赢不了真 JSON。
+function scanBalanced(s, start) {
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (esc) { esc = false; continue; }
+      if (ch === '\\') { esc = true; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+// 在一段文本里找「最大的可解析 JSON 对象」；没有则 null
+function largestJsonObject(body) {
+  let best = null, bestLen = 0;
+  let tried = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] !== '{') continue;
+    if (++tried > 400) break;                 // 上限保护：正常回答不会有几百个裸 {
+    const end = scanBalanced(body, i);
+    if (end < 0) continue;
+    const len = end - i + 1;
+    if (len <= bestLen) continue;             // 已被更大的覆盖，省一次 parse
+    const slice = body.slice(i, end + 1);
+    try {
+      const obj = JSON.parse(slice);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) { best = obj; bestLen = len; }
+    } catch (e) { /* silent-ok: 候选片段不是合法 JSON，本来就要继续扫描下一个候选 */ }
+  }
+  return best;
+}
+
 function extractJson(content) {
-  const text = String(content || '').trim();
-  const fence = /```(?:json)?\s*([\s\S]*?)```/.exec(text);
-  const body = fence ? fence[1] : text;
-  const start = body.indexOf('{');
-  const end = body.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try { return JSON.parse(body.slice(start, end + 1)); } catch (e) { return null; }
+  const text = String(content || '');
+  // 0) 整段就是数组：调用方的契约都是「对象」（findings / nodes / order …），
+  //    这里明确返回 null，别把数组里的第一个元素当结果交出去（宁可让调用方走重试/降级）。
+  const trimmed = text.trim();
+  if (trimmed.startsWith('[')) {
+    try { if (Array.isArray(JSON.parse(trimmed))) return null; } catch (e) { /* silent-ok: 整段不是完整数组，继续按「夹在杂话里」处理 */ }
+  }
+  // 1) 代码围栏优先（agent 常把结果单独包在 ```json … ``` 里，围栏内更干净）
+  const fences = [];
+  const re = /```(?:json|JSON)?\s*([\s\S]*?)```/g;
+  let m;
+  while ((m = re.exec(text)) !== null) fences.push(m[1]);
+  for (const body of fences) {
+    const obj = largestJsonObject(body);
+    if (obj) return obj;
+  }
+  // 2) 全文扫描（含工具轨迹、前后杂话）
+  return largestJsonObject(text);
 }
 
 // 跨评审器（模型/agent）去重合并：同 hunkId + 归一化标题相同 → 合并为一条，detectedBy 拼接、取最高严重度与置信度

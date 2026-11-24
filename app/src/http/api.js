@@ -40,6 +40,9 @@ const STARTED_AT = new Date().toISOString();
 
 function json(res, code, obj, headers) {
   const body = JSON.stringify(obj);
+  // v2.15.28：把响应挂到 res 上，交给 server.js 在请求结束时统一写运行日志。
+  // 不在这里直接写日志，是为了让「一条请求 = 一条日志」包含状态码与耗时（由 server.js 计时）。
+  try { res._runlogRes = { status: code, body: obj }; } catch (e) { /* 忽略 */ }
   res.writeHead(code, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, headers || {}));
   res.end(body);
 }
@@ -62,9 +65,14 @@ function readBody(req) {
     });
     req.on('end', () => {
       if (rejected) return;
-      if (!buf) return resolve({});
-      try { resolve(JSON.parse(buf)); }
+      if (!buf) { req._runlogBody = {}; return resolve({}); }
+      try {
+        const parsed = JSON.parse(buf);
+        req._runlogBody = parsed;      // v2.15.28：给运行日志留一份（日志层会打码 + 截断）
+        resolve(parsed);
+      }
       catch (e) {
+        req._runlogBody = '（请求体不是合法 JSON，原长 ' + buf.length + '）';
         const err = new Error('请求体不是合法 JSON'); err.status = 400;
         reject(err);
       }
@@ -290,7 +298,7 @@ function isFuncLine(text, name) {
 }
 
 function createApi(deps) {
-  const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic } = deps;
+  const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
 
   // ---- 关于产物：所有读写都经 ArtifactStore（个人模式 = 本地 JSON，格式兼容 v1） ----
   const loadStore = (key) => artifacts.loadReview(key);
@@ -604,6 +612,60 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/users/delete') {
       if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: AUTH_OFF_MSG });
       return usersDeny(auth.deleteUser(me, body.id));
+    }
+
+    // ================= v2.15.28：后台运行日志（owner 专属） =================
+    // 为什么 owner 专属：日志里有 prompt、代码片段与响应正文，属于最敏感的运行数据；
+    // 只有所有者能看、能开关、能调保留天数、能下载原始 JSONL。
+    if (pathname.startsWith('/api/logs')) {
+      if (!runlog) return json(res, 503, { error: '运行日志模块不可用' });
+      if (req.method === 'GET' && pathname === '/api/logs/meta') {
+        return json(res, 200, runlog.meta());
+      }
+      if (req.method === 'GET' && pathname === '/api/logs/tail') {
+        const q = new URL('http://x' + (req.url || '')).searchParams;
+        return json(res, 200, runlog.tail({
+          since: q.get('since'), limit: q.get('limit'),
+          kind: q.get('kind') || '', level: q.get('level') || '', q: q.get('q') || ''
+        }));
+      }
+      if (req.method === 'POST' && pathname === '/api/logs/config') {
+        const s = llm.loadSettings();
+        if (body.enabled !== undefined) s.logEnabled = !!body.enabled;
+        if (body.retentionDays !== undefined) {
+          const n = Math.round(Number(body.retentionDays));
+          if (!Number.isFinite(n) || n < 1 || n > 30) return json(res, 400, { ok: false, error: '保留天数需在 1~30 之间' });
+          s.logRetentionDays = n;
+        }
+        if (body.fieldMax !== undefined) {
+          const n = Math.round(Number(body.fieldMax));
+          if (!Number.isFinite(n) || n < 200 || n > 20000) return json(res, 400, { ok: false, error: '单条上限需在 200~20000 字符之间' });
+          s.logFieldMax = n;
+        }
+        llm.saveSettings(s);
+        // 打开开关后立刻清一次过期文件，用户不用等下次写入
+        runlog.prune(true);
+        return json(res, 200, { ok: true, meta: runlog.meta() });
+      }
+      if (req.method === 'GET' && pathname === '/api/logs/download') {
+        const q = new URL('http://x' + (req.url || '')).searchParams;
+        const day = String(q.get('day') || '').slice(0, 10);
+        const files = runlog.listFiles();
+        const f = files.find(x => x.day === day) || files[files.length - 1];
+        if (!f) return json(res, 404, { error: '没有可下载的日志文件' });
+        let text = '';
+        try { text = require('fs').readFileSync(require('path').join(runlog.dir(), f.name), 'utf8'); }
+        catch (e) { return json(res, 500, { error: '读取日志文件失败' }); }
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="' + f.name + '"'
+        });
+        return res.end(text);
+      }
+      if (req.method === 'POST' && pathname === '/api/logs/prune') {
+        return json(res, 200, { ok: true, removed: runlog.prune(true), meta: runlog.meta() });
+      }
+      return json(res, 404, { error: '找不到该日志接口' });
     }
 
     // ================= 设置（+ 多模型 reviewModels） =================

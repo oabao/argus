@@ -1164,7 +1164,17 @@ function createJourney(deps) {
         edges[id] = text;
       }
       got += n;
-      if (ctx) ctx.report(`  ③ 填肉 第 ${bi + 1}/${total} 批：${n}/${batch.length} 处`);
+      if (ctx) {
+        if (n) ctx.report(`  ③ 填肉 第 ${bi + 1}/${total} 批：${n}/${batch.length} 处`);
+        else {
+          // v2.15.28：0 处必须说清为什么 —— 原来只有一句笼统的「逐处导语全部缺失」，
+          // 用户和我们都被引到「模型没给」上，其实是解析失败（agent 回答混着工具轨迹里的花括号）。
+          const why = !parsed
+            ? '模型输出不是合法 JSON：' + cut(redact(r && r.raw || ''), 60)
+            : '模型给了 JSON，但 nodes 里没有本批的 hunkId（键名被改写）';
+          ctx.report(`  ⚠ 填肉 第 ${bi + 1}/${total} 批：0/${batch.length} 处（${why}）`);
+        }
+      }
     }
     return { nodes, edges, got, agentName };
   }

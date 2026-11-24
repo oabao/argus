@@ -5049,6 +5049,9 @@
     renderReviewAgents(s.reviewAgents || []);
     $('setArbitrator').checked = !!s.arbitratorEnabled;
     $('setBenchOn').checked = !!s.benchEnabled; // v2.8.0：评测台开关（仅 owner 可见该行）
+    // v2.15.28：后台运行日志（仅 owner）—— 默认关闭；保留天数默认 1 天
+    $('setLogOn').checked = !!s.logEnabled;
+    $('setLogDays').value = Math.min(30, Math.max(1, Math.round(Number(s.logRetentionDays) || 1)));
     state.agentEnabled = !!s.agentEnabled;
     state.benchEnabled = !!s.benchEnabled;
     syncBenchEntry();
@@ -5084,6 +5087,9 @@
         reviewAgents: collectReviewAgents(),
         arbitratorEnabled: $('setArbitrator').checked,
         benchEnabled: $('setBenchOn').checked, // v2.8.0：评测台开关
+        // v2.15.28：后台运行日志开关与保留天数（后端另有 owner 专属 /api/logs/config 兜底校验）
+        logEnabled: $('setLogOn').checked,
+        logRetentionDays: Math.min(30, Math.max(1, Math.round(Number($('setLogDays').value) || 1))),
         genSkipNonCode: $('setSkipNonCode').checked, // v2.9.0：生成/检查过滤默认值
         genSkipDirs: $('setSkipDirs').value.trim()
       });
@@ -5095,6 +5101,10 @@
         settingsCache.agentSessionReuse = $('setAgentSession').checked;
       }
       state.benchEnabled = $('setBenchOn').checked;
+      if (settingsCache) {
+        settingsCache.logEnabled = $('setLogOn').checked;
+        settingsCache.logRetentionDays = Math.min(30, Math.max(1, Math.round(Number($('setLogDays').value) || 1)));
+      }
       syncBenchEntry();
       resyncSkipView();                 // v2.14.3：设置里的默认排除清单变了，左右两侧立刻同步
       closeModal($('settingsMask'));
@@ -6952,6 +6962,9 @@
     if (row) row.style.display = isOwner ? '' : 'none';
     const btn = $('btnBench');
     if (btn) btn.classList.toggle('hidden', !(isOwner && state.benchEnabled));
+    // v2.15.28：后台运行日志同样只给所有者看（日志里有 prompt 与响应正文）
+    const lrow = $('logSetRow');
+    if (lrow) lrow.style.display = isOwner ? '' : 'none';
   }
   function stopBenchPoll() { if (benchPoll) { clearInterval(benchPoll); benchPoll = null; } }
 

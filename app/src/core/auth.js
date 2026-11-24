@@ -83,6 +83,11 @@ const ROUTE_PERMS = {
   //           与同组接口对齐，归 owner（由 tests/checks/c6-wiring.js 的「写操作必须有显式权限」抓到）
   'POST /api/bench/run': 'owner', 'POST /api/bench/judge': 'owner', 'POST /api/bench/delete': 'owner',
   'POST /api/bench/copy': 'owner', 'POST /api/bench/label': 'owner',
+  // v2.15.28 后台运行日志：里面有 prompt、代码片段与响应正文，属最敏感运行数据 → 只归 owner。
+  // 读写都限 owner：连「看」都不该给 admin（管理员能看代码评审产物，但不该看模型原始回答）。
+  'GET /api/logs/meta': 'owner', 'GET /api/logs/tail': 'owner',
+  'GET /api/logs/download': 'owner',
+  'POST /api/logs/config': 'owner', 'POST /api/logs/prune': 'owner',
   // v2.15.20：/api/critic/run（审稿：批量修正说明并按分数写回）是写操作，此前漏配 → 缺省 viewer，
   //           只读访客能触发模型调用并改写说明；与 /api/explain（改写说明）同级，归 developer
   'POST /api/critic/run': 'developer'

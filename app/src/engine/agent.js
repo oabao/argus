@@ -7,7 +7,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 function createAgent(deps) {
-  const { llm, config } = deps;
+  const { llm, config, runlog } = deps;
   let dataDir = deps.dataDir; // v2.5：可变（站点工作目录热切换）
   let bridgeChild = null, bridgeStarting = null;
 
@@ -291,6 +291,15 @@ function createAgent(deps) {
       if (!text.trim()) throw new Error('本地 agent 没有返回内容');
       // 会话存档：下次同 key 的调用可复用它（新会话或复用的会话都记）
       if (skey && sessionId) recordSession(skey, sessionId);
+      // v2.15.28：agent 调用进运行日志（含原始回答，截断由日志层统一处理）。
+      // 这里记的 raw 就是「模型/agent 到底回了什么」，是排查解析类问题最直接的证据。
+      if (runlog) {
+        runlog.agent({
+          ok: true, callKind: (payload && payload.kind) || 'explain', agent, model, repo,
+          promptChars: String(payload && (payload.diffText || payload.question) || '').length,
+          resChars: text.length, steps, ms: Date.now() - started, reuse: !!reuseId, raw: text
+        });
+      }
       return { answer: text.trim(), agent, model, repo, steps, ms: Date.now() - started, sessionId, sessionReused: !!reuseId };
     } finally {
       if (skey) sessionLocks.delete(skey);
@@ -344,6 +353,9 @@ function createAgent(deps) {
         const r = await agentExplain(agentPayload);
         return { answer: r.answer, via: 'agent', agent: r.agent, model: r.model, repo: r.repo, steps: r.steps };
       } catch (e) {
+        // v2.15.28：失败也要落日志 —— 用户界面上只有一句「已退回模型直连」，原因（桥接没起 / 超时 / 解析）
+        // 必须能在后台日志里查到，否则又是一次「只能截图猜」。
+        if (runlog) runlog.agent({ ok: false, level: 'warn', callKind: 'explain', err: (e && e.message) || String(e) });
         const answer = await llm.llmChat(messages);
         return { answer, via: 'model', warning: '本地 agent 失败，已退回模型直连：' + e.message };
       }

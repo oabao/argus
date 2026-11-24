@@ -70,7 +70,12 @@ const meta = createMetadataRepo(config.storage, DATA_DIR);
 const queue = createQueue(config.queue, meta);
 const llm = createLlm(DATA_DIR);
 const kb = createKb(artifacts);
-const agent = createAgent({ llm, dataDir: DATA_DIR, config });
+// v2.15.28：后台运行日志（模型/agent/API 请求与响应）。默认关闭，设置里开启；
+// 只保留最近 N 天（默认 1 天），落盘前统一打码，路径 data/logs/run-YYYY-MM-DD.jsonl。
+const { createRunLog } = require('./src/core/runlog');
+const runlog = createRunLog({ dataDir: DATA_DIR, llm });
+require('./src/engine/llm').setRunLog(runlog);   // 模型调用也进运行日志（llm 模块级注入点）
+const agent = createAgent({ llm, dataDir: DATA_DIR, config, runlog });
 const rules = createRules(DATA_DIR);
 const gitlab = createGitlab(config);
 const archive = createArchive(DATA_DIR, meta, buildReportHtml);
@@ -125,7 +130,7 @@ const site = {
   switchTo(newDataDir, codeDir) {
     currentDataDir = newDataDir;
     // 各适配器带 setRoot 才切（如 S3/Sqlite/Postgres 等外部存储不适用本地目录切换）
-    for (const m of [artifacts, meta, llm, rules, archive, auth, agent]) {
+    for (const m of [artifacts, meta, llm, rules, archive, auth, agent, runlog]) {
       if (m && typeof m.setRoot === 'function') m.setRoot(newDataDir);
     }
     writeSite({
@@ -138,7 +143,7 @@ const site = {
   }
 };
 
-const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic });
+const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic, runlog });
 
 // ---------- 静态资源 ----------
 const MIME = {
@@ -192,9 +197,27 @@ function authGate(req, pathname) {
 // ---------- HTTP 服务 ----------
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
+  // v2.15.28：一条 API 请求 = 一条运行日志（方法 / 路径 / 状态 / 耗时 / 请求体 / 响应体摘要）。
+  // 只记 /api/*，且不记日志接口自身（否则打开日志页就把自己刷满）。
+  const logThis = u.pathname.startsWith('/api/') && !u.pathname.startsWith('/api/logs');
+  if (logThis) {
+    const t0 = Date.now();
+    res.on('finish', () => {
+      try {
+        const r = res._runlogRes || {};
+        const resBody = r.body == null ? '' : (typeof r.body === 'string' ? r.body : JSON.stringify(r.body));
+        runlog.write({
+          kind: 'api', level: res.statusCode >= 500 ? 'error' : (res.statusCode >= 400 ? 'warn' : 'info'),
+          method: req.method, path: u.pathname, status: res.statusCode, ms: Date.now() - t0,
+          actor: req._runlogUser || '', req: req._runlogBody, res: resBody
+        });
+      } catch (e) { /* 日志失败绝不影响请求 */ }
+    });
+  }
   try {
     if (u.pathname.startsWith('/api/')) {
       const gate = authGate(req, u.pathname);
+      if (gate.ok && gate.user) req._runlogUser = gate.user.username || '';
       if (!gate.ok) return api.json(res, gate.code, { error: gate.error, needLogin: !!gate.needLogin });
       const body = req.method === 'POST' ? await api.readBody(req) : {};
       return await api.handleApi(req, res, u.pathname, body, gate.user);

@@ -2864,6 +2864,44 @@
         "app/test/agent_bridge_test.js"
       ],
       "note": "线上问题：桥接脚本放在另一个项目目录时，原探测只认 config.yaml + 两个写死相对路径 → 必然落空 → 每次解读静默退回模型直连，界面只闪一条「没找到本地 agent 桥接脚本」。修法：新增设置项「桥接脚本路径」（settings.agentScript）+ 环境变量 GDE_BRIDGE_SCRIPT，候选列表按「设置 → 环境变量 → config.yaml → 包内 local-agent → 同级 gitlab-diff-explainer → cwd」解析，且每次调用重新读设置（改完立即生效）；找不到时错误文案给出「去哪填」+「已尝试哪些路径」，/api/agent/status 额外回传 script 便于排障。agent_bridge_test 5 条：设置生效并自动拉起（autoStarted=true、/status 读到 agents）、已在跑不重复 spawn、设置路径失效回退 config、全找不到时报错含设置指引与已尝试路径、环境变量可用。"
+    },
+    {
+      "id": "LOG-01",
+      "area": "数据与部署",
+      "title": "后台运行日志：API 请求/响应、模型调用、本地 agent 调用全部落盘；凭据打码、单条限长、增量游标",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/runlog_test.js",
+        "tests/checks/c16-runlog.js"
+      ],
+      "note": "仅所有者可开可看（/api/logs/* 全部 owner）。默认关闭；一天一个 run-YYYY-MM-DD.jsonl，落盘前递归打码（apiKey/token/Bearer/sk-）并截断到 logFieldMax（默认 4000，标注原长）。runlog_test 10 条覆盖写入/游标/过滤/打码/截断/剪枝/开关/模型成功与失败记账；c16 覆盖「默认关闭→打开→真实请求进日志（含请求体打码与响应体）→since 只回新条目→超长截断」。"
+    },
+    {
+      "id": "LOG-02",
+      "area": "数据与部署",
+      "title": "后台运行日志的权限与保留：仅 owner 可读/改配置/下载；保留天数默认 1 天且越界被拒",
+      "type": "安全",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c16-runlog.js"
+      ],
+      "note": "日志含 prompt 与源码片段 → developer/admin 读、改配置、下载一律 403，未登录 401；retentionDays=0 或 99 返回 400（不静默改值）；5 天前的文件在剪枝后确实消失、当天文件保留；/logs.html 页面与 logs.js 可达。"
+    },
+    {
+      "id": "AI-PARSE-01",
+      "area": "AI 说明",
+      "title": "从模型/agent 回答里抽 JSON：容忍工具调用轨迹里的花括号、代码围栏、多对象与截断",
+      "type": "修复",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/extractjson_test.js",
+        "app/test/journey_test.js"
+      ],
+      "note": "线上事故：原实现取「第一个 { 到最后一个 }」，而 agent 回答会混出 [Claude Code] Bash：find … {} 之类轨迹 → 恒为 null → 走读旅程「填肉每批 0 处」「逐处导语全部缺失」，模型其实答得完整。改为围栏优先 + 括号配对扫描取最大可解析对象；整段是数组时返回 null（契约只认对象）。extractjson_test 10 条含事故原文；journey_test 34 条保持绿；填肉 0 处时进度日志会写出原因（非法 JSON / hunkId 被改写）。"
     }
   ]
 }

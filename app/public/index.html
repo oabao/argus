@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.27">
+<link rel="stylesheet" href="/styles.css?v=2.15.28">
 </head>
 <body>
 <header>
@@ -581,6 +581,20 @@
       </label>
       <p class="hint">运营设施：同一比对用「单模型 / 本地 agent / 多模型交叉」等模式各全量生成一遍（说明 + AI 检查），AI 评委对每处改动逐条打分，产出可归档的模式对比报告。产物与正常评审完全隔离，不影响现有数据。</p>
     </div>
+    <!-- v2.15.28：后台运行日志（仅所有者）。排查「模型/agent 到底返回了什么」「API 为什么失败」用 -->
+    <div class="agent-sec" id="logSetRow" style="display:none">
+      <label class="agent-switch">
+        <input type="checkbox" id="setLogOn">
+        <span><b>后台运行日志</b>（仅所有者可见；记录模型 / 本地 agent / 全部 API 请求与响应）</span>
+      </label>
+      <div class="row" style="margin-top:6px;gap:8px;align-items:center">
+        <label>只保留最近 <input id="setLogDays" type="number" min="1" max="30" step="1" style="width:64px"> 天</label>
+        <a id="lnkOpenLogs" class="mini" href="/logs.html" target="_blank" rel="noopener"
+           style="text-decoration:none;border:1px solid var(--border-2);border-radius:6px;padding:3px 10px">查看后台日志</a>
+      </div>
+      <p class="hint">日志落在数据目录的 <code>logs/run-YYYY-MM-DD.jsonl</code>，<b>默认只保留 1 天</b>（可改 1~30）。
+        里面含 prompt 与响应正文，凭据会自动打码；只有所有者能查看与下载。排查完建议关掉，避免长期占盘。</p>
+    </div>
     <div id="setDataDir" class="cfg-datadir" title="产物 / 知识库 / 账号 / 报告都保存在这里">数据目录：读取中…</div>
     <p class="hint">数据目录与代码克隆目录是两回事：前者存本平台的产物，后者存被评审的代码。数据目录只在首次启动时选一次，之后要改请手动改 config.yaml 并重启服务。</p>
 
@@ -1125,7 +1139,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.27"></script>
-<script src="/app.js?v=2.15.27"></script>
+<script src="/preview.js?v=2.15.28"></script>
+<script src="/app.js?v=2.15.28"></script>
 </body>
 </html>
