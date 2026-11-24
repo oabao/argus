@@ -18,7 +18,9 @@ function createAgent(deps) {
   // 并且每次调用都重新读设置（用户在设置里改完立刻生效，不用重启）。
   function bridgeCandidates() {
     let fromSettings = '';
-    try { fromSettings = String((llm.loadSettings() || {}).agentScript || '').trim(); } catch (e) { fromSettings = ''; }
+    // 设置文件读坏了就当「没填」，继续走后面的探测；这里不该把整个桥接启动搞挂。
+    try { fromSettings = String((llm.loadSettings() || {}).agentScript || '').trim(); }
+    catch (e) { fromSettings = ''; /* silent-ok: 设置读取失败按未配置处理，后续候选路径仍可命中 */ }
     const list = [
       fromSettings,
       String(process.env.GDE_BRIDGE_SCRIPT || '').trim(),

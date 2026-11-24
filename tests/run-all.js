@@ -32,7 +32,9 @@ const LEGACY = [
   'findings_fail_test.js', 'explainer_parse_test.js', 'preview_test.js', 'worktree_test.js',
   'filter_test.js', 'intent_test.js', 'flowchart_test.js', 'stale_test.js', 'agentctx_test.js',
   'bench_test.js', 'concurrency_test.js', 'session_test.js', 'multi_instance_auth_test.js',
-  'job_background_test.js', 'journey_test.js', 'kbsource_test.js', 'docs_check.js'
+  'job_background_test.js', 'journey_test.js', 'kbsource_test.js', 'docs_check.js',
+  // v2.15.27：桥接脚本解析（设置 / 环境变量 / config / 自动探测）与自动拉起
+  'agent_bridge_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',
