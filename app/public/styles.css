@@ -439,6 +439,19 @@ button.expander:hover { background: var(--primary-soft); }
    max-height 用 dvh，且由 JS 按实际高度把卡片收进视口（底部不再被系统任务栏压住）。 */
 #card { display: flex; flex-direction: column; overflow: hidden; max-height: min(560px, calc(100dvh - 24px)); }
 #card .card-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+/* v2.15.24：卡片内部多了一层「放大用的双栏骨架」。正常态它是普通块级容器，视觉与之前一致；
+   放大态才变成 左代码 / 右对话。这条 wrapper 必须能收缩（min-height:0），否则子区滚不动。 */
+.card-split { display: block; flex: 1 1 auto; min-height: 0; }
+.card-main { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
+.card-exp { display: none; }
+/* 头部的小方钮（放大 ⤢ / 关闭 ✕ 同款尺寸，但放大钮常态可见、关闭钮靠右） */
+.card-x {
+  background: none; border: none; color: var(--muted); font-size: 14px; cursor: pointer;
+  padding: 0 4px; line-height: 1; border-radius: 4px;
+}
+.card-x:hover { color: var(--primary); background: var(--primary-soft); }
+.card-head .card-x { margin-left: auto; }
+.card-head .card-x + .card-close { margin-left: 0; }
 /* 同类问题（划词卡）：头部固定，预览区自己滚，避免滚下去后抓手/关闭键一起消失 */
 #selCard { display: flex; flex-direction: column; overflow: hidden; max-height: min(72vh, calc(100dvh - 24px)); }
 #selCard .card-preview { flex: 1 1 auto; min-height: 0; overflow: auto; }
@@ -512,6 +525,151 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
   white-space: pre; tab-size: 4; color: var(--text); user-select: text;
 }
 .card-sel .card-thread { max-height: 44vh; }
+
+/* ===== v2.15.24：浮层放大态（说明卡 #card / 划词卡 #selCard 共用一套壳） =====
+   为什么要有：420px 宽 + 追问记录 200px 高，第二轮问答就得翻历史；长回答（列表/代码块）在窄栏里
+   频繁折行，读起来比看 diff 还累。放大后：左侧原文（带行号、命中行高亮），右侧说明 + 完整追问流 + 输入框。
+   定位交给 CSS（居中 + translate），所以 JS 展开时会清掉内联 left/top、收回时再写回。 */
+#card.expanded, #selCard.expanded {
+  width: min(1200px, 94vw); max-width: min(1200px, 94vw);
+  height: min(860px, 92dvh); max-height: none;
+  left: 50%; top: 50%; transform: translate(-50%, -50%);
+  padding: 0; overflow: hidden;
+}
+#card.expanded .card-head, #selCard.expanded .card-head {
+  margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--border);
+  cursor: default; flex: none;
+}
+#card.expanded .card-split, #selCard.expanded .card-split {
+  display: flex; align-items: stretch; min-height: 0; flex: 1 1 auto;
+}
+#card.expanded .card-exp, #selCard.expanded .card-exp {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1 1 auto;
+}
+#card.expanded .card-main, #selCard.expanded .card-main {
+  flex: 0 0 auto; width: min(520px, 46%); min-height: 0;
+  border-left: 1px solid var(--border); padding: 10px 12px; overflow: hidden;
+}
+/* 说明区按**内容**取高（内容少就不占地方，把高度让给追问），只在超过 46% 时才自己滚；
+   追问区吃掉全部剩余高度。两块都必须 min-height:0，否则长内容会把容器撑破（768 下曾出现文字叠字）。 */
+#card.expanded .card-body, #selCard.expanded .card-preview {
+  flex: 0 1 auto; min-height: 0; max-height: 46%; overflow: auto;
+}
+#card.expanded .card-thread, #selCard.expanded .card-thread {
+  max-height: none; flex: 1 1 auto; min-height: 64px; overflow: auto;
+  background: var(--panel);   /* 两块滚动区相邻时不串层 */
+}
+#card.expanded .card-findnav, #card.expanded .card-actions,
+#card.expanded .ask, #card.expanded .card-err,
+#selCard.expanded .ask, #selCard.expanded .card-err { flex: none; }
+/* 放大态显示控制（隐藏原文 / 字号）：常态隐藏，不占卡片头部 */
+.card-expctl { display: none; align-items: center; gap: 6px; }
+#card.expanded .card-expctl { display: flex; }
+.card-expctl .mini { font-size: 11.5px; padding: 2px 8px; }
+/* 左右分栏的拖拽条：6px 视觉很细，但用 padding 撑到 10px 好抓；hover / 拖动时高亮 */
+.card-exp-grip { display: none; flex: 0 0 10px; cursor: col-resize; position: relative; }
+.card-exp-grip::before {
+  content: ''; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px;
+  background: var(--border); border-radius: 2px; transition: background .12s ease;
+}
+.card-exp-grip:hover::before, .card-exp-grip.dragging::before { background: var(--primary); width: 3px; left: 3.5px; }
+#card.expanded:not(.no-code) .card-exp-grip { display: block; }
+body.split-dragging { cursor: col-resize; user-select: none; }
+body.split-dragging * { cursor: col-resize !important; }
+/* 隐藏左栏：交互区占满整宽（这是用户要的「全文给对话」） */
+#card.expanded.no-code .card-exp { display: none; }
+#card.expanded.no-code .card-main {
+  width: 100%; flex: 1 1 auto; border-left: none; padding: 12px 18px;
+}
+/* 正文字号：--card-fs 由 JS 设置（12/14/16/18），只影响阅读面，不动按钮与行号 */
+#card { --card-fs: 14px; }
+#card .card-body, #card .card-thread .a, #card .card-thread .q,
+#card .ask input, #card #cardBody { font-size: var(--card-fs); }
+#card .card-thread .q { font-size: calc(var(--card-fs) - 1px); }
+#card.expanded .card-body { line-height: 1.75; }
+/* 选中原文 → 自动引用的那条 */
+.card-refbar {
+  display: flex; align-items: flex-start; gap: 6px; flex: none;
+  background: var(--primary-soft); border: 1px solid var(--primary);
+  border-radius: 6px; padding: 5px 8px; margin-top: 6px;
+}
+.card-refbar.hidden { display: none; }
+.card-ref-tag {
+  flex: none; font-size: 11px; font-weight: 600; color: #fff; background: var(--primary);
+  border-radius: 4px; padding: 1px 6px; margin-top: 1px;
+}
+.card-ref-text {
+  flex: 1 1 auto; min-width: 0; max-height: 54px; overflow: auto;
+  font: 11.5px/1.5 Menlo, Consolas, monospace; color: var(--text);
+  white-space: pre-wrap; word-break: break-all;
+}
+.card-ref-x {
+  flex: none; background: none; border: none; color: var(--muted);
+  cursor: pointer; font-size: 12px; padding: 0 2px;
+}
+.card-ref-x:hover { color: var(--sev-blocker); }
+/* 追问记录里的「这一问引用了原文第 x 行」标记 */
+.card-thread .q-ref {
+  display: inline-block; font-size: 11px; color: var(--primary);
+  background: var(--primary-soft); border-radius: 4px;
+  padding: 0 6px; margin-bottom: 3px;
+}
+/* 左栏：头部小条 + 可滚代码区 */
+.card-exp-head {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  padding: 8px 12px; border-bottom: 1px solid var(--border);
+  font-size: 12px; color: var(--muted);
+}
+.card-exp-title { font-weight: 600; color: var(--text); word-break: break-all; }
+.card-exp-code {
+  /* 34vh：在 860 高的面板里，代码段压到 ~290px，说明与检查发现才能同屏露出来
+     （用户要的是「一屏看到三类材料」，不是把代码铺满整栏） */
+  flex: none; max-height: 34vh; overflow: auto; padding: 8px 0 12px;
+  background: var(--code-bg, var(--bg)); font-size: 12px;
+}
+/* 左栏 = 材料区：代码 / AI 说明 / 检查发现，整体可滚（三段各自限高，避免滚三层） */
+#card.expanded .card-exp { overflow: auto; }
+.card-exp-sec { border-top: 1px solid var(--border); padding: 2px 12px 12px; }
+.card-exp-sec-h {
+  position: sticky; top: 0; z-index: 1; background: var(--panel);
+  font-size: 11.5px; font-weight: 600; color: var(--muted); letter-spacing: .3px;
+  padding: 8px 0 6px; margin: 0 -12px 6px; padding-left: 12px;
+}
+.card-exp-count { font-weight: 400; color: var(--faint); margin-left: 4px; }
+.card-exp-body { font-size: var(--card-fs); line-height: 1.75; }
+/* 放大态下把「说明里内嵌的发现列表」藏掉：左栏已经有更完整的检查发现段，避免同一批问题出现两遍 */
+#card.expanded .card-findings { display: none; }
+/* 检查发现条目（左栏用，事实陈述，不写评估） */
+.exp-find { border-left: 3px solid var(--border-2); padding: 4px 0 4px 8px; margin: 6px 0; }
+.exp-find.sev-blocker { border-left-color: var(--sev-blocker); }
+.exp-find.sev-major { border-left-color: var(--sev-major); }
+.exp-find.sev-minor { border-left-color: var(--sev-minor); }
+.exp-find.sev-info { border-left-color: var(--faint); }
+.exp-find-h { font-size: var(--card-fs); font-weight: 600; line-height: 1.6; }
+.exp-find-sev {
+  display: inline-block; font-size: 11px; border-radius: 4px; padding: 0 6px;
+  margin-right: 6px; vertical-align: 1px;
+}
+.exp-find-ev { font-size: calc(var(--card-fs) - 2px); color: var(--muted); line-height: 1.7; margin-top: 2px; }
+.exp-find-st { font-size: 11px; color: var(--faint); margin-left: 6px; font-weight: 400; }
+.card-exp-meta {
+  padding: 0 12px 6px; font: 11.5px/1.6 Menlo, Consolas, monospace;
+  color: var(--muted); word-break: break-all; border-bottom: 1px dashed var(--border-2); margin-bottom: 6px;
+}
+/* 窄屏放大：上下堆叠（左代码在上，右对话在下），否则 42% 宽对话栏在 768 下只剩 300px */
+@media (max-width: 900px) {
+  #card.expanded, #selCard.expanded { width: 96vw; height: 92dvh; }
+  #card.expanded .card-split, #selCard.expanded .card-split { flex-direction: column; }
+  #card.expanded .card-main, #selCard.expanded .card-main {
+    width: auto; flex: 1 1 auto; border-left: none; border-top: 1px solid var(--border);
+    padding: 8px 10px;
+  }
+  #card.expanded .card-exp, #selCard.expanded .card-exp { flex: 0 0 44%; }
+  /* 上下堆叠时没有「左右分栏」，拖拽条一并隐藏。
+     注意必须跟上面的显示规则同特异性（含 :not(.no-code)），否则会被它压过、768 下仍然显示。 */
+  #card.expanded:not(.no-code) .card-exp-grip,
+  #card.expanded .card-exp-grip { display: none; }
+}
 
 .mask {
   position: fixed; inset: 0; background: var(--mask); z-index: 2000;

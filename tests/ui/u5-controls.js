@@ -237,7 +237,10 @@ function snapOf(arg) {
     // v2.15.23：两个浮层（行内评论 / 划词提问）的显隐也要进快照。
     // 它们的 ✕ 只是把浮层藏起来，不在这份快照里就等于「点了没反馈」——icClose/selClose 双双假红。
     document.querySelectorAll('#icBox:not(.hidden)').length,
-    document.querySelectorAll('#selCard:not(.hidden)').length
+    document.querySelectorAll('#selCard:not(.hidden)').length,
+    // v2.15.24：放大态也是可观察反馈（点 ⤢ 只改类名，不加进快照就会被判「死控件」）
+    document.querySelectorAll('#card.expanded').length,
+    document.querySelectorAll('#selCard.expanded').length
   ].join('/');
   return {
     masks: [...document.querySelectorAll('.mask')].filter(vis).map(m => m.id).join(','),

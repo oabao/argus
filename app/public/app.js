@@ -2262,6 +2262,312 @@
   // ---------- 悬浮卡片 ----------
   let card = $('card'), hideTimer = null;
 
+  // ---------- v2.15.24：浮层放大（说明卡 / 划词卡共用一套壳） ----------
+  // 为什么要做：420px 宽 + 追问记录只有 200px 高，第二轮问答就得翻历史；长回答（列表/代码块）
+  // 在窄栏里频繁折行，读起来比看 diff 还累。放大后：左侧原文（行号 + 命中行高亮），
+  // 右侧说明 + 完整追问流 + 输入框。定位交给 CSS（居中 + translate），
+  // 所以展开时清掉内联 left/top（内联会压过 CSS），收回时再写回。
+  function cardTarget(kind) {
+    return kind === 'sel' ? document.getElementById('selCard') : card;
+  }
+  function hunkLineNumber() {
+    // 位置文案形如「第 21 行附近」或「第 18–24 行」：取第一个数字；取不到退到第 1 行，不抛错
+    const m = String(($('cardPos') && $('cardPos').textContent) || '').match(/(\d+)/);
+    return m ? Number(m[1]) : 1;
+  }
+  async function renderExpCode(kind, whole) {
+    if (kind === 'sel') {
+      const box = $('selExpCode');
+      if (!box) return;
+      const txt = selCtxFull || ($('selPreview') ? $('selPreview').textContent : '');
+      box.textContent = txt || '（没有选中内容）';
+      return;
+    }
+    const box = $('cardExpCode');
+    if (!box) return;
+    const file = state.currentFile || '';
+    if (!file) { box.innerHTML = '<div class="fd-empty">没有可显示的原文（当前没有打开的改动）</div>'; return; }
+    box.innerHTML = '<div class="fd-empty">正在读取原文…</div>';
+    const line = whole ? 1 : hunkLineNumber();
+    const r = await fdCode(file, line, whole ? 400 : 80);
+    if (!r || r.error) {
+      box.innerHTML = '<div class="fd-empty">读不到原文：' + esc((r && r.error) || '文件不可读') + '</div>';
+      return;
+    }
+    if ($('cardExpTitle')) {
+      // 头部已经显示了文件名，这里不重复，只写「看的是哪一段」
+      $('cardExpTitle').textContent = whole ? '整文件（从第 1 行起）' : '本处改动（第 ' + line + ' 行附近）';
+    }
+    box.innerHTML = '<div class="card-exp-meta">' + esc(r.path || file) + ' · 第 ' + r.from + '–' + r.to +
+      ' 行 / 共 ' + r.total + ' 行</div>' + fdCodeHtml(r.lines, whole ? [] : [line]);
+    // 代码段只有 34vh 高，命中行不一定在首屏：把它滚到可视区中间，
+    // 否则用户打开放大态第一眼看到的是第 1 行，还得自己往下找「到底改了哪」。
+    if (!whole) {
+      const hit = box.querySelector('.cd-row.cd-hit');
+      if (hit) box.scrollTop = Math.max(0, hit.offsetTop - Math.round(box.clientHeight / 2));
+    }
+  }
+  // v2.15.24：放大态把「材料」从右栏搬到左栏 —— 说明、审稿意见、检查发现都可能被选中追问，
+  // 右栏只留对话流。搬的是真实 DOM（不是复制 HTML），所以后续 renderCardBody 仍写到同一处、字号/样式选择器也照旧命中。
+  const expMoved = { on: false };
+  function mountMaterials(on) {
+    const body = $('cardBody'), critic = $('cardCritic');
+    if (on) {
+      const slot = $('cardExpBody'), cslot = $('cardExpCritic');
+      if (body && slot && body.parentElement !== slot) slot.appendChild(body);
+      if (critic && cslot && critic.parentElement !== cslot) cslot.appendChild(critic);
+      expMoved.on = true;
+    } else if (expMoved.on) {
+      const main = $('cardMain'), thread = $('cardThread');
+      if (critic && main) main.insertBefore(critic, thread);
+      if (body && main) main.insertBefore(body, critic && critic.parentElement === main ? critic : thread);
+      expMoved.on = false;
+    }
+  }
+  // 检查发现：左栏独立一段（比说明里的紧凑列表更完整：带依据摘要与处置状态），事实陈述、不写评估
+  function renderExpFind() {
+    const box = $('cardExpFind');
+    if (!box) return;
+    const id = state.currentHunkId;
+    const all = findingsOf(id).filter(f => f.status !== 'dismissed');
+    const cnt = $('cardExpFindCount');
+    if (cnt) cnt.textContent = all.length ? '（' + all.length + ' 条）' : '';
+    if (!all.length) {
+      box.innerHTML = '<div class="fd-empty">这处改动没有检查发现。</div>';
+      return;
+    }
+    box.innerHTML = all.map(f => {
+      const sev = f.severity || 'info';
+      const label = SEV_LABEL[sev] || sev;
+      const st = f.status && f.status !== 'draft' ? '<span class="exp-find-st">' + esc(ST_LABEL[f.status] || f.status) + '</span>' : '';
+      const cat = f.category ? esc(CAT_LABEL[f.category] || f.category) + ' · ' : '';
+      const ev = f.evidence ? '<div class="exp-find-ev">' + esc(f.evidence) + '</div>'
+        : (f.description ? '<div class="exp-find-ev">' + esc(f.description) + '</div>' : '');
+      return '<div class="exp-find sev-' + esc(sev) + '">' +
+        '<div class="exp-find-h"><span class="exp-find-sev" style="background:var(--sev-' + esc(sev) + '-soft);color:var(--sev-' + esc(sev) + ')">' +
+        cat + esc(label) + '</span>' + esc(f.title || '') + st + '</div>' + ev + '</div>';
+    }).join('');
+  }
+
+  // v2.15.24：左右分栏可拖拽 —— 「追问想宽一点」是高频诉求，固定 46% 不可能每次都合适。
+  // 拖动时改右栏内联宽度（320px ~ 容器-320px 之间），松手写入 localStorage；
+  // 双击复位；方向键微调（键盘可达）。窄屏上下堆叠时拖拽条自己隐藏，宽度也清空回 auto。
+  const SPLIT_MIN = 320;
+  function splitMaxWidth() {
+    const pane = $('cardExpPane');
+    const box = pane ? pane.parentElement : null;
+    const w = box ? box.getBoundingClientRect().width : 0;
+    return Math.max(SPLIT_MIN, Math.round(w) - SPLIT_MIN);
+  }
+  function applySplitWidth() {
+    const mainEl = $('cardMain');
+    if (!mainEl) return;
+    // 窄屏是上下堆叠，宽度交给 CSS（auto），内联宽度会让它半宽
+    if (window.innerWidth <= 900) { mainEl.style.width = ''; return; }
+    const saved = Number(cardLS('crv_card_split', ''));
+    if (!saved || !isFinite(saved)) { mainEl.style.width = ''; return; }
+    mainEl.style.width = Math.min(Math.max(SPLIT_MIN, saved), splitMaxWidth()) + 'px';
+  }
+  function setSplitWidth(px, persist) {
+    const mainEl = $('cardMain');
+    if (!mainEl) return;
+    const w = Math.min(Math.max(SPLIT_MIN, Math.round(px)), splitMaxWidth());
+    mainEl.style.width = w + 'px';
+    if (persist) cardLSSet('crv_card_split', String(w));
+    return w;
+  }
+  function wireSplitGrip() {
+    const grip = $('cardSplitGrip');
+    if (!grip || grip.dataset.wired) return;
+    grip.dataset.wired = '1';
+    const mainEl = $('cardMain');
+    let startX = 0, startMain = 0, dragging = false;
+    // 双击复位：不依赖原生 dblclick —— grip 上有 setPointerCapture，实测「拖完再双击」不会触发 dblclick。
+    // 改成在 pointerup 里判「这一下几乎没移动 + 距上次点击 < 350ms」。
+    let lastTapAt = 0;
+    grip.addEventListener('pointerdown', e => {
+      if (!card.classList.contains('expanded') || card.classList.contains('no-code')) return;
+      if (window.innerWidth <= 900) return;
+      e.preventDefault();
+      dragging = true;
+      startX = e.clientX;
+      startMain = mainEl.getBoundingClientRect().width;
+      grip.classList.add('dragging');
+      document.body.classList.add('split-dragging');
+      try { grip.setPointerCapture(e.pointerId); } catch (err) { /* 某些环境不支持，忽略 */ }
+    });
+    grip.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      // 往右拖 = 右栏变窄（左栏变宽），与用户直觉一致：拖的是那条分界线
+      setSplitWidth(startMain - (e.clientX - startX), false);
+    });
+    const end = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      grip.classList.remove('dragging');
+      document.body.classList.remove('split-dragging');
+      const movedFar = e && typeof e.clientX === 'number' && Math.abs(e.clientX - startX) >= 4;
+      if (!movedFar) {
+        const now = Date.now();
+        if (now - lastTapAt < 350) {
+          lastTapAt = 0;
+          if (mainEl) mainEl.style.width = '';
+          cardLSSet('crv_card_split', '');
+          toast('分栏宽度已复位');
+          return;
+        }
+        lastTapAt = now;
+      }
+      const w = Math.round(mainEl.getBoundingClientRect().width);
+      if (w > 0) cardLSSet('crv_card_split', String(w));
+    };
+    grip.addEventListener('pointerup', end);
+    grip.addEventListener('pointercancel', end);
+    grip.addEventListener('lostpointercapture', end);
+    // 键盘：左右方向键各 24px，Shift 加速
+    grip.addEventListener('keydown', e => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const step = e.shiftKey ? 96 : 24;
+      const cur = mainEl.getBoundingClientRect().width;
+      setSplitWidth(cur + (e.key === 'ArrowLeft' ? step : -step), true);
+    });
+  }
+
+  async function setExpanded(kind, on) {
+    const el = cardTarget(kind);
+    if (!el) return;
+    if (on === el.classList.contains('expanded')) return;
+    if (on) {
+      // 兜底用 offsetLeft/offsetTop：某些路径下卡片可能还没有内联定位（首次显示就被放大），
+      // 只存 style.left 会存到空串，收回时卡片会掉到左上角。
+      el.dataset.prevLeft = el.style.left || (el.offsetLeft + 'px');
+      el.dataset.prevTop = el.style.top || (el.offsetTop + 'px');
+      el.style.left = '';
+      el.style.top = '';
+      el.classList.add('expanded');
+      clearTimeout(hideTimer);
+      if (kind === 'card') state.pinned = true;   // 放大期间别被「鼠标移开自动收起」打断
+      if (kind === 'card') {
+        mountMaterials(true);                     // 说明/审稿/发现都进左栏（右栏只留对话）
+        renderExpFind();
+        applySplitWidth();                        // 恢复上次拖的分栏宽度
+        wireSplitGrip();
+      }
+      await renderExpCode(kind, false);
+      if (kind === 'card') wireCodeRef();         // 左栏渲染完才挂得上「选中即引用」
+    } else {
+      if (kind === 'card') mountMaterials(false);  // 材料搬回右栏原位，常态布局不变
+      el.classList.remove('expanded');
+      const pl = el.dataset.prevLeft, pt = el.dataset.prevTop;
+      if (pl) el.style.left = pl;
+      if (pt) el.style.top = pt;
+      delete el.dataset.prevLeft;
+      delete el.dataset.prevTop;
+      if (kind === 'card') clampCardToViewport();  // 收回时原位置可能已在新视口外
+    }
+  }
+  function toggleExpanded(kind) {
+    setExpanded(kind, !cardTarget(kind).classList.contains('expanded'));
+  }
+
+  // ---------- v2.15.24：放大态的显示偏好（隐藏左栏 / 字号）----------
+  // 两个偏好都记在 localStorage：隐藏原文是「我要专心对话」的长期选择，字号更是个人偏好，
+  // 每次打开都重设一遍会很烦。读写失败（隐私模式）一律静默忽略，不影响功能。
+  const CARD_FS_STEPS = [12, 14, 16, 18];
+  // 注：文件上方已有布尔语义的 lsGet/lsSet（折叠记忆），这里是「读写字符串」的另一套，名字区分开
+  function cardLS(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } }
+  function cardLSSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 隐私模式忽略 */ } }
+
+  function applyCodeHidden(on) {
+    card.classList.toggle('no-code', !!on);
+    const b = $('cardHideCode');
+    if (b) b.textContent = on ? '⇥ 显示原文' : '⇤ 隐藏原文';
+  }
+  function toggleCodeHidden() {
+    const on = !card.classList.contains('no-code');
+    applyCodeHidden(on);
+    cardLSSet('crv_card_code_hidden', on ? '1' : '0');
+  }
+  function applyFontSize(px) {
+    const n = CARD_FS_STEPS.includes(Number(px)) ? Number(px) : 14;
+    card.style.setProperty('--card-fs', n + 'px');
+    const b = $('cardFont');
+    if (b) b.textContent = 'Aa ' + n;
+  }
+  function cycleFontSize() {
+    const cur = parseInt(card.style.getPropertyValue('--card-fs'), 10) || 14;
+    const i = CARD_FS_STEPS.indexOf(cur);
+    const next = CARD_FS_STEPS[(i + 1) % CARD_FS_STEPS.length];
+    applyFontSize(next);
+    cardLSSet('crv_card_fs', String(next));
+    toast('正文字号：' + next + 'px');
+  }
+
+  // ---------- v2.15.24：选中原文 → 自动引用到追问 ----------
+  // 「引用」不是把代码再贴一遍给用户看，而是让追问能指代它：
+  // 发送时把「文件 + 行段 + 代码」拼在问题前面（后端只认 question 字符串），
+  // 界面上仍显示用户原问题，外加一条「引用 第 x–y 行」的折叠标记。
+  let cardRef = null;
+  function setCardRef(ref) {
+    cardRef = ref;
+    const bar = $('cardRefBar');
+    if (!bar) return;
+    if (!ref) { bar.classList.add('hidden'); $('cardRefText').textContent = ''; return; }
+    bar.classList.remove('hidden');
+    const head = ref.kind === 'code' ? '第 ' + ref.lines + ' 行' : (REF_LABEL[ref.kind] || '原文');
+    $('cardRefText').textContent = head + ' · ' + ref.text.split('\n').filter(Boolean).slice(0, 2).join(' / ').slice(0, 120);
+  }
+  function clearCardRef() { setCardRef(null); }
+  // 从选区推出引用：代码段给「行段 + 纯代码」，说明/发现段给「来源 + 选中文字」
+  // （说明与检查意见里的文字同样值得追问，所以左栏整块都可以选）
+  const REF_LABEL = { code: '原文', note: 'AI 说明', finding: '检查发现' };
+  function refFromSelection(pane) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    const text = String(sel).replace(/\s+$/, '');
+    if (!text.trim()) return null;
+    const range = sel.getRangeAt(0);
+    if (!pane.contains(range.commonAncestorContainer)) return null;
+    const node = range.commonAncestorContainer.nodeType === 3
+      ? range.commonAncestorContainer.parentElement
+      : range.commonAncestorContainer;
+    const codeBox = pane.querySelector('#cardExpCode');
+    const inCode = !!(codeBox && codeBox.contains(range.commonAncestorContainer));
+    if (inCode) {
+      const rows = [...codeBox.querySelectorAll('.cd-row')].filter(r => range.intersectsNode(r));
+      if (!rows.length) return null;
+      const nOf = r => Number((r.querySelector('.cd-n') || {}).textContent) || 0;
+      const a = nOf(rows[0]), b = nOf(rows[rows.length - 1]);
+      const lines = a && b ? (a === b ? String(a) : a + '–' + b) : '';
+      // 只取代码文本（.cd-t），行号已经在 lines 里单独表达
+      const code = rows.map(r => (r.querySelector('.cd-t') || {}).textContent || '').join('\n').replace(/\n+$/, '');
+      return { kind: 'code', lines, text: (code || text).slice(0, 800) };
+    }
+    const sec = node && node.closest ? node.closest('[data-ref-kind]') : null;
+    const kind = (sec && sec.dataset.refKind) || 'note';
+    return { kind: kind === 'finding' ? 'finding' : 'note', lines: '', text: text.slice(0, 600) };
+  }
+  function wireCodeRef() {
+    const pane = $('cardExpPane');
+    if (!pane || pane.dataset.refWired) return;
+    pane.dataset.refWired = '1';
+    pane.addEventListener('mouseup', () => {
+      // 等浏览器把选区落定（否则拿到的是上一次的）
+      setTimeout(() => {
+        const ref = refFromSelection(pane);
+        if (ref) setCardRef(ref);
+      }, 0);
+    });
+  }
+  // 把引用拼成真正发给模型的问题（用户看到的是原问题，模型看到的是带代码的完整问题）
+  function withCardRef(q) {
+    if (!cardRef) return q;
+    const file = state.currentFile || '（当前文件）';
+    return '【引用代码】' + file + ' 第 ' + (cardRef.lines || '?') + ' 行：\n' +
+      '```\n' + cardRef.text + '\n```\n\n' + q;
+  }
+
   // v2.15.23：视口变了（缩窗 / 转屏 / 移动端工具栏收放）要把已打开的说明卡收回视口内。
   // 原来只在 showCard / reanchorCard 时算一次位置，且全库唯一的 resize 监听只管划词小按钮，
   // 于是 1440 打开的卡在缩到 768 后 left 仍是 1012 —— 整张卡在视口外，用户看不到内容、
@@ -2269,6 +2575,10 @@
   let cardClampTimer = 0;
   function clampCardToViewport() {
     if (!card || card.classList.contains('hidden')) return;
+    if (card.classList.contains('expanded')) {
+      applySplitWidth();   // v2.15.24：放大态不参与位置夹取，但要按新视口重算分栏宽度
+      return;
+    }
     if (!state.currentHunkId) return;
     const curL = parseFloat(card.style.left);
     const curT = parseFloat(card.style.top);
@@ -2329,6 +2639,11 @@
       card.style.left = pos.left + 'px';
       card.style.top = pos.top + 'px';
     }
+    // v2.15.24：放大态下换到另一处改动，左栏三段（代码/说明/发现）都要跟着换
+    if (card.classList.contains('expanded')) {
+      renderExpCode('card', false);
+      renderExpFind();
+    }
   }
 
   function renderCardBody(id) {
@@ -2388,8 +2703,12 @@
     if (!hist.length) { th.innerHTML = ''; return; }
     th.innerHTML = hist.map(h => {
       const via = h.via === 'agent' ? '<span class="tagx">本地 Agent</span>' : '';
+      const refTag = h.ref
+        ? `<div class="q-ref" title="这一问带上了你选中的材料（模型看到的是完整内容）">引用${esc(REF_LABEL[h.ref.kind] || '原文')}` +
+          (h.ref.kind === 'code' ? '第 ' + esc(h.ref.lines || '?') + ' 行' : '') + '</div>'
+        : '';
       return h.q
-        ? `<div class="m"><div class="q">问：${esc(h.q)}</div>${via}<div class="a">${answerHTML(h)}</div></div>`
+        ? `<div class="m">${refTag}<div class="q">问：${esc(h.q)}</div>${via}<div class="a">${answerHTML(h)}</div></div>`
         : `<div class="m"><span class="tagx">${h.via === 'agent' ? '本地 Agent 解读' : 'AI 实时解读'}</span><div class="a">${answerHTML(h)}</div></div>`;
     }).join('');
     bindRetryButtons(th, btn => {
@@ -2411,7 +2730,15 @@
     card.classList.add('hidden');
     $('btnKeepHunk').classList.add('hidden');
     state.findNav = null; renderFindNav();   // 关卡片即退出「发现跳转」导航
+    clearCardRef();                          // v2.15.24：换一处改动/关卡片，引用不该带到下一次
   });
+  // v2.15.24：放大态的显示控制与引用清除
+  $('cardHideCode').addEventListener('click', () => toggleCodeHidden());
+  $('cardFont').addEventListener('click', () => cycleFontSize());
+  $('cardRefClear').addEventListener('click', () => clearCardRef());
+  // 偏好是长期选择：进页面就读回来（隐藏原文 / 字号），不每次重设
+  applyCodeHidden(cardLS('crv_card_code_hidden', '0') === '1');
+  applyFontSize(cardLS('crv_card_fs', '14'));
   $('askInput').addEventListener('focus', () => { state.pinned = true; });
 
   // 从评审发现跳转后的导航：上一条 / 下一条 / 回到列表
@@ -2459,7 +2786,9 @@
     const head = document.querySelector('.card-head');
     let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
     head.addEventListener('mousedown', e => {
+      if (selCardEl.classList.contains('expanded')) return;   // v2.15.24：放大态居中，不许拖
       if (e.target.tagName === 'BUTTON') return;
+      if (card.classList.contains('expanded')) return;   // v2.15.24：放大态居中，不许拖
       dragging = true; state.pinned = true; clearTimeout(hideTimer);
       sx = e.clientX; sy = e.clientY;
       ox = card.offsetLeft; oy = card.offsetTop;
@@ -2484,6 +2813,10 @@
 
   // 注意：click 事件会把 Event 当第一个参数传进来，必须包一层箭头函数
   $('btnExplain').addEventListener('click', () => runExplain());
+  // v2.15.24：放大 / 收回（两张卡同一套逻辑）
+  $('cardExpand').addEventListener('click', e => { e.stopPropagation(); toggleExpanded('card'); });
+  $('selExpand').addEventListener('click', e => { e.stopPropagation(); toggleExpanded('sel'); });
+  $('cardExpOpen').addEventListener('click', () => renderExpCode('card', true));
   // v2.6.30：实时解读抽成具名函数，便于「超时重试」用同一请求重发
   // presetId：重试时解读原来失败的那一处（不读当前卡片 —— 用户可能已经换到别处了）
   async function runExplain(presetId) {
@@ -2526,7 +2859,7 @@
   }
 
   // presetQ：重试时用同一问题重发（不读输入框、不清空输入框）
-  async function doAsk(presetQ) {
+  async function doAsk(presetQ, presetRef) {
     const id = state.currentHunkId;
     const q = arguments.length ? String(presetQ) : $('askInput').value.trim();
     if (!id) { toast('先点一处改动打开说明卡，再提问'); return; }
@@ -2535,11 +2868,24 @@
     $('cardErr').textContent = '';
     if (!arguments.length) $('askInput').value = '';
     if (!state.threads[id]) state.threads[id] = [];
-    const entry = { q, a: '', pending: true };
+    // v2.15.24：引用快照 —— 界面显示原问题 + 「引用第 x 行」，发给模型的 question 带上代码片段。
+    // 引用只在「这一次提问」里有效，发完就清，避免下一问莫名其妙带着上一段的代码。
+    const refSnap = arguments.length ? (presetRef || null)
+      : (cardRef ? { kind: cardRef.kind, lines: cardRef.lines, text: cardRef.text } : null);
+    let question = q;
+    if (refSnap) {
+      const where = refSnap.kind === 'code'
+        ? '【引用代码】' + (state.currentFile || '（当前文件）') + ' 第 ' + (refSnap.lines || '?') + ' 行'
+        : '【引用' + (REF_LABEL[refSnap.kind] || '原文') + '】' + (state.currentFile || '（当前文件）');
+      const body = refSnap.kind === 'code' ? '```\n' + refSnap.text + '\n```' : refSnap.text;
+      question = where + '：\n' + body + '\n\n' + q;
+    }
+    const entry = { q, a: '', pending: true, ref: refSnap ? { kind: refSnap.kind, lines: refSnap.lines } : null };
     state.threads[id].push(entry);
     renderThread(id);
+    if (!arguments.length) clearCardRef();
     try {
-      const r = await api('/api/ask', { key: state.key, hunkId: id, question: q, useKb: state.useKb, repo: state.repo });
+      const r = await api('/api/ask', { key: state.key, hunkId: id, question, useKb: state.useKb, repo: state.repo });
       entry.a = r.answer;
       entry.via = r.via;
       if (r.warning) toast(r.warning);
@@ -2552,7 +2898,7 @@
         entry.a = e.code === 'TIMEOUT' ? '请求超时' : '无法连接本地服务';
         entry.retry = () => {
           state.threads[id] = (state.threads[id] || []).filter(x => x !== entry);   // v2.15.23：产物换过/被清空时 threads[id] 可能还不存在，裸 .filter 会把异常抛进 unhandledrejection（页面无提示、卡在「思考中…」）
-          doAsk(q);
+          doAsk(q, refSnap);
         };
       } else {
         entry.a = '（提问失败：' + e.message + '）';
@@ -2795,7 +3141,9 @@
     selPinned = false;
   }
 
+  let selCtxFull = '';      // v2.15.24：放大态左栏用完整选中代码（预览区会截断到 1400 字符）
   function openSelCard(ctx) {
+    selCtxFull = String(ctx.code || '');
     clearTimeout(hideTimer);
     card.classList.add('hidden');
     selId = ctx.id;
@@ -6221,9 +6569,15 @@
   // ---------- v2.7.0：浮层关闭顺序（Esc 用；也用于「一次只留一层」） ----------
   function closeTopLayer() {
     if (!icBox.classList.contains('hidden')) { closeInlineComment(); return true; }
-    if (!selCardEl.classList.contains('hidden')) { closeSelCard(); return true; }
+    if (!selCardEl.classList.contains('hidden')) {
+      // v2.15.24：放大态先收回原位，再按一次才关闭（Esc 一次只退一层）
+      if (selCardEl.classList.contains('expanded')) { setExpanded('sel', false); return true; }
+      closeSelCard();
+      return true;
+    }
     if (hintOn) { hideSelHint(); return true; }
     if (!card.classList.contains('hidden')) {
+      if (card.classList.contains('expanded')) { setExpanded('card', false); return true; }
       state.pinned = false;
       card.classList.add('hidden');
       $('btnKeepHunk').classList.add('hidden');

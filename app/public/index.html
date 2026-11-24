@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.23">
+<link rel="stylesheet" href="/styles.css?v=2.15.24">
 </head>
 <body>
 <header>
@@ -309,8 +309,38 @@
     <span class="tag">AI</span>
     <span id="cardFile" class="card-file"></span>
     <span id="cardPos" class="card-pos"></span>
+    <!-- v2.15.24：放大态的两个显示控制（只在放大时出现；常态空间紧，不占位） -->
+    <span class="card-expctl">
+      <button id="cardHideCode" class="mini" title="隐藏左侧原文，让说明与追问占满整宽（再点显示）">⇤ 隐藏原文</button>
+      <button id="cardFont" class="mini" title="正文字号：点一下换一档（12 / 14 / 16 / 18）">Aa 14</button>
+    </span>
+    <!-- v2.15.24：放大（左代码 / 右对话）。420px 里塞不下长回答与多轮追问，放大后追问记录不再被 200px 截断 -->
+    <button id="cardExpand" class="card-x" title="放大查看：左侧原文、右侧说明与追问（Esc 收回）" aria-label="放大查看">⤢</button>
     <button id="cardClose" class="card-close">✕</button>
   </div>
+  <div class="card-split">
+    <div id="cardExpPane" class="card-exp">
+      <div class="card-exp-head">
+        <span id="cardExpTitle" class="card-exp-title">本处改动</span>
+        <span class="spacer"></span>
+        <button id="cardExpOpen" class="mini" title="从第 1 行起显示整个文件">打开原文</button>
+      </div>
+      <div id="cardExpCode" class="card-exp-code" data-ref-kind="code"></div>
+      <!-- 放大态下「材料」都进左栏：说明与检查发现同样可能被选中追问 -->
+      <div class="card-exp-sec" data-ref-kind="note">
+        <div class="card-exp-sec-h">AI 说明</div>
+        <div id="cardExpBody" class="card-exp-body"></div>
+        <div id="cardExpCritic"></div>
+      </div>
+      <div class="card-exp-sec" data-ref-kind="finding">
+        <div class="card-exp-sec-h">检查发现<span id="cardExpFindCount" class="card-exp-count"></span></div>
+        <div id="cardExpFind" class="card-exp-find"></div>
+      </div>
+    </div>
+    <!-- v2.15.24：左右分栏的拖拽条（双击复位；隐藏原文 / 窄屏上下堆叠时自动不显示） -->
+    <div id="cardSplitGrip" class="card-exp-grip" role="separator" aria-orientation="vertical"
+         tabindex="0" aria-label="拖动调整左栏与对话的宽度（双击复位，方向键微调）"></div>
+    <div id="cardMain" class="card-main">
   <!-- v2.3：从「评审发现」跳到代码时显示，避免跳过去就不知道是哪条 -->
   <div id="cardFindNav" class="card-findnav hidden">
     <button id="btnFindPrev" class="mini">← 上一条</button>
@@ -329,11 +359,18 @@
     <button id="btnKeepHunk" class="ghost hidden" title="把这次实时解读保存为该处的正式说明（之后无需再解读）">保存为正式说明</button>
     <button id="btnGenFile" class="ghost" title="只给这个文件生成说明（成本最小）">仅生成此文件</button>
   </div>
+  <div id="cardRefBar" class="card-refbar hidden">
+    <span class="card-ref-tag">引用</span>
+    <span id="cardRefText" class="card-ref-text"></span>
+    <button id="cardRefClear" class="card-ref-x" title="取消引用">✕</button>
+  </div>
   <div class="ask">
     <input id="askInput" type="text" placeholder="对这处改动提问，回车发送…">
     <button id="btnAsk">提问</button>
   </div>
   <div id="cardErr" class="card-err"></div>
+    </div>
+  </div>
 </div>
 
 <!-- 划词：选中代码后浮出的小按钮 + 对话卡 -->
@@ -344,8 +381,18 @@
     <span class="tag">AI</span>
     <span id="selFile" class="card-file"></span>
     <span id="selPos" class="card-pos"></span>
+    <button id="selExpand" class="card-x" title="放大查看：左侧选中代码、右侧分析（Esc 收回）" aria-label="放大查看">⤢</button>
     <button id="selClose" class="card-close">✕</button>
   </div>
+  <div class="card-split">
+    <div id="selExpPane" class="card-exp">
+      <div class="card-exp-head">
+        <span id="selExpTitle" class="card-exp-title">选中的代码</span>
+        <span class="spacer"></span>
+      </div>
+      <div id="selExpCode" class="card-exp-code"></div>
+    </div>
+    <div id="selMain" class="card-main">
   <div id="selPreview" class="card-preview"></div>
   <div id="selThread" class="card-thread"></div>
   <div class="ask">
@@ -353,6 +400,8 @@
     <button id="selAskBtn">提问</button>
   </div>
   <div id="selErr" class="card-err"></div>
+    </div>
+  </div>
 </div>
 
 <!-- 历史记录弹窗 -->
@@ -1073,7 +1122,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.23"></script>
-<script src="/app.js?v=2.15.23"></script>
+<script src="/preview.js?v=2.15.24"></script>
+<script src="/app.js?v=2.15.24"></script>
 </body>
 </html>
