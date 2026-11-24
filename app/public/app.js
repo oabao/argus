@@ -5035,6 +5035,7 @@
     $('setAgentSession').checked = !!s.agentSessionReuse; // v2.12.0：复用 agent 会话（默认关）
     $('setAgentOn').checked = !!s.agentEnabled;
     $('setAgentUrl').value = s.agentBridgeUrl || 'http://127.0.0.1:8790';
+    $('setAgentScript').value = s.agentScript || '';   // v2.15.27：桥接脚本绝对路径（留空自动探测）
     $('setAgentName').value = s.agentName || 'auto';
     $('setAgentModel').value = s.agentModel || '';
     $('setAgentEnv').value = s.agentEnv || '';
@@ -5072,6 +5073,7 @@
         agentSessionReuse: $('setAgentSession').checked, // v2.12.0：复用 agent 会话
         agentEnabled: $('setAgentOn').checked,
         agentBridgeUrl: $('setAgentUrl').value.trim() || 'http://127.0.0.1:8790',
+        agentScript: $('setAgentScript').value.trim(),   // v2.15.27：桥接脚本路径（留空 = 自动探测）
         agentName: $('setAgentName').value,
         agentPreset: $('setAgentPreset').value,
         agentModel: $('setAgentModel').value.trim(),

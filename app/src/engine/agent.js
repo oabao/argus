@@ -1,5 +1,6 @@
 // engine/agent.js —— 本地 code agent 桥接（自 v1 平移）：自动拉起、SSE 流读取、失败回退直连
-// 桥接脚本路径可配置（config.agent.bridgeScript）；未配置时按常见相对位置探测，找不到则明确报错。
+// 桥接脚本路径的解析顺序（v2.15.27）：设置界面 agentScript → 环境变量 GDE_BRIDGE_SCRIPT →
+// config.agent.bridgeScript → 常见相对位置自动探测；全都没有则明确报错（并列出试过哪些路径）。
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -8,14 +9,42 @@ const { spawn } = require('child_process');
 function createAgent(deps) {
   const { llm, config } = deps;
   let dataDir = deps.dataDir; // v2.5：可变（站点工作目录热切换）
-  const candidates = [
-    config && config.agent && config.agent.bridgeScript,
-    path.join(__dirname, '..', '..', '..', 'local-agent', 'server.js'),
-    path.join(__dirname, '..', '..', '..', '..', 'gitlab-diff-explainer', 'local-agent', 'server.js')
-  ].filter(Boolean);
   let bridgeChild = null, bridgeStarting = null;
 
-  function bridgeScript() { return candidates.find(p => fs.existsSync(p)) || null; }
+  // v2.15.27（线上问题）：桥接脚本原来只认 config.yaml 与两个写死的相对路径。
+  // 用户把 bridge 放在别的项目目录（常见：另一个 checkout 里的 gitlab-diff-explainer）时，
+  // 自动探测必然落空 → 每次解读都退回模型直连，只在界面上闪一条「没找到桥接脚本」。
+  // 现在改成「先看设置界面填的路径，再看环境变量，再看 config.yaml，最后才猜相对位置」，
+  // 并且每次调用都重新读设置（用户在设置里改完立刻生效，不用重启）。
+  function bridgeCandidates() {
+    let fromSettings = '';
+    try { fromSettings = String((llm.loadSettings() || {}).agentScript || '').trim(); } catch (e) { fromSettings = ''; }
+    const list = [
+      fromSettings,
+      String(process.env.GDE_BRIDGE_SCRIPT || '').trim(),
+      config && config.agent && config.agent.bridgeScript,
+      // 包内布局：<包根>/app/src/engine → <包根>/local-agent/server.js
+      path.join(__dirname, '..', '..', '..', 'local-agent', 'server.js'),
+      // 源码布局：diff-review-v2/app/src/engine → 同级 gitlab-diff-explainer/local-agent/server.js
+      path.join(__dirname, '..', '..', '..', '..', 'gitlab-diff-explainer', 'local-agent', 'server.js'),
+      // 从仓库根 / 桥接项目根启动时
+      path.join(process.cwd(), 'local-agent', 'server.js'),
+      path.join(process.cwd(), '..', 'gitlab-diff-explainer', 'local-agent', 'server.js')
+    ];
+    const seen = new Set();
+    return list.filter(p => {
+      if (!p) return false;
+      const s = String(p);
+      if (seen.has(s)) return false;
+      seen.add(s);
+      return true;
+    });
+  }
+  function bridgeScript() {
+    return bridgeCandidates().find(p => {
+      try { return fs.existsSync(p); } catch (e) { return false; }
+    }) || null;
+  }
 
   // v2.5：站点工作目录热切换 —— 桥接日志/pid 落到新目录（仅影响后续写入，不改运行中的桥接）
   function setRoot(newDataDir) {
@@ -67,7 +96,13 @@ function createAgent(deps) {
     if (!target) return { ok: false, error: `桥接地址 ${cfg.bridgeUrl} 不是本机，无法代为启动，请手动启动` };
     const script = bridgeScript();
     if (!script) {
-      return { ok: false, error: '没找到本地 agent 桥接脚本，请在 config.yaml 的 agent.bridgeScript 里配置其绝对路径（gitlab-diff-explainer/local-agent/server.js）' };
+      // 报错要能自解释：把「去哪里填」和「试过哪些路径」一起给出来，否则用户只能猜。
+      return {
+        ok: false,
+        error: '没找到本地 agent 桥接脚本：请在「设置 → 用本地 code agent 解读 → 桥接脚本路径」填绝对路径' +
+          '（也可用环境变量 GDE_BRIDGE_SCRIPT 或 config.yaml 的 agent.bridgeScript）。已尝试：' +
+          bridgeCandidates().join(' | ')
+      };
     }
     if (bridgeStarting) return bridgeStarting;
     bridgeStarting = (async () => {
@@ -126,14 +161,16 @@ function createAgent(deps) {
     const merged = Object.assign({}, cfg, override || {});
     merged.options = Object.assign({}, cfg.options, (override && override.options) || {});
     const boot = await ensureBridge(merged);
-    if (!boot.ok) return { ok: false, bridgeUrl: merged.bridgeUrl, error: boot.error };
+    // v2.15.27：把「解析到的桥接脚本」也带出去，排障时不用再猜是哪一份
+    const script = bridgeScript() || '';
+    if (!boot.ok) return { ok: false, bridgeUrl: merged.bridgeUrl, script, error: boot.error };
     try {
       const res = await bridgeFetch(merged, '/status', { project: repo || '', agentOptions: merged.options }, 15000);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) return { ok: false, bridgeUrl: merged.bridgeUrl, error: data.error || ('HTTP ' + res.status) };
-      return Object.assign({ ok: true, bridgeUrl: merged.bridgeUrl, enabled: cfg.enabled, autoStarted: boot.started }, data);
+      if (!res.ok) return { ok: false, bridgeUrl: merged.bridgeUrl, script, error: data.error || ('HTTP ' + res.status) };
+      return Object.assign({ ok: true, bridgeUrl: merged.bridgeUrl, enabled: cfg.enabled, autoStarted: boot.started, script }, data);
     } catch (e) {
-      return { ok: false, bridgeUrl: merged.bridgeUrl, error: '桥接请求失败：' + (e.message || e) };
+      return { ok: false, bridgeUrl: merged.bridgeUrl, script, error: '桥接请求失败：' + (e.message || e) };
     }
   }
 

@@ -2852,6 +2852,18 @@
         "tests/ui/u12-card-expand.js"
       ],
       "note": "线上事故：v2.15.24 为放大态加了 .card-split 骨架，但常态把它写成 display:block —— .card-main 高度变成内容高度，.card-body 的 flex:1 1 auto + overflow:auto 全部失效，且 #card 是 overflow:hidden：长说明既没有滚动条又被一裁到底，用户看到「无法滚动」。修法：常态 .card-split 保持 flex column（min-height:0/min-width:0），放大态显式 flex-direction:row，保证 card→split→main→body 的 flex 高度链完整。u12 EXP-49：塞 30 段正文后 scrollHeight>clientHeight 且滚轮能改 scrollTop，卡片自身溢出为 0。"
+    },
+    {
+      "id": "AG-01",
+      "area": "本地 agent 桥接",
+      "title": "桥接脚本路径解析顺序（设置 > 环境变量 > config.yaml > 自动探测），找不到时报错可自解释并自动拉起成功",
+      "type": "修复",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/agent_bridge_test.js"
+      ],
+      "note": "线上问题：桥接脚本放在另一个项目目录时，原探测只认 config.yaml + 两个写死相对路径 → 必然落空 → 每次解读静默退回模型直连，界面只闪一条「没找到本地 agent 桥接脚本」。修法：新增设置项「桥接脚本路径」（settings.agentScript）+ 环境变量 GDE_BRIDGE_SCRIPT，候选列表按「设置 → 环境变量 → config.yaml → 包内 local-agent → 同级 gitlab-diff-explainer → cwd」解析，且每次调用重新读设置（改完立即生效）；找不到时错误文案给出「去哪填」+「已尝试哪些路径」，/api/agent/status 额外回传 script 便于排障。agent_bridge_test 5 条：设置生效并自动拉起（autoStarted=true、/status 读到 agents）、已在跑不重复 spawn、设置路径失效回退 config、全找不到时报错含设置指引与已尝试路径、环境变量可用。"
     }
   ]
 }

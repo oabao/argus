@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.26">
+<link rel="stylesheet" href="/styles.css?v=2.15.27">
 </head>
 <body>
 <header>
@@ -465,6 +465,9 @@
       <div id="agentBox" class="agent-box hidden">
         <label>桥接地址</label>
         <input id="setAgentUrl" type="text" placeholder="http://127.0.0.1:8790">
+        <label>桥接脚本路径（v2.15.27）</label>
+        <input id="setAgentScript" type="text" placeholder="留空 = 自动探测（也可填 local-agent/server.js 的绝对路径）">
+        <p class="hint">桥接服务由本程序代你启动，需要知道 <code>local-agent/server.js</code> 在哪。<b>留空</b>时按顺序自动探测：包内 <code>local-agent/</code> → 同级 <code>gitlab-diff-explainer/local-agent/</code> → 当前目录。桥接脚本放在别的项目里时，把你的绝对路径填在这里即可（改完立即生效，不用重启）。</p>
         <label>使用哪个 agent</label>
         <select id="setAgentName">
           <option value="auto">auto（自动挑一个已安装的）</option>
@@ -1122,7 +1125,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.26"></script>
-<script src="/app.js?v=2.15.26"></script>
+<script src="/preview.js?v=2.15.27"></script>
+<script src="/app.js?v=2.15.27"></script>
 </body>
 </html>
