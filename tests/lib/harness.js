@@ -87,37 +87,84 @@ function makeRepo(files, opts) {
 
 // ---------- 隔离实例 ----------
 // 复制 app 到临时目录（不含 data），用干净 data 起一个独立端口的服务
+//
+// v2.15.28（测试基建）：原来端口是 18800 + random(900) 直接就用，不检查是否被占。
+// 万一撞上一个「上一组泄漏的实例」或别的进程，被 spawn 的服务 bind 失败立刻退出，
+// 而 ping 会因为**占着端口的那个服务**回 200 而判定「起来了」——测试于是对着别人的实例
+// 发请求，症状五花八门（本次实测 c14 的免登录实例拿到 team 模式的用户表：create 回 500、
+// update/delete 回「用户不存在」）。修法：① 挑端口前先 bind 一次确认空闲；
+// ② 起来后再核对子进程没退出、日志里没有 EADDRINUSE，否则换端口重试。
+function portFree(port) {
+  return new Promise(res => {
+    const s = require('net').createServer();
+    s.once('error', () => res(false));
+    s.once('listening', () => s.close(() => res(true)));
+    s.listen(port, '127.0.0.1');
+  });
+}
+async function pickPort(exclude) {
+  for (let i = 0; i < 60; i++) {
+    const p = 18800 + Math.floor(Math.random() * 900);
+    if ((exclude || []).includes(p)) continue;
+    if (await portFree(p)) return p;
+  }
+  return 0;   // 极端情况交给 server.js 自己找（0 = 由系统分配）
+}
+
 async function startInstance(opts) {
   const o = opts || {};
-  const port = o.port || (18800 + Math.floor(Math.random() * 900));
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-inst-'));
-  const dir = path.join(base, 'app');
-  run('rsync', ['-a', '--exclude', 'data', '--exclude', 'node_modules', APP + '/', dir + '/']);
-  fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
-  if (o.config) fs.appendFileSync(path.join(dir, 'config.yaml'), '\n' + o.config + '\n');
-  const child = spawn(NODE, ['server.js', String(port)], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
-  let log = '';
-  child.stdout.on('data', d => { log += d; });
-  child.stderr.on('data', d => { log += d; });
-  const url = 'http://127.0.0.1:' + port;
-  let up = false;
-  for (let i = 0; i < 80; i++) {
-    if (await ping(url + '/api/version')) { up = true; break; }
-    await sleep(250);
+  const tried = [];
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const port = o.port || await pickPort(tried);
+    tried.push(port);
+    // 显式指定的端口也要先确认真空闲：否则「别人回 200」会被当成自己启动成功（见上面的注释）
+    if (!(await portFree(port))) {
+      if (o.port) throw new Error('隔离实例启动失败：指定的端口 ' + port + ' 已被占用');
+      continue;
+    }
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-inst-'));
+    const dir = path.join(base, 'app');
+    run('rsync', ['-a', '--exclude', 'data', '--exclude', 'node_modules', APP + '/', dir + '/']);
+    fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+    if (o.config) fs.appendFileSync(path.join(dir, 'config.yaml'), '\n' + o.config + '\n');
+    const child = spawn(NODE, ['server.js', String(port)], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+    let log = '';
+    child.stdout.on('data', d => { log += d; });
+    child.stderr.on('data', d => { log += d; });
+    const url = 'http://127.0.0.1:' + port;
+    let up = false;
+    for (let i = 0; i < 80; i++) {
+      if (await ping(url + '/api/version')) { up = true; break; }
+      if (child.exitCode !== null) break;          // 子进程已经退出，别等满 20 秒
+      await sleep(250);
+    }
+    const inst = {
+      port, url, dir, log: () => log,
+      stop: () => { try { child.kill('SIGKILL'); } catch (e) {} try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) {} },
+      api: (method, p, body) => httpJson(port, method, p, body)
+    };
+    // 关键校验：ping 通了不代表通的是**我们起的这个**进程。子进程自己 bind 失败时，
+    // 会有一个「占着端口的别人」替它回 200。给子进程一点时间暴露 bind 失败，再双条件判定：
+    // ① 子进程还活着；② 日志里没有 EADDRINUSE。
+    if (up) await sleep(300);
+    const bindFailed = /EADDRINUSE/.test(log) || child.exitCode !== null;
+    if (!up || bindFailed) {
+      inst.stop();
+      lastErr = new Error('隔离实例启动失败（port ' + port + '）：' +
+        (bindFailed ? '端口被占用（子进程 bind 失败）' : '20 秒内没响应') + ' —— ' + log.slice(-300));
+      if (!o.port && attempt < 2) continue;        // 换一个端口重试
+      throw lastErr;
+    }
+    if (o.initSite !== false) {
+      await httpJson(port, 'POST', '/api/site/init', { dataDir: path.join(dir, 'data') }).catch(() => null);
+    }
+    if (o.register !== false) {
+      await httpJson(port, 'POST', '/api/auth/register', { username: 'argus_qa', password: 'qa-pass-123456', displayName: 'QA' }).catch(() => null);
+    }
+    return inst;
   }
-  const inst = {
-    port, url, dir, log: () => log,
-    stop: () => { try { child.kill('SIGKILL'); } catch (e) {} try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) {} },
-    api: (method, p, body) => httpJson(port, method, p, body)
-  };
-  if (!up) { inst.stop(); throw new Error('隔离实例启动失败（port ' + port + '）：' + log.slice(-400)); }
-  if (o.initSite !== false) {
-    await httpJson(port, 'POST', '/api/site/init', { dataDir: path.join(dir, 'data') }).catch(() => null);
-  }
-  if (o.register !== false) {
-    await httpJson(port, 'POST', '/api/auth/register', { username: 'argus_qa', password: 'qa-pass-123456', displayName: 'QA' }).catch(() => null);
-  }
-  return inst;
+  throw lastErr || new Error('隔离实例启动失败（无可用端口）');
 }
 
 function ping(url) {
