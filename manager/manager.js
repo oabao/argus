@@ -262,11 +262,30 @@ function listVersions() {
   } catch (e) { /* silent-ok: versions 目录还不存在 */ }
   return out;
 }
+// 版本号按「数字段」逐段比：字符串排序会把 2.9.9 排在 2.15.35 前面（'9' > '1'），
+// 导入下拉里第一个就是最老的包，用户很容易选错。
+function cmpVer(a, b) {
+  const pa = String(a).split('.').map(x => Number(x) || 0);
+  const pb = String(b).split('.').map(x => Number(x) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
 function listPackages() {
   try {
-    return fs.readdirSync(path.join(ROOT, 'dist'))
+    const dir = path.join(ROOT, 'dist');
+    return fs.readdirSync(dir)
       .filter(f => /\.(tar\.gz|tgz)$/.test(f))
-      .sort().reverse().slice(0, 30);
+      .map(f => {
+        let t = 0;
+        try { t = fs.statSync(path.join(dir, f)).mtimeMs; } catch (e) { t = 0; }
+        return { f, v: (/(\d+(?:\.\d+)*)/.exec(f) || [])[1] || '', t };
+      })
+      .sort((a, b) => cmpVer(b.v, a.v) || (b.t - a.t))   // 新版本在前；同版本按文件时间
+      .slice(0, 30)
+      .map(x => x.f);
   } catch (e) { return []; }
 }
 
@@ -1237,6 +1256,9 @@ if (process.argv.includes('--selftest')) {
     '展示地址：0.0.0.0 不会被当成可访问地址（换成具体网卡 IP，没有网卡时回落 127.0.0.1）');
   say(listenUrls('192.168.1.9', 8795)[0] === 'http://192.168.1.9:8795', '展示地址：明确 IP 原样使用');
   say(displayAddr('0.0.0.0', 8795).indexOf('http://') < 0, '展示地址去掉协议头（用于「已在 <addr> 启动」这类句子）');
+  // 导入下拉的排序：字符串排序会把 2.9.9 排在 2.15.35 前面（实测下拉第一项就是最老的包）
+  say(cmpVer('2.15.35', '2.9.9') > 0, '版本比较：2.15.35 > 2.9.9（数字段逐段比，不是字符串比）');
+  say(cmpVer('2.15.35', '2.15.35') === 0 && cmpVer('1.0', '1.0.0') === 0, '版本比较：相等与补零等价');
 
   console.log(bad ? '\n自检失败：' + bad + ' 项' : '\n自检通过');
   process.exit(bad ? 1 : 0);
