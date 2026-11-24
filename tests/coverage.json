@@ -3009,7 +3009,7 @@
       "cases": [
         "tests/checks/c21-manager-auth.js"
       ],
-      "note": "v2.15.34 前管理服务完全没有鉴权，边界只有「监听 127.0.0.1」。现口径：读 <dataDir>/users.json，用站点同一套 scrypt 本地校验（不依赖站点进程，站点挂了也能进），只认 role=owner 且未停用；developer/admin 口令正确也 401 且不区分「账号不存在/不是所有者」。会话为 HMAC-SHA256 签名 cookie argus_mgr（HttpOnly+SameSite=Strict，12h，密钥 manager/session.key 0600），登出用内存吊销表。除 /login 与 /api/mgr/{status,login,boot} 外所有路径默认要求会话。无所有者时登录返回 409 NEED_SETUP，仅开放「拉起站点」一个动作（10 秒节流）。非回环监听且未设 allowRemote → 退出码 2。打包：manager 四件随包，附 start-manager.sh/.bat，包里无 .git 时开发页显式禁用（env.git=false）。c21 真起实例覆盖 22 条 HTTP 断言；--selftest 30 项含会话/口令/限流/回环判定。"
+      "note": "v2.15.34 前管理服务完全没有鉴权，边界只有「监听 127.0.0.1」。现口径：读 <dataDir>/users.json，用站点同一套 scrypt 本地校验（不依赖站点进程，站点挂了也能进），只认 role=owner 且未停用；developer/admin 口令正确也 401 且不区分「账号不存在/不是所有者」。会话为 HMAC-SHA256 签名 cookie argus_mgr（HttpOnly+SameSite=Strict，12h，密钥 manager/session.key 0600），登出用内存吊销表。除 /login 与 /api/mgr/{status,login,boot} 外所有路径默认要求会话。无所有者时登录返回 409 NEED_SETUP，仅开放「拉起站点」一个动作（10 秒节流）。非回环监听且未设 allowRemote → 退出码 2。打包：manager 四件随包，附 start-manager.sh/.bat，包里无 .git 时开发页显式禁用（env.git=false）。c21 真起实例覆盖 23 条 HTTP 断言（含首次启动落盘 config.json）；--selftest 30 项含会话/口令/限流/回环判定。"
     }
   ]
 }

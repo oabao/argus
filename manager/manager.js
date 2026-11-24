@@ -1045,6 +1045,10 @@ function listen() {
     process.exit(2);
   }
   server.listen(port, host, () => {
+    // 首次启动落盘默认配置：README 说了「首次启动会生成 config.json」，用户要改 allowRemote
+    // 也得先有文件可改。只在缺失时写，不覆盖已有配置。
+    try { if (!fs.existsSync(CFG_FILE)) writeCfg(cfg); }
+    catch (e) { /* silent-ok: 配置写不了不影响启动（内存里有一份默认值），只是没法手改 allowRemote */ }
     console.log('智鉴 Argus 平台管理服务已启动：http://' + host + ':' + port);
     console.log('  站点：' + cfg.appHost + ':' + cfg.appPort + ' · 版本 ' + cfg.version + ' · 数据 ' + cfg.dataDir);
     console.log('  日志（站点进程输出）：' + LOG_DIR);

@@ -193,6 +193,24 @@ async function waitUp(port, ms) {
     }
     await R.checkAsync('MGR-02 监听 0.0.0.0 且未设 allowRemote → 直接拒绝启动（退出码 2）',
       guardCode === 2 && /allowRemote/.test(guardOut), guardCode + ' ' + guardOut.slice(-200));
+
+    // ---------- 6. 首次启动落盘默认配置 ----------
+    // 用户要改 allowRemote 得先有文件可改；README 也写了「首次启动会生成 config.json」。
+    const cfg2 = path.join(tmp, 'fresh', 'config.json');
+    fs.mkdirSync(path.dirname(cfg2), { recursive: true });
+    const port2 = await freePort();
+    const child2 = require('child_process').spawn(NODE, [path.join(ROOT, 'manager', 'manager.js')], {
+      cwd: ROOT, env: Object.assign({}, process.env, { MGR_CFG: cfg2, MGR_PORT: String(port2) }), stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const up2 = await waitUp(port2);
+    let wroteCfg = false, cfgHost = '';
+    try {
+      const o = JSON.parse(fs.readFileSync(cfg2, 'utf8'));
+      wroteCfg = true; cfgHost = String(o.managerHost || '');
+    } catch (e) { /* 没写出来 */ }
+    try { child2.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
+    await R.checkAsync('MGR-02 首次启动生成 config.json，且默认只监听回环',
+      up2 && wroteCfg && cfgHost === '127.0.0.1', 'up=' + up2 + ' wrote=' + wroteCfg + ' host=' + cfgHost);
   } catch (e) {
     const where = String((e && e.stack) || '').split('\n').slice(0, 3).join(' ⏎ ');
     await R.checkAsync('用例未抛异常', false, ((e && e.message) || String(e)) + ' @ ' + where);
