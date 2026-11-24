@@ -274,11 +274,12 @@ const instances = [];
       adminRowNow.role === 'admin' && roleOf(adminMe) === 'admin',
       JSON.stringify({ file: adminRowNow.role, me: roleOf(adminMe) }));
 
-    // 第六条里的「所有者不能降级自己」（auth.js:406-407）：owner 对自己降级 → 403 + 文案含「降级」，
-    // 且用户表里仍是 owner。这条不是「处置他人」，但同属越权，v2.15.23 一并统一了拒绝口径。
+    // 「所有者不能降级自己」（auth.js:406-410）：owner 对自己降级 → **400**（不是 403）+ 文案含「降级」。
+    // 口径依据：这条不是「无权」，而是与「不能删除自己」同类的自保护业务规则（防止系统失去最后一个所有者）——
+    // 前者 400、后者也 400（见上面第 6 节），两条必须同口径；只有「处置他人时的权限不足」才走 403+FORBIDDEN。
     const selfDemote = await httpJsonAs(port, 'POST', '/api/users/update', { id: ownerRow.id, role: 'viewer' }, CK.owner);
-    await R.checkAsync('AUTH-07 越权红线：owner 把自己降级 → 恰好 403 + code=FORBIDDEN + 文案含「降级」',
-      forbidden(selfDemote) && /降级/.test(String(selfDemote.json.error)),
+    await R.checkAsync('AUTH-07 自保护：owner 把自己降级 → 400（与「不能删除自己」同口径，不是越权 403）+ 文案含「降级」',
+      selfDemote.status === 400 && /降级/.test(String(selfDemote.json.error)),
       selfDemote.status + ' ' + body(selfDemote).slice(0, 200));
     await R.checkAsync('AUTH-07 越权红线：被拒后 owner 仍是 owner（users.json 复核，系统不会失去最后一个所有者）',
       (userRow(inst, 'u7_owner') || {}).role === 'owner',

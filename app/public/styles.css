@@ -1200,7 +1200,11 @@ tr.err-row button.expander { color: var(--sev-major); }
   header .hdr-nav { flex-wrap: wrap; }
   .config, .review-bar, .job-bar { padding-left: var(--sp-3); padding-right: var(--sp-3); }
   /* 主区改纵向：侧栏全宽在上、diff 在下；侧栏限高并保留「收起」按钮当抽屉用 */
-  main { flex-direction: column; }
+  /* v2.15.23：必须把 align-items 从 flex-start 改成 stretch。
+     main 在宽屏是 row + align-items:flex-start（让侧栏贴顶）；改成 column 之后
+     这个 align-items 作用在**横向**上，于是每个子项按 max-content 撑开 ——
+     实测 768 下 #diffView 被 diff 内容撑到 1120px，整页横向滚动（u1-layout 抓到的）。 */
+  main { flex-direction: column; align-items: stretch; }
   #sidebar {
     width: 100%; height: auto; max-height: 40vh; position: static;
     border-right: none; border-bottom: 1px solid var(--border);

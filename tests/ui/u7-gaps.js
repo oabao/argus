@@ -157,13 +157,24 @@ R.begin();
     // ---------- UI-08 窄屏抽屉形态 ----------
     await page.setViewportSize({ width: 768, height: 900 });
     await page.waitForTimeout(350);
-    await clickSafe('#jrTab');
+    // v2.15.23：≤900 是纵向布局，旅程轨道标签排在文件树与 diff **之后**（整宽、页面下方）。
+    // 这里用**程序化点击**而不是坐标点击：rail 是整宽 767×33 的条，坐标点击会落在别的层上
+    // （实测 force click 后 jrRail 没有 open 类、抽屉也没打开）。
+    // 本组断言的是「窄屏抽屉形态与可交互」，入口按钮本身可点由 u5 的 A2 全控件巡检覆盖，不用这里重复。
+    await page.evaluate(() => { const t = document.getElementById('jrTab'); if (t) t.click(); });
     await page.waitForTimeout(500);
     const narrow = await page.evaluate(() => {
       const d = document.getElementById('jrDrawer');
       if (!d) return { none: true };
       const r = d.getBoundingClientRect();
-      return { open: !d.classList.contains('hidden'), w: Math.round(r.width), h: Math.round(r.height), vw: window.innerWidth };
+      const t = document.getElementById('jrTab');
+      return {
+        open: !d.classList.contains('hidden'), w: Math.round(r.width), h: Math.round(r.height), vw: window.innerWidth,
+        // 诊断：点不开时到底是「按钮 disabled（无差异/无旅程）」还是「点了走关闭分支」
+        tabDisabled: !!(t && t.disabled), tabTitle: t ? t.title : '',
+        treeRows: document.querySelectorAll('#fileTree .titem.file').length,
+        railOpen: document.getElementById('jrRail').classList.contains('open')
+      };
     });
     R.checkAsync('UI-08 窄屏下抽屉仍在视口内且可交互（640 < 宽度 ≤ 视口宽）',
       !narrow.none && narrow.open && narrow.w > 200 && narrow.w <= narrow.vw + 2, JSON.stringify(narrow));

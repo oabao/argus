@@ -348,6 +348,17 @@ function widestOverflow(page) {
         !!(ts && ts.over <= ts.deepIndent + 2), JSON.stringify(ts));
 
       // ---- 4. 抽屉层级：打开后谁都没被盖住 / 关闭后文件树恢复可点 ----
+      // v2.15.23：先把页面滚回顶部再测命中。
+      // 紧邻上面的长文本测试可能把主区/页面滚到过底部，此时 #fileTree 的 rect.top 是负数，
+      // elementFromPoint 的坐标被 clamp 到视口边界后命中的是页头 —— 「命中 HEADER」就是这么来的（假红）。
+      await page.evaluate(() => {
+        window.scrollTo(0, 0);
+        const m = document.querySelector('main');
+        if (m) m.scrollTop = 0;
+        const t = document.getElementById('fileTree');
+        if (t) t.scrollTop = 0;
+      });
+      await page.waitForTimeout(250);
       await page.click('#jrTab');
       await page.waitForFunction(() => !document.getElementById('jrDrawer').classList.contains('hidden'), null, { timeout: 8000 });
       await page.waitForTimeout(600);
@@ -358,17 +369,36 @@ function widestOverflow(page) {
       const ftDrawer = await page.evaluate(() => {
         // 命中测试的点必须落在视口内（视口外 elementFromPoint 一律返回 null，那是假阴性）
         const inView = (x, y) => ({ x: Math.max(1, Math.min(window.innerWidth - 2, x)), y: Math.max(1, Math.min(window.innerHeight - 2, y)) });
+        // v2.15.23：窄屏（≤900）是纵向布局 —— 文件树、diff、抽屉三者**不在同一屏**（实测打开抽屉后
+        // 文件树 top=-512、抽屉 top=4934），用「当前滚动位置」的坐标做命中测试必然是假红
+        // （坐标被 clamp 到视口边界 → 命中页头）。所以每个目标先 scrollIntoView 再当场测命中：
+        // 语义变成「滚到它所在的位置，它能不能被点到」，宽屏下 scrollIntoView 无副作用。
         const el = document.getElementById('fileTree');
-        const r = el.getBoundingClientRect();
-        const p1 = inView(r.left + r.width / 2, r.top + Math.min(40, r.height / 2));
-        const hit = document.elementFromPoint(p1.x, p1.y);
-        const dv = document.getElementById('diffView').getBoundingClientRect();
-        const p2 = inView(dv.left + Math.min(30, dv.width / 2), dv.top + Math.min(60, Math.max(0, dv.height / 2)));
-        const dHit = document.elementFromPoint(p2.x, p2.y);
-        const dr = document.getElementById('jrDrawer').getBoundingClientRect();
-        const p3 = inView(dr.left + dr.width / 2, dr.top + 30);
-        const drHit = document.elementFromPoint(p3.x, p3.y);
+        const dvEl = document.getElementById('diffView');
+        const drEl = document.getElementById('jrDrawer');
+        const probe = (target, dx, dy) => {
+          // 用 block:'start' 而不是 center：diff 区可能高 5000+（纵向布局下），
+          // 居中会让它 top 变成 -2165，探测点被 clamp 到视口顶 → 命中页头（假红）。
+          try { target.scrollIntoView({ block: 'start', behavior: 'instant' }); } catch (e) { /* 忽略 */ }
+          const b = target.getBoundingClientRect();
+          const pt = inView(b.left + dx(b), b.top + dy(b));
+          return { pt, hit: document.elementFromPoint(pt.x, pt.y) };
+        };
+        const t1 = probe(el, (b) => b.width / 2, (b) => Math.min(40, b.height / 2));
+        // 80 = 稳妥避开吸顶 header（约 54px）之后的第一个内容行
+        const t2 = probe(dvEl, (b) => Math.min(30, b.width / 2), (b) => Math.min(80, Math.max(0, b.height / 2)));
+        const t3 = probe(drEl, (b) => b.width / 2, () => 30);
+        const r = el.getBoundingClientRect(), dv = dvEl.getBoundingClientRect(), dr = drEl.getBoundingClientRect();
+        const p1 = t1.pt, p2 = t2.pt, p3 = t3.pt;
+        const hit = t1.hit, dHit = t2.hit, drHit = t3.hit;
         return {
+          rects: {
+            tree: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+            diff: [Math.round(dv.left), Math.round(dv.top), Math.round(dv.width), Math.round(dv.height)],
+            drawer: [Math.round(dr.left), Math.round(dr.top), Math.round(dr.width), Math.round(dr.height)],
+            probeTree: [Math.round(p1.x), Math.round(p1.y)], probeDiff: [Math.round(p2.x), Math.round(p2.y)],
+            probeDrawer: [Math.round(p3.x), Math.round(p3.y)], ih: window.innerHeight, iw: window.innerWidth
+          },
           hitInTree: !!(hit && hit.closest('#fileTree')),
           hitTag: hit ? (hit.id || hit.className || hit.tagName) : null,
           diffHitInDiff: !!(dHit && dHit.closest('#diffView')),
@@ -392,7 +422,7 @@ function widestOverflow(page) {
       R.check(vp + ' 抽屉展开后不覆盖 diff 区（重叠面积 = 0）', gDiff.area === 0,
         '抽屉 ' + rectText(drawer) + ' × diff ' + rectText(openDiff) + ' → 重叠 ' + gDiff.w + '×' + gDiff.h);
       R.check(vp + ' 抽屉展开时文件树仍可点（elementFromPoint 命中 #fileTree 内元素）', ftDrawer.hitInTree,
-        '命中 ' + ftDrawer.hitTag);
+        '命中 ' + ftDrawer.hitTag + '；几何 ' + JSON.stringify(ftDrawer.rects));
       R.check(vp + ' 抽屉展开时 diff 区仍可点（没被透明层盖住）', ftDrawer.diffHitInDiff,
         '命中 ' + ftDrawer.diffHitTag + '；z: drawer=' + ftDrawer.zDrawer + ' rail=' + ftDrawer.zRail + ' file-title=' + ftDrawer.zFileTitle);
       R.check(vp + ' 抽屉自身在其区域内可交互（命中 #jrDrawer 内元素）', ftDrawer.drawerHitInDrawer, '命中测试失败');
@@ -408,8 +438,12 @@ function widestOverflow(page) {
       await page.waitForTimeout(400);
       const closed = await page.evaluate(() => {
         const el = document.getElementById('fileTree');
+        // 关闭抽屉后先把文件树滚进视口再测（窄屏纵向布局下它可能还在视口上方）
+        try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) { /* 忽略 */ }
         const r = el.getBoundingClientRect();
-        const hitAny = document.elementFromPoint(r.left + r.width / 2, r.top + Math.min(40, r.height / 2));
+        const hitAny = document.elementFromPoint(
+          Math.max(1, Math.min(window.innerWidth - 2, r.left + r.width / 2)),
+          Math.max(1, Math.min(window.innerHeight - 2, r.top + Math.min(40, r.height / 2))));
         const rows = [...document.querySelectorAll('#fileTree .titem.file')];
         // 挑第二行（第一行可能已是 active，看不出变化），先滚进可视区再按坐标点 —— 走的是真实命中路径
         const target = rows[1] || rows[0];

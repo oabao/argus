@@ -404,7 +404,10 @@ class Auth {
     if (err && rank(targetRole) !== rank(u.role)) return { ok: false, error: err };
     if (err && u.id !== actor.id && rank(u.role) >= rank(actor.role)) return { ok: false, error: err };
     if (u.id === actor.id && patch.role !== undefined && rank(patch.role) < rank('owner') && rank(u.role) >= rank('owner')) {
-      return { ok: false, error: '所有者不能降级自己（先用另一个所有者操作）', code: 'FORBIDDEN' };
+      // v2.15.23：这条**不**归为越权（不带 FORBIDDEN），保持 400。
+      // 理由：owner 完全有权降级任何人，只是不能对自己这么做 —— 和「不能删除自己」同类，
+      // 是自保护业务规则（防止系统失去最后一个所有者），不是「你没权限」。
+      return { ok: false, error: '所有者不能降级自己（先用另一个所有者操作）' };
     }
     if (patch.password !== undefined) {
       if (String(patch.password).length < 6) return { ok: false, error: '密码至少 6 位' };
