@@ -48,6 +48,16 @@ function ensureNote(h) {
   if (!top) { h.bodyV = 0; return h; }
   if (!h.bodyV || !findVersion(h.versions, h.bodyV)) h.bodyV = top;
   const cur = findVersion(h.versions, h.bodyV);
+  // v2.15.32（回归修复）：**外部直接改 body** 也要算一次编辑。
+  // 之前这里无条件用「当前版本正文」覆盖 h.body —— 于是任何绕过 appendNoteVersion 的写入
+  // （测试直接改 store JSON、脚本/外部工具改产物）都会被静默丢弃：写进去了，读出来还是旧的。
+  // 现在把「与当前版本不一致的 body」折成一条 external 版本，既保留外部写入，也不丢历史。
+  if (cur && typeof h.body === 'string' && h.body.trim() && h.body.trim() !== String(cur.body).trim()) {
+    const v = top + 1;
+    h.versions.push({ v, at: new Date().toISOString(), via: 'external', author: '', body: h.body });
+    h.bodyV = v;
+    return h;
+  }
   if (cur) h.body = cur.body;      // 平铺字段始终 = 当前查看版本（老代码读 body 不会错）
   return h;
 }
