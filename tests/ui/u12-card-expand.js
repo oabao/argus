@@ -469,6 +469,108 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
       }
     }
 
+    // ---------- v2.15.25：放大态位置锁（线上事故回归） ----------
+    // 事故现场：切了个界面后说明卡整个跑到视口左上角外，标题栏（含 ✕ / 收回）看不见，
+    // 而放大态按设计禁止拖动 → 用户既拖不回来也关不掉，只能 Esc。
+    // 根因：放大态曾用 left:50% + translate(-50%,-50%) 居中，只要有任何一条路径给它写了
+    // 内联 left/top（隐藏后 pinned 被清 → showCard 按锚点行写位置），内联压过 CSS，
+    // 卡片先被挪到锚点坐标、再被 translate 拉走半个身位，直接出屏。
+    // 修法：① CSS 用 inset:0 + margin:auto 居中并 !important 锁死位置；② 隐藏统一走 hideCard()，
+    // 隐藏前先收回放大态；③ showCard / reanchorCard 在放大态下绝不写内联位置。
+    // 这里从「结果」验：无论怎么把内联位置写脏，卡片都必须在视口内、居中、标题栏可见。
+    await page.evaluate(() => {
+      const sc = document.getElementById('selCard');
+      if (!sc.classList.contains('hidden')) document.getElementById('selClose').click();
+    });
+    await page.waitForTimeout(300);
+    // 用真实鼠标点改动行把说明卡叫回来（和应用内打开路径一致；programmatic .click() 不会触发锚点逻辑）
+    let rowNow = await page.$('#diffView tr[data-hunk-id]');
+    let rbNow = await rowNow.boundingBox();
+    await page.mouse.click(rbNow.x + 60, rbNow.y + rbNow.height / 2);
+    await page.waitForTimeout(700);
+    const reopened = await page.evaluate(() => !document.getElementById('card').classList.contains('hidden'));
+    if (!reopened) {
+      rowNow = await page.$('#diffView tr[data-hunk-id]');
+      rbNow = await rowNow.boundingBox();
+      await page.mouse.click(rbNow.x + 60, rbNow.y + rbNow.height / 2);
+      await page.waitForTimeout(700);
+    }
+    await page.evaluate(() => {
+      const c = document.getElementById('card');
+      if (!c.classList.contains('expanded')) document.getElementById('cardExpand').click();
+    });
+    await page.waitForTimeout(700);
+
+    const inViewport = () => page.evaluate(() => {
+      const c = document.getElementById('card');
+      const r = c.getBoundingClientRect();
+      const head = c.querySelector('.card-head').getBoundingClientRect();
+      return {
+        expanded: c.classList.contains('expanded'),
+        l: Math.round(r.left), t: Math.round(r.top), rr: Math.round(r.right), b: Math.round(r.bottom),
+        w: Math.round(r.width), h: Math.round(r.height), iw: window.innerWidth, ih: window.innerHeight,
+        headVisible: head.top >= 0 && head.bottom <= window.innerHeight && head.left >= 0 && head.right <= window.innerWidth,
+        inline: (c.style.left || '') + '|' + (c.style.top || '')
+      };
+    });
+    const fits = (g) => g.l >= -1 && g.t >= -1 && g.rr <= g.iw + 1 && g.b <= g.ih + 1;
+    const centered = (g) => Math.abs(g.l - (g.iw - g.w - g.l)) <= 4 && Math.abs(g.t - (g.ih - g.h - g.t)) <= 4;
+
+    // EXP-46：强行把内联位置写成事故里的坐标，卡片必须仍居中、标题栏可见（CSS 位置锁）
+    await page.evaluate(() => {
+      const c = document.getElementById('card');
+      c.style.left = '1012px'; c.style.top = '222px';
+    });
+    await page.waitForTimeout(250);
+    const locked = await inViewport();
+    await R.checkAsync('EXP-46 放大态被写入脏内联 left/top 后仍居中且在视口内（' +
+      locked.l + ',' + locked.t + ' ' + locked.w + '×' + locked.h + ' 视口 ' + locked.iw + '×' + locked.ih +
+      '；标题栏可见=' + locked.headVisible + '）',
+      locked.expanded && fits(locked) && centered(locked) && locked.headVisible, JSON.stringify(locked));
+
+    // EXP-47：放大态被外部隐藏（=划词小按钮压住卡片那条路径）后再叫回来，卡上不许留内联位置
+    await page.evaluate(() => {
+      const c = document.getElementById('card');
+      c.style.left = ''; c.style.top = '';    // 清掉 EXP-46 故意写脏的内联，验证「叫回来之后仍然是干净的」
+      c.classList.add('hidden');
+    });
+    await page.waitForTimeout(200);
+    const another = await page.$$('#diffView tr[data-hunk-id]');
+    if (another[1]) {
+      const ab = await another[1].boundingBox();
+      if (ab) await page.mouse.click(ab.x + 60, ab.y + ab.height / 2);
+    }
+    await page.waitForTimeout(700);
+    const afterReshow = await inViewport();
+    await R.checkAsync('EXP-47 放大态「被隐藏再叫回」后没有内联坐标、仍在视口内（inline=' +
+      afterReshow.inline + '）',
+      afterReshow.expanded && fits(afterReshow) && centered(afterReshow) && afterReshow.inline === '|',
+      JSON.stringify(afterReshow));
+
+    // EXP-48：放大态点 ✕ 关闭 → 不残留 expanded（下次打开就是常态浮层，不会带着放大态回来）
+    await page.evaluate(() => { const c = document.getElementById('card'); if (!c.classList.contains('expanded')) document.getElementById('cardExpand').click(); });
+    await page.waitForTimeout(500);
+    // 鼠标先离开改动行：行上有 hover 打开逻辑，指针停在行上时点 ✕ 关掉会立刻被 hover 重新打开
+    await page.mouse.move(6, 6);
+    await page.waitForTimeout(200);
+    await page.evaluate(() => document.getElementById('cardClose').click());
+    await page.waitForTimeout(600);
+    const closed = await page.evaluate(() => {
+      const c = document.getElementById('card');
+      return { hidden: c.classList.contains('hidden'), expanded: c.classList.contains('expanded'), inline: (c.style.left || '') + '|' + (c.style.top || '') };
+    });
+    const row3 = await page.$$('#diffView tr[data-hunk-id]');
+    if (row3[0]) {
+      const b3 = await row3[0].boundingBox();
+      if (b3) await page.mouse.click(b3.x + 60, b3.y + b3.height / 2);
+    }
+    await page.waitForTimeout(700);
+    const normalAgain = await inViewport();
+    await R.checkAsync('EXP-48 放大态点 ✕ 关闭后不残留 expanded，再打开是常态 420px 浮层（' +
+      JSON.stringify(closed) + ' → ' + normalAgain.w + 'px）',
+      closed.hidden && !closed.expanded && !normalAgain.expanded && normalAgain.w === 420 && fits(normalAgain),
+      JSON.stringify({ closed, normalAgain }));
+
     await R.checkAsync('EXP-25 全程无未捕获前端异常（' + errs.length + ' 条）', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
     const where = String((e && e.stack) || '').split('\n').slice(0, 3).join(' ⏎ ');

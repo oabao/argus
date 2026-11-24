@@ -2243,8 +2243,11 @@
     const rows = [...document.querySelectorAll('tr[data-hunk-id]')].filter(tr => tr.dataset.hunkId === id);
     if (!rows.length) return;
     clearTimeout(hideTimer);
-    card.classList.remove('hidden');
+    // v2.15.25：这里不再无脑 remove('hidden')。三个调用点都已先确认卡片是开着的；
+    // 而重渲染/预览回填是异步的，用户可能在等待期间点了 ✕ —— 原来这一行会把关掉的卡片
+    // 又「自己弹回来」（u12 EXP-48 实测）。保持打开状态由调用点负责，这里只负责重新定位。
     if (state.pinned) return;
+    if (card.classList.contains('expanded')) return;   // v2.15.25：放大态居中，别按锚点行挪它
     const rect = rows[0].getBoundingClientRect();
     const pos = clampFloatPos(card, rect.right + 16, rect.top - 8);
     card.style.left = pos.left + 'px';
@@ -2471,6 +2474,18 @@
     setExpanded(kind, !cardTarget(kind).classList.contains('expanded'));
   }
 
+  // v2.15.25：隐藏说明卡统一走这里 —— 先把放大态收回再隐藏。
+  // 线上事故链：放大态下卡片被某条路径（划词小按钮压住卡片 / 钉住被取消后鼠标移开）直接
+  // classList.add('hidden')，expanded 却还留着；之后点另一处改动 showCard 把卡片叫回来时
+  // pinned 已被清空 → 走了「按锚点行写内联 left/top」的分支。内联 left/top 压过 CSS 的居中，
+  // 卡片先被挪到锚点坐标、再被 translate 拉走半个身位 → 整张卡跑到视口左上角外，
+  // 标题栏（含 ✕ / 收回）看不见，而放大态按设计禁止拖动 → 用户出不来，只能靠 Esc。
+  // 现在两条腿：① 隐藏前必须收回放大态（这里）；② 放大态位置由 CSS !important 独占（styles.css）。
+  function hideCard() {
+    if (card.classList.contains('expanded')) setExpanded('card', false);
+    card.classList.add('hidden');
+  }
+
   // ---------- v2.15.24：放大态的显示偏好（隐藏左栏 / 字号）----------
   // 两个偏好都记在 localStorage：隐藏原文是「我要专心对话」的长期选择，字号更是个人偏好，
   // 每次打开都重设一遍会很烦。读写失败（隐私模式）一律静默忽略，不影响功能。
@@ -2576,7 +2591,10 @@
   function clampCardToViewport() {
     if (!card || card.classList.contains('hidden')) return;
     if (card.classList.contains('expanded')) {
-      applySplitWidth();   // v2.15.24：放大态不参与位置夹取，但要按新视口重算分栏宽度
+      // v2.15.25：放大态不参与位置夹取（居中由 CSS 独占），但要按新视口重算分栏宽度。
+      // 顺手把内联 left/top 清干净 —— 哪怕有历史遗留或未来新路径写了，也不会在下次收起时被写回。
+      card.style.left = ''; card.style.top = '';
+      applySplitWidth();
       return;
     }
     if (!state.currentHunkId) return;
@@ -2601,7 +2619,7 @@
     if (state.pinned || state.switching) return;
     // 触发时再查一次：定时的 250ms 里用户可能已点按钮/输入把卡片钉住
     hideTimer = setTimeout(() => {
-      if (!state.pinned && !state.switching) card.classList.add('hidden');
+      if (!state.pinned && !state.switching) hideCard();
     }, 250);
   }
   // 鼠标在卡片上时别收起；离开卡片后再延时收起
@@ -2633,7 +2651,10 @@
     // 换到另一处改动时正文回到顶部（正文是独立滚动区，否则会停在上一处的阅读位置）
     const bodyEl = $('cardBody');
     if (bodyEl) bodyEl.scrollTop = 0;
-    if (!state.pinned) {
+    // v2.15.24：放大态下换到另一处改动，左栏三段（代码/说明/发现）都要跟着换
+    // v2.15.25：放大态**绝不能**写内联 left/top —— 内联压过 CSS 居中，卡片会跑到视口外。
+    // 即使 pinned 被某条路径清了（划词小按钮压住卡片、钉住被取消），这里也必须守住。
+    if (!state.pinned && !card.classList.contains('expanded')) {
       const rect = anchorRow.getBoundingClientRect();
       const pos = clampFloatPos(card, rect.right + 16, rect.top - 8);
       card.style.left = pos.left + 'px';
@@ -2727,7 +2748,7 @@
 
   $('cardClose').addEventListener('click', () => {
     state.pinned = false;
-    card.classList.add('hidden');
+    hideCard();
     $('btnKeepHunk').classList.add('hidden');
     state.findNav = null; renderFindNav();   // 关卡片即退出「发现跳转」导航
     clearCardRef();                          // v2.15.24：换一处改动/关卡片，引用不该带到下一次
@@ -2754,7 +2775,7 @@
     const file = state.currentFile;
     if (!file) return;
     state.pinned = false;
-    card.classList.add('hidden');
+    hideCard();
     $('btnKeepHunk').classList.add('hidden');
     generateForPaths([file]);
   });
@@ -3083,7 +3104,7 @@
       const r = card.getBoundingClientRect();
       if (r.width && left < r.right && left + w > r.left && top < r.bottom && top + h > r.top) {
         clearTimeout(hideTimer);
-        card.classList.add('hidden');
+        hideCard();                 // v2.15.25：走统一入口，放大态先收回再隐藏（否则留下的 expanded 会害下次 showCard）
         state.pinned = false;
       }
     }
@@ -3119,7 +3140,7 @@
     hintOn = true;
     if (selCardEl.classList.contains('hidden') && !state.pinned) {
       clearTimeout(hideTimer);
-      card.classList.add('hidden');
+      hideCard();
     }
     followSelHint();
   }
@@ -3145,7 +3166,7 @@
   function openSelCard(ctx) {
     selCtxFull = String(ctx.code || '');
     clearTimeout(hideTimer);
-    card.classList.add('hidden');
+    hideCard();
     selId = ctx.id;
     selPinned = false;
     $('selFile').textContent = ctx.file;
@@ -3280,6 +3301,7 @@
     let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
     head.addEventListener('mousedown', e => {
       if (e.target.tagName === 'BUTTON') return;
+      if (selCardEl.classList.contains('expanded')) return;   // v2.15.25：放大态居中，不许拖（与说明卡同口径）
       dragging = true; selPinned = true;
       sx = e.clientX; sy = e.clientY;
       ox = selCardEl.offsetLeft; oy = selCardEl.offsetTop;
@@ -3313,7 +3335,7 @@
       hideSelHint();
       if (selRowOf(e.target)) {
         state.selecting = true;                 // 拖选期间不弹说明卡
-        if (!state.pinned) { clearTimeout(hideTimer); card.classList.add('hidden'); }
+        if (!state.pinned) { clearTimeout(hideTimer); hideCard(); }
       }
     }, true);
 
@@ -3520,7 +3542,7 @@
       await api('/api/store/clear', { key: state.key });
     } catch (e) { cfgError('清除失败：' + (e.message || String(e))); return; }
     state.store = null; state.threads = {}; state.storeError = null;
-    card.classList.add('hidden'); state.pinned = false;
+    hideCard(); state.pinned = false;
     updateCoverage(); renderFileList(); updateReviewBar({});
     refreshEstimate();
     toast('已清除记录，下次可重新生成');
@@ -6435,7 +6457,7 @@
       if (row) r = row.getBoundingClientRect();
     }
     state.pinned = false;
-    card.classList.add('hidden');
+    hideCard();
     openInlineComment(id, null, r);
   });
   // 行内评论浮层拖拽（与说明卡一致的体验）

@@ -529,11 +529,17 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 /* ===== v2.15.24：浮层放大态（说明卡 #card / 划词卡 #selCard 共用一套壳） =====
    为什么要有：420px 宽 + 追问记录 200px 高，第二轮问答就得翻历史；长回答（列表/代码块）在窄栏里
    频繁折行，读起来比看 diff 还累。放大后：左侧原文（带行号、命中行高亮），右侧说明 + 完整追问流 + 输入框。
-   定位交给 CSS（居中 + translate），所以 JS 展开时会清掉内联 left/top、收回时再写回。 */
+   v2.15.25：定位改成 inset:0 + margin:auto，**不再用 left:50% + translate(-50%,-50%)**。
+   原因（线上事故）：translate 方案下，只要有任何一条路径给卡片写了内联 left/top（内联优先级高于
+   样式表里的 left:50%），卡片就会先被挪到那个坐标、再被 translate 拉走半个身位 —— 视觉上直接
+   跑到视口左上角外，标题栏（带 ✕ / 收回按钮）看不见，而放大态按设计禁止拖动 → 用户完全出不来。
+   inset + margin:auto 居中不依赖位移变换，再配合 !important 把位置锁死：放大态的位置只归 CSS 管，
+   任何残留的内联 left/top 都无效（JS 仍会在展开时清理，这里只是兜底，双保险）。 */
 #card.expanded, #selCard.expanded {
   width: min(1200px, 94vw); max-width: min(1200px, 94vw);
   height: min(860px, 92dvh); max-height: none;
-  left: 50%; top: 50%; transform: translate(-50%, -50%);
+  left: 0 !important; top: 0 !important; right: 0 !important; bottom: 0 !important;
+  margin: auto !important; transform: none;
   padding: 0; overflow: hidden;
 }
 #card.expanded .card-head, #selCard.expanded .card-head {
