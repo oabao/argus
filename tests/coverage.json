@@ -3034,6 +3034,18 @@
         "app/test/journey_test.js"
       ],
       "note": "真实故障（33 处改动的评审）：① 骨架回答被 max_tokens 截断 → JSON 不完整 → 整条链路降级 order-by-path，33 个节点标题全退回改动摘要，可 order 明明就在那段文本里；② 填肉两批都 0/12，因为模型把 hunkId 写成 \"5cc0c136（src/app.js:12）\"，旧代码只认严格相等的键。修法：salvageOrder() 用 pickIds() 按出现顺序捡出「属于本次的」id（只照抄、不推断），救回后标 partial-order 而非 order-by-path，进度里写「已从文本里救回 N/M 步」；normalizeNodesPayload() 依次尝试严格键→去空白引号→值里的 id/hunkId/hunk→键内 8 位 id（大小写不敏感），nodes 为数组/序数键也能对齐，全批对不上时把模型实际用的键名带进进度。journey_test 38 条（新增 4 组）。"
+    },
+    {
+      "id": "JR-17",
+      "area": "走读旅程",
+      "title": "真实 agent 下的质量：禁止 agent 读工作区（版本不一致）、批内上限压到 6/20、节点模块名归一到骨架模块",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_test.js"
+      ],
+      "note": "用户反馈「走读旅程效果一直不好」，用真实 agent(claude)+真实模型(deepseek-flash) 在 /Users/zmb/study/starrocks 上（base origin/3.5.12_hotfix_20260210 → target ..._20260211，32 文件/65 处改动）复现并定位三件事：① agent 工作区是 4.0.11，diff 来自 3.5.12 hotfix，它 Grep 后得出「当前 HEAD 搜不到这些符号」并回解释而非 JSON（每次 14~20 步工具调用、30~117 秒）；② 填肉一批 12 处只写 4~7 处，60% 节点退回 header 摘要（patched 27/65）；③ 骨架给 6 个中文模块名、填肉写路径名 → 模块全被 normalizeModules 丢掉（0 个），36 个节点落「未归类」。修法：提示词加 NO_EXPLORE_NOTE（只用给定片段、不用工具）+ why 必填；BATCH_SIZE 12→6、SKELETON_BATCH 60→20；批内骨架失败重试一次；normalizeModules 不再丢弃未被引用的模块；alignModules/dirKeyOf 把节点模块名归一到骨架模块（完全一致→互相包含→路径包含→所在目录）。实测对比：骨架失败批 1→0、patched 27→10、模块 0→17（归一后收敛）、单次调用 30~117s→4~22s。"
     }
   ]
 }

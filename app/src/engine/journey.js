@@ -22,7 +22,8 @@ const { ensureStoreShape } = require('../core/contract');
 // ---- 契约常量（与 doc §2/§4 对齐；不新增「看起来合理」的阈值） ----
 const JOURNEY_VERSION = 1;
 const GAP_LINES = 40;          // 同文件行号差 > 40 视为「跳过了一段」
-const BATCH_SIZE = 12;         // ③ 填肉每批 hunk 上限
+const BATCH_SIZE = 6;          // ③ 填肉每批 hunk 上限（v2.15.37：12 → 6。实测本地 agent 一次给 12 条
+                               // 时只写得出 4~7 条，批越小越完整；6 条约 1.2k 输出，能一次给全）
 const KNOWLEDGE_MAX = 6;       // 基础知识点上限
 const MODULE_MAX = 40;         // 改动简介条目上限（防模型回一堆碎片模块）
 const T_MAX = 36;              // 节点标题字数上限
@@ -37,7 +38,8 @@ const PER_HUNK_OUT_TOKENS = 200; // 估价用（填肉每处约 200 输出）
 // v2.15.11：骨架一次调用能塞多少处改动。超过就拆成「先排文件 → 再排文件内」两阶段
 // （一次排 169 处，模型必然漏 id 或输出被 max_tokens 截断 → 必然降级 → 「重试永远没用」）。
 // 阈值允许用环境变量覆盖，测试用小值逼出分批路径；默认 60 是「一次调用输出规模仍然安全」的经验值。
-const SKELETON_BATCH = 60;
+const SKELETON_BATCH = 20;  // v2.15.37：60 → 20。60 处一批时模型只排得动 20 来个 id（实测漏 38 个），
+// 批内上限同时决定「多少处以上改走分批」：20 处约 1.5k 输出，能排全。
 const SKELETON_BATCH_ENV = 'CRG_SKELETON_BATCH';
 const NOTE_MAX = 200;            // stats.note 上限（一句人话原因，直接展示给用户）
 const NOTE_RAW_MAX = 120;        // note 里引用模型原始输出的上限
@@ -338,18 +340,86 @@ const MODULE_SUMMARY_KEYS = ['summary', 'desc', 'description', 'text'];
 function normalizeModules(raw, nodes) {
   const used = new Set(Object.values(nodes || {}).map(n => String((n && n.m) || '')));
   const out = [];
-  for (const m of Array.isArray(raw) ? raw : []) {
+  const list = Array.isArray(raw) ? raw : [];
+  // v2.15.37：**模型给的模块不再因为「没有节点引用它」被丢掉**。
+  // 实测（starrocks 65 处）：骨架给了 6 个模块，但填肉只填出 5 个节点的 m，剩下全落「未归类」，
+  // 于是 6 个模块被整份过滤成 0 —— 用户看到「本次没有模块划分」，可模型明明给了。
+  // 现在的口径：模型给的模块都保留（被引用的排前面），
+  // 节点里出现但模型没给模块的，用「该模块：本次改动涉及 N 处代码」补一条（往下 order 侧补）。
+  const push = (n, summary) => {
+    if (!n || out.some(x => x.n === n)) return;
+    let sm = summary || '';
+    if (sm && !/[。！？.!?）」』"]$/.test(sm)) sm += '。';
+    if (!sm) sm = n + '：本次改动涉及该模块的若干处代码。';
+    out.push({ n, summary: sm });
+  };
+  for (const m of list) {
     if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
     const n = pickField(m, MODULE_N_KEYS, 24);
     if (!n || !used.has(n)) continue;
-    if (out.some(x => x.n === n)) continue;
-    let summary = pickField(m, MODULE_SUMMARY_KEYS, 200);
-    if (summary && !/[。！？.!?）」』"]$/.test(summary)) summary += '。';
-    if (!summary) summary = n + '：本次改动涉及该模块的若干处代码。';
-    out.push({ n, summary });
+    push(n, pickField(m, MODULE_SUMMARY_KEYS, 200));
+    if (out.length >= MODULE_MAX) return out;
+  }
+  for (const m of list) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const n = pickField(m, MODULE_N_KEYS, 24);
+    if (!n) continue;
+    push(n, pickField(m, MODULE_SUMMARY_KEYS, 200));
     if (out.length >= MODULE_MAX) break;
   }
+  // 节点引用了、但模型没给 summary 的模块：补一条（顺序按首次出现）
+  for (const n of used) {
+    if (!n || n === '未归类' || out.length >= MODULE_MAX) continue;
+    push(n, '');
+  }
   return out;
+}
+
+// 兜底用的「目录键」：取文件所在目录的最后两段（fe/.../connector/jdbc/X.java → connector/jdbc）。
+// 比一级目录（fe / be）更有信息量，又不至于像完整路径那样碎。
+function dirKeyOf(file) {
+  const parts = String(file == null ? '' : file).split('/').filter(Boolean);
+  if (parts.length <= 1) return '根目录';
+  const dirs = parts.slice(0, -1);
+  return dirs.slice(Math.max(0, dirs.length - 2)).join('/');
+}
+
+// v2.15.37：把节点模块名归一到「骨架给的模块名」，并给没名字的节点兜底（零 token）。
+// 实测（starrocks 65 处）：骨架给的是中文模块名（「FE 函数注册与类型系统」），填肉写的是路径片段
+// （catalog / connector-jdbc）—— 两套名字并存 → 模块被撑成 17 个碎片、36 个节点落「未归类」。
+// 归一顺序：完全相等 → 与某个骨架模块名互相包含 → 文件路径包含模块名 → 一级目录兜底。
+function alignModules(nodesObj, modules, byId) {
+  const nodes = nodesObj && typeof nodesObj === 'object' ? nodesObj : {};
+  const mods = (Array.isArray(modules) ? modules : [])
+    .map(m => String((m && (m.n || m.name || m.module)) || '').trim())
+    .filter(n => n && n.length <= 60);
+  if (!mods.length) return 0;
+  let changed = 0;
+  for (const [id, node] of Object.entries(nodes)) {
+    if (!node || typeof node !== 'object') continue;
+    const cur = String(node.m || '').trim();
+    if (cur && mods.includes(cur)) continue;          // 已经对得上，不动
+    const file = String(((byId && byId[id]) || {}).file || ((byId && byId[id]) || {}).path || '');
+    let hit = '';
+    if (cur && cur !== '未归类') {
+      const lc = cur.toLowerCase();
+      for (const n of mods) {
+        const ln = n.toLowerCase();
+        if (ln.includes(lc) || lc.includes(ln)) { hit = n; break; }
+      }
+    }
+    if (!hit && file) {
+      let best = '';
+      for (const n of mods) {
+        const name = n.replace(/^\.?\//, '').replace(/\/+$/, '');
+        if (name && file.includes(name) && name.length > best.length) best = n;
+      }
+      hit = best;
+    }
+    if (!hit && file) hit = dirKeyOf(file);           // 目录兜底（connector/jdbc 这类，比 fe/be 有信息量）
+    if (hit && hit !== cur) { node.m = hit; changed++; }
+  }
+  return changed;
 }
 
 // ---- 契约收口：模型产出 → 可落盘的 journey ----
@@ -500,9 +570,19 @@ function planInnerBatches(hunks, limit) {
 }
 
 // ---- §5 提示词（逐条落在这里，别只写在文档里） ----
+// v2.15.37：**工作区版本 ≠ 本次对比版本**。本地 agent 的工作目录是仓库当前 checkout
+// （可能是别的分支/tag），而 diff 来自另外两个 ref。实测（starrocks 32 文件 / 65 处改动）：
+// agent 去 Read/Grep 找不到片段里的代码，于是回一段「当前 HEAD 里搜不到这些符号」的解释，
+// 既不是 JSON、也把上下文都烧在探索上（每次 14~20 次工具调用，单次 30~117 秒）。
+// 统一加这条硬约束：只看给定片段、不用工具，既纠正错误结论，也把单次耗时压到 10 秒级。
+const NO_EXPLORE_NOTE =
+  '【工作区说明 —— 必须遵守】你的工作目录可能**不是**本次对比的版本（diff 来自另外两个分支）。\n' +
+  '不要读工作区文件、不要 Grep 代码里有没有这些符号、不要用任何工具：你读到的会是另一个版本，\n' +
+  '据此下结论会错。一切判断只依据我下面给你的片段；片段没写的就别断言。直接作答，不要解释过程。';
 const SKELETON_SYSTEM =
   '你是资深代码走读向导，负责把一次代码评审的改动排成「人类读代码的顺序」。\n' +
-  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。\n' +
+  NO_EXPLORE_NOTE;
 
 const SKELETON_RULES = [
   '1. order 必须包含我给的**每一个** hunkId，且只包含这些 id（漏一个都算失败）。',
@@ -554,7 +634,8 @@ const SKELETON_BATCH_SHAPE = '输出格式（严格 JSON）：\n{"order":["8位i
 const PATCH_HUNK_MAX = 60;    // 补料最多列多少处改动（与骨架单批同量级，别把大 diff 整份塞进去）
 const PATCH_SYSTEM =
   '你是资深代码走读向导。这次只需要补「读懂这次改动必须知道的基础知识」，以及（若缺）模块划分。\n' +
-  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。\n' +
+  NO_EXPLORE_NOTE;
 const PATCH_RULES = [
   '1. knowledge 给 3~4 条**读懂这次改动必须知道**的概念/组件/协议；不要写本次改动的实现理由（那是每个节点的 why），' +
     '也不要复述代码改了什么。',
@@ -571,14 +652,17 @@ const PATCH_SHAPE =
 
 const MEAT_SYSTEM =
   '你是资深代码走读向导，正在为「走读顺序」里的每一处改动写节点文案。\n' +
-  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。\n' +
+  NO_EXPLORE_NOTE;
 
 const MEAT_RULES = [
   '1. t 写「做了什么」（≤36 字），不要写「优化了代码」这种空话。',
   '2. why 写「为什么在这个位置读它」（≤80 字）：它在链路里的角色、读它之前应该已经看懂什么。',
   '3. m 写所属模块名，尽量沿用骨架里已有的模块名，不要新造碎片模块。',
   '4. edges 只对我列出的「跳过说明」项输出：说明从前一节点跳到本节点时中间被跳过的逻辑（≤80 字），' +
-    '只能依据我给的区间信息写，禁止编造具体代码。'
+    '只能依据我给的区间信息写，禁止编造具体代码。',
+  // v2.15.37：实测 65 处里有一半节点只给了 t 没给 why → 抽屉里「为什么现在读」整列是空的
+  '5. **每一处都必须同时给 t 和 why**（why 不能空、不能写「略」）；m 用骨架里已有的模块名原文。'
 ].join('\n');
 
 const MEAT_SHAPE =
@@ -1152,6 +1236,33 @@ function createJourney(deps) {
         r = null;
         batchErr = reasonText(e.message);
       }
+      // v2.15.37：该批拿不出可用 order 时重试一次（填肉早就有这条，骨架没有）。
+      // 实测（starrocks）模型偶尔会回一段"我在工作区里搜不到这些代码"的解释而非 JSON ——
+      // 加一句更硬的约束再问一次，多数情况能拿回本批顺序，避免整批退回代码顺序。
+      const batchOrderOf = (rr) => {
+        const p = rr && rr.json;
+        if (!p || !Array.isArray(p.order)) return [];
+        const seen2 = new Set();
+        const got = [];
+        for (const rawId of p.order) {
+          const id = String(rawId);
+          if (!batchIds.has(id) || seen2.has(id)) continue;
+          got.push(id); seen2.add(id);
+        }
+        return got;
+      };
+      if (batchOrderOf(r).length < batch.length && !(ctx && ctx.isCanceled && ctx.isCanceled())) {
+        try {
+          const r2 = await askJson({
+            system: SKELETON_SYSTEM,
+            user: user + '\n\n注意：只输出 JSON，形如 ' + SKELETON_BATCH_SHAPE.split('\n').pop() +
+              '。order 必须包含上面每一个 hunkId（共 ' + batch.length + ' 个），不要输出任何解释文字、' +
+              '不要读取或搜索工作区文件。',
+            repoPath: payload.repo, ctx
+          });
+          if (batchOrderOf(r2).length > batchOrderOf(r).length) { r = r2; batchErr = ''; }
+        } catch (e) { /* 重试失败保留首轮结果 */ }
+      }
       if (r) {
         via = r.via || via;
         modelName = r.model || modelName;
@@ -1493,6 +1604,9 @@ function createJourney(deps) {
         ctx.report(`② 骨架完成：逻辑顺序 ${ordered.length} 步、模块 ${(sk.modules || []).length} 个、` +
           `知识点 ${(sk.knowledge || []).length} 条；需写跳过说明 ${pairs.length} 处`);
         const meat = await buildMeat(ordered, pairs, payload, ctx);
+        // v2.15.37：填肉常只给少数节点写 m，其余落「未归类」→ 用骨架模块名按路径兜底
+        const filledM = alignModules(meat.nodes, sk.modules, byId);
+        if (filledM && ctx) ctx.report(`  · ${filledM} 个节点的模块名已归一到骨架模块（填肉给的与骨架不一致）`);
         journey = normalizeJourney({
           order: sk.order, nodes: meat.nodes, edges: meat.edges,
           modules: sk.modules, knowledge: sk.knowledge
@@ -1616,6 +1730,9 @@ module.exports = {
   changedLinesOf,
   normalizeKnowledge,
   normalizeModules,
+  alignModules,
+  dirKeyOf,
+  fillModuleByPath: alignModules,
   mergeKnowledge,
   knowledgeWhyEmptyOf,
   slugOf,

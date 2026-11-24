@@ -282,7 +282,11 @@ function knowledgeModel(opts) {
     assert.ok(!j.nodes.ffffffff, '越界节点的文案不能落盘');
     assert.ok(!j.edges.ffffffff, '越界 edges 必须丢弃');
     assert.strictEqual(j.stats.patched, 0, '模型给全了就不算补齐，实际 ' + j.stats.patched);
-    assert.strictEqual(j.stats.modules, 1, '没有节点引用的模块要丢弃');
+    // v2.15.37：模型给的模块**不再**因为没有节点引用就被丢掉（实测 6 个模块被过滤成 0，
+    // 用户看到「没有模块划分」，可模型明明给了）。被引用的排前面，没引用的保留在后面。
+    assert.strictEqual(j.stats.modules, 3, '模型给的 2 个 + 节点引用了但没给 summary 的 docs 补 1 条，实际 ' + j.stats.modules);
+    assert.strictEqual(j.modules[0].n, 'src', '被节点引用的模块排最前');
+    assert.ok(j.modules.some(m => m.n === '不存在的模块'), '未被引用的模块保留在末尾');
     // 第一个节点没有「前一节点」→ 跳过说明无意义
     assert.ok(!j.edges.aaaaaaaa);
   });
@@ -645,12 +649,17 @@ function knowledgeModel(opts) {
   });
 
   await ok('骨架分批：只有 1 批失败 → degraded=partial-order（其余批照常排，note 说清哪批）', async () => {
-    const { llm, state } = fakeModel({ failStage2: [2] });      // 只让第 2 个批内调用失败
+    // v2.15.37 起批内失败会重试一次：这里让第 2 批的**两次**调用都失败，才是真的「这一批失败」
+    const { llm, state } = fakeModel({ failStage2: [2, 3] });
     const { j, pathOrder } = await bigRun(llm);
-    assert.strictEqual(state.stage2, 3, '169 处 / 60 应拆成 3 个批内调用，实际 ' + state.stage2);
+    // 批数由 SKELETON_BATCH 决定（v2.15.37 起默认 20，不再写死 60）：批数 + 失败那批重试 1 次
+    const perNow = require('../src/engine/journey').skeletonBatchLimit();
+    const expectCalls = Math.ceil(BIG_N / perNow) + 1;
+    assert.strictEqual(state.stage2, expectCalls, perNow + ' 处/批 → ' + Math.ceil(BIG_N / perNow) + ' 批 + 1 次重试，实际 ' + state.stage2);
     assert.strictEqual(j.stats.degraded, 'partial-order', '部分失败应标 partial-order，实际 ' + j.stats.degraded);
     assert.strictEqual(j.stats.batches.failed, 1, '失败批数：' + JSON.stringify(j.stats.batches));
-    assert.strictEqual(j.stats.batches.total, 4, '1 次文件级 + 3 次批内：' + JSON.stringify(j.stats.batches));
+    // batches 记「批次」不记「调用次数」：失败那批重试 1 次仍算同一批（stage2 已单独断言 4 次调用）
+    assert.strictEqual(j.stats.batches.total, 1 + Math.ceil(BIG_N / perNow), '1 次文件级 + 若干批内批：' + JSON.stringify(j.stats.batches));
     assert.strictEqual(j.order.length, BIG_N, '顺序仍必须完整覆盖');
     assert.ok(/1 批失败/.test(j.stats.note), 'note 要说清失败批数，实际：' + j.stats.note);
     assert.ok(j.stats.note.length <= 200, 'note 上限 200 字，实际 ' + j.stats.note.length);
@@ -790,7 +799,7 @@ function knowledgeModel(opts) {
     process.env.CRG_SKELETON_BATCH = '1';
     try {
       const { llm, state } = knowledgeModel({
-        failStage2: [2],
+        failStage2: [2, 3],      // 首轮 + 重试都失败，才是真的这一批失败
         patchKnowledge: [{ t: '模块作用域', lv: '概念', short: '模块顶层声明的绑定' }]
       });
       const { j } = await kJourney(llm, 'V');
