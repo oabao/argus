@@ -29,6 +29,7 @@ const VERS_DIR = path.join(DIR, 'versions');            // 导入的历史版本
 const DEV_DIR = path.join(ROOT, '.devwt');              // 开发隔离工作区（git worktree）
 const LOG_DIR = path.join(DIR, 'logs');                 // 站点进程 stdout/stderr
 const PID_FILE = path.join(DIR, 'app.pid');             // 站点进程 pid（管理服务自己重启后能接管）
+const DEV_FILE = path.join(DIR, 'dev-state.json');      // TDD 工作区状态（管理服务重启不丢进度）
 
 const DEFAULT_CFG = {
   managerHost: '127.0.0.1',
@@ -362,6 +363,22 @@ function guardPaths(patch, allowRe, allowLabel) {
   if (bad.length) return { ok: false, bad, error: '补丁动了不允许的路径（本步只允许 ' + allowLabel + '）：' + bad.slice(0, 6).join('、') };
   return { ok: true, paths };
 }
+function saveDev() {
+  try {
+    const snap = Object.assign({}, dev);
+    snap.rawAnswer = String(snap.rawAnswer || '').slice(0, 2000);
+    fs.writeFileSync(DEV_FILE, JSON.stringify(snap, null, 2), 'utf8');
+  } catch (e) { /* silent-ok: 状态写盘失败只影响重启后续跑，不影响当前流程 */ }
+}
+function loadDev() {
+  try {
+    const o = JSON.parse(fs.readFileSync(DEV_FILE, 'utf8'));
+    if (!o || !o.dir || !fs.existsSync(o.dir)) return;
+    Object.assign(dev, o);
+    pushLine('=== 恢复 TDD 工作区 ' + dev.branch + '（阶段 ' + (o.status || '?') + '） ===');
+  } catch (e) { /* silent-ok: 首次运行没有这个文件 */ }
+}
+
 function stageOf() {
   if (!dev.dir) return 'idle';
   if (dev.status === 'tests-drafted') return 'tests-confirm';
@@ -382,6 +399,7 @@ async function devOpen(goal) {
     id, dir, branch, status: 'opened', plan: '', testsPatch: '', implPatch: '',
     testOut: '', error: '', startedAt: Date.now(), testsConfirmedAt: '', redOut: '', greenOut: ''
   });
+  saveDev();
   return { ok: true, state: devState(), goal: String(goal || '') };
 }
 
@@ -395,6 +413,7 @@ async function devClose(discard) {
     id: null, dir: null, branch: null, status: 'idle', plan: '', testsPatch: '', implPatch: '',
     testOut: '', error: '', testsConfirmedAt: '', redOut: '', greenOut: ''
   });
+  try { fs.unlinkSync(DEV_FILE); } catch (e) { /* silent-ok: 已清理 */ }
   return { ok: true };
 }
 
@@ -541,9 +560,16 @@ const server = http.createServer(async (req, res) => {
           '· 用例要**先失败**（因为实现还不存在）：断言新行为，而不是断言现状。\n' +
           '· 每条断言名称带上可检索的前缀（例如 FEAT-01 …），并在文件头注释里写清这条用例在验证什么。\n' +
           '需求：\n' + goal;
-        const raw = await askBridge(q, dev.dir);
+        let raw = await askBridge(q, dev.dir);
         dev.rawAnswer = String(raw || '').slice(0, 8000);
-        const patch = extractPatch(raw);
+        let patch = extractPatch(raw);
+        if (!patch) {
+          // 模型有时会先解释原因、忘了给补丁（实测过）。自动要一次「只要补丁」，而不是直接失败。
+          raw = await askBridge(q + '\n\n【重要】你上一次只解释了原因、没有给补丁。现在**只输出 unified diff 补丁本身**：'
+            + '以 `diff --git` 或 `--- a/` 开头，不要任何解释文字、不要 markdown 围栏。', dev.dir);
+          dev.rawAnswer = String(raw || '').slice(0, 8000);
+          patch = extractPatch(raw);
+        }
         if (!patch) throw new Error('agent 没有给出可识别的补丁（回答前 200 字：' + String(raw || '').slice(0, 200).replace(/\s+/g, ' ') + '）');
         const guard = guardPaths(patch, TEST_PATH_RE, 'tests/ 与 app/test/（第一步只写测试）');
         if (!guard.ok) throw new Error(guard.error);
@@ -553,6 +579,7 @@ const server = http.createServer(async (req, res) => {
         const ap = await applyPatchText(patch, true);
         if (!ap.ok) throw new Error('用例补丁校验失败：' + ap.error);
         dev.status = 'tests-drafted';
+      saveDev();
         return json(res, 200, { ok: true, patch, paths: guard.paths, state: devState() });
       } catch (e) {
         dev.status = 'error'; dev.error = e.message;
@@ -570,6 +597,7 @@ const server = http.createServer(async (req, res) => {
       if (cm.code !== 0) return json(res, 200, { ok: false, error: '提交用例失败：' + (cm.err || cm.out).slice(0, 200) });
       dev.testsConfirmedAt = new Date().toISOString();
       dev.status = 'tests-confirmed';
+      saveDev();
       return json(res, 200, { ok: true, commit: (cm.out || '').trim().split('\n')[0], state: devState() });
     }
 
@@ -582,6 +610,7 @@ const server = http.createServer(async (req, res) => {
       const r = await sh(parts[0], parts.slice(1), { cwd: dev.dir });
       dev.redOut = (r.out + '\n' + r.err).trim().slice(-8000);
       dev.status = 'red-ran';
+      saveDev();
       // 红是**预期**：code!==0 说明新用例确实在失败；code===0 反而要提醒（可能用例没断到东西）
       return json(res, 200, { ok: true, expectFail: true, code: r.code, out: dev.redOut });
     }
@@ -594,6 +623,13 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req);
       const goal = String(b.goal || '').trim();
       if (!goal) return json(res, 400, { ok: false, error: '需求不能为空' });
+      // TDD 回喂：跑绿失败后允许再生成一次实现（补丁基于当前工作区状态，覆盖上一份）
+      const retryNote = (dev.status === 'green-failed' && dev.greenOut)
+        ? ('\n\n【上一轮跑绿失败 —— 先看这些失败再改】\n' +
+           dev.greenOut.split('\n').filter(l => /^\s+✗|失败项|结果：/.test(l)).slice(0, 12).join('\n') +
+           '\n注意：新用例本身已通过，失败的是仓库守卫（例如 g3 禁止静默 catch，确需吞掉要写 /* silent-ok: 原因 */）。' +
+           '只改实现侧，别动测试。\n')
+        : '';
       dev.status = 'impl-drafting'; dev.error = '';
       try {
         const q = '你是「智鉴 Argus v2」的资深工程师，现在处于 **TDD 第二步：让刚提交的用例变绿**。\n' +
@@ -608,10 +644,16 @@ const server = http.createServer(async (req, res) => {
           '· **绝不许改测试文件**（tests/、app/test/ 下的一律不许动）——改了会被拒绝；只能改实现让它符合用例。\n' +
           '· 不要动 data/、dist/、不要引入 npm 依赖、不要改 VERSION。\n' +
           '· 修根因，不要为了让断言过而写特例。\n' +
-          '需求：\n' + goal;
-        const raw = await askBridge(q, dev.dir);
+          '需求：\n' + goal + retryNote;
+        let raw = await askBridge(q, dev.dir);
         dev.rawAnswer = String(raw || '').slice(0, 8000);
-        const patch = extractPatch(raw);
+        let patch = extractPatch(raw);
+        if (!patch) {
+          raw = await askBridge(q + '\n\n【重要】你上一次只解释了原因、没有给补丁。现在**只输出 unified diff 补丁本身**：'
+            + '以 `diff --git` 或 `--- a/` 开头，不要任何解释文字、不要 markdown 围栏。', dev.dir);
+          dev.rawAnswer = String(raw || '').slice(0, 8000);
+          patch = extractPatch(raw);
+        }
         if (!patch) throw new Error('agent 没有给出可识别的补丁（回答前 200 字：' + String(raw || '').slice(0, 200).replace(/\s+/g, ' ') + '）');
         const guard = guardPaths(patch, IMPL_PATH_RE, 'app/（不含 app/data、app/test）、docs/、scripts/');
         if (!guard.ok) throw new Error(guard.error);
@@ -619,6 +661,7 @@ const server = http.createServer(async (req, res) => {
         const ap = await applyPatchText(patch, true);
         if (!ap.ok) throw new Error('实现补丁校验失败：' + ap.error);
         dev.status = 'impl-drafted';
+      saveDev();
         return json(res, 200, { ok: true, patch, paths: guard.paths, state: devState() });
       } catch (e) {
         dev.status = 'error'; dev.error = e.message;
@@ -638,6 +681,7 @@ const server = http.createServer(async (req, res) => {
       const r = await sh(parts[0], parts.slice(1), { cwd: dev.dir });
       dev.greenOut = (r.out + '\n' + r.err).trim().slice(-8000);
       dev.status = r.code === 0 ? 'green' : 'green-failed';
+      saveDev();
       return json(res, 200, { ok: r.code === 0, code: r.code, commit: (cm.out || '').trim().split('\n')[0], out: dev.greenOut });
     }
 
@@ -729,6 +773,7 @@ function adoptExisting() {
 
 function listen() {
   adoptExisting();
+  loadDev();
   const port = Number(process.argv[2]) || cfg.managerPort;
   server.listen(port, cfg.managerHost, () => {
     console.log('智鉴 Argus 平台管理服务已启动：http://' + cfg.managerHost + ':' + port);

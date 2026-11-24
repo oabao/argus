@@ -378,7 +378,7 @@
     idle: '未开工作区', opened: '工作区已建 · 等生成用例', 'tests-drafting': '① 正在生成用例补丁…',
     'tests-drafted': '① 用例补丁待你确认', 'tests-confirmed': '② 用例已冻结 · 可跑红/写实现',
     'red-running': '③ 正在跑红…', 'red-ran': '③ 跑红完成', 'impl-drafting': '④ 正在生成实现补丁…',
-    'impl-drafted': '④ 实现补丁待应用', green: '⑤ 跑绿通过 · 可提升到主线', 'green-failed': '⑤ 跑绿失败',
+    'impl-drafted': '④ 实现补丁待应用', green: '⑤ 跑绿通过 · 可提升到主线', 'green-failed': '⑤ 跑绿失败 · 可回喂重生成实现',
     error: '出错'
   };
   function renderDev(d, stage) {
@@ -399,7 +399,7 @@
     $('btnDevTests').disabled = dis || !hasWs || confirmed;
     $('btnDevConfirm').disabled = dis || !(d && d.testsPatch) || confirmed;
     $('btnDevRed').disabled = dis || !confirmed;
-    $('btnDevImpl').disabled = dis || !confirmed || !!(d && d.implPatch);
+    $('btnDevImpl').disabled = dis || !confirmed || (!!(d && d.implPatch) && d.status !== 'green-failed');
     $('btnDevGreen').disabled = dis || !(d && d.implPatch) || (d && d.status === 'green');
     $('btnDevDiff').disabled = dis || !hasWs;
     $('btnDevPromote').disabled = dis || !(d && d.status === 'green');

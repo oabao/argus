@@ -2974,6 +2974,18 @@
         "tests/ui/u13-versions.js"
       ],
       "note": "u13 7 条：老产物打开即 v1 且头部出现下拉+✎；点 ✎ 正文变 textarea 并出现保存/取消；保存后版本 +1、来源「人工」、正文立刻更新（本轮实测踩到服务端返回 cur、前端读 bodyV 导致「保存成功但正文还是旧的」，已对齐字段）；切历史 → 黄条出现、正文回旧、✎ 禁用；恢复 → 再 +1 且来源「恢复」；全程无前端异常。"
+    },
+    {
+      "id": "ASKHIST-01",
+      "area": "AI 说明",
+      "title": "追问带上多少轮历史可配置（settings.askHistoryMax：默认 6、非法回落 6、上限 20，/api/ask 与 /api/sel-ask 同口径）",
+      "type": "功能",
+      "priority": "P2",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c19-ask-history.js"
+      ],
+      "note": "TDD 五步产出：先写用例（只动 tests/）→ 人工确认冻结 → 跑红（5/10 失败）→ agent 生成实现（只动 app/src/http/api.js）→ 跑绿（52 组 0 失败）。实现为 askHistoryMaxOf(llm)：Number 解析失败/小于 1 回落 6，上限 20。跑绿时曾被 g3 守卫拦下（静默 catch），回喂后补了 silent-ok 注释。"
     }
   ]
 }

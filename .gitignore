@@ -15,3 +15,4 @@ manager/logs/
 manager/versions/
 manager/data-demo/
 .devwt/
+manager/dev-state.json
