@@ -2914,6 +2914,30 @@
         "app/test/diffparse_test.js"
       ],
       "note": "线上反馈：发现详情的「原始依据」停在「…明确写『等」，用户以为界面没渲染完。根因是契约层 evidence 按 200 字符 cleanStr 硬切、不加省略号。修法：新增 cleanText（截断补 …），evidence 上限 600、提示词口径 200→300 字（给模型留超写空间）；description/suggestion/title 同样改为留痕截断；界面在依据以 … 结尾时显示「依据超长，已截断（悬停可看全部）」并加 title。diffparse_test 断言：300 字完整保留、900 字截到 600 且以 … 结尾。"
+    },
+    {
+      "id": "CTX-01",
+      "area": "AI 说明",
+      "title": "追问/划词的上下文完整性：划词追问带该处改动上下文、截断如实标注、选区超限有提示",
+      "type": "修复",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c17-agent-context.js"
+      ],
+      "note": "用户实测疑问：划词追问传给后端的只有选中几行，上下文可能不全。核实：sel 产物原来只存 {file,lines,hunkHeader,code}，hunkContext 首次分析后即丢；客户端 hunkContextOf 固定取 hunk 头 120 行再截 1600 字符，提示词却写「完整改动」；说明卡追问的大 hunk（>120 行）不标注截断；选区超 80 行/6000 字符静默无反应。修法：sel 存 hunkContext；sel-ask 的模型消息带【该处改动的上下文】；上下文围绕选区取（200 行/6000 字符）并回报 total/shown，prompt 写「共 N 行、仅前 M 行」；/api/ask 同样标注 ctx.truncated；超限改为 toast 提示。c17 用假模型端点抓请求体断言。"
+    },
+    {
+      "id": "CTX-02",
+      "area": "本地 agent 桥接",
+      "title": "agent 模式：追问/划词必须回仓库核对（不得只看选中片段），并要求回答给「依据：文件:行」",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c17-agent-context.js"
+      ],
+      "note": "用户拍板：agent 必须读整仓库确认，核心是追问质量。实现：/api/sel-explain、/api/sel-ask、/api/ask 的 agentPayload.question 统一追加 AGENT_READ_DIRECTIVE ——「不要只依据我贴的片段；先 Read/Grep/git log 核对定义、调用方、下层实现与失败传导；回答末尾给依据：文件:行；读不到就说未能确认」。c17 用假桥接抓 /explain 的 payload 断言指令确实下发（含选中文本与用户问题）。"
     }
   ]
 }

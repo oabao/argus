@@ -2966,14 +2966,32 @@
   }
 
   // v2.7.0：从已加载的完整 hunks 里拼出某一处的上下文（划词分析用）
-  function hunkContextOf(filePath, hunkId) {
-    if (!hunkId) return '';
+  // v2.15.30：原来固定「从 hunk 头取 120 行、再截到 1600 字符」——比服务端还紧，而且选区在 hunk
+  // 后半段时几乎取不到相邻代码。现在围绕选区所在行取窗口，上限放宽到 200 行 / 6000 字符，
+  // 并回报「该 hunk 共多少行、实际给了多少行」，让服务端能如实告诉模型「有没有被截断」。
+  const HUNK_CTX_LINES = 200, HUNK_CTX_CHARS = 6000;
+  function hunkContextOf(filePath, hunkId, anchorLine) {
+    if (!hunkId) return { text: '', total: 0, shown: 0 };
     const full = state.fileCache.get(filePath);
-    if (!Array.isArray(full)) return '';
+    if (!Array.isArray(full)) return { text: '', total: 0, shown: 0 };
     const h = full.find(x => x && x.id === hunkId);
-    if (!h || !Array.isArray(h.lines) || !h.lines.length) return '';
+    if (!h || !Array.isArray(h.lines) || !h.lines.length) return { text: '', total: 0, shown: 0 };
+    const lines = h.lines;
+    const total = lines.length;
+    // 定位选区：hunk 行里带有行号，用 anchorLine 找到最接近的一行；找不到就从头开始
+    let start = 0;
+    if (anchorLine) {
+      const at = lines.findIndex(l => {
+        const m = /^\s*(\d+)/.exec(String(l));
+        return m && Number(m[1]) >= anchorLine;
+      });
+      if (at > 0) start = Math.max(0, at - Math.floor(HUNK_CTX_LINES / 3));
+    }
+    const picked = lines.slice(start, start + HUNK_CTX_LINES);
     const head = h.header ? h.header + '\n' : '';
-    return (head + h.lines.slice(0, 120).join('\n')).slice(0, 1600);
+    let text = (head + picked.join('\n'));
+    if (text.length > HUNK_CTX_CHARS) text = text.slice(0, HUNK_CTX_CHARS);
+    return { text, total, shown: picked.length, start };
   }
 
   function hunkHeadOf(tr) {
@@ -3013,7 +3031,11 @@
     if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
     const raw = String(sel.toString() || '');
     if (raw.trim().length < SEL_MIN_CHARS) return null;
-    if (raw.length > SEL_MAX_CHARS) return null;
+    if (raw.length > SEL_MAX_CHARS) {
+      // v2.15.30：原来是静默 return null —— 用户选多了只会觉得「选了没反应」。
+      toast('选区太大了（' + raw.length + ' 字符），请缩小到 ' + SEL_MAX_CHARS + ' 字符以内再问');
+      return null;
+    }
 
     const range = sel.getRangeAt(0);
     if (!range) return null;
@@ -3031,6 +3053,9 @@
       try { return range.intersectsNode(tr); } catch (e) { return tr === firstRow; }
     });
     if (!rows.length) rows = [firstRow];
+    if (rows.length > SEL_MAX_ROWS) {
+      toast('选区跨了 ' + rows.length + ' 行，最多支持 ' + SEL_MAX_ROWS + ' 行；已只取前 ' + SEL_MAX_ROWS + ' 行');
+    }
     rows = rows.slice(0, SEL_MAX_ROWS);
 
     const picked = rows.map(tr => selRowInfo(tr, range)).filter(Boolean);
@@ -3045,7 +3070,9 @@
     const hunkId = rows.map(tr => tr.dataset.hunkId).filter(Boolean)[0] || '';
     // v2.7.0：state.files 是轻量视图（liteFile，不含 diffText），从它取上下文永远是空串。
     // 改从已加载的完整 hunks（state.fileCache）里拼出这一处的代码，服务端才拿得到上下文。
-    const hunkContext = hunkContextOf(filePath, hunkId);
+    const anchorLine = nums.length ? nums[0] : 0;
+    const ctxPack = hunkContextOf(filePath, hunkId, anchorLine);
+    const hunkContext = ctxPack.text;
 
     const rect = range.getBoundingClientRect();
     const sc = scrollerXY();          // 页面绝对坐标的换算要基于真实滚动容器（main），window.scrollX/Y 恒为 0
@@ -3056,6 +3083,9 @@
       hunkHeader: hunkHeadOf(firstRow),
       code,
       hunkContext,
+      // v2.15.30：把「该处改动共多少行 / 实际给了多少行」一并上报，服务端才能如实告诉模型有没有截断
+      hunkTruncated: ctxPack.total,
+      hunkShown: ctxPack.shown,
       rows: picked.length,
       raw: raw.slice(0, 2000),
       rect,
@@ -3214,6 +3244,7 @@
       const r = await api('/api/sel-explain', {
         key: state.key, selId: ctx.id, file: ctx.file, lines: ctx.lines,
         hunkHeader: ctx.hunkHeader, code: ctx.code, hunkContext: ctx.hunkContext,
+        hunkTruncated: ctx.hunkTruncated || 0, hunkShown: ctx.hunkShown || 0,
         useKb: state.useKb, repo: state.repo
       });
       entry.a = r.answer;

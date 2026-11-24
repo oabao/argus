@@ -297,6 +297,22 @@ function isFuncLine(text, name) {
   return false;
 }
 
+// v2.15.30：本地 agent 模式的「必须读仓库」硬要求。
+// 用户诉求（原话）：追问质量是核心，agent 不能只看贴给它的几行，要自己去仓库里核对。
+// 这段会拼进 agent 的 question，最终进 CLI 的提示词；模型直连（没有仓库读权限）不走这条。
+const AGENT_READ_DIRECTIVE =
+  '【硬性要求】不要只依据我贴给你的片段作答。请先用 Read / Grep / git log 在这个仓库里核对：' +
+  '① 这段代码所在函数的完整实现与它调用的下层；② 相关变量的类型/来源；③ 谁调用它、失败会传导到哪里。' +
+  '核对这些之后再回答，并在回答末尾单起一行「依据：文件:行、文件:行」列出你实际读过并据以判断的位置。' +
+  '如果仓库里读不到关键部分，就明确说「未能确认 X」，不要凭片段推测。';
+
+// 给模型直连用的诚实标注：它看不到仓库，只有这几块材料
+function truncatedNote(truncated, shown) {
+  const total = Number(truncated) || 0;
+  if (!total || total <= (shown || 0)) return '';
+  return `（该处改动共 ${total} 行，以上仅为前 ${shown || 120} 行，后半部分未提供给你；如判断需要请说明「看不到后半部分」）`;
+}
+
 function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
 
@@ -1025,7 +1041,7 @@ function createApi(deps) {
         store.contexts = {};
         for (const f of files) {
           for (const h of f.hunks) {
-            store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
+            store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
           }
         }
         store.mr = mr;
@@ -1044,7 +1060,7 @@ function createApi(deps) {
       if (files.length) {
         store.contexts = {};
         for (const f of files) {
-          for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
+          for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
         }
       }
       store.mr = Object.assign({}, store.mr, mr);
@@ -1147,7 +1163,7 @@ function createApi(deps) {
         let store = await loadStore(key) || { repo: repoId, base: mr.sourceBranch, target: mr.targetBranch, hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
         store.mr = mr;
         store.contexts = {};
-        for (const f of files) for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
+        for (const f of files) for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
         store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: 0, at: new Date().toISOString() };
         await saveStore(key, store);
         const mode = (config.gitlab && config.gitlab.autoReview && config.gitlab.autoReview.mode) === 'parallel' ? 'parallel' : 'single';
@@ -1286,7 +1302,7 @@ function createApi(deps) {
       store.contexts = {};
       for (const f of files) {
         for (const h of f.hunks) {
-          store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
+          store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
         }
       }
       // v2.6.33（加固 1）：剪掉「幽灵条目」——重建 contexts 后，不在本轮 alive 集合里的
@@ -2298,7 +2314,8 @@ function createApi(deps) {
       const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
           kind: 'hunk', repoPath, filePath: ctx.file, header: ctx.header,
-          diffText: ctx.diffText, question,
+          diffText: ctx.diffText,
+          question: `${question}\n\n${AGENT_READ_DIRECTIVE}`,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
         messages: [
@@ -2306,6 +2323,7 @@ function createApi(deps) {
           {
             role: 'user',
             content: `文件：${ctx.file}\n位置：${ctx.header}\n\n【diff】\n${ctx.diffText}\n` +
+              (truncatedNote(ctx.truncated, ctx.lines) ? truncatedNote(ctx.truncated, ctx.lines) + '\n' : '') +
               (pre ? `【已有说明】\n${pre.body}\n` : '') +
               (kbRes.block || '') +
               (history ? `【之前的问答】\n${history}\n\n` : '') +
@@ -2351,6 +2369,8 @@ function createApi(deps) {
         agentPayload: {
           kind: 'selection', repoPath, filePath: file, header: lines,
           diffText: code, selectionText: code,
+          // v2.15.30：agent 必须自己去仓库核对（用户要求：不能只看选中片段）
+          question: AGENT_READ_DIRECTIVE,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
         messages: [
@@ -2364,8 +2384,11 @@ function createApi(deps) {
             role: 'user', content: [
               `文件：${file}`, lines ? `选中行：${lines}` : '', hunkHeader ? `所在 hunk：${hunkHeader}` : '',
               '', '【选中的代码（+ 新增行 / - 删除行 / 空格为上下文）】', code,
-              hunkContext ? `\n【该 hunk 的完整改动】\n${hunkContext}` : '',
-              kbRes.block || '', '', '请只针对【选中的代码】作答。'
+              // v2.15.30：原来这里写「完整改动」，但客户端只带该 hunk 的前若干行 —— 措辞改真，
+              // 并把「共多少行、给你的是前多少行」说清楚，避免模型以为看到了全部。
+              hunkContext ? `\n【该处改动的上下文（可能已截断）】\n${hunkContext}` : '',
+              (hunkContext ? truncatedNote(body.hunkTruncated, body.hunkShown) : ''),
+              kbRes.block || '', '', '请针对【选中的代码】作答；需要引用上下文时以【该处改动的上下文】为据，不要臆造未提供的内容。'
             ].filter(x => x !== '').join('\n')
           }
         ]
@@ -2374,6 +2397,9 @@ function createApi(deps) {
       const prev = sels[selId] || { thread: [] };
       sels[selId] = {
         file, lines, hunkHeader, code,
+        // v2.15.30：把改动的上下文一起存下来 —— 原来只存 code，导致「划词后的追问」
+        // 完全看不到这处改动的其余部分（用户反馈的核心问题）。
+        hunkContext: hunkContext || '',
         thread: [...(prev.thread || []), { q: null, a: r.answer, via: r.via, at: new Date().toISOString() }]
       };
       store.sels = sels;
@@ -2393,7 +2419,9 @@ function createApi(deps) {
       const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
           kind: 'selection', repoPath, filePath: sel.file, header: sel.lines,
-          diffText: sel.code, selectionText: sel.code, question,
+          diffText: sel.code, selectionText: sel.code,
+          // 追问也要求 agent 回仓库核对（含选择文本本身 + 用户的追问 + 硬要求）
+          question: `${question}\n\n${AGENT_READ_DIRECTIVE}`,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
         messages: [
@@ -2403,9 +2431,12 @@ function createApi(deps) {
             content: `文件：${sel.file || '未知'}\n${sel.lines ? '选中行：' + sel.lines + '\n' : ''}` +
               (sel.hunkHeader ? `所在 hunk：${sel.hunkHeader}\n` : '') +
               `\n【选中的代码】\n${sel.code}\n` +
+              (sel.hunkContext ? `\n【该处改动的上下文（可能已截断）】\n${sel.hunkContext}\n` : '') +
               (kbRes.block || '') +
               (history ? `\n【之前的问答】\n${history}\n` : '') +
-              `\n【用户问题】${question}`
+              `\n【用户问题】${question}` +
+              '\n\n（回答以【选中的代码】为准；需要引用周边实现时以【该处改动的上下文】为据，' +
+              '不要臆造未提供的内容；关键位置写成 文件:行。）'
           }
         ]
       }));
