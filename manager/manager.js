@@ -1,0 +1,543 @@
+#!/usr/bin/env node
+// manager.js —— 智鉴 Argus 平台管理服务（v1.0）
+//
+// 为什么单独一个进程：它负责「拉起/切换/重启站点」和「看日志」，站点代码改坏、起不来、
+// 端口被占的时候，它必须照样能用。所以这里**不 require 站点的任何模块**，只通过 HTTP + 文件
+// 与站点打交道（端口 / 版本目录 / data 目录）。
+//
+// 三个页签：
+//   1) 启动：选版本（源码工作区 / 已导入的历史版本）→ 设监听 IP 与端口 → 启动 / 停止 / 重启
+//   2) 日志：站点进程 stdout+stderr（实时）+ 站点自己的后台运行日志 data/logs/run-*.jsonl
+//            （站点挂了也能读，因为直接读盘）
+//   3) 开发：写需求 → agent 出计划 → agent 出补丁 → 隔离分支应用 → 跑测试 → 看 diff →
+//            提升到主线 / 丢弃回滚（P0：补丁走 git apply，agent 不需要写权限）
+//
+// 启动：node manager/manager.js [--port 8795]
+// 配置：manager/config.json（UI 里改也会写回这里）
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const { spawn, execFile } = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..');            // 仓库根（diff-review-v2）
+const APP_SRC = path.join(ROOT, 'app');                 // 源码工作区里的站点
+const DIR = __dirname;
+const CFG_FILE = path.join(DIR, 'config.json');
+const VERS_DIR = path.join(DIR, 'versions');            // 导入的历史版本：<name>/app/...
+const DEV_DIR = path.join(ROOT, '.devwt');              // 开发隔离工作区（git worktree）
+const LOG_DIR = path.join(DIR, 'logs');                 // 站点进程 stdout/stderr
+const PID_FILE = path.join(DIR, 'app.pid');             // 站点进程 pid（管理服务自己重启后能接管）
+
+const DEFAULT_CFG = {
+  managerHost: '127.0.0.1',
+  managerPort: 8795,
+  appHost: '127.0.0.1',
+  appPort: 8799,
+  dataDir: path.join(APP_SRC, 'data'),
+  version: 'source',
+  bridgeUrl: 'http://127.0.0.1:8790',
+  testCmd: 'node tests/run-all.js --fast',
+  autoRestart: false
+};
+
+// ---------------- 基础工具 ----------------
+function readCfg() {
+  try { return Object.assign({}, DEFAULT_CFG, JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'))); }
+  catch (e) { return Object.assign({}, DEFAULT_CFG); }
+}
+function writeCfg(cfg) {
+  try { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(CFG_FILE, JSON.stringify(cfg, null, 2), 'utf8'); }
+  catch (e) { /* silent-ok: 配置写失败只影响下次启动的默认值，当前进程用内存里的 */ }
+}
+let cfg = readCfg();
+
+function json(res, code, obj) {
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(obj));
+}
+function text(res, code, body, type) {
+  res.writeHead(code, { 'Content-Type': type || 'text/plain; charset=utf-8' });
+  res.end(body);
+}
+function readBody(req) {
+  return new Promise((resolve) => {
+    let buf = '';
+    req.on('data', c => { buf += c; if (buf.length > 2e6) req.destroy(); });
+    req.on('end', () => { try { resolve(buf ? JSON.parse(buf) : {}); } catch (e) { resolve({}); } });
+  });
+}
+function stamp() {
+  const d = new Date(); const p = n => (n < 10 ? '0' + n : n);
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+function dayStr(d) {
+  const x = d || new Date(); const p = n => (n < 10 ? '0' + n : n);
+  return x.getFullYear() + '-' + p(x.getMonth() + 1) + '-' + p(x.getDate());
+}
+function sh(cmd, args, opts) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, Object.assign({ maxBuffer: 8 * 1024 * 1024 }, opts || {}), (err, stdout, stderr) => {
+      resolve({ code: err ? (err.code == null ? 1 : err.code) : 0, out: String(stdout || ''), err: String(stderr || '') });
+    });
+  });
+}
+
+// ---------------- 进程管理 ----------------
+const st = {
+  child: null,
+  startedAt: 0,
+  lastExit: null,
+  lines: [],                 // 站点进程输出（环形）
+  logFile: '',
+  health: null,              // { ok, version, at, error }
+  timer: null
+};
+const LINE_MAX = 1200;
+
+function pushLine(s) {
+  String(s || '').split('\n').forEach(line => {
+    if (!line) return;
+    st.lines.push('[' + stamp().slice(11) + '] ' + line);
+    if (st.lines.length > LINE_MAX) st.lines.shift();
+  });
+  try {
+    if (st.logFile) fs.appendFileSync(st.logFile, s.endsWith('\n') ? s : s + '\n', 'utf8');
+  } catch (e) { /* silent-ok: 日志写盘失败不应影响站点运行 */ }
+}
+
+function entryOf(version) {
+  // source = 仓库里的 app；v:<name> = manager/versions/<name>/app
+  if (!version || version === 'source') return { dir: APP_SRC, label: '源码工作区（当前 HEAD）', kind: 'source' };
+  const name = String(version).replace(/^v:/, '');
+  const dir = path.join(VERS_DIR, name, 'app');
+  return { dir, label: name, kind: 'version' };
+}
+
+function listVersions() {
+  const out = [];
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_SRC, 'package.json'), 'utf8'));
+    out.push({ id: 'source', label: '源码工作区', desc: '当前仓库 app/（改了代码立即生效，适合开发）', version: pkg.version || '' });
+  } catch (e) {
+    out.push({ id: 'source', label: '源码工作区', desc: '当前仓库 app/', version: '' });
+  }
+  try {
+    for (const name of fs.readdirSync(VERS_DIR)) {
+      const dir = path.join(VERS_DIR, name, 'app');
+      if (!fs.existsSync(path.join(dir, 'server.js'))) continue;
+      let ver = '';
+      try { ver = fs.readFileSync(path.join(dir, 'VERSION'), 'utf8').trim(); } catch (e) { /* silent-ok: 老包可能没有 VERSION 文件 */ }
+      out.push({ id: 'v:' + name, label: name, desc: '已导入版本（' + dir + '）', version: ver });
+    }
+  } catch (e) { /* silent-ok: versions 目录还不存在 */ }
+  return out;
+}
+function listPackages() {
+  try {
+    return fs.readdirSync(path.join(ROOT, 'dist'))
+      .filter(f => /\.(tar\.gz|tgz)$/.test(f))
+      .sort().reverse().slice(0, 30);
+  } catch (e) { return []; }
+}
+
+function ensureSitePointer(appDir) {
+  // 站点从自己目录的 data/site.json 读数据目录指针；切换版本时不写它 = 新版本用空数据。
+  try {
+    const d = path.join(appDir, 'data');
+    fs.mkdirSync(d, { recursive: true });
+    const p = path.join(d, 'site.json');
+    const want = { dataDir: cfg.dataDir, codeDir: path.join(cfg.dataDir, 'repos'), createdAt: new Date().toISOString() };
+    let cur = null;
+    try { cur = JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { /* silent-ok: 首次启动没有这个文件 */ }
+    if (!cur || cur.dataDir !== want.dataDir) fs.writeFileSync(p, JSON.stringify(want, null, 2), 'utf8');
+  } catch (e) { /* silent-ok: 指针写失败时站点会用它自己的 data/，启动日志里能看到 */ }
+}
+
+async function portBusy(port) {
+  return new Promise((resolve) => {
+    const s = require('net').createServer();
+    s.once('error', () => resolve(true));
+    s.once('listening', () => s.close(() => resolve(false)));
+    s.listen(port, '127.0.0.1');
+  });
+}
+
+async function startApp() {
+  if (st.child) return { ok: false, error: '已经在运行（pid ' + st.child.pid + '）' };
+  const e = entryOf(cfg.version);
+  if (!fs.existsSync(path.join(e.dir, 'server.js'))) return { ok: false, error: '这个版本目录里没有 server.js：' + e.dir };
+  // 重启场景：旧进程收到 SIGTERM 后还要几百毫秒才释放端口 —— 等一下再说，别一上来就报占用
+  let busy = await portBusy(cfg.appPort);
+  for (let i = 0; busy && i < 12; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    busy = await portBusy(cfg.appPort);
+  }
+  if (busy) return { ok: false, error: '端口 ' + cfg.appPort + ' 已被其他进程占用（先停掉占用的实例，或换端口）' };
+  ensureSitePointer(e.dir);
+  try { fs.mkdirSync(LOG_DIR, { recursive: true }); } catch (e2) { /* silent-ok: 日志目录建不出来时后续 append 会失败并被吞掉 */ }
+  st.logFile = path.join(LOG_DIR, 'app-' + dayStr() + '.log');
+  const env = Object.assign({}, process.env, { CRV_HOST: cfg.appHost, CRV_PORT: String(cfg.appPort) });
+  const child = spawn(process.execPath, ['server.js', String(cfg.appPort)], { cwd: e.dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  st.child = child; st.startedAt = Date.now();
+  try { fs.writeFileSync(PID_FILE, String(child.pid), 'utf8'); } catch (e) { /* silent-ok: pid 文件写不了只是失去接管能力 */ }
+  pushLine('=== 启动 ' + e.label + ' · ' + cfg.appHost + ':' + cfg.appPort + ' · data=' + cfg.dataDir + ' ===');
+  child.stdout.on('data', d => pushLine(String(d)));
+  child.stderr.on('data', d => pushLine(String(d)));
+  child.on('exit', (code, sig) => {
+    st.lastExit = { code, sig, at: new Date().toISOString() };
+    pushLine('=== 进程退出 code=' + code + (sig ? ' signal=' + sig : '') + ' ===');
+    st.child = null;
+    try { if (String(fs.readFileSync(PID_FILE, 'utf8')).trim() === String(child.pid)) fs.unlinkSync(PID_FILE); } catch (e) { /* silent-ok: 已被清理 */ }
+    if (cfg.autoRestart && code !== 0) {
+      pushLine('=== 自动重启（autoRestart=on） ===');
+      setTimeout(() => { startApp().catch(() => {}); }, 1200);
+    }
+  });
+  // 等健康检查通过（最多 20s）
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    const h = await probe();
+    if (h.ok) return { ok: true, pid: child.pid };
+    if (!st.child) break;
+  }
+  return { ok: false, error: '进程已启动但未通过健康检查，看「日志 → 站点进程输出」' };
+}
+
+function stopApp() {
+  if (!st.child) return { ok: true, stopped: false };
+  const child = st.child;                 // 抓住当前这个，别在 3 秒后误杀「新起来的」
+  const pid = child.pid;
+  try { child.kill('SIGTERM'); } catch (e) { /* silent-ok: 进程可能已退出 */ }
+  setTimeout(() => {
+    try { if (st.child === child && !child.killed) child.kill('SIGKILL'); } catch (e) { /* silent-ok: 已退出 */ }
+  }, 3000);
+  // 立刻把引用摘掉：这样「停止 → 启动」不会因为 st.child 还在而被判定「已经在运行」
+  if (st.child === child) st.child = null;
+  return { ok: true, stopped: true, pid };
+}
+
+async function probe() {
+  const url = 'http://127.0.0.1:' + cfg.appPort + '/api/version';
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 2000);
+    const r = await fetch(url, { signal: ctrl.signal });
+    clearTimeout(t);
+    if (!r.ok) { st.health = { ok: false, at: new Date().toISOString(), error: 'HTTP ' + r.status }; return st.health; }
+    const j = await r.json().catch(() => ({}));
+    st.health = { ok: true, at: new Date().toISOString(), version: j.version || '', pid: j.pid, startedAt: j.startedAt };
+  } catch (e) {
+    st.health = { ok: false, at: new Date().toISOString(), error: '连不上（进程没起 / 端口不对）' };
+  }
+  return st.health;
+}
+
+function stateOf() {
+  return {
+    cfg: { appHost: cfg.appHost, appPort: cfg.appPort, dataDir: cfg.dataDir, version: cfg.version, bridgeUrl: cfg.bridgeUrl, testCmd: cfg.testCmd, autoRestart: !!cfg.autoRestart },
+    running: !!st.child,
+    pid: st.child ? st.child.pid : null,
+    uptimeSec: st.startedAt ? Math.round((Date.now() - st.startedAt) / 1000) : 0,
+    lastExit: st.lastExit,
+    health: st.health,
+    versions: listVersions(),
+    packages: listPackages(),
+    dev: devState()
+  };
+}
+
+// ---------------- 站点后台运行日志（直接读盘，站点挂了也能看） ----------------
+function runlogFiles() {
+  const dir = path.join(cfg.dataDir, 'logs');
+  try {
+    return fs.readdirSync(dir).filter(f => /^run-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).sort();
+  } catch (e) { return []; }
+}
+function tailRunlog(opts) {
+  const o = opts || {};
+  const files = runlogFiles();
+  if (!files.length) return { entries: [], files: [], note: '数据目录下还没有 logs/run-*.jsonl（站点里「设置 → 后台运行日志」开启后才会写）' };
+  const pick = files.slice(-2);
+  const out = [];
+  for (const f of pick) {
+    let txt = '';
+    try { txt = fs.readFileSync(path.join(cfg.dataDir, 'logs', f), 'utf8'); } catch (e) { continue; }
+    const lines = txt.split('\n').filter(Boolean).slice(-(Number(o.limit) || 300));
+    for (const line of lines) {
+      try {
+        const e = JSON.parse(line);
+        if (o.kind && e.kind !== o.kind) continue;
+        if (o.level && e.level !== o.level) continue;
+        if (o.q && JSON.stringify(e).toLowerCase().indexOf(String(o.q).toLowerCase()) < 0) continue;
+        out.push(e);
+      } catch (e2) { /* silent-ok: 末尾可能正在写的半行 */ }
+    }
+  }
+  return { entries: out.slice(-(Number(o.limit) || 300)), files };
+}
+
+// ---------------- 开发工作区（git worktree + 补丁） ----------------
+// P0 口径：agent 只出「计划」和「统一 diff 补丁」，由本服务在隔离分支上 `git apply` 并跑测试，
+// 人看完 diff 再「提升到主线」。这样不需要给 agent 写文件权限，改坏了也只需丢弃 worktree。
+const dev = { id: null, dir: null, branch: null, status: 'idle', plan: '', patch: '', testOut: '', error: '', startedAt: 0 };
+
+function devState() {
+  return {
+    id: dev.id, dir: dev.dir, branch: dev.branch, status: dev.status,
+    plan: dev.plan, patch: dev.patch, testOut: dev.testOut, error: dev.error,
+    startedAt: dev.startedAt, hasWorkspace: !!(dev.dir && fs.existsSync(dev.dir))
+  };
+}
+
+async function devOpen(goal) {
+  if (dev.dir) return { ok: false, error: '已有开发工作区，先「丢弃」再开新的' };
+  const id = 'd' + Date.now().toString(36);
+  try { fs.mkdirSync(DEV_DIR, { recursive: true }); } catch (e) { /* silent-ok: 已存在 */ }
+  const dir = path.join(DEV_DIR, id);
+  const branch = 'dev/' + id;
+  const r = await sh('git', ['-C', ROOT, 'worktree', 'add', '-b', branch, dir, 'HEAD'], { cwd: ROOT });
+  if (r.code !== 0) return { ok: false, error: '建隔离工作区失败：' + (r.err || r.out).slice(0, 300) };
+  Object.assign(dev, { id, dir, branch, status: 'opened', plan: '', patch: '', testOut: '', error: '', startedAt: Date.now() });
+  return { ok: true, state: devState(), goal: String(goal || '') };
+}
+
+async function devClose(discard) {
+  if (!dev.dir) return { ok: true };
+  const d = dev.dir, b = dev.branch;
+  await sh('git', ['-C', ROOT, 'worktree', 'remove', '--force', d]);
+  try { fs.rmSync(d, { recursive: true, force: true }); } catch (e) { /* silent-ok: 目录可能已被 worktree remove 清掉 */ }
+  if (discard !== false && b) await sh('git', ['-C', ROOT, 'branch', '-D', b]);
+  Object.assign(dev, { id: null, dir: null, branch: null, status: 'idle', plan: '', patch: '', testOut: '', error: '' });
+  return { ok: true };
+}
+
+// 调桥接（只读 agent）问一次，收集 SSE 里的文本
+async function askBridge(question, projectPath) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 300000);
+  try {
+    const res = await fetch(String(cfg.bridgeUrl).replace(/\/+$/, '') + '/explain', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'dev', projectPath, repoPath: projectPath, filePath: '', header: '', diffText: '', question, agentOptions: { agent: 'auto' } }),
+      signal: ctrl.signal
+    });
+    if (!res.ok) {
+      const t = await res.text().catch(() => '');
+      throw new Error('桥接拒绝请求 HTTP ' + res.status + '：' + t.slice(0, 200));
+    }
+    const reader = res.body.getReader(); const dec = new TextDecoder();
+    let buf = '', out = '';
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+        let ev = '', data = [];
+        chunk.split('\n').forEach(l => {
+          if (l.startsWith('event:')) ev = l.slice(6).trim();
+          else if (l.startsWith('data:')) data.push(l.slice(5).trim());
+        });
+        if (!data.length) continue;
+        let o = {}; try { o = JSON.parse(data.join('\n')); } catch (e) { o = { text: data.join('\n') }; }
+        if (ev === 'delta' && o.text) out += o.text;
+        else if (ev === 'error') throw new Error(o.message || 'agent 失败');
+      }
+    }
+    return out.trim();
+  } finally { clearTimeout(timer); }
+}
+
+// ---------------- HTTP 服务 ----------------
+const PAGE = fs.readFileSync(path.join(DIR, 'ui.html'), 'utf8');
+
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://localhost');
+  const p = u.pathname;
+  try {
+    if (p === '/' || p === '/index.html') return text(res, 200, PAGE, 'text/html; charset=utf-8');
+    if (p === '/api/state') {
+      await probe();
+      return json(res, 200, stateOf());
+    }
+    if (p === '/api/config' && req.method === 'POST') {
+      const b = await readBody(req);
+      for (const k of ['appHost', 'appPort', 'dataDir', 'version', 'bridgeUrl', 'testCmd']) {
+        if (b[k] !== undefined && b[k] !== '') cfg[k] = (k === 'appPort') ? Math.round(Number(b[k])) : String(b[k]);
+      }
+      if (b.autoRestart !== undefined) cfg.autoRestart = !!b.autoRestart;
+      writeCfg(cfg);
+      return json(res, 200, { ok: true, cfg });
+    }
+    if (p === '/api/start' && req.method === 'POST') return json(res, 200, await startApp());
+    if (p === '/api/stop' && req.method === 'POST') return json(res, 200, stopApp());
+    if (p === '/api/restart' && req.method === 'POST') {
+      stopApp();
+      return json(res, 200, await startApp());   // startApp 内部会等端口释放
+    }
+    if (p === '/api/import' && req.method === 'POST') {
+      const b = await readBody(req);
+      const file = String(b.file || '');
+      if (!/^argus-v[0-9.]+-(linux|windows)\.tar\.gz$/.test(file)) return json(res, 400, { ok: false, error: '文件名不认识：' + file });
+      const name = file.replace(/\.tar\.gz$/, '');
+      const dest = path.join(VERS_DIR, name);
+      try { fs.mkdirSync(dest, { recursive: true }); } catch (e) { /* silent-ok: 已存在 */ }
+      const r = await sh('tar', ['-xzf', path.join(ROOT, 'dist', file), '-C', dest, '--strip-components=1'], { cwd: ROOT });
+      if (r.code !== 0) return json(res, 500, { ok: false, error: '解压失败：' + (r.err || r.out).slice(0, 200) });
+      return json(res, 200, { ok: true, name: name, versions: listVersions() });
+    }
+    if (p === '/api/logs/child') {
+      const since = Number(u.searchParams.get('since') || 0);
+      return json(res, 200, { total: st.lines.length, lines: st.lines.slice(Math.max(0, since)), since: st.lines.length });
+    }
+    if (p === '/api/logs/app') {
+      const q = u.searchParams;
+      return json(res, 200, tailRunlog({ limit: q.get('limit'), kind: q.get('kind'), level: q.get('level'), q: q.get('q') }));
+    }
+
+    // ---- 开发页 ----
+    if (p === '/api/dev/open' && req.method === 'POST') {
+      const b = await readBody(req);
+      return json(res, 200, await devOpen(b.goal));
+    }
+    if (p === '/api/dev/plan' && req.method === 'POST') {
+      if (!dev.dir) return json(res, 400, { ok: false, error: '先「新建开发工作区」' });
+      const b = await readBody(req);
+      const goal = String(b.goal || '').trim();
+      if (!goal) return json(res, 400, { ok: false, error: '需求不能为空' });
+      dev.status = 'planning'; dev.error = '';
+      try {
+        const q = '你是「智鉴 Argus v2」的资深工程师。仓库就在你的工作目录里，请先 Read/Grep 摸清相关实现，然后只输出**变更计划**：\n' +
+          '1) 改哪些文件（相对路径）与每处改什么；2) 为什么这样改；3) 风险与需要回归的点；4) 建议的验证命令。\n' +
+          '暂时不要输出代码补丁。需求如下：\n' + goal;
+        dev.plan = await askBridge(q, dev.dir);
+        dev.status = 'planned';
+        return json(res, 200, { ok: true, plan: dev.plan, state: devState() });
+      } catch (e) {
+        dev.status = 'error'; dev.error = e.message;
+        return json(res, 200, { ok: false, error: e.message, state: devState() });
+      }
+    }
+    if (p === '/api/dev/patch' && req.method === 'POST') {
+      if (!dev.dir) return json(res, 400, { ok: false, error: '先「新建开发工作区」' });
+      const b = await readBody(req);
+      const goal = String(b.goal || '').trim();
+      if (!goal) return json(res, 400, { ok: false, error: '需求不能为空' });
+      dev.status = 'patching'; dev.error = '';
+      try {
+        const q = '你是「智鉴 Argus v2」的资深工程师。仓库就在你的工作目录里，请先 Read/Grep 核对真实代码，然后**只输出一个 unified diff 补丁**' +
+          '（git diff 格式，能直接被 `git apply` 应用；不要 markdown 围栏、不要解释文字）。\n' +
+          '硬约束：不要动 data/、不要动 dist/、不要引入 npm 依赖、不要改 VERSION；新增文件用 `--- /dev/null` 形式。\n' +
+          '需求：\n' + goal + (dev.plan ? '\n\n你之前的计划（可微调）：\n' + dev.plan : '');
+        const raw = await askBridge(q, dev.dir);
+        const patch = extractPatch(raw);
+        if (!patch) throw new Error('agent 没有给出可识别的补丁（需要 ```diff 或 diff --git 开头的内容）');
+        dev.patch = patch;
+        const chk = await applyPatch(true);
+        if (!chk.ok) throw new Error('补丁校验失败：' + chk.error);
+        dev.status = 'patched';
+        return json(res, 200, { ok: true, patch, state: devState() });
+      } catch (e) {
+        dev.status = 'error'; dev.error = e.message;
+        return json(res, 200, { ok: false, error: e.message, state: devState() });
+      }
+    }
+    if (p === '/api/dev/apply' && req.method === 'POST') {
+      if (!dev.patch) return json(res, 400, { ok: false, error: '还没有补丁' });
+      const r = await applyPatch(false);
+      if (!r.ok) { dev.error = r.error; return json(res, 200, { ok: false, error: r.error }); }
+      const c = await sh('git', ['-C', dev.dir, 'add', '-A']);
+      if (c.code !== 0) return json(res, 200, { ok: false, error: 'git add 失败：' + c.err.slice(0, 200) });
+      const cm = await sh('git', ['-C', dev.dir, 'commit', '-m', 'dev: ' + (cfg.version === 'source' ? 'agent patch' : 'agent patch'), '--no-verify']);
+      dev.status = 'applied';
+      const diff = await sh('git', ['-C', dev.dir, 'show', '--stat', '--oneline', 'HEAD']);
+      return json(res, 200, { ok: true, commit: (cm.out || '').trim().split('\n')[0], stat: diff.out, state: devState() });
+    }
+    if (p === '/api/dev/test' && req.method === 'POST') {
+      if (!dev.dir) return json(res, 400, { ok: false, error: '没有工作区' });
+      dev.status = 'testing'; dev.testOut = '';
+      const cmd = String(cfg.testCmd || 'node tests/run-all.js --fast');
+      const parts = cmd.split(/\s+/);
+      const r = await sh(parts[0], parts.slice(1), { cwd: path.join(dev.dir) });
+      dev.testOut = (r.out + '\n' + r.err).trim().slice(-8000);
+      dev.status = r.code === 0 ? 'tested' : 'testfailed';
+      return json(res, 200, { ok: r.code === 0, code: r.code, out: dev.testOut });
+    }
+    if (p === '/api/dev/diff') {
+      if (!dev.dir) return json(res, 400, { ok: false, error: '没有工作区' });
+      const d = await sh('git', ['-C', dev.dir, 'diff', 'HEAD~1', '--stat']);
+      const full = await sh('git', ['-C', dev.dir, 'diff', 'HEAD~1']);
+      return json(res, 200, { ok: true, stat: d.out, diff: full.out.slice(0, 200000) });
+    }
+    if (p === '/api/dev/promote' && req.method === 'POST') {
+      if (!dev.dir || !dev.branch) return json(res, 400, { ok: false, error: '没有工作区' });
+      const dirty = await sh('git', ['-C', ROOT, 'status', '--porcelain']);
+      if (dirty.out.trim()) return json(res, 200, { ok: false, error: '主线工作区有未提交改动，先处理干净再提升' });
+      const m = await sh('git', ['-C', ROOT, 'merge', '--no-ff', dev.branch, '-m', 'dev: 合并 ' + dev.branch]);
+      if (m.code !== 0) return json(res, 200, { ok: false, error: '合并失败：' + (m.err || m.out).slice(0, 300) });
+      return json(res, 200, { ok: true, note: '已合并到当前分支，重启站点后生效', state: devState() });
+    }
+    if (p === '/api/dev/close' && req.method === 'POST') {
+      const b = await readBody(req);
+      return json(res, 200, await devClose(b.discard !== false));
+    }
+
+    return json(res, 404, { error: 'not found' });
+  } catch (e) {
+    return json(res, 500, { error: (e && e.message) || String(e) });
+  }
+});
+
+function extractPatch(raw) {
+  const s = String(raw || '');
+  const fence = /```(?:diff|patch)?\s*([\s\S]*?)```/.exec(s);
+  const body = fence ? fence[1] : s;
+  const at = body.search(/^(diff --git |--- )/m);
+  if (at < 0) return '';
+  return body.slice(at).trim() + '\n';
+}
+async function applyPatch(checkOnly) {
+  if (!dev.dir || !dev.patch) return { ok: false, error: '没有补丁' };
+  const pf = path.join(dev.dir, '.argus-dev.patch');
+  try { fs.writeFileSync(pf, dev.patch, 'utf8'); } catch (e) { return { ok: false, error: '补丁写盘失败' }; }
+  const args = ['-C', dev.dir, 'apply', checkOnly ? '--check' : ''].filter(Boolean).concat([pf]);
+  const r = await sh('git', args);
+  try { if (!checkOnly) fs.unlinkSync(pf); } catch (e) { /* silent-ok: 临时补丁文件删不掉不影响结果 */ }
+  if (r.code !== 0) return { ok: false, error: (r.err || r.out).slice(0, 400) };
+  return { ok: true };
+}
+
+function adoptExisting() {
+  let pid = 0;
+  try { pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim()); } catch (e) { return; }
+  if (!pid) return;
+  try { process.kill(pid, 0); } catch (e) { return; }         // 不在了：什么都不做
+  // 用 shim 顶替 ChildProcess：只需 pid / kill，够本服务管理「停止/重启」
+  st.child = { pid, kill: (sig) => { try { process.kill(pid, sig); } catch (e2) { /* silent-ok: 已退出 */ } }, adopted: true };
+  st.startedAt = Date.now();
+  pushLine('=== 接管已在运行的站点 pid ' + pid + '（管理服务重启过；此前的 stdout 已丢失，之后的新输出继续记） ===');
+}
+
+function listen() {
+  adoptExisting();
+  const port = Number(process.argv[2]) || cfg.managerPort;
+  server.listen(port, cfg.managerHost, () => {
+    console.log('智鉴 Argus 平台管理服务已启动：http://' + cfg.managerHost + ':' + port);
+    console.log('  站点：' + cfg.appHost + ':' + cfg.appPort + ' · 版本 ' + cfg.version + ' · 数据 ' + cfg.dataDir);
+    console.log('  日志（站点进程输出）：' + LOG_DIR);
+    console.log('  提示：管理页只管「拉起/切版本/日志/开发」，站点代码改坏了它照样能开。');
+    // 启动时把过期的开发工作区清掉（只清没有 dev 记录的那些）
+    try {
+      if (fs.existsSync(DEV_DIR)) {
+        for (const name of fs.readdirSync(DEV_DIR)) {
+          const d = path.join(DEV_DIR, name);
+          if (dev.dir && d === dev.dir) continue;
+          console.log('  清理残留工作区：' + d);
+        }
+      }
+    } catch (e) { /* silent-ok: 清理只是提示 */ }
+  });
+}
+listen();

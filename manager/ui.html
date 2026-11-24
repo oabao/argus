@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智鉴 Argus · 平台管理</title>
+<style>
+  :root{
+    --bg:#f4f6f8; --panel:#fff; --text:#1b1f24; --muted:#6b7280; --faint:#9aa1ab;
+    --border:#e3e7ec; --border-2:#cfd5dc; --primary:#2563eb; --primary-soft:#eff4ff;
+    --ok:#15803d; --ok-soft:#e9f7ee; --warn:#b45309; --warn-soft:#fdf3e2; --err:#b91c1c; --err-soft:#fdeceb;
+    --code:#f7f8fa; --shadow:0 8px 24px rgba(16,24,40,.08);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#14161a; --panel:#1c1f24; --text:#e7e9ec; --muted:#98a0ab; --faint:#6d7580;
+      --border:#2a2f36; --border-2:#3a4048; --primary:#6b9bff; --primary-soft:#1b2740;
+      --ok:#4ade80; --ok-soft:#16281d; --warn:#f0b429; --warn-soft:#2b2314; --err:#ff7b72; --err-soft:#2b1a19;
+      --code:#171a1f; --shadow:0 8px 24px rgba(0,0,0,.45);
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}
+  header{display:flex;align-items:center;gap:12px;padding:10px 18px;background:var(--panel);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:5;flex-wrap:wrap}
+  header h1{font-size:15px;margin:0;font-weight:650}
+  .chip{font-size:11.5px;border-radius:999px;padding:1px 9px;border:1px solid var(--border-2);color:var(--muted);white-space:nowrap}
+  .chip.on{color:var(--ok);border-color:var(--ok);background:var(--ok-soft)}
+  .chip.off{color:var(--faint)}
+  .chip.err{color:var(--err);border-color:var(--err);background:var(--err-soft)}
+  .chip.warn{color:var(--warn);border-color:var(--warn);background:var(--warn-soft)}
+  nav{display:flex;gap:4px;margin-left:8px}
+  nav button{border:1px solid transparent;background:none;color:var(--muted);padding:4px 12px;border-radius:8px;cursor:pointer;font:inherit}
+  nav button.on{background:var(--primary-soft);color:var(--primary);border-color:var(--primary)}
+  main{padding:16px 18px 60px;max-width:1240px;margin:0 auto}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);padding:14px 16px;margin-bottom:14px}
+  .card h2{font-size:13px;margin:0 0 10px;color:var(--muted);font-weight:600;letter-spacing:.3px}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  label.f{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+  input,select,textarea{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--border-2);border-radius:7px;padding:5px 8px}
+  input[type=text],input[type=number]{min-width:150px}
+  textarea{width:100%;min-height:90px;resize:vertical;font-size:13px;line-height:1.65}
+  button{font:inherit;cursor:pointer;border-radius:7px;border:1px solid var(--border-2);background:var(--panel);color:var(--text);padding:5px 12px}
+  button:hover{border-color:var(--primary);color:var(--primary)}
+  button.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+  button.primary:hover{opacity:.92;color:#fff}
+  button.danger{color:var(--err);border-color:var(--err)}
+  button.danger:hover{background:var(--err-soft)}
+  button:disabled{opacity:.45;cursor:default}
+  .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+  .kv div{background:var(--code);border:1px solid var(--border);border-radius:9px;padding:8px 10px;font-size:12px}
+  .kv b{display:block;color:var(--muted);font-weight:500;font-size:11px;margin-bottom:2px}
+  pre{margin:0;background:var(--code);border:1px solid var(--border);border-radius:9px;padding:10px 12px;max-height:340px;overflow:auto;
+      font:12px/1.6 Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
+  .logbox{max-height:300px}
+  .hint{color:var(--muted);font-size:12px}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  @media(max-width:960px){.grid2{grid-template-columns:1fr}}
+  .tab{display:none} .tab.on{display:block}
+  .logline{font:12px/1.55 Menlo,Consolas,monospace;padding:1px 0;border-bottom:1px dashed transparent}
+  .logline.err{color:var(--err)} .logline.warn{color:var(--warn)}
+  .tree{font:12px/1.6 Menlo,Consolas,monospace;color:var(--muted);white-space:pre-wrap}
+  .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(10px);background:#1f2937;color:#fff;
+    padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:.2s;pointer-events:none;z-index:50}
+  .toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+<header>
+  <h1>智鉴 Argus · 平台管理</h1>
+  <span id="chipRun" class="chip off">读取中…</span>
+  <span id="chipVer" class="chip"></span>
+  <span id="chipHealth" class="chip"></span>
+  <nav>
+    <button data-tab="boot" class="on">启动</button>
+    <button data-tab="logs">日志</button>
+    <button data-tab="dev">开发</button>
+  </nav>
+  <span style="flex:1"></span>
+  <span class="hint" id="metaLine"></span>
+</header>
+
+<main>
+  <!-- ================= 启动 ================= -->
+  <section class="tab on" id="tab-boot">
+    <div class="card">
+      <h2>当前状态</h2>
+      <div class="kv">
+        <div><b>进程</b><span id="kRun">—</span></div>
+        <div><b>版本</b><span id="kVn">—</span></div>
+        <div><b>监听</b><span id="kAddr">—</span></div>
+        <div><b>健康检查</b><span id="kHealth">—</span></div>
+        <div><b>运行时长</b><span id="kUp">—</span></div>
+        <div><b>数据目录</b><span id="kData" style="word-break:break-all">—</span></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="primary" id="btnStart">启动</button>
+        <button id="btnStop">停止</button>
+        <button id="btnRestart">重启</button>
+        <label class="f" style="flex-direction:row;align-items:center;gap:6px">
+          <input type="checkbox" id="autoRestart"> 崩溃自动重启
+        </label>
+        <span class="hint" id="opMsg"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>启动参数</h2>
+      <div class="row">
+        <label class="f">版本
+          <select id="verSel" style="min-width:280px"></select>
+        </label>
+        <label class="f">监听 IP
+          <input type="text" id="appHost" placeholder="127.0.0.1">
+        </label>
+        <label class="f">端口
+          <input type="number" id="appPort" min="1" max="65535" style="min-width:110px">
+        </label>
+        <label class="f">数据目录
+          <input type="text" id="dataDir" style="min-width:420px;flex:1">
+        </label>
+        <button id="btnSave">保存参数</button>
+      </div>
+      <p class="hint" style="margin:10px 0 0">
+        · 切版本时会把「数据目录指针」写进该版本目录，账号 / 产物 / 知识库继续用同一份数据。<br>
+        · 监听 <code>0.0.0.0</code> 才会对局域网开放；只在本机用就留 <code>127.0.0.1</code>。<br>
+        · 端口被占时启动会直接报错并说明，不会把已有实例顶掉。
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>导入发布包为新版本</h2>
+      <div class="row">
+        <select id="pkgSel" style="min-width:320px"></select>
+        <button id="btnImport">解压为可启动版本</button>
+        <span class="hint">来自仓库 dist/ 的 tar.gz，解压到 manager/versions/&lt;名字&gt;/</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 日志 ================= -->
+  <section class="tab" id="tab-logs">
+    <div class="grid2">
+      <div class="card">
+        <h2>站点进程输出（启动/崩溃/请求报错）<span class="hint" id="childMeta"></span></h2>
+        <div class="row" style="margin-bottom:8px">
+          <label class="f" style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="followChild" checked> 自动跟随</label>
+          <button id="btnClearChild">清屏</button>
+        </div>
+        <pre class="logbox" id="childLog">（还没有输出）</pre>
+      </div>
+
+      <div class="card">
+        <h2>站点后台运行日志（data/logs/run-*.jsonl，站点挂了也能看）</h2>
+        <div class="row" style="margin-bottom:8px">
+          <label class="f">类型
+            <select id="lgKind">
+              <option value="">全部</option><option value="api">API</option>
+              <option value="model">模型</option><option value="agent">本地 agent</option>
+            </select>
+          </label>
+          <label class="f">级别
+            <select id="lgLevel">
+              <option value="">全部</option><option value="info">info</option>
+              <option value="warn">warn</option><option value="error">error</option>
+            </select>
+          </label>
+          <label class="f">关键字
+            <input type="text" id="lgQ" placeholder="路径 / 错误 / 模型名" style="min-width:160px">
+          </label>
+          <button id="btnLgRefresh">刷新</button>
+          <label class="f" style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="lgAuto" checked> 自动刷新</label>
+        </div>
+        <pre class="logbox" id="appLog">（读取中…）</pre>
+        <p class="hint" id="lgNote"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 开发 ================= -->
+  <section class="tab" id="tab-dev">
+    <div class="card">
+      <h2>需求 → agent 改代码（隔离分支，人在最后确认）</h2>
+      <textarea id="devGoal" placeholder="例如：在「评审发现」面板加一个「只看人工确认过的问题」筛选，默认关闭；筛选状态要记住。&#10;约束：不要改 data/，不要引入 npm 依赖，必须过 tests 里的相关用例。"></textarea>
+      <div class="row" style="margin-top:10px">
+        <button id="btnDevOpen">新建隔离工作区</button>
+        <button id="btnDevPlan">生成变更计划</button>
+        <button id="btnDevPatch">生成补丁</button>
+        <button class="primary" id="btnDevApply">应用补丁并提交（隔离分支）</button>
+        <button id="btnDevTest">跑测试</button>
+        <button id="btnDevDiff">查看 diff</button>
+        <span style="flex:1"></span>
+        <button id="btnDevPromote">提升到主线</button>
+        <button class="danger" id="btnDevClose">丢弃并清理</button>
+      </div>
+      <p class="hint" style="margin:8px 0 0" id="devMeta">未开工作区。</p>
+      <p class="hint" style="margin:4px 0 0">
+        P0 口径：agent 只出「计划 + 补丁」，由管理服务在 <code>.devwt/&lt;id&gt;</code>（独立 git 分支）上
+        <code>git apply</code> 并跑测试；你看完 diff 再「提升到主线」。改坏了只需「丢弃并清理」，主线不受影响。
+      </p>
+    </div>
+
+    <div class="grid2">
+      <div class="card"><h2>变更计划</h2><pre id="devPlan" style="min-height:120px">—</pre></div>
+      <div class="card"><h2>补丁</h2><pre id="devPatch" style="min-height:120px">—</pre></div>
+    </div>
+    <div class="grid2">
+      <div class="card"><h2>测试输出</h2><pre id="devTest" style="min-height:120px">—</pre></div>
+      <div class="card"><h2>diff</h2><pre id="devDiff" style="min-height:120px">—</pre></div>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  'use strict';
+  const $ = id => document.getElementById(id);
+  let toastTimer = 0;
+  function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('on'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove('on'),2000); }
+  async function api(p, body){
+    const opt = body === undefined ? {} : { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) };
+    const r = await fetch(p, opt);
+    const d = await r.json().catch(()=>({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    return d;
+  }
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+  // ---- 页签 ----
+  document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click', ()=>{
+    document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on', x===b));
+    document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on', t.id==='tab-'+b.dataset.tab));
+    // 切到日志页签立刻拉一次：不然要等 4 秒轮询，看到的是「（读取中…）」
+    if (b.dataset.tab === 'logs') { pollChild(); loadAppLog(); }
+    if (b.dataset.tab === 'dev') refresh();
+  }));
+
+  let S = null;
+  function renderState(s){
+    S = s;
+    $('chipRun').textContent = s.running ? ('运行中 · pid ' + s.pid) : '未运行';
+    $('chipRun').className = 'chip ' + (s.running ? 'on' : 'off');
+    const v = (s.versions||[]).find(x=>x.id===s.cfg.version);
+    $('chipVer').textContent = '版本 ' + (v ? (v.label + (v.version ? ' · v'+v.version : '')) : s.cfg.version);
+    const h = s.health || {};
+    $('chipHealth').textContent = h.ok ? ('健康 · v' + (h.version||'?')) : ('健康检查失败' + (h.error ? '：' + h.error : ''));
+    $('chipHealth').className = 'chip ' + (h.ok ? 'on' : (s.running ? 'warn' : 'off'));
+    $('metaLine').textContent = '管理服务 ' + location.host;
+
+    $('kRun').textContent = s.running ? ('运行中（pid ' + s.pid + '）') : (s.lastExit ? ('已退出 code=' + s.lastExit.code) : '未运行');
+    $('kVn').textContent = v ? (v.label + (v.version ? ' · v' + v.version : '')) : s.cfg.version;
+    $('kAddr').textContent = s.cfg.appHost + ':' + s.cfg.appPort;
+    $('kHealth').textContent = h.ok ? ('通过 · ' + (h.at||'').slice(11,19)) : (h.error || '—');
+    $('kUp').textContent = s.running ? (s.uptimeSec + ' 秒') : '—';
+    $('kData').textContent = s.cfg.dataDir;
+
+    $('btnStart').disabled = s.running;
+    $('btnStop').disabled = !s.running;
+    $('btnRestart').disabled = !s.running;
+    $('autoRestart').checked = !!s.cfg.autoRestart;
+
+    // 版本下拉（保持当前选择）
+    const sel = $('verSel');
+    if (sel.dataset.sig !== JSON.stringify((s.versions||[]).map(x=>x.id))) {
+      sel.innerHTML = (s.versions||[]).map(x=>'<option value="'+esc(x.id)+'">'+esc(x.label)+(x.version?(' · v'+esc(x.version)):'')+'</option>').join('');
+      sel.dataset.sig = JSON.stringify((s.versions||[]).map(x=>x.id));
+    }
+    sel.value = s.cfg.version;
+    if (document.activeElement !== $('appHost')) $('appHost').value = s.cfg.appHost;
+    if (document.activeElement !== $('appPort')) $('appPort').value = s.cfg.appPort;
+    if (document.activeElement !== $('dataDir')) $('dataDir').value = s.cfg.dataDir;
+
+    const pk = $('pkgSel');
+    if (pk.dataset.sig !== (s.packages||[]).join(',')) {
+      pk.innerHTML = (s.packages||[]).map(f=>'<option>'+esc(f)+'</option>').join('') || '<option value="">（dist/ 里没有 tar.gz）</option>';
+      pk.dataset.sig = (s.packages||[]).join(',');
+    }
+
+    // 开发状态
+    const d = s.dev || {};
+    $('devMeta').textContent = d.id
+      ? ('工作区 ' + d.branch + ' · 状态 ' + d.status + (d.hasWorkspace ? '' : '（目录已不存在）'))
+      : '未开工作区。';
+    $('btnDevPlan').disabled = !d.id || d.status === 'planning' || d.status === 'patching';
+    $('btnDevPatch').disabled = !d.id || d.status === 'planning' || d.status === 'patching';
+    $('btnDevApply').disabled = !d.patch;
+    $('btnDevTest').disabled = !d.id;
+    $('btnDevDiff').disabled = !d.id;
+    $('btnDevPromote').disabled = !d.id;
+    $('btnDevClose').disabled = !d.id;
+    if (d.plan) $('devPlan').textContent = d.plan;
+    if (d.patch) $('devPatch').textContent = d.patch.length > 20000 ? (d.patch.slice(0,20000)+'\n…（已截断）') : d.patch;
+    if (d.testOut) $('devTest').textContent = d.testOut;
+    if (d.error) $('devMeta').textContent += ' · 错误：' + d.error;
+  }
+
+  async function refresh(){ try { renderState(await api('/api/state')); } catch(e){ $('chipRun').textContent='管理服务连接失败'; $('chipRun').className='chip err'; } }
+
+  // ---- 启动操作 ----
+  async function op(path, label){
+    $('opMsg').textContent = label + '…';
+    try { const r = await api(path, {}); $('opMsg').textContent = r.ok ? (label + '成功') : (label + '失败：' + r.error); }
+    catch(e){ $('opMsg').textContent = label + '失败：' + e.message; }
+    await refresh();
+  }
+  $('btnStart').addEventListener('click', ()=>op('/api/start','启动'));
+  $('btnStop').addEventListener('click', ()=>op('/api/stop','停止'));
+  $('btnRestart').addEventListener('click', ()=>op('/api/restart','重启'));
+  $('autoRestart').addEventListener('change', async e=>{
+    try { await api('/api/config', { autoRestart: e.target.checked }); toast('已' + (e.target.checked?'开启':'关闭') + '崩溃自动重启'); } catch(err){ toast(err.message); }
+  });
+  $('btnSave').addEventListener('click', async ()=>{
+    try {
+      await api('/api/config', {
+        appHost: $('appHost').value.trim(), appPort: Number($('appPort').value),
+        dataDir: $('dataDir').value.trim(), version: $('verSel').value
+      });
+      toast('参数已保存' + (S && S.running ? '（改监听/端口需重启生效）' : ''));
+      refresh();
+    } catch(e){ toast('保存失败：' + e.message); }
+  });
+  $('btnImport').addEventListener('click', async ()=>{
+    const f = $('pkgSel').value; if (!f) return toast('没有可导入的包');
+    $('btnImport').disabled = true;
+    try { const r = await api('/api/import', { file: f }); toast('已导入 ' + r.name); await refresh(); }
+    catch(e){ toast('导入失败：' + e.message); }
+    finally { $('btnImport').disabled = false; }
+  });
+
+  // ---- 日志 ----
+  let childSince = 0;
+  async function pollChild(){
+    try {
+      const r = await api('/api/logs/child?since=' + childSince);
+      if (r.lines && r.lines.length) {
+        const box = $('childLog');
+        if (box.textContent === '（还没有输出）') box.textContent = '';
+        box.textContent += r.lines.join('\n') + '\n';
+        childSince = r.since;
+        if ($('followChild').checked) box.scrollTop = box.scrollHeight;
+      }
+      $('childMeta').textContent = ' · 共 ' + r.total + ' 行';
+    } catch(e){ /* 下次再试 */ }
+  }
+  $('btnClearChild').addEventListener('click', ()=>{ $('childLog').textContent = '（已清屏，新输出继续追加）'; });
+
+  async function loadAppLog(){
+    const q = new URLSearchParams();
+    if ($('lgKind').value) q.set('kind', $('lgKind').value);
+    if ($('lgLevel').value) q.set('level', $('lgLevel').value);
+    if ($('lgQ').value.trim()) q.set('q', $('lgQ').value.trim());
+    q.set('limit','300');
+    try {
+      const d = await api('/api/logs/app?' + q.toString());
+      const es = d.entries || [];
+      $('lgNote').textContent = es.length ? ('共 ' + es.length + ' 条 · 文件：' + (d.files||[]).join('、')) : (d.note || '暂无日志（站点里「设置 → 后台运行日志」开启后才会写）');
+      $('appLog').innerHTML = es.map(e=>{
+        const t = (e.ts||'').slice(11,19);
+        const sum = e.kind === 'api' ? ((e.method||'')+' '+(e.path||'')+' → '+(e.status==null?'?':e.status)+' · '+(e.ms||0)+'ms')
+          : e.kind === 'model' ? ((e.ok===false?'失败 ':'')+(e.model||'model')+' · '+((e.resChars||0))+' 字 · '+(e.ms||0)+'ms'+(e.err?(' · '+e.err):''))
+          : e.kind === 'agent' ? ((e.ok===false?'失败 ':'')+(e.agent||'agent')+(e.callKind?(' · '+e.callKind):'')+' · '+((e.resChars||0))+' 字'+(e.err?(' · '+e.err):''))
+          : (e.path || e.err || '');
+        return '<div class="logline '+(e.level||'')+'">'+esc(t)+'  ['+esc(e.kind||'')+']  '+esc(sum)+'</div>';
+      }).join('') || '<div class="hint">（没有匹配的日志）</div>';
+    } catch(e){ $('lgNote').textContent = '读取失败：' + e.message; }
+  }
+  $('btnLgRefresh').addEventListener('click', loadAppLog);
+  $('lgKind').addEventListener('change', loadAppLog);
+  $('lgLevel').addEventListener('change', loadAppLog);
+  let qT=0; $('lgQ').addEventListener('input', ()=>{ clearTimeout(qT); qT=setTimeout(loadAppLog, 400); });
+
+  // ---- 开发 ----
+  const devGoal = () => $('devGoal').value.trim();
+  async function devOp(path, label, extra){
+    $('devMeta').textContent = label + '…';
+    try {
+      const r = await api(path, Object.assign({ goal: devGoal() }, extra||{}));
+      if (r.ok === false) throw new Error(r.error || '失败');
+      toast(label + '完成');
+      if (r.plan) $('devPlan').textContent = r.plan;
+      if (r.patch) $('devPatch').textContent = r.patch;
+      if (r.out) $('devTest').textContent = r.out;
+      if (r.stat || r.diff) $('devDiff').textContent = (r.stat||'') + '\n' + (r.diff||'');
+    } catch(e){ toast(label + '失败：' + e.message); }
+    await refresh();
+  }
+  $('btnDevOpen').addEventListener('click', async ()=>{
+    if (!devGoal()) return toast('先写需求');
+    try { await api('/api/dev/open', { goal: devGoal() }); toast('工作区已建（隔离分支）'); } catch(e){ toast(e.message); }
+    await refresh();
+  });
+  $('btnDevPlan').addEventListener('click', ()=>devOp('/api/dev/plan','生成计划'));
+  $('btnDevPatch').addEventListener('click', ()=>devOp('/api/dev/patch','生成补丁'));
+  $('btnDevApply').addEventListener('click', async ()=>{
+    if (!confirm('把补丁应用到隔离分支并提交？主线不受影响，之后还能丢弃。')) return;
+    await devOp('/api/dev/apply','应用补丁');
+  });
+  $('btnDevTest').addEventListener('click', async ()=>{
+    $('devMeta').textContent = '跑测试（可能要几分钟）…';
+    await devOp('/api/dev/test','跑测试');
+  });
+  $('btnDevDiff').addEventListener('click', ()=>devOp('/api/dev/diff','读取 diff'));
+  $('btnDevPromote').addEventListener('click', async ()=>{
+    if (!confirm('把隔离分支合并到当前分支（主线）？合并后需要重启站点才生效。')) return;
+    await devOp('/api/dev/promote','合并到主线');
+  });
+  $('btnDevClose').addEventListener('click', async ()=>{
+    if (!confirm('丢弃这个工作区与分支？所有未合并的改动都会消失。')) return;
+    await devOp('/api/dev/close','丢弃');
+  });
+
+  // ---- 轮询 ----
+  refresh();
+  setInterval(refresh, 2000);
+  setInterval(pollChild, 1500);
+  setInterval(()=>{ if ($('lgAuto').checked && $('tab-logs').classList.contains('on')) loadAppLog(); }, 4000);
+})();
+</script>
+</body>
+</html>

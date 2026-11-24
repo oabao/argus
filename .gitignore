@@ -7,3 +7,11 @@ dist/
 # 测试报告是每次发版的产物，不进仓库（local 生成，打包时随包给出）
 tests/reports/*.json
 tests/reports/*.md
+
+# 平台管理服务的运行产物（配置模板保留在 manager/README.md，不提交本地端口/数据路径）
+manager/config.json
+manager/app.pid
+manager/logs/
+manager/versions/
+manager/data-demo/
+.devwt/
