@@ -32,6 +32,15 @@ copy_tree "$APP/public" "$STAGE/app/public"
 copy_tree "$APP/test" "$STAGE/app/test"
 mkdir -p "$STAGE/app/data"                    # 空数据目录，首次启动自行初始化
 
+# ---- 平台管理服务（v2.15.34 起随包发布）----
+# 只带运行必需的四件：manager.js / ui.html / login.html / README.md。
+# 不带 config.json（首次启动按默认生成）、versions/（导入的历史版本）、logs/、app.pid、dev-state.json。
+# 访问控制：管理页只认站点里的所有者账号，且默认只监听 127.0.0.1（详见 manager/README.md）。
+mkdir -p "$STAGE/manager"
+for f in manager.js ui.html login.html README.md; do
+  cp "$ROOT/manager/$f" "$STAGE/manager/$f"
+done
+
 # ---- 本地 agent 桥接（可选能力，开箱自动拉起；不装 CLI 时不影响纯模型模式）----
 # 桥接源码不在本仓库时用 BRIDGE_DIR 指定；平台按 app/src/engine/../../../local-agent/server.js 相对探测
 BRIDGE_DIR="${BRIDGE_DIR:-/Users/zmb/WorkBuddy/Claw/gitlab-diff-explainer/local-agent}"
@@ -47,8 +56,12 @@ fi
 # ---- 启动脚本与部署说明 ----
 cp "$ROOT/scripts/templates/start.sh" "$STAGE/start.sh"
 chmod +x "$STAGE/start.sh"
+# 管理服务启动脚本（v2.15.34）：管启停/切版本/日志/开发，站点挂了也能进
+cp "$ROOT/scripts/templates/start-manager.sh" "$STAGE/start-manager.sh"
+chmod +x "$STAGE/start-manager.sh"
 # Windows 版启动脚本随包附带：解压到 Windows 上可直接双击（同一套自检，Node 要求一致）
 [ -f "$ROOT/scripts/templates/start.bat" ] && cp "$ROOT/scripts/templates/start.bat" "$STAGE/start.bat"
+[ -f "$ROOT/scripts/templates/start-manager.bat" ] && cp "$ROOT/scripts/templates/start-manager.bat" "$STAGE/start-manager.bat"
 cp "$ROOT/scripts/templates/README-DEPLOY.md" "$STAGE/README.md"
 echo "$VERSION" > "$STAGE/VERSION"
 

@@ -76,6 +76,8 @@
     <button data-tab="dev">开发</button>
   </nav>
   <span style="flex:1"></span>
+  <span class="hint" id="whoLine"></span>
+  <button id="btnLogout" style="padding:3px 10px;font-size:12.5px">退出</button>
   <span class="hint" id="metaLine"></span>
 </header>
 
@@ -244,6 +246,8 @@
     const opt = body === undefined ? {} : { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) };
     const r = await fetch(p, opt);
     const d = await r.json().catch(()=>({}));
+    // 会话过期 / 未登录：统一回登录页（v2.15.34 起所有接口默认要求所有者会话）
+    if (r.status === 401 && d && d.needLogin) { location.replace('/login'); throw new Error('需要重新登录'); }
     if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
     return d;
   }
@@ -269,6 +273,8 @@
     $('chipHealth').textContent = h.ok ? ('健康 · v' + (h.version||'?')) : ('健康检查失败' + (h.error ? '：' + h.error : ''));
     $('chipHealth').className = 'chip ' + (h.ok ? 'on' : (s.running ? 'warn' : 'off'));
     $('metaLine').textContent = '管理服务 ' + location.host;
+    if (s.user) $('whoLine').textContent = '所有者 ' + (s.user.displayName || s.user.username) +
+      ' · 会话至 ' + new Date(s.user.exp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 
     $('kRun').textContent = s.running ? ('运行中（pid ' + s.pid + '）') : (s.lastExit ? ('已退出 code=' + s.lastExit.code) : '未运行');
     $('kVn').textContent = v ? (v.label + (v.version ? ' · v' + v.version : '')) : s.cfg.version;
@@ -381,6 +387,7 @@
   // ---- 开发（TDD，仅本地 agent）----
   const devGoal = () => $('devGoal').value.trim();
   const agentOk = () => !!(S && S.bridge && S.bridge.ok);
+  const gitOk = () => !!(S && S.env && S.env.git);
   const STAGE_LABEL = {
     idle: '未开工作区', opened: '工作区已建 · 等生成用例', 'tests-drafting': '① 正在生成用例补丁…',
     'tests-drafted': '① 用例补丁待你确认', 'tests-confirmed': '② 用例已冻结 · 可跑红/写实现',
@@ -416,13 +423,16 @@
   }
   function renderDev(d, stage) {
     const gate = $('devGate');
-    // 没有本地 agent：整页禁用并说明原因（用户明确要求）
-    gate.style.display = agentOk() ? 'none' : '';
-    if (!agentOk()) {
-      $('devGateMsg').textContent = (S && S.bridge && S.bridge.error) || '桥接不可用';
+    // 两种情况整页禁用：没有本地 agent（读不到仓库）；或者根本没有 git 仓库（发布包内）
+    const usable = agentOk() && gitOk();
+    gate.style.display = usable ? 'none' : '';
+    if (!usable) {
+      $('devGateMsg').textContent = !agentOk()
+        ? ((S && S.bridge && S.bridge.error) || '桥接不可用')
+        : '开发功能需要 git 仓库：它靠 git worktree 建隔离分支、靠补丁回滚，发布包里没有 .git。要用请在源码仓库里运行管理服务。';
       $('devBridgeUrl').value = (S && S.cfg && S.cfg.bridgeUrl) || '';
     }
-    const dis = !agentOk();
+    const dis = !usable;
     ['btnDevOpen','btnDevTests','btnDevImpl','btnDevDiff','btnDevPromote','btnDevClose','btnDevRed','btnDevGreen','btnDevConfirm']
       .forEach(id => { if ($(id)) $(id).disabled = false; });
 
@@ -445,7 +455,7 @@
       ? ('工作区 ' + d.branch + ' · 阶段 ' + (STAGE_LABEL[stage] || stage) +
          (confirmed ? ' · 用例已于 ' + (d.testsConfirmedAt || '').slice(11, 19) + ' 冻结' : '') +
          (d.error ? ' · 错误：' + d.error : ''))
-      : (agentOk() ? '未开工作区。先写需求 → 新建隔离工作区 → 生成用例补丁。' : '本地 agent 不可用，开发功能已禁用。');
+      : (usable ? '未开工作区。先写需求 → 新建隔离工作区 → 生成用例补丁。' : '当前环境不能开发：需要本地 agent' + (gitOk() ? '' : ' 且是 git 仓库') + '。');
     if (d && d.testsPatch) $('devTestsPatch').textContent = d.testsPatch.length > 20000 ? d.testsPatch.slice(0,20000)+'\n…（已截断）' : d.testsPatch;
     if (d && d.implPatch) $('devImplPatch').textContent = d.implPatch.length > 20000 ? d.implPatch.slice(0,20000)+'\n…（已截断）' : d.implPatch;
     if (d && d.redOut) $('devRed').textContent = d.redOut;
@@ -503,6 +513,12 @@
   $('btnDevClose').addEventListener('click', async () => {
     if (!confirm('丢弃工作区与分支？未合并的改动都会消失。')) return;
     await devOp('/api/dev/close', '丢弃');
+  });
+
+  // ---- 退出 ----
+  $('btnLogout').addEventListener('click', async () => {
+    try { await api('/api/mgr/logout', {}); } catch (e) { /* 已登出或会话失效，直接回登录页 */ }
+    location.replace('/login');
   });
 
   // ---- 轮询 ----

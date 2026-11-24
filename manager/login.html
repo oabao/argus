@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智鉴 Argus · 管理平台登录</title>
+<style>
+  :root{
+    --bg:#f4f6f8; --panel:#fff; --text:#1b1f24; --muted:#6b7280; --border:#e3e7ec; --border-2:#cfd5dc;
+    --primary:#2563eb; --err:#b91c1c; --err-soft:#fdeceb; --ok:#15803d; --ok-soft:#e9f7ee; --code:#f7f8fa;
+    --warn:#b45309; --warn-soft:#fdf3e2; --shadow:0 8px 24px rgba(16,24,40,.08);
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#14161a; --panel:#1c1f24; --text:#e7e9ec; --muted:#98a0ab; --border:#2a2f36; --border-2:#3a4048;
+      --primary:#6b9bff; --err:#ff7b72; --err-soft:#2b1a19; --ok:#4ade80; --ok-soft:#16281d; --code:#171a1f;
+      --warn:#f0b429; --warn-soft:#2b2314; --shadow:0 8px 24px rgba(0,0,0,.45);
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;
+    background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}
+  .card{width:100%;max-width:420px;background:var(--panel);border:1px solid var(--border);border-radius:14px;
+    box-shadow:var(--shadow);padding:26px 24px}
+  h1{font-size:16px;margin:0 0 4px;font-weight:650}
+  .sub{color:var(--muted);font-size:12px;margin:0 0 18px}
+  label{display:block;font-size:12px;color:var(--muted);margin:14px 0 5px}
+  input{width:100%;font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--border-2);
+    border-radius:8px;padding:9px 11px}
+  input:focus{outline:none;border-color:var(--primary)}
+  button{width:100%;margin-top:18px;font:inherit;cursor:pointer;border-radius:8px;border:1px solid var(--primary);
+    background:var(--primary);color:#fff;padding:9px 12px}
+  button:hover{opacity:.93}
+  button:disabled{opacity:.5;cursor:default}
+  button.ghost{background:var(--panel);color:var(--text);border-color:var(--border-2)}
+  button.ghost:hover{border-color:var(--primary);color:var(--primary)}
+  .msg{margin-top:14px;font-size:12.5px;padding:9px 11px;border-radius:8px;display:none}
+  .msg.on{display:block}
+  .msg.err{background:var(--err-soft);color:var(--err)}
+  .msg.ok{background:var(--ok-soft);color:var(--ok)}
+  .msg.warn{background:var(--warn-soft);color:var(--warn)}
+  .foot{margin-top:18px;font-size:11.5px;color:var(--muted);line-height:1.7}
+  code{background:var(--code);border:1px solid var(--border);border-radius:5px;padding:1px 5px;font-size:11.5px}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>智鉴 Argus · 平台管理</h1>
+  <p class="sub">管理平台只允许<b>所有者</b>账号进入（与站点同一个账号体系）。</p>
+
+  <!-- 正常登录 -->
+  <div id="loginBox">
+    <label>所有者用户名</label>
+    <input id="u" autocomplete="username" autocapitalize="off" spellcheck="false">
+    <label>密码</label>
+    <input id="p" type="password" autocomplete="current-password">
+    <button id="btnLogin">登录</button>
+  </div>
+
+  <!-- 首次引导：本机还没有所有者 -->
+  <div id="setupBox" class="hidden">
+    <div class="msg warn on" id="setupMsg"></div>
+    <p class="foot" style="margin-top:12px">
+      本站点还没有任何账号。第一个注册的账号会成为<b>所有者</b>：点下面的按钮把站点拉起来，
+      在站点页面右上角完成「创建所有者账号」，然后回到这里用那个账号登录。
+    </p>
+    <button id="btnBoot">启动站点</button>
+    <p class="foot" id="bootOut"></p>
+  </div>
+
+  <div class="msg" id="msg"></div>
+
+  <p class="foot">
+    · 口令校验在本机完成（读 <code>users.json</code>），不经过站点进程 —— 站点挂了也能进来修。<br>
+    · 登录状态是 HttpOnly 签名 cookie，12 小时后过期；换浏览器需要重新登录。<br>
+    · 管理平台能启停站点、能合并代码，不要把它的端口暴露到公网。
+  </p>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  function msg(t, kind) {
+    var m = $('msg'); m.textContent = t; m.className = 'msg on ' + (kind || 'err');
+  }
+  function api(p, body) {
+    return fetch(p, body === undefined ? {} : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) { return { ok: r.ok, status: r.status, d: d }; });
+    });
+  }
+
+  // 先问状态：已登录直接进；没有所有者就切到首次引导
+  api('/api/mgr/status').then(function (r) {
+    var s = r.d || {};
+    if (s.authenticated) { location.replace('/'); return; }
+    if (s.needSetup) {
+      $('loginBox').classList.add('hidden');
+      $('setupBox').classList.remove('hidden');
+      $('setupMsg').textContent = '本机还没有所有者账号（找不到可用的 ' + (s.usersFile || 'users.json') + '）';
+    } else {
+      setTimeout(function () { $('u').focus(); }, 60);
+    }
+  }).catch(function () { msg('连不上管理服务'); });
+
+  function doLogin() {
+    var u = $('u').value.trim(), p = $('p').value;
+    if (!u || !p) return msg('请填写用户名与密码');
+    $('btnLogin').disabled = true;
+    api('/api/mgr/login', { username: u, password: p }).then(function (r) {
+      if (r.ok) { msg('登录成功，正在进入…', 'ok'); location.replace('/'); return; }
+      msg((r.d && r.d.error) || ('登录失败（HTTP ' + r.status + '）'));
+      if (r.d && r.d.code === 'NEED_SETUP') {
+        $('loginBox').classList.add('hidden');
+        $('setupBox').classList.remove('hidden');
+        $('setupMsg').textContent = r.d.error;
+      }
+    }).catch(function (e) { msg('登录失败：' + e.message); })
+      .then(function () { $('btnLogin').disabled = false; });
+  }
+  $('btnLogin').addEventListener('click', doLogin);
+  $('p').addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
+  $('u').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('p').focus(); });
+
+  $('btnBoot').addEventListener('click', function () {
+    $('btnBoot').disabled = true;
+    $('bootOut').textContent = '正在启动站点…';
+    api('/api/mgr/boot', {}).then(function (r) {
+      if (r.ok && r.d && r.d.ok !== false) {
+        var addr = r.d.addr || '';
+        $('bootOut').textContent = '站点已启动' + (addr ? '：' + addr : '') + '。去站点页面创建所有者账号，然后回这里登录。';
+        msg('站点已启动，请到站点创建所有者账号', 'ok');
+      } else {
+        $('bootOut').textContent = '启动失败：' + ((r.d && r.d.error) || ('HTTP ' + r.status));
+      }
+    }).catch(function (e) { $('bootOut').textContent = '启动失败：' + e.message; })
+      .then(function () { $('btnBoot').disabled = false; });
+  });
+})();
+</script>
+</body>
+</html>

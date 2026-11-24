@@ -19,12 +19,15 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 
-const ROOT = path.resolve(__dirname, '..');            // 仓库根（diff-review-v2）
+const ROOT = path.resolve(__dirname, '..');            // 仓库根（diff-review-v2）/ 发布包根
 const APP_SRC = path.join(ROOT, 'app');                 // 源码工作区里的站点
 const DIR = __dirname;
-const CFG_FILE = path.join(DIR, 'config.json');
+// 配置路径可被 MGR_CFG 覆盖：测试用临时目录起独立管理实例，不碰本机真实配置
+const CFG_FILE = process.env.MGR_CFG ? path.resolve(process.env.MGR_CFG) : path.join(DIR, 'config.json');
+const KEY_FILE = path.join(path.dirname(CFG_FILE), 'session.key');   // 会话签名密钥（0600）
 const VERS_DIR = path.join(DIR, 'versions');            // 导入的历史版本：<name>/app/...
 const DEV_DIR = path.join(ROOT, '.devwt');              // 开发隔离工作区（git worktree）
 const LOG_DIR = path.join(DIR, 'logs');                 // 站点进程 stdout/stderr
@@ -53,6 +56,112 @@ function writeCfg(cfg) {
   catch (e) { /* silent-ok: 配置写失败只影响下次启动的默认值，当前进程用内存里的 */ }
 }
 let cfg = readCfg();
+
+// ---------------- 鉴权（v2.15.34） ----------------
+// 设计口径：管理页只给**站点里已有的所有者账号**打开，且必须在本机登录。
+//
+// 为什么不复用站点的会话 cookie：站点会话是站点进程内存里的（重启即失效），而且浏览器 cookie
+// 不按端口隔离 —— 站点一挂就进不了管理页，而「站点挂了要进去修」正是本服务存在的理由。
+// 所以这里自己验口令（读 <数据目录>/users.json，用站点同一套 scrypt 口径）并自己签会话。
+//
+// 默认拒绝：除下面 PUBLIC 里列的少数入口，所有路径先验会话。新增接口不需要记得配权限，漏配也不会裸奔。
+const COOKIE = 'argus_mgr';
+const SESSION_TTL_MS = 12 * 3600 * 1000;
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCK_MS = 10 * 60 * 1000;
+const PUBLIC_PATHS = new Set(['/login', '/api/mgr/status', '/api/mgr/login', '/api/mgr/boot', '/favicon.ico']);
+const loginFails = new Map();     // ip|user -> {count, until}
+const revoked = new Set();        // 登出的 jti（内存级：重启即清，够用且不落盘）
+let lastBootAt = 0;               // 首次引导「拉起站点」的节流时间戳
+
+let KEY = null;
+function sessionKey() {
+  try {
+    const hex = fs.readFileSync(KEY_FILE, 'utf8').trim();
+    if (/^[0-9a-f]{64,}$/i.test(hex)) return Buffer.from(hex, 'hex');
+  } catch (e) { /* silent-ok: 首次运行还没有密钥文件，下面生成 */ }
+  const buf = crypto.randomBytes(32);
+  try { fs.writeFileSync(KEY_FILE, buf.toString('hex') + '\n', { mode: 0o600 }); }
+  catch (e) { /* silent-ok: 写不了就只在本进程用，重启后所有人重新登录（不影响安全性，只影响续期） */ }
+  return buf;
+}
+const keyOf = () => (KEY || (KEY = sessionKey()));
+
+const b64u = (b) => Buffer.from(b).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64u = (s) => Buffer.from(String(s).replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+
+// 签发 / 校验（纯函数 + 显式 now，自检与用例可以钉住过期、篡改、非 owner 三种拒绝）
+function signSession(user, nowMs) {
+  const payload = {
+    u: user.username, r: user.role, d: user.displayName || user.username,
+    jti: crypto.randomBytes(8).toString('hex'), iat: nowMs, exp: nowMs + SESSION_TTL_MS
+  };
+  const body = b64u(JSON.stringify(payload));
+  const sig = b64u(crypto.createHmac('sha256', keyOf()).update(body).digest());
+  return { token: body + '.' + sig, payload };
+}
+function verifySession(token, nowMs) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const want = b64u(crypto.createHmac('sha256', keyOf()).update(parts[0]).digest());
+  const a = Buffer.from(parts[1]), b = Buffer.from(want);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;   // 篡改/换密钥
+  let p = null;
+  try { p = JSON.parse(unb64u(parts[0]).toString('utf8')); } catch (e) { return null; }
+  if (!p || typeof p.exp !== 'number' || p.exp < nowMs) return null;         // 过期
+  if (p.r !== 'owner') return null;                                          // 只有所有者能进管理页
+  if (p.jti && revoked.has(p.jti)) return null;                              // 已登出
+  return p;
+}
+function cookieOf(req, name) {
+  for (const part of String((req.headers && req.headers.cookie) || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return '';
+}
+function whoami(req) { return verifySession(cookieOf(req, COOKIE), Date.now()); }
+
+// 账号来源：站点的 users.json（与 app/src/core/auth.js 同一套哈希口径）
+const usersFile = () => path.join(String(cfg.dataDir || ''), 'users.json');
+function readUsers() {
+  try { return JSON.parse(fs.readFileSync(usersFile(), 'utf8')).users || []; }
+  catch (e) { return []; }
+}
+function activeOwners() {
+  return readUsers().filter(u => u && u.role === 'owner' && !u.disabled);
+}
+const hashPassword = (pw, salt) => crypto.scryptSync(String(pw), String(salt), 32).toString('hex');
+
+// 登录校验：只认 owner；同 IP+用户名 连错 5 次锁 10 分钟（与站点口径一致）
+function checkLogin(username, password, ip) {
+  const owners = activeOwners();
+  if (!owners.length) return { ok: false, code: 'NEED_SETUP', error: '本机还没有所有者账号：请先启动站点并创建所有者' };
+  const key = String(ip || '') + '|' + String(username || '').trim();
+  const rec = loginFails.get(key);
+  if (rec && rec.until) {
+    if (rec.until > Date.now()) return { ok: false, code: 'LOCKED', error: '尝试次数过多，请 10 分钟后再试' };
+    loginFails.delete(key);
+  }
+  const name = String(username || '').trim();
+  const u = owners.find(x => x.username === name);
+  const okPw = !!(u && u.salt && u.passHash && hashPassword(password, u.salt) === u.passHash);
+  if (!okPw) {
+    // 密码对但角色不是 owner 的情形已经在 owners 里筛掉了：这里统一回「用户名或密码错误」，
+    // 不告诉对方「这个账号存在但不是所有者」（少暴露一份账号信息）
+    const count = ((rec && rec.count) || 0) + 1;
+    loginFails.set(key, { count, until: count >= LOGIN_MAX_FAILS ? Date.now() + LOGIN_LOCK_MS : 0 });
+    return { ok: false, error: '用户名或密码错误（管理平台只认所有者账号）' };
+  }
+  loginFails.delete(key);
+  return { ok: true, user: u };
+}
+
+// git 能力：发布包里没有 .git → 开发页（worktree 隔离分支）用不了，要如实说明而不是报一串 git 错误
+function gitReady() {
+  try { return fs.existsSync(path.join(ROOT, '.git')); } catch (e) { return false; }
+}
 
 function json(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -242,7 +351,7 @@ async function startApp() {
   for (let i = 0; i < 40; i++) {
     await new Promise(r => setTimeout(r, 500));
     const h = await probe();
-    if (h.ok) return { ok: true, pid: child.pid };
+    if (h.ok) return { ok: true, pid: child.pid, addr: 'http://' + cfg.appHost + ':' + cfg.appPort };
     if (!st.child) break;
   }
   return { ok: false, error: '进程已启动但未通过健康检查，看「日志 → 站点进程输出」' };
@@ -538,17 +647,71 @@ async function askBridge(question, projectPath, onEvent) {
 
 // ---------------- HTTP 服务 ----------------
 const PAGE = fs.readFileSync(path.join(DIR, 'ui.html'), 'utf8');
+const LOGIN_PAGE = fs.readFileSync(path.join(DIR, 'login.html'), 'utf8');
 
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
   const p = u.pathname;
   try {
+    // ---- 鉴权入口（公开）----
+    if (p === '/login' || p === '/login.html') return text(res, 200, LOGIN_PAGE, 'text/html; charset=utf-8');
+    if (p === '/api/mgr/status') {
+      const who = whoami(req);
+      return json(res, 200, {
+        ownerOnly: true, authenticated: !!who,
+        user: who ? { username: who.u, displayName: who.d, role: who.r, exp: who.exp } : null,
+        needSetup: activeOwners().length === 0,
+        usersFile: usersFile()
+      });
+    }
+    if (p === '/api/mgr/login' && req.method === 'POST') {
+      const b = await readBody(req);
+      const r = checkLogin(b.username, b.password, req.socket && req.socket.remoteAddress);
+      if (!r.ok) {
+        pushLine('[管理页登录失败] ' + String(b.username || '?') + ' · ' + r.error);
+        return json(res, r.code === 'NEED_SETUP' ? 409 : (r.code === 'LOCKED' ? 429 : 401), { ok: false, code: r.code || '', error: r.error });
+      }
+      const s = signSession(r.user, Date.now());
+      pushLine('[管理页登录成功] ' + r.user.username + '（所有者）· 有效期 ' + Math.round(SESSION_TTL_MS / 3600000) + ' 小时');
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        // HttpOnly：JS 读不到；SameSite=Strict：别的站点发起的请求不带它；Path=/：整站生效
+        'Set-Cookie': COOKIE + '=' + s.token + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=' + Math.round(SESSION_TTL_MS / 1000)
+      });
+      return res.end(JSON.stringify({ ok: true, user: { username: r.user.username, displayName: r.user.displayName || r.user.username, role: r.user.role } }));
+    }
+    if (p === '/api/mgr/logout' && req.method === 'POST') {
+      const who = whoami(req);
+      if (who && who.jti) revoked.add(who.jti);
+      if (who) pushLine('[管理页登出] ' + who.u);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Set-Cookie': COOKIE + '=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    // 首次引导：本机还没有任何所有者时，允许「从管理页把站点拉起来」去创建所有者。
+    // 只开放「启动」这一个动作、只在无所有者时可用、10 秒一次 —— 此时本来就没有可保护的东西。
+    if (p === '/api/mgr/boot' && req.method === 'POST') {
+      if (activeOwners().length) return json(res, 403, { ok: false, error: '已存在所有者账号：请先登录，再在页面里操作' });
+      if (Date.now() - lastBootAt < 10000) return json(res, 429, { ok: false, error: '刚启动过一次，请稍候' });
+      lastBootAt = Date.now();
+      pushLine('[首次引导] 从登录页拉起站点（尚无所有者账号）');
+      return json(res, 200, await startApp());
+    }
+
+    // ---- 默认拒绝：以下全部要求有效会话（且会话本身已限定 owner）----
+    const who = whoami(req);
+    if (!who && !PUBLIC_PATHS.has(p)) {
+      if (p === '/' || p === '/index.html') { res.writeHead(302, { Location: '/login' }); return res.end(); }
+      return json(res, 401, { ok: false, needLogin: true, error: '需要所有者登录' });
+    }
+
     if (p === '/' || p === '/index.html') return text(res, 200, PAGE, 'text/html; charset=utf-8');
     if (p === '/api/state') {
       await probe();
       const stt = stateOf();
       stt.bridge = await bridgeReady();
       stt.dev.stage = stageOf();
+      stt.env = { git: gitReady(), packaged: !gitReady() };
+      stt.user = { username: who.u, displayName: who.d, role: who.r, exp: who.exp };
       return json(res, 200, stt);
     }
     if (p === '/api/config' && req.method === 'POST') {
@@ -867,14 +1030,28 @@ function adoptExisting() {
   pushLine('=== 接管已在运行的站点 pid ' + pid + '（管理服务重启过；此前的 stdout 已丢失，之后的新输出继续记） ===');
 }
 
+const isLoopbackHost = (h) => /^(127\.0\.0\.1|localhost|::1)$/i.test(String(h || '').trim());
+
 function listen() {
   adoptExisting();
   loadDev();
-  const port = Number(process.argv[2]) || cfg.managerPort;
-  server.listen(port, cfg.managerHost, () => {
-    console.log('智鉴 Argus 平台管理服务已启动：http://' + cfg.managerHost + ':' + port);
+  const port = Number(process.env.MGR_PORT) || Number(process.argv[2]) || cfg.managerPort;
+  const host = process.env.MGR_HOST || cfg.managerHost;
+  // 只监听回环：管理服务能启停站点、能往主线合并代码，不该默认暴露到局域网。
+  // 要用 0.0.0.0 必须显式改配置（allowRemote），避免「顺手一改就裸奔」。
+  if (!isLoopbackHost(host) && !cfg.allowRemote) {
+    console.error('拒绝监听 ' + host + '：管理服务默认只允许回环地址（能启停站点、能合并代码）。');
+    console.error('确实要对局域网开放，请在 ' + CFG_FILE + ' 里加 "allowRemote": true，并自己加一层反向代理鉴权。');
+    process.exit(2);
+  }
+  server.listen(port, host, () => {
+    console.log('智鉴 Argus 平台管理服务已启动：http://' + host + ':' + port);
     console.log('  站点：' + cfg.appHost + ':' + cfg.appPort + ' · 版本 ' + cfg.version + ' · 数据 ' + cfg.dataDir);
     console.log('  日志（站点进程输出）：' + LOG_DIR);
+    const owners = activeOwners();
+    console.log('  登录：只允许所有者账号（读取 ' + usersFile() + '）· 当前所有者 ' + owners.length + ' 个');
+    if (!owners.length) console.log('  ⚠ 还没有所有者：打开页面会引导你先启动站点创建所有者账号。');
+    if (!gitReady()) console.log('  · 未检测到 .git：开发页（隔离分支/TDD）不可用，启动/日志/切版本照常。');
     console.log('  提示：管理页只管「拉起/切版本/日志/开发」，站点代码改坏了它照样能开。');
     // 启动时把过期的开发工作区清掉（只清没有 dev 记录的那些）
     try {
@@ -937,6 +1114,44 @@ if (process.argv.includes('--selftest')) {
   say(p6.startedAt === 6000, '空进度（首次事件）也能自己初始化');
   const p7 = progReduce(null, 'line', '✓ tests/checks/c4-report-export.js  108/108', '10:00:06', 7000);
   say(/c4-report-export/.test(p7.lines[0]), 'line 事件（跑红/跑绿的逐行输出）也能记');
+
+  // 鉴权（v2.15.34）：会话签名 / 过期 / 篡改 / 只认 owner，以及口令校验与限流。
+  // 这几条错了的后果是「管理页谁都能进」，比任何功能 bug 都严重。
+  const s1 = signSession({ username: 'boss', displayName: '张三', role: 'owner' }, 10000);
+  say(!!verifySession(s1.token, 10000), '会话：刚签发的 token 可通过');
+  say(verifySession(s1.token, 10000 + SESSION_TTL_MS + 1) === null, '会话：超过 12 小时失效');
+  say(verifySession(s1.token.slice(0, -1) + (s1.token.slice(-1) === 'A' ? 'B' : 'A'), 10000) === null, '会话：签名被改一个字符即拒绝');
+  const sDevTok = signSession({ username: 'dev', role: 'developer' }, 10000);
+  say(verifySession(sDevTok.token, 10000) === null, '会话：非 owner 的会话不认（管理页只给所有者）');
+  say(verifySession('garbage', 10000) === null && verifySession('', 10000) === null, '会话：乱码/空 token 不炸也不通过');
+
+  const os2 = require('os');
+  const tmpData = fs.mkdtempSync(path.join(os2.tmpdir(), 'mgr-auth-'));
+  const oldData = cfg.dataDir;
+  cfg.dataDir = tmpData;
+  say(checkLogin('boss', 'x', 'ip0').code === 'NEED_SETUP', '登录：本机没有所有者 → NEED_SETUP（引导去站点创建）');
+  const salt = crypto.randomBytes(12).toString('hex');
+  const pw = hashPassword('pw-123456', salt);
+  fs.writeFileSync(path.join(tmpData, 'users.json'), JSON.stringify({
+    users: [
+      { username: 'boss', displayName: '张三', role: 'owner', salt, passHash: pw, disabled: false },
+      { username: 'dev', displayName: '李四', role: 'developer', salt, passHash: pw, disabled: false },
+      { username: 'gone', displayName: '停用', role: 'owner', salt, passHash: pw, disabled: true }
+    ]
+  }), 'utf8');
+  say(checkLogin('boss', 'pw-123456', 'ip1').ok === true, '登录：所有者口令正确即通过');
+  say(checkLogin('dev', 'pw-123456', 'ip2').ok === false, '登录：开发者口令正确也拒绝（只认所有者）');
+  say(checkLogin('gone', 'pw-123456', 'ip3').ok === false, '登录：已停用的所有者拒绝');
+  say(checkLogin('boss', 'wrong-pw', 'ip4').ok === false, '登录：口令错误拒绝');
+  let locked = false;
+  // 第 5 次失败时开始计时，第 6 次起才回 LOCKED（与站点 auth.js 同口径）
+  for (let i = 0; i < 6; i++) { if (checkLogin('boss', 'bad', 'ip5').code === 'LOCKED') locked = true; }
+  say(locked, '登录：同 IP+用户名 连错 5 次后锁定 10 分钟');
+  cfg.dataDir = oldData;
+  try { fs.rmSync(tmpData, { recursive: true, force: true }); } catch (e) { /* silent-ok: 临时目录清不掉不影响自检结论 */ }
+
+  say(isLoopbackHost('127.0.0.1') && isLoopbackHost('localhost') && !isLoopbackHost('0.0.0.0') && !isLoopbackHost('192.168.1.5'),
+    '监听地址：只认回环（0.0.0.0 / 局域网 IP 需要显式 allowRemote）');
 
   console.log(bad ? '\n自检失败：' + bad + ' 项' : '\n自检通过');
   process.exit(bad ? 1 : 0);

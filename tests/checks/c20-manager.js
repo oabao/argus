@@ -23,11 +23,12 @@ R.begin();
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 
 (async () => {
-  // ---------- 1. 自检（路径闸门 + 补丁抽取 + 进度采集） ----------
+  // ---------- 1. 自检（路径闸门 + 补丁抽取 + 进度采集 + 鉴权） ----------
   const st = run(NODE, ['manager/manager.js', '--selftest']);
-  await R.checkAsync('MGR-01 --selftest 全部通过（18 项：路径闸门 / 补丁抽取 / 进度采集）',
-    st.code === 0 && /自检通过/.test(st.out) && !/✗/.test(st.out),
-    st.code === 0 ? (st.out.match(/✗.*/) || ['有失败项']) [0] : '退出码 ' + st.code + '：' + st.out.slice(-300));
+  const selfCount = (st.out.match(/✓/g) || []).length;
+  await R.checkAsync('MGR-01 --selftest 全部通过（当前 ' + selfCount + ' 项：路径闸门 / 补丁抽取 / 进度采集 / 鉴权）',
+    st.code === 0 && /自检通过/.test(st.out) && !/✗/.test(st.out) && selfCount >= 29,
+    st.code === 0 ? (st.out.match(/✗.*/) || ['自检项数偏少：' + selfCount])[0] : '退出码 ' + st.code + '：' + st.out.slice(-300));
 
   // 自检里必须**同时**包含两道闸门的拒绝样本，否则「改成永远放行」也能自检通过
   await R.checkAsync('MGR-01 自检含「用例补丁动 app/ → 拒绝」（第一步只写测试）',
@@ -36,6 +37,9 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
     /实现补丁动 tests\/ → 拒绝/.test(st.out));
   await R.checkAsync('MGR-01 自检含进度 5 类断言（step/delta 阈值/行数上限/meta/line）',
     ['step 事件', 'delta 未跨 400 字', '日志上限 80 行', 'meta 事件', 'line 事件'].every(k => st.out.includes(k)));
+  await R.checkAsync('MGR-01 自检含鉴权断言（会话过期/篡改/非 owner + 只认所有者 + 回环监听）',
+    ['超过 12 小时失效', '签名被改一个字符即拒绝', '非 owner 的会话不认', '开发者口令正确也拒绝', '只认回环']
+      .every(k => st.out.includes(k)));
 
   // ---------- 2. 语法（管理服务坏了自己也起不来，页面就全白） ----------
   const chk = run(NODE, ['--check', 'manager/manager.js']);

@@ -2998,6 +2998,18 @@
         "tests/checks/c20-manager.js"
       ],
       "note": "manager 不 require 站点模块，长期只有人工跑 --selftest，c20 把它纳入 run-all：跑 --selftest 断言 17 项全绿（并检查自检里「用例补丁动 app/ → 拒绝」「实现补丁动 tests/ → 拒绝」两条样本仍在，防止改成永远放行也能自检通过）+ 静态契约。v2.15.33 进度：dev.prog{startedAt,steps,chars,lastAt,lines,label,done,ms} 由 askBridge 的 step/delta/meta 事件累积（progReduce 纯函数，delta 每跨 400 字才记一行、日志上限 80 行），/api/state 暴露，ui.html renderProg 渲染（进行中/已完成徽标、已走 N 步、收到 N 字、最近动静；>30 秒无动静提示可能卡住）。失败时 catch 里 progDone + 记一行，避免面板永远「进行中」；新建/丢弃工作区重置进度。"
+    },
+    {
+      "id": "MGR-02",
+      "area": "平台管理服务",
+      "title": "管理平台鉴权：只认站点所有者、默认拒绝、会话签名/过期/登出、非回环监听需显式开关；manager 随发布包分发",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c21-manager-auth.js"
+      ],
+      "note": "v2.15.34 前管理服务完全没有鉴权，边界只有「监听 127.0.0.1」。现口径：读 <dataDir>/users.json，用站点同一套 scrypt 本地校验（不依赖站点进程，站点挂了也能进），只认 role=owner 且未停用；developer/admin 口令正确也 401 且不区分「账号不存在/不是所有者」。会话为 HMAC-SHA256 签名 cookie argus_mgr（HttpOnly+SameSite=Strict，12h，密钥 manager/session.key 0600），登出用内存吊销表。除 /login 与 /api/mgr/{status,login,boot} 外所有路径默认要求会话。无所有者时登录返回 409 NEED_SETUP，仅开放「拉起站点」一个动作（10 秒节流）。非回环监听且未设 allowRemote → 退出码 2。打包：manager 四件随包，附 start-manager.sh/.bat，包里无 .git 时开发页显式禁用（env.git=false）。c21 真起实例覆盖 22 条 HTTP 断言；--selftest 30 项含会话/口令/限流/回环判定。"
     }
   ]
 }

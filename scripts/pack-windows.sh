@@ -48,10 +48,21 @@ else
   echo "  [警告] 未找到桥接脚本（$BRIDGE_DIR），包内不含本地 agent 能力（纯模型模式仍可用）"
 fi
 
+# ---- 平台管理服务（v2.15.34 起随包发布）----
+# 只带运行必需的四件；不带 config.json / versions / logs / app.pid / dev-state.json（都是运行时产物）。
+mkdir -p "$STAGE/manager"
+for f in manager.js ui.html login.html README.md; do
+  cp "$ROOT/manager/$f" "$STAGE/manager/$f"
+done
+
 # ---- 启动脚本（Windows 双击 start.bat；start.sh 留着跨平台用）----
 cp "$ROOT/scripts/templates/start.bat" "$STAGE/start.bat"
 cp "$ROOT/scripts/templates/start.sh" "$STAGE/start.sh"
 chmod +x "$STAGE/start.sh"
+# 管理服务启动脚本：站点挂了也能进管理页去修（只认站点所有者账号）
+cp "$ROOT/scripts/templates/start-manager.bat" "$STAGE/start-manager.bat"
+cp "$ROOT/scripts/templates/start-manager.sh" "$STAGE/start-manager.sh"
+chmod +x "$STAGE/start-manager.sh"
 cp "$ROOT/scripts/templates/README-DEPLOY.md" "$STAGE/README.md"
 echo "$VERSION" > "$STAGE/VERSION"
 

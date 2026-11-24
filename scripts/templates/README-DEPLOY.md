@@ -112,17 +112,44 @@ export NO_PROXY=127.0.0.1,localhost,.example.com
 argus-v*-linux/
   start.sh                启动脚本（含启动前自检，--check 只检查不启动）
   start.bat               同一套自检的 Windows 版（解压到 Windows 上可直接双击）
+  start-manager.sh        平台管理服务启动脚本（管启停/切版本/日志/开发）
+  start-manager.bat       同上，Windows 版
   VERSION                 版本号
   app/
     server.js             服务入口
     config.yaml           配置模板（纯注释，只改需要的项）
     src/ public/ test/    代码与前端（public/docs/ 是内置使用文档）
     data/                 运行时数据（首次启动后生成：账号/产物/知识库/报告）
+  manager/
+    manager.js            平台管理服务（独立进程，不依赖站点任何模块）
+    ui.html login.html    管理页与登录页
   local-agent/
     server.js             本地 code agent 桥接（可选能力，平台会自动拉起）
 ```
 
 **备份 = 拷贝 `app/data/`**；迁移到新机器 = 拷整包 + `app/data/`。
+
+## 三·五、平台管理服务（start-manager.sh）
+
+站点起不来、端口被占、想换版本看日志时用它 —— 它是**独立进程**，站点代码坏了照样能进。
+
+```bash
+./start-manager.sh          # 默认 http://127.0.0.1:8795
+./start-manager.sh 9000     # 换管理端口
+```
+
+**登录用站点里的所有者账号**（读 `app/data/users.json`，本机校验口令，不经过站点进程）。
+所以即使站点已经挂了，只要能登录管理页，就能把站点拉起来、或换回上一个版本。
+
+| 项 | 说明 |
+|---|---|
+| 能进的人 | 只有 `role: owner` 的账号（开发者/管理员口令正确也进不来，403 不区分账号是否存在） |
+| 会话 | HttpOnly + SameSite=Strict 的签名 cookie，12 小时过期；换浏览器需重新登录 |
+| 首次使用 | 还没有所有者 → 登录页给「启动站点」按钮，去站点里创建所有者后再来登录 |
+| 监听 | 默认只绑 `127.0.0.1`；要开到局域网必须在 `manager/config.json` 加 `"allowRemote": true`，并自行加反向代理鉴权 |
+| 开发页 | 需要 git 仓库（靠 `git worktree` 建隔离分支）；包里没有 `.git`，该页会明确显示不可用，启停/切版本/日志不受影响 |
+
+**能启停站点、能合并代码 —— 不要把这个端口暴露到公网。**
 
 ## 四、可选能力
 
