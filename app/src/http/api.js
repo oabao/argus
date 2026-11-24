@@ -315,6 +315,48 @@ function truncatedNote(truncated, shown) {
 
 function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
+  // v2.15.31：说明 / 发现的版本操作（core/versions.js 纯函数，接口层只做分派与落盘）
+  const {
+    ensureNote, appendNoteVersion, restoreNoteVersion, noteView, setNoteView,
+    ensureFinding, appendFindingVersion, restoreFindingVersion, setFindingView, FINDING_FIELDS
+  } = require('../core/versions');
+
+  // 三个动作共用：edit（追加内容版本）/ view（切当前查看）/ restore（老版本复制成新版本）
+  function applyVersionAction(pathname, target, body, meta) {
+    const action = pathname.split('/').pop();
+    if (action === 'edit') {
+      if (target.versions && target.body === undefined && FINDING_FIELDS.some(k => k in target)) {
+        // 发现：只允许改这四个可编辑字段，severity/category 属于模型结论不动
+        const patch = {};
+        for (const k of ['title', 'description', 'evidence', 'suggestion']) {
+          if (body[k] !== undefined) patch[k] = String(body[k]);
+        }
+        if (!Object.keys(patch).length) return { ok: false, error: '没有要修改的字段' };
+        if (patch.title !== undefined && !patch.title.trim()) return { ok: false, error: '标题不能为空' };
+        appendFindingVersion(target, patch, meta);
+        return { ok: true };
+      }
+      const text = String(body.body == null ? '' : body.body).trim();
+      if (!text) return { ok: false, error: '说明内容不能为空' };
+      if (text.length > 20000) return { ok: false, error: '说明过长（上限 20000 字）' };
+      appendNoteVersion(target, text, meta);
+      return { ok: true };
+    }
+    if (action === 'version') {
+      const v = Number(body.v);
+      const ok = target.versions && target.versions.some(x => Number(x.v) === v);
+      if (!ok) return { ok: false, error: '没有这个版本' };
+      if ('body' in target) setNoteView(target, v); else setFindingView(target, v);
+      return { ok: true };
+    }
+    if (action === 'restore') {
+      const v = Number(body.v);
+      const out = 'body' in target ? restoreNoteVersion(target, v, meta) : restoreFindingVersion(target, v, meta);
+      if (!out) return { ok: false, error: '没有这个版本' };
+      return { ok: true };
+    }
+    return { ok: false, code: 404, error: '不支持的版本操作：' + action };
+  }
 
   // ---- 关于产物：所有读写都经 ArtifactStore（个人模式 = 本地 JSON，格式兼容 v1） ----
   const loadStore = (key) => artifacts.loadReview(key);
@@ -1968,10 +2010,47 @@ function createApi(deps) {
       const ctx = store.contexts && store.contexts[hunkId];
       if (!ctx) return json(res, 400, { error: '找不到该处改动的上下文，请重新加载 diff' });
       if (!text || !String(text).trim()) return json(res, 400, { error: '没有可保存的内容' });
-      store.hunks[hunkId] = { file: ctx.file, body: String(text).trim(), via: 'agent', keptAt: new Date().toISOString() };
+      // v2.15.31：保存正式说明也是「新增版本」——人改过的历史不能被一次保存冲掉
+      const hunk = ensureNote(store.hunks[hunkId] || { file: ctx.file });
+      hunk.file = hunk.file || ctx.file;
+      appendNoteVersion(hunk, String(text).trim(), { via: 'agent', author: actorOf(me) });
+      store.hunks[hunkId] = hunk;
       store.md = buildMarkdown(store.meta, store.hunks);
       await saveStore(key, store);
-      return json(res, 200, { ok: true, covered: Object.keys(store.hunks).length });
+      return json(res, 200, { ok: true, covered: Object.keys(store.hunks).length, hunk: noteView(hunk) });
+    }
+
+    // ================= v2.15.31：说明 / 发现的版本（编辑 · 切换查看 · 恢复） =================
+    // 口径：**只追加**。编辑正文/标题都生成新版本，历史版本永不改写；「恢复」= 把某个老版本
+    // 复制成一条新版本（不是把指针挪回去），所以随时能再回来。
+    // 权限：说明编辑 developer（与追问同口径）；发现编辑 reviewer（与处置同口径）。
+    if (req.method === 'POST' && pathname.startsWith('/api/note/')) {
+      const { key, hunkId } = body;
+      const store = ensureStoreShape(await loadStore(key) || {});
+      const ctx = store.contexts && store.contexts[hunkId];
+      if (!ctx) return json(res, 400, { error: '找不到该处改动的上下文，请重新加载 diff' });
+      const hunk = ensureNote(store.hunks[hunkId] || { file: ctx.file });
+      hunk.file = hunk.file || ctx.file;
+      const r = applyVersionAction(pathname, hunk, body, { via: 'manual', author: actorOf(me) });
+      if (!r.ok) return json(res, r.code || 400, { error: r.error });
+      store.hunks[hunkId] = hunk;
+      store.md = buildMarkdown(store.meta, store.hunks);
+      await saveStore(key, store);
+      return json(res, 200, { ok: true, hunk: noteView(hunk) });
+    }
+    if (req.method === 'POST' && pathname.startsWith('/api/finding/')) {
+      const { key, hunkId, index } = body;
+      const store = ensureStoreShape(await loadStore(key) || {});
+      const list = (store.findings || {})[hunkId];
+      if (!Array.isArray(list)) return json(res, 400, { error: '这处改动还没有检查结果' });
+      const i = Math.round(Number(index));
+      if (!(i >= 0 && i < list.length)) return json(res, 400, { error: '发现序号越界（列表可能已刷新，请重新打开）' });
+      const f = ensureFinding(list[i]);
+      const r = applyVersionAction(pathname, f, body, { via: 'manual', author: actorOf(me) });
+      if (!r.ok) return json(res, r.code || 400, { error: r.error });
+      list[i] = f;
+      await saveStore(key, store);
+      return json(res, 200, { ok: true, finding: f });
     }
 
     // ================= blob / store / 导出（v1 行为不变） =================
@@ -1989,7 +2068,8 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/store') {
       const store = await loadStore(q.get('key'));
       if (!store) return json(res, 404, { error: '产物不存在' });
-      return json(res, 200, store);
+      // v2.15.31：读取路径也做版本归一化（老产物折成 v1），否则前端拿不到 versions/cur
+      return json(res, 200, ensureStoreShape(store));
     }
     // v2.15.3：生成过程中的增量可见。
     // 说明是**逐文件落盘**的（explainer.mergeSave），任务跑到一半服务端已经有部分产物了，

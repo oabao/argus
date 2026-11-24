@@ -2667,19 +2667,86 @@
     }
   }
 
+  // ---------- v2.15.31：说明的版本（编辑 / 历史只读 / 恢复） ----------
+  let noteEditing = false, noteDraft = '';
+  const VER_LABEL = { model: '模型', agent: 'agent', manual: '人工', restore: '恢复', legacy: '历史' };
+  function noteVersionsOf(pre) {
+    const list = (pre && Array.isArray(pre.versions) ? pre.versions : []).slice()
+      .sort((a, b) => Number(a.v) - Number(b.v));
+    return list;
+  }
+  function fmtVerTime(at) {
+    if (!at) return '';
+    const d = new Date(at);
+    if (isNaN(d)) return '';
+    const p = n => (n < 10 ? '0' + n : n);
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  function noteViewOf(pre) {
+    const vs = noteVersionsOf(pre);
+    if (!vs.length) return { versions: [], cur: 0, body: '', latest: 0 };
+    const latest = vs[vs.length - 1].v;
+    const cur = vs.some(v => Number(v.v) === Number(pre && pre.bodyV)) ? Number(pre.bodyV) : latest;
+    const hit = vs.find(v => Number(v.v) === cur) || vs[vs.length - 1];
+    return { versions: vs, cur, body: String(hit.body || ''), latest, hit };
+  }
+
+  // 把接口返回的最新 hunk 写回本地 store，并重渲染（说明卡 + 放大态左栏）
+  function applyNoteResult(r) {
+    const id = state.currentHunkId;
+    if (!id || !state.store || !state.store.hunks) return;
+    state.store.hunks[id] = Object.assign({}, state.store.hunks[id], r.hunk);
+    noteEditing = false;
+    renderCardBody(id);
+    if (card.classList.contains('expanded')) { renderExpCode('card', false); }
+  }
+
   function renderCardBody(id) {
     const body = $('cardBody');
     const pre = state.store && state.store.hunks && state.store.hunks[id];
     // v2.15.19：产物里可能有「只有 file、没有 body」的占位条目（历史 v1 产物、或某些失败分支
     // 只记了归属文件），旧代码直接 pre.body.split 会抛 TypeError，整个说明卡白屏。
     // 没正文就按「暂无预生成说明」处理，把「实时解读」按钮露出来。
-    const preText = pre && typeof pre.body === 'string' ? pre.body : '';
-    $('btnExplain').style.display = preText ? 'none' : '';
+    const vw = noteViewOf(pre);
+    // 版本下拉：只有存在说明才有意义
+    const verBox = $('cardVerBox'), verSel = $('cardNoteVer');
+    if (verBox && verSel) {
+      const has = vw.versions.length > 0;
+      verBox.classList.toggle('hidden', !has);
+      if (has) {
+        verSel.innerHTML = vw.versions.slice().reverse().map(v =>
+          '<option value="' + v.v + '">v' + v.v + ' · ' + (VER_LABEL[v.via] || v.via || '模型') +
+          (v.at ? ' · ' + fmtVerTime(v.at) : '') + '</option>').join('');
+        verSel.value = String(vw.cur);
+      }
+    }
+    const verBar = $('cardVerBar');
+    if (verBar) {
+      const isHist = vw.versions.length > 1 && vw.cur !== vw.latest;
+      verBar.classList.toggle('hidden', !isHist || noteEditing);
+      if (isHist) {
+        verBar.innerHTML = '正在查看 <b>v' + vw.cur + '（只读）</b>，最新是 v' + vw.latest +
+          ' <a id="verBackLatest">回到最新</a> · <a id="verRestore">恢复此版本为新版本</a>';
+        const back = $('verBackLatest'), rest = $('verRestore');
+        if (back) back.addEventListener('click', () => switchNoteVersion(vw.latest));
+        if (rest) rest.addEventListener('click', () => restoreNoteVersion(vw.cur));
+      }
+    }
+    const preText = noteEditing ? noteDraft : vw.body;
+    $('btnExplain').style.display = (preText && !noteEditing) ? 'none' : '';
+    $('cardNoteEditBar').classList.toggle('hidden', !noteEditing);
+    const editBtn = $('cardNoteEdit');
+    if (editBtn) {
+      editBtn.disabled = noteEditing || (vw.versions.length > 0 && vw.cur !== vw.latest);
+      editBtn.title = noteEditing ? '正在编辑' : (vw.versions.length && vw.cur !== vw.latest ? '历史版本只读：先「回到最新」或「恢复」' : '编辑这份说明（保存为新版本）');
+    }
     // v2.6：本处有流程图才显示查看按钮（流程图只随预生成说明产出）
     const hasFc = !!(state.store && state.store.flowcharts && state.store.flowcharts[id]);
     $('btnFlowchart').classList.toggle('hidden', !hasFc);
     let html;
-    if (preText) {
+    if (noteEditing) {
+      html = '<textarea id="cardNoteTa" class="card-note-ta">' + esc(noteDraft) + '</textarea>';
+    } else if (preText) {
       html = preText.split('\n').filter(Boolean).map(line => {
         const m = /^\*\*(.+?)\*\*[：:]\s*(.*)$/.exec(line);
         if (m) return `<div class="card-sec"><span class="t">${esc(m[1])}</span>${esc(m[2])}</div>`;
@@ -2745,6 +2812,66 @@
     if (!pending) delete entry.pending;
     renderThread(id);
   }
+
+  // ---------- v2.15.31：说明版本相关动作 ----------
+  async function switchNoteVersion(v) {
+    const id = state.currentHunkId;
+    if (!id) return;
+    try {
+      const r = await api('/api/note/version', { key: state.key, hunkId: id, v: Number(v) });
+      applyNoteResult(r);
+    } catch (e) { toast(e.message); }
+  }
+  async function restoreNoteVersion(v) {
+    const id = state.currentHunkId;
+    if (!id) return;
+    if (!confirm('把 v' + v + ' 的内容复制成一个新版本？历史不会被改写，之后仍可切回。')) return;
+    try {
+      const r = await api('/api/note/restore', { key: state.key, hunkId: id, v: Number(v) });
+      applyNoteResult(r);
+      toast('已恢复为新版本 v' + (r.hunk && r.hunk.cur));
+    } catch (e) { toast(e.message); }
+  }
+  async function saveNoteVersion() {
+    const id = state.currentHunkId;
+    const ta = $('cardNoteTa');
+    const text = (ta ? ta.value : '').trim();
+    if (!id) return;
+    if (!text) { toast('说明不能为空'); return; }
+    try {
+      const r = await api('/api/note/edit', { key: state.key, hunkId: id, body: text });
+      applyNoteResult(r);
+      toast('已保存为新版本 v' + (r.hunk && r.hunk.cur));
+    } catch (e) { toast('保存失败：' + e.message); }
+  }
+  if ($('cardNoteVer')) {
+    $('cardNoteVer').addEventListener('change', e => {
+      if (noteEditing) { $('cardNoteVer').value = String(noteViewOf((state.store.hunks || {})[state.currentHunkId]).cur); toast('先保存或取消当前编辑'); return; }
+      switchNoteVersion(e.target.value);
+    });
+  }
+  if ($('cardNoteEdit')) {
+    $('cardNoteEdit').addEventListener('click', () => {
+      const pre = (state.store && state.store.hunks || {})[state.currentHunkId];
+      const vw = noteViewOf(pre);
+      if (!vw.versions.length) { toast('这处还没有说明，先「AI 实时解读」或生成'); return; }
+      if (vw.cur !== vw.latest) { toast('历史版本只读，请先「回到最新」或「恢复此版本」'); return; }
+      noteEditing = true;
+      noteDraft = vw.body;
+      renderCardBody(state.currentHunkId);
+      const ta = $('cardNoteTa');
+      if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+    });
+  }
+  if ($('btnNoteSave')) $('btnNoteSave').addEventListener('click', () => saveNoteVersion());
+  if ($('btnNoteCancel')) $('btnNoteCancel').addEventListener('click', () => {
+    const ta = $('cardNoteTa');
+    if (ta && ta.value.trim() !== String(noteDraft).trim()) {
+      if (!confirm('放弃这次编辑？已输入的内容不会保存。')) return;
+    }
+    noteEditing = false;
+    renderCardBody(state.currentHunkId);
+  });
 
   $('cardClose').addEventListener('click', () => {
     state.pinned = false;
@@ -5682,6 +5809,100 @@
         '</div>';
     }).join('');
   }
+  // ---------- v2.15.31：发现的版本（只追加 · 默认最新 · 历史只读） ----------
+  let fdVerCur = null;        // 当前面板对应的发现对象
+  function fVersionsOf(f) {
+    return ((f && Array.isArray(f.versions)) ? f.versions : []).slice()
+      .sort((a, b) => Number(a.v) - Number(b.v));
+  }
+  function renderFindingVersionBar(f) {
+    fdVerCur = f;
+    const bar = $('fdVerBar'), sel = $('fdVerSel'), hint = $('fdVerHint');
+    const vs = fVersionsOf(f);
+    bar.classList.toggle('hidden', !vs.length);
+    if (!vs.length) return;
+    const latest = vs[vs.length - 1].v;
+    const cur = vs.some(x => Number(x.v) === Number(f.fv)) ? Number(f.fv) : latest;
+    sel.innerHTML = vs.slice().reverse().map(v =>
+      '<option value="' + v.v + '">v' + v.v + ' · ' + (VER_LABEL[v.via] || '模型') +
+      (v.at ? ' · ' + fmtVerTime(v.at) : '') + '</option>').join('');
+    sel.value = String(cur);
+    sel.classList.toggle('hist', cur !== latest);
+    const isHist = cur !== latest;
+    $('fdRestoreBtn').classList.toggle('hidden', !isHist);
+    $('fdEditBtn').disabled = isHist;
+    hint.textContent = isHist ? '历史版本只读（最新 v' + latest + '）' : '当前为最新版本';
+  }
+  async function fdApi(path, payload) {
+    return api('/api/' + path, Object.assign({ key: state.key }, payload));
+  }
+  function applyFindingResult(f) {
+    // 服务端返回的是整条 finding（含 versions/fv），写回 store 对应位置后重渲染
+    const hid = f._hid, li = f._li;
+    const list = ((state.store || {}).findings || {})[hid];
+    if (!Array.isArray(list) || !(li >= 0 && li < list.length)) return;
+    list[li] = Object.assign({}, list[li], { versions: f.versions, fv: f.fv,
+      title: f.title, description: f.description, evidence: f.evidence, suggestion: f.suggestion });
+    if (state.findNav) { /* 保持导航状态 */ }
+    openFindingDetail(fdCur);
+  }
+  if ($('fdVerSel')) {
+    $('fdVerSel').addEventListener('change', async e => {
+      if (!fdVerCur) return;
+      try {
+        const r = await fdApi('finding/version', { hunkId: fdVerCur._hid, index: fdVerCur._li, v: Number(e.target.value) });
+        applyFindingResult(r.finding);
+      } catch (err) { toast(err.message); }
+    });
+  }
+  if ($('fdRestoreBtn')) {
+    $('fdRestoreBtn').addEventListener('click', async () => {
+      if (!fdVerCur) return;
+      if (!confirm('把当前这一版复制成新版本？（历史不会被改写）')) return;
+      try {
+        const r = await fdApi('finding/restore', { hunkId: fdVerCur._hid, index: fdVerCur._li, v: Number(fdVerCur.fv) });
+        applyFindingResult(r.finding);
+        toast('已恢复为新版本 v' + r.finding.fv);
+      } catch (err) { toast(err.message); }
+    });
+  }
+  if ($('fdEditBtn')) {
+    $('fdEditBtn').addEventListener('click', () => {
+      if (!fdVerCur) return;
+      const f = fdVerCur;
+      let box = $('fdEditor');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'fdEditor';
+        box.className = 'fd-editor';
+        const body = document.querySelector('#fdMask .fd-body') || document.querySelector('#fdMask .modal');
+        body.parentNode.insertBefore(box, body);
+      }
+      box.classList.remove('hidden');
+      box.innerHTML =
+        '<label>标题</label><input id="fdEdTitle" type="text" value="' + esc(f.title || '') + '">' +
+        '<label>说明（现状/影响/建议）</label><textarea id="fdEdDesc">' + esc(f.description || '') + '</textarea>' +
+        '<label>依据（文件:行 + 关键代码事实）</label><textarea id="fdEdEv">' + esc(f.evidence || '') + '</textarea>' +
+        '<div class="card-actions"><button class="primary mini" id="fdEdSave">保存为新版本</button>' +
+        '<button class="ghost mini" id="fdEdCancel">取消</button>' +
+        '<span class="hint">保存后生成新版本，历史保留；严重度/分类属于模型结论，这里不改</span></div>';
+      $('fdEdCancel').addEventListener('click', () => box.classList.add('hidden'));
+      $('fdEdSave').addEventListener('click', async () => {
+        const title = $('fdEdTitle').value.trim();
+        const description = $('fdEdDesc').value.trim();
+        const evidence = $('fdEdEv').value.trim();
+        if (!title) { toast('标题不能为空'); return; }
+        if (!description) { toast('说明不能为空'); return; }
+        try {
+          const r = await fdApi('finding/edit', { hunkId: f._hid, index: f._li, title, description, evidence });
+          box.classList.add('hidden');
+          applyFindingResult(r.finding);
+          toast('已保存为新版本 v' + r.finding.fv);
+        } catch (err) { toast('保存失败：' + err.message); }
+      });
+    });
+  }
+
   async function openFindingDetail(idx) {
     const all = allFindings();
     const f = all[idx];
@@ -5695,6 +5916,7 @@
       (f.verification && f.verification.verifier ? ' · 复核 ' + esc(f.verification.verifier.name || f.verification.verifier.type) : '') +
       (f.verification && f.verification.judgedBy ? ' · 仲裁 ' + esc(f.verification.judgedBy.name || f.verification.judgedBy.type) : '') +
       (file ? '<br>' + esc(file) + ' · ' + esc(findingPosText(f._hid)) : '');
+    renderFindingVersionBar(f);
     const v = f.verification || null;
     const navItems = [
       ['concl', '① 结论'], ['facts', '② 原始依据'], ['counter', '③ 反例搜索'], ['support', '④ 复现证据'],

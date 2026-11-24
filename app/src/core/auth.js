@@ -54,6 +54,10 @@ const ROUTE_PERMS = {
   // v2.15.22：对抗验证会调模型/agent 取证（消耗额度、写产物），与「运行 AI 检查」同级 → reviewer
   'POST /api/findings/verify': 'reviewer',
   'POST /api/hunk/keep': 'reviewer',
+  // v2.15.31 说明 / 发现的版本：编辑说明与「追问」同级（developer），
+  // 编辑发现与「发现处置」同级（reviewer）—— 谁能改结论，谁才能改结论的措辞。
+  'POST /api/note/edit': 'developer', 'POST /api/note/version': 'developer', 'POST /api/note/restore': 'developer',
+  'POST /api/finding/edit': 'reviewer', 'POST /api/finding/version': 'reviewer', 'POST /api/finding/restore': 'reviewer',
   'POST /api/store/clear': 'reviewer',
   // 报告归档 / 删除归档
   'POST /api/report/archive': 'reviewer', 'POST /api/reports/delete': 'admin',

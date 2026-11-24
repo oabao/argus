@@ -126,6 +126,29 @@ function splitHunkBatches(hunks, maxHunks) {
 // （A 读到 {h1}，B 读到 {h1}，A 写 {h1,h2}，B 写 {h1,h3} → h2 不见了）。
 // 除了 API 层的「同 key 不叠加任务」，这里再加一道锁兜住收尾链路（说明任务末尾自动入队的旅程）。
 const mergeLocks = new Map();     // key -> 该 key 最后一个排队中的写
+
+// v2.15.31：生成/重新生成也是「新增版本」，不能把人改过的说明冲掉。
+// 这里把本次产出的 {file, body} 折成版本链上的一条；内容与最新版相同则不产生新版本。
+function toVersionedHunk(prev, next) {
+  const V = require('../core/versions');
+  const out = Object.assign({}, prev || {}, next || {});
+  out.file = (next && next.file) || (prev && prev.file) || '';
+  if (prev) {
+    // 沿用已有历史，把最新正文作为基线
+    out.versions = Array.isArray(prev.versions) ? prev.versions.slice() : undefined;
+    out.bodyV = prev.bodyV;
+    if (!out.versions && prev.body) out.body = prev.body;
+  }
+  V.ensureNote(out);
+  V.appendNoteVersion(out, next && next.body, { via: (next && next.via) || 'model', at: new Date().toISOString() });
+  return out;
+}
+
+// 发现清单：重查时按标题把新旧对上，同一问题延续版本链（详见 core/versions.js）
+function toVersionedFindings(prevList, nextList) {
+  const V = require('../core/versions');
+  return V.mergeFindingList(prevList || [], nextList || [], { via: 'agent', at: new Date().toISOString() });
+}
 async function mergeSave(artifacts, key, patch, metaPatch) {
   const k = String(key || '');
   const prev = mergeLocks.get(k) || Promise.resolve();
@@ -150,10 +173,17 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
   for (const id of p.removeFindingIds || []) delete latest.findings[id];
   for (const id of p.removeFlowchartIds || []) delete latest.flowcharts[id];
   // 本次产出按 hunkId 逐条覆盖；本次没处理的条目原样保留（其他任务可能正在写它们）
-  Object.assign(latest.hunks, p.hunks || {});
+  // v2.15.31：说明改为追加版本（生成/重新生成都留历史），发现按标题续链
+  for (const [id, h] of Object.entries(p.hunks || {})) {
+    latest.hunks[id] = toVersionedHunk(latest.hunks[id], h);
+  }
   Object.assign(latest.contexts, p.contexts || {});
   Object.assign(latest.flowcharts, p.flowcharts || {});
-  if (p.findings) for (const [id, list] of Object.entries(p.findings)) latest.findings[id] = list;
+  if (p.findings) {
+    for (const [id, list] of Object.entries(p.findings)) {
+      latest.findings[id] = toVersionedFindings(latest.findings[id], list);
+    }
+  }
   // v2.9.5：审稿意见按 hunkId 合并（并发写保护与其它字段一致：读最新再叠加）
   if (p.critic) {
     if (!latest.critic) latest.critic = {};

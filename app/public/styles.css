@@ -573,6 +573,57 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 #card.expanded .ask, #card.expanded .card-err,
 #selCard.expanded .ask, #selCard.expanded .card-err { flex: none; }
 /* 放大态显示控制（隐藏原文 / 字号）：常态隐藏，不占卡片头部 */
+/* 发现详情的版本条（与说明卡的版本控件同一套观感） */
+.fd-verbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 16px; border-bottom: 1px solid var(--border); background: var(--code-bg);
+  font-size: 12px; color: var(--muted);
+}
+.fd-verbar.hidden { display: none; }
+.fd-verbar select {
+  font: inherit; font-size: 11.5px; height: 22px; border-radius: 6px;
+  border: 1px solid var(--border-2); background: var(--panel); color: var(--muted); padding: 0 4px;
+}
+.fd-verbar select.hist { border-color: var(--warn); color: var(--warn); background: var(--warn-soft, #fdf3e2); }
+.fd-verbar .hint { color: var(--warn); }
+.fd-editor { padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--primary-soft); }
+.fd-editor.hidden { display: none; }
+.fd-editor label { display: block; font-size: 11.5px; color: var(--muted); margin: 6px 0 2px; }
+.fd-editor input, .fd-editor textarea {
+  width: 100%; font: 13px/1.7 inherit; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid var(--primary); background: var(--panel); color: var(--text);
+}
+.fd-editor textarea { min-height: 90px; resize: vertical; }
+
+/* ===== v2.15.31：说明/发现的版本（只追加、默认最新、历史只读） =====
+   只加两个小控件 + 一条只在历史态出现的提示条，正文排版不动（对照 demo-versions/card-replica.html） */
+.card-ver { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+.card-ver.hidden { display: none; }
+.card-ver select {
+  font: inherit; font-size: 11.5px; height: 22px; max-width: 132px;
+  border: 1px solid var(--border-2); border-radius: 6px; background: var(--panel); color: var(--muted);
+  padding: 0 4px; cursor: pointer;
+}
+.card-ver select:hover { border-color: var(--primary); color: var(--primary); }
+.card-ver select.hist { border-color: var(--warn); color: var(--warn); background: var(--warn-soft, #fdf3e2); }
+.card-ver button[disabled] { opacity: .45; cursor: default; }
+/* 历史态提示条：只在「看历史版本」时出现，回到最新即消失 */
+.card-verbar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin: 0 0 8px; padding: 3px 8px; border-radius: 6px; font-size: 11.5px;
+  background: var(--warn-soft, #fdf3e2); border: 1px solid #f0d7ab; color: #8a5a12;
+}
+.card-verbar.hidden { display: none; }
+.card-verbar a { color: var(--primary); cursor: pointer; text-decoration: none; }
+.card-verbar a:hover { text-decoration: underline; }
+/* 编辑态文本框：与正文同字号，避免「一进编辑就变样」 */
+.card-note-ta {
+  width: 100%; min-height: 200px; resize: vertical;
+  font: 13px/1.75 Menlo, Consolas, monospace; color: var(--text);
+  border: 1px solid var(--primary); border-radius: 8px; padding: 8px 10px; background: var(--panel);
+}
+#cardNoteEditBar .hint { color: var(--muted); font-size: 11.5px; align-self: center; }
+
 .card-expctl { display: none; align-items: center; gap: 6px; }
 #card.expanded .card-expctl { display: flex; }
 .card-expctl .mini { font-size: 11.5px; padding: 2px 8px; }

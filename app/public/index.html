@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.30">
+<link rel="stylesheet" href="/styles.css?v=2.15.31">
 </head>
 <body>
 <header>
@@ -314,6 +314,11 @@
       <button id="cardHideCode" class="mini" title="隐藏左侧原文，让说明与追问占满整宽（再点显示）">⇤ 隐藏原文</button>
       <button id="cardFont" class="mini" title="正文字号：点一下换一档（12 / 14 / 16 / 18）">Aa 14</button>
     </span>
+    <!-- v2.15.31：说明版本（默认最新；切历史版本为只读）+ 编辑。只在有说明时显示 -->
+    <span id="cardVerBox" class="card-ver hidden">
+      <select id="cardNoteVer" title="说明版本：默认最新；选历史版本为只读查看"></select>
+      <button id="cardNoteEdit" class="card-x" title="编辑这份说明（保存为新版本，历史保留）" aria-label="编辑说明">✎</button>
+    </span>
     <!-- v2.15.24：放大（左代码 / 右对话）。420px 里塞不下长回答与多轮追问，放大后追问记录不再被 200px 截断 -->
     <button id="cardExpand" class="card-x" title="放大查看：左侧原文、右侧说明与追问（Esc 收回）" aria-label="放大查看">⤢</button>
     <button id="cardClose" class="card-close">✕</button>
@@ -348,7 +353,13 @@
     <button id="btnFindNext" class="mini">下一条 →</button>
     <button id="btnFindBackList" class="mini" title="回到评审发现列表（保留当前筛选）">回到列表</button>
   </div>
+  <div id="cardVerBar" class="card-verbar hidden"></div>
   <div id="cardBody" class="card-body"></div>
+  <div id="cardNoteEditBar" class="card-actions hidden">
+    <button id="btnNoteSave" class="primary">保存为新版本</button>
+    <button id="btnNoteCancel" class="ghost">取消</button>
+    <span class="hint" id="noteEditHint">保存后生成新版本，原内容保留在历史里</span>
+  </div>
   <!-- v2.9.5：审稿意见（机械复述/空话/歧义/遗漏），可一键按意见重写 -->
   <div id="cardCritic" class="card-critic hidden"></div>
   <div id="cardThread" class="card-thread"></div>
@@ -1123,6 +1134,14 @@
       </div>
       <button id="fdClose" class="ghost" title="关闭（Esc）">✕</button>
     </div>
+    <!-- v2.15.31：这条发现的版本（默认最新；历史只读）+ 编辑 -->
+    <div id="fdVerBar" class="fd-verbar hidden">
+      <span class="lab">版本</span>
+      <select id="fdVerSel" title="这条发现的版本：默认最新，选历史版本为只读"></select>
+      <button id="fdEditBtn" class="mini" title="编辑标题/说明/依据（保存为新版本）">✎ 编辑</button>
+      <button id="fdRestoreBtn" class="mini hidden" title="把这一版复制成新版本">恢复此版本</button>
+      <span id="fdVerHint" class="hint"></span>
+    </div>
     <div class="fd-body">
       <nav id="fdNav" class="fd-nav"></nav>
       <div id="fdMain" class="fd-main"></div>
@@ -1139,7 +1158,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.30"></script>
-<script src="/app.js?v=2.15.30"></script>
+<script src="/preview.js?v=2.15.31"></script>
+<script src="/app.js?v=2.15.31"></script>
 </body>
 </html>

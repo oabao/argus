@@ -163,6 +163,10 @@ function ensureStoreShape(store) {
   if (!store.sels) store.sels = {};
   if (!store.findings) store.findings = {};   // { [hunkId]: Finding[] }
   if (!store.comments) store.comments = {};   // { [hunkId]: Comment[] }
+  // v2.15.31：说明与发现的多版本 —— 读取路径统一归一化（老产物自动折成 v1，不改写磁盘）。
+  // 放在这里而不是各接口：所有读产物的入口都过 ensureStoreShape，漏一处就会出现
+  // 「某个面板没有版本下拉」的割裂感。
+  try { require('./versions').ensureStoreVersions(store); } catch (e) { /* silent-ok: 版本归一化失败不影响主流程，前端会按无版本渲染 */ }
   return store;
 }
 

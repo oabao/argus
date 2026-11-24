@@ -2938,6 +2938,30 @@
         "tests/checks/c17-agent-context.js"
       ],
       "note": "用户拍板：agent 必须读整仓库确认，核心是追问质量。实现：/api/sel-explain、/api/sel-ask、/api/ask 的 agentPayload.question 统一追加 AGENT_READ_DIRECTIVE ——「不要只依据我贴的片段；先 Read/Grep/git log 核对定义、调用方、下层实现与失败传导；回答末尾给依据：文件:行；读不到就说未能确认」。c17 用假桥接抓 /explain 的 payload 断言指令确实下发（含选中文本与用户问题）。"
+    },
+    {
+      "id": "VER-01",
+      "area": "AI 说明",
+      "title": "说明的多版本：编辑/重新生成/保存为正式说明都追加版本，默认最新、历史只读、可恢复（老产物自动折 v1）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c18-versions.js"
+      ],
+      "note": "只追加不覆盖：note/edit 追加 manual 版本；note/version 只切「当前查看」（历史不动）；note/restore 把老版本复制成新版本（via=restore）；同内容重复保存不刷版本号；/api/hunk/keep 与生成/重新生成走同一套 appendNoteVersion（explainer._mergeSave 已改）。老产物（只有 body）由 contract.ensureStoreShape → core/versions.ensureStoreVersions 在读取路径自动折成 v1，不改写磁盘。c18 断言 16 条（含 version 越界 400、viewer 403）。"
+    },
+    {
+      "id": "VER-02",
+      "area": "AI 评审发现",
+      "title": "检查发现的版本：编辑标题/说明/依据追加版本、可切历史只读、可恢复；重查按标题续链",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c18-versions.js"
+      ],
+      "note": "finding/edit 只允许改 title/description/evidence/suggestion（严重度/分类属模型结论不动），追加 manual 版本；finding/version、finding/restore 同说明口径；序号越界 400（列表刷新后不会改错条目）。重查时 mergeFindingList 按「标题归一化」把新旧发现对上，同一问题续链、新问题从 v1 起。权限：说明编辑 developer（与追问同），发现编辑 reviewer（与处置同）—— c18 覆盖 developer 可改说明但改发现 403、viewer 改说明 403。"
     }
   ]
 }
