@@ -316,7 +316,12 @@ function truncatedNote(truncated, shown) {
 // settings.askHistoryMax：追问带上多少轮历史。未配置 / 非法 / <1 回落 6；上限 20。
 function askHistoryMaxOf(llm) {
   let n = NaN;
-  try { n = Number(((llm && llm.loadSettings()) || {}).askHistoryMax); } catch (e) { n = NaN; }
+  try {
+    n = Number(((llm && llm.loadSettings()) || {}).askHistoryMax);
+  } catch (e) {
+    // silent-ok: settings.json 读不出来或字段不可解析时按默认 6 轮追问，不能因为一条历史配置让追问整体失败
+    n = NaN;
+  }
   if (!Number.isFinite(n) || n < 1) return 6;
   return Math.min(20, Math.floor(n));
 }
