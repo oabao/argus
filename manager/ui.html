@@ -214,6 +214,13 @@
       </p>
     </div>
 
+    <div class="card" id="devProgCard" style="display:none">
+      <h2>当前任务进度 <span class="chip" id="devProgChip" style="margin-left:6px">—</span></h2>
+      <p class="hint" id="devProgMeta" style="margin:0 0 8px"></p>
+      <pre class="logbox" id="devProgLog" style="max-height:240px">—</pre>
+      <p class="hint" id="devProgNote" style="margin:6px 0 0"></p>
+    </div>
+
     <div class="grid2">
       <div class="card"><h2>① 用例补丁（tests/）</h2><pre id="devTestsPatch" style="min-height:130px">—</pre></div>
       <div class="card"><h2>④ 实现补丁（app/）</h2><pre id="devImplPatch" style="min-height:130px">—</pre></div>
@@ -381,6 +388,32 @@
     'impl-drafted': '④ 实现补丁待应用', green: '⑤ 跑绿通过 · 可提升到主线', 'green-failed': '⑤ 跑绿失败 · 可回喂重生成实现',
     error: '出错'
   };
+  function fmtDur(ms){ const s = Math.max(0, Math.round((ms||0)/1000)); return s < 60 ? (s + ' 秒') : (Math.floor(s/60) + ' 分 ' + (s%60) + ' 秒'); }
+  // 进度：开发任务是 90~270 秒的长请求，只有「阶段」看不见它在干什么。
+  // 服务端把 agent 的 step（Read/Grep…）与累计字数记进 dev.prog，这里 2 秒刷新一次。
+  function renderProg(p, stage){
+    const card = $('devProgCard'); if (!card) return;
+    if (!p || !p.startedAt) { card.style.display = 'none'; return; }
+    card.style.display = '';
+    const now = Date.now(), done = !!p.done;
+    const dur = done ? (p.ms || 0) : (now - p.startedAt);
+    const idle = now - (p.lastAt || p.startedAt);
+    $('devProgChip').textContent = (done ? '已完成 · ' : '进行中 · ') + fmtDur(dur);
+    $('devProgChip').className = 'chip ' + (done ? 'on' : 'warn');
+    $('devProgMeta').textContent = (p.label || '任务') +
+      ' · agent 已走 ' + (p.steps || 0) + ' 步 · 收到 ' + (p.chars || 0) + ' 字' +
+      ' · 最近动静 ' + (idle < 2000 ? '刚刚' : fmtDur(idle) + '前');
+    const box = $('devProgLog');
+    const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 12;
+    const lines = (p.lines || []).slice(-40);
+    box.textContent = lines.length ? lines.join('\n') : '（等 agent 第一步…）';
+    if (stick) box.scrollTop = box.scrollHeight;
+    $('devProgNote').textContent = done
+      ? '本轮已结束。点上面任一步会重新开始计时。'
+      : (idle > 30000
+          ? ('已经 ' + Math.round(idle/1000) + ' 秒没有新动静 —— agent 可能在读大文件或等模型；超过 15 分钟会自动断开。')
+          : '「步」是 agent 的工具调用（Read/Grep/Glob），不是最终答案；进度每 2 秒刷新。');
+  }
   function renderDev(d, stage) {
     const gate = $('devGate');
     // 没有本地 agent：整页禁用并说明原因（用户明确要求）
@@ -418,6 +451,7 @@
     if (d && d.redOut) $('devRed').textContent = d.redOut;
     if (d && d.greenOut) $('devGreen').textContent = d.greenOut;
     if (d && d.plan) $('devDiff').textContent = d.plan;
+    renderProg(d && d.prog, stage);
   }
   async function devOp(path, label, extra) {
     $('devMeta').textContent = label + '…';

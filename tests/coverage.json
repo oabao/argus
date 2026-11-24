@@ -2986,6 +2986,18 @@
         "tests/checks/c19-ask-history.js"
       ],
       "note": "TDD 五步产出：先写用例（只动 tests/）→ 人工确认冻结 → 跑红（5/10 失败）→ agent 生成实现（只动 app/src/http/api.js）→ 跑绿（52 组 0 失败）。实现为 askHistoryMaxOf(llm)：Number 解析失败/小于 1 回落 6，上限 20。跑绿时曾被 g3 守卫拦下（静默 catch），回喂后补了 silent-ok 注释。"
+    },
+    {
+      "id": "MGR-01",
+      "area": "平台管理服务",
+      "title": "管理服务的 TDD 两道路径闸门、补丁抽取与开发任务进度采集（--selftest 17 项纳入发版编排）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c20-manager.js"
+      ],
+      "note": "manager 不 require 站点模块，长期只有人工跑 --selftest，c20 把它纳入 run-all：跑 --selftest 断言 17 项全绿（并检查自检里「用例补丁动 app/ → 拒绝」「实现补丁动 tests/ → 拒绝」两条样本仍在，防止改成永远放行也能自检通过）+ 静态契约。v2.15.33 进度：dev.prog{startedAt,steps,chars,lastAt,lines,label,done,ms} 由 askBridge 的 step/delta/meta 事件累积（progReduce 纯函数，delta 每跨 400 字才记一行、日志上限 80 行），/api/state 暴露，ui.html renderProg 渲染（进行中/已完成徽标、已走 N 步、收到 N 字、最近动静；>30 秒无动静提示可能卡住）。失败时 catch 里 progDone + 记一行，避免面板永远「进行中」；新建/丢弃工作区重置进度。"
     }
   ]
 }

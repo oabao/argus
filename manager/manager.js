@@ -79,9 +79,27 @@ function dayStr(d) {
 }
 function sh(cmd, args, opts) {
   return new Promise((resolve) => {
-    execFile(cmd, args, Object.assign({ maxBuffer: 8 * 1024 * 1024 }, opts || {}), (err, stdout, stderr) => {
+    const o = Object.assign({ maxBuffer: 8 * 1024 * 1024 }, opts || {});
+    // opts.onLine：逐行回调（跑测试时用来看进度）。execFile 的 promise 形态拿不到中间输出，
+    // 但它在回调前就会返回 ChildProcess，可以直接挂 data 监听。
+    const onLine = o.onLine; delete o.onLine;
+    const child = execFile(cmd, args, o, (err, stdout, stderr) => {
       resolve({ code: err ? (err.code == null ? 1 : err.code) : 0, out: String(stdout || ''), err: String(stderr || '') });
     });
+    if (!onLine) return;
+    let buf = '';
+    const feed = (chunk) => {
+      buf += String(chunk);
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (line) onLine(line);
+      }
+      if (buf.length > 2000) { onLine(buf.slice(0, 2000)); buf = ''; }  // 无换行的长输出也漏一点出来
+    };
+    try { if (child.stdout) child.stdout.on('data', feed); if (child.stderr) child.stderr.on('data', feed); }
+    catch (e) { /* silent-ok: 拿不到子进程流时只是少一行进度，不影响测试结果 */ }
   });
 }
 
@@ -315,7 +333,8 @@ const IMPL_PATH_RE = /^(app\/(?!data\/|test\/)|docs\/|scripts\/)/;
 const dev = {
   id: null, dir: null, branch: null, status: 'idle',
   plan: '', testsPatch: '', implPatch: '', testOut: '', error: '', startedAt: 0,
-  testsConfirmedAt: '', redOut: '', greenOut: '', rawAnswer: ''
+  testsConfirmedAt: '', redOut: '', greenOut: '', rawAnswer: '',
+  prog: progEmpty()
 };
 
 function devState() {
@@ -324,6 +343,7 @@ function devState() {
     plan: dev.plan, testsPatch: dev.testsPatch, implPatch: dev.implPatch,
     testOut: dev.testOut, error: dev.error, startedAt: dev.startedAt,
     testsConfirmedAt: dev.testsConfirmedAt, redOut: dev.redOut, greenOut: dev.greenOut, rawAnswer: dev.rawAnswer,
+    prog: dev.prog,
     hasWorkspace: !!(dev.dir && fs.existsSync(dev.dir))
   };
 }
@@ -363,6 +383,58 @@ function guardPaths(patch, allowRe, allowLabel) {
   if (bad.length) return { ok: false, bad, error: '补丁动了不允许的路径（本步只允许 ' + allowLabel + '）：' + bad.slice(0, 6).join('、') };
   return { ok: true, paths };
 }
+// 进度（v2.15.33）：开发任务是 90~270 秒的长请求，光有「阶段」看不见它在干什么。
+// 这里把桥接流出来的 step（Read/Grep…）与 delta 字数实时记进 dev.prog，页面轮询 /api/state 即可看到。
+const PROG_LINE_MAX = 80;
+// 纯函数：把一次桥接事件并进进度对象。抽成纯函数是为了让 --selftest 能直接断言，
+// 不必起站点 / 连 agent。
+function progReduce(p, kind, payload, tsStr, nowMs) {
+  if (!p) p = { startedAt: nowMs, steps: 0, chars: 0, lastAt: 0, lines: [], label: '' };
+  if (!Array.isArray(p.lines)) p.lines = [];
+  p.lastAt = nowMs;
+  if (kind === 'step') {
+    p.steps = (p.steps || 0) + 1;
+    p.lines.push('[' + tsStr + '] ' + String(payload == null ? '' : payload).slice(0, 160));
+  } else if (kind === 'delta') {
+    // 每跨过 400 字才记一行：delta 是逐字回流，一次一行会把日志冲成几万行
+    const before = p.chars || 0;
+    p.chars = before + String(payload == null ? '' : payload).length;
+    if (Math.floor(p.chars / 400) > Math.floor(before / 400)) {
+      p.lines.push('[' + tsStr + '] 正在写… 累计 ' + p.chars + ' 字');
+    }
+  } else if (kind === 'meta') {
+    p.lines.push('[' + tsStr + '] agent=' + ((payload && payload.agent) || '?') + ' 已连上');
+  } else if (kind === 'line') {
+    // 跑测试时的逐行输出（③ 跑红 / ⑤ 跑绿）：能看见「跑到哪一组」而不是干等
+    p.lines.push('[' + tsStr + '] ' + String(payload == null ? '' : payload).slice(0, 160));
+  }
+  if (p.lines.length > PROG_LINE_MAX) p.lines = p.lines.slice(-PROG_LINE_MAX);
+  return p;
+}
+// 用函数声明（不是 const 箭头）—— dev 对象字面量在本文件更靠前，靠提升才能调用
+function progEmpty() { return { startedAt: 0, steps: 0, chars: 0, lastAt: 0, lines: [], label: '' }; }
+function progStart(label) {
+  dev.prog = progEmpty();
+  dev.prog.startedAt = Date.now();
+  dev.prog.lastAt = Date.now();
+  dev.prog.label = label || '';
+  saveDev();
+}
+function progEvent(kind, payload) {
+  const t = new Date();
+  const z = n => (n < 10 ? '0' + n : n);
+  const ts = z(t.getHours()) + ':' + z(t.getMinutes()) + ':' + z(t.getSeconds());
+  dev.prog = progReduce(dev.prog || progEmpty(), kind, payload, ts, Date.now());
+}
+function progDone() {
+  if (dev.prog && dev.prog.startedAt) {
+    dev.prog.lastAt = Date.now();
+    dev.prog.done = true;
+    dev.prog.ms = Date.now() - dev.prog.startedAt;
+  }
+  saveDev();
+}
+
 function saveDev() {
   try {
     const snap = Object.assign({}, dev);
@@ -397,7 +469,8 @@ async function devOpen(goal) {
   if (r.code !== 0) return { ok: false, error: '建隔离工作区失败：' + (r.err || r.out).slice(0, 300) };
   Object.assign(dev, {
     id, dir, branch, status: 'opened', plan: '', testsPatch: '', implPatch: '',
-    testOut: '', error: '', startedAt: Date.now(), testsConfirmedAt: '', redOut: '', greenOut: ''
+    testOut: '', error: '', startedAt: Date.now(), testsConfirmedAt: '', redOut: '', greenOut: '',
+    prog: progEmpty()
   });
   saveDev();
   return { ok: true, state: devState(), goal: String(goal || '') };
@@ -411,14 +484,15 @@ async function devClose(discard) {
   if (discard !== false && b) await sh('git', ['-C', ROOT, 'branch', '-D', b]);
   Object.assign(dev, {
     id: null, dir: null, branch: null, status: 'idle', plan: '', testsPatch: '', implPatch: '',
-    testOut: '', error: '', testsConfirmedAt: '', redOut: '', greenOut: ''
+    testOut: '', error: '', testsConfirmedAt: '', redOut: '', greenOut: '',
+    prog: progEmpty()
   });
   try { fs.unlinkSync(DEV_FILE); } catch (e) { /* silent-ok: 已清理 */ }
   return { ok: true };
 }
 
 // 调桥接（只读 agent）问一次，收集 SSE 里的文本
-async function askBridge(question, projectPath) {
+async function askBridge(question, projectPath, onEvent) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 900000);
   try {
@@ -452,7 +526,9 @@ async function askBridge(question, projectPath) {
         });
         if (!data.length) continue;
         let o = {}; try { o = JSON.parse(data.join('\n')); } catch (e) { o = { text: data.join('\n') }; }
-        if (ev === 'delta' && o.text) out += o.text;
+        if (ev === 'delta' && o.text) { out += o.text; if (onEvent) onEvent('delta', o.text); }
+        else if (ev === 'step') { if (onEvent) onEvent('step', o.text || o.name || 'step'); }
+        else if (ev === 'meta') { if (onEvent) onEvent('meta', o); }
         else if (ev === 'error') throw new Error(o.message || 'agent 失败');
       }
     }
@@ -530,6 +606,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, plan: dev.plan, state: devState() });
       } catch (e) {
         dev.status = 'error'; dev.error = e.message;
+        if (dev.prog) dev.prog.lines.push('失败：' + String(e.message).slice(0, 140));
+        progDone();
         return json(res, 200, { ok: false, error: e.message, state: devState() });
       }
     }
@@ -560,13 +638,15 @@ const server = http.createServer(async (req, res) => {
           '· 用例要**先失败**（因为实现还不存在）：断言新行为，而不是断言现状。\n' +
           '· 每条断言名称带上可检索的前缀（例如 FEAT-01 …），并在文件头注释里写清这条用例在验证什么。\n' +
           '需求：\n' + goal;
-        let raw = await askBridge(q, dev.dir);
+        progStart('①生成用例补丁');
+        let raw = await askBridge(q, dev.dir, progEvent);
         dev.rawAnswer = String(raw || '').slice(0, 8000);
         let patch = extractPatch(raw);
         if (!patch) {
           // 模型有时会先解释原因、忘了给补丁（实测过）。自动要一次「只要补丁」，而不是直接失败。
+          dev.prog.lines.push('（没有识别到补丁，自动再要一次纯补丁）');
           raw = await askBridge(q + '\n\n【重要】你上一次只解释了原因、没有给补丁。现在**只输出 unified diff 补丁本身**：'
-            + '以 `diff --git` 或 `--- a/` 开头，不要任何解释文字、不要 markdown 围栏。', dev.dir);
+            + '以 `diff --git` 或 `--- a/` 开头，不要任何解释文字、不要 markdown 围栏。', dev.dir, progEvent);
           dev.rawAnswer = String(raw || '').slice(0, 8000);
           patch = extractPatch(raw);
         }
@@ -579,10 +659,13 @@ const server = http.createServer(async (req, res) => {
         const ap = await applyPatchText(patch, true);
         if (!ap.ok) throw new Error('用例补丁校验失败：' + ap.error);
         dev.status = 'tests-drafted';
+        progDone();
       saveDev();
         return json(res, 200, { ok: true, patch, paths: guard.paths, state: devState() });
       } catch (e) {
         dev.status = 'error'; dev.error = e.message;
+        if (dev.prog) dev.prog.lines.push('失败：' + String(e.message).slice(0, 140));
+        progDone();
         return json(res, 200, { ok: false, error: e.message, state: devState() });
       }
     }
@@ -607,9 +690,13 @@ const server = http.createServer(async (req, res) => {
       dev.status = 'red-running';
       const cmd = String((cfg.redCmd || cfg.testCmd || 'node tests/run-all.js --fast'));
       const parts = cmd.split(/\s+/);
-      const r = await sh(parts[0], parts.slice(1), { cwd: dev.dir });
+      progStart('③跑红（预期有用例失败）');
+      progEvent('line', '$ ' + cmd);
+      const r = await sh(parts[0], parts.slice(1), { cwd: dev.dir, onLine: (l) => progEvent('line', l) });
       dev.redOut = (r.out + '\n' + r.err).trim().slice(-8000);
+      progEvent('line', '跑红结束：退出码 ' + r.code + (r.code === 0 ? '（全部通过 —— 新用例可能没断言到新行为）' : '（符合预期）'));
       dev.status = 'red-ran';
+      progDone();
       saveDev();
       // 红是**预期**：code!==0 说明新用例确实在失败；code===0 反而要提醒（可能用例没断到东西）
       return json(res, 200, { ok: true, expectFail: true, code: r.code, out: dev.redOut });
@@ -645,12 +732,14 @@ const server = http.createServer(async (req, res) => {
           '· 不要动 data/、dist/、不要引入 npm 依赖、不要改 VERSION。\n' +
           '· 修根因，不要为了让断言过而写特例。\n' +
           '需求：\n' + goal + retryNote;
-        let raw = await askBridge(q, dev.dir);
+        progStart('④生成实现补丁');
+        let raw = await askBridge(q, dev.dir, progEvent);
         dev.rawAnswer = String(raw || '').slice(0, 8000);
         let patch = extractPatch(raw);
         if (!patch) {
+          dev.prog.lines.push('（没有识别到补丁，自动再要一次纯补丁）');
           raw = await askBridge(q + '\n\n【重要】你上一次只解释了原因、没有给补丁。现在**只输出 unified diff 补丁本身**：'
-            + '以 `diff --git` 或 `--- a/` 开头，不要任何解释文字、不要 markdown 围栏。', dev.dir);
+            + '以 `diff --git` 或 `--- a/` 开头，不要任何解释文字、不要 markdown 围栏。', dev.dir, progEvent);
           dev.rawAnswer = String(raw || '').slice(0, 8000);
           patch = extractPatch(raw);
         }
@@ -661,10 +750,13 @@ const server = http.createServer(async (req, res) => {
         const ap = await applyPatchText(patch, true);
         if (!ap.ok) throw new Error('实现补丁校验失败：' + ap.error);
         dev.status = 'impl-drafted';
+        progDone();
       saveDev();
         return json(res, 200, { ok: true, patch, paths: guard.paths, state: devState() });
       } catch (e) {
         dev.status = 'error'; dev.error = e.message;
+        if (dev.prog) dev.prog.lines.push('失败：' + String(e.message).slice(0, 140));
+        progDone();
         return json(res, 200, { ok: false, error: e.message, state: devState() });
       }
     }
@@ -678,9 +770,13 @@ const server = http.createServer(async (req, res) => {
       const cm = await sh('git', ['-C', dev.dir, 'commit', '-m', 'feat: 实现让用例变绿（TDD 第 2 步）', '--no-verify']);
       const cmd = String(cfg.testCmd || 'node tests/run-all.js --fast');
       const parts = cmd.split(/\s+/);
-      const r = await sh(parts[0], parts.slice(1), { cwd: dev.dir });
+      progStart('⑤跑绿（应用实现补丁后跑测试）');
+      progEvent('line', '$ ' + cmd);
+      const r = await sh(parts[0], parts.slice(1), { cwd: dev.dir, onLine: (l) => progEvent('line', l) });
       dev.greenOut = (r.out + '\n' + r.err).trim().slice(-8000);
+      progEvent('line', '跑绿结束：退出码 ' + r.code);
       dev.status = r.code === 0 ? 'green' : 'green-failed';
+      progDone();
       saveDev();
       return json(res, 200, { ok: r.code === 0, code: r.code, commit: (cm.out || '').trim().split('\n')[0], out: dev.greenOut });
     }
@@ -821,6 +917,27 @@ if (process.argv.includes('--selftest')) {
   const okEx = /^diff --git/.test(ex) && !/```/.test(ex);
   if (!okEx) bad++;
   console.log((okEx ? '  ✓ ' : '  ✗ ') + '从带围栏的回答里抽出纯补丁');
+
+  // 进度采集（v2.15.33）：页面靠它显示「agent 走到哪一步」。这几条钉住「步数会涨、字数会累、
+  // 日志不会爆、空进度不会炸」——这些错了进度面板就会显示错误信息，比没有更糟。
+  const say = (ok, name) => { if (!ok) bad++; console.log((ok ? '  ✓ ' : '  ✗ ') + name); };
+  const p0 = progEmpty();
+  const p1 = progReduce(p0, 'step', 'Read app/src/http/api.js', '10:00:00', 1000);
+  say(p1.steps === 1 && /Read app\/src/.test(p1.lines[0]) && p1.lastAt === 1000, 'step 事件：步数 +1、记一行、刷新 lastAt');
+  const p2 = progReduce(p1, 'delta', 'x'.repeat(500), '10:00:01', 2000);
+  say(p2.chars === 500 && p2.lines.length === 2 && /累计 500 字/.test(p2.lines[1]), 'delta 事件：累计字数并跨 400 字记一行');
+  const p3 = progReduce(p2, 'delta', 'y'.repeat(100), '10:00:02', 3000);
+  say(p3.chars === 600 && p3.lines.length === 2, 'delta 未跨 400 字：不刷日志（否则面板会被冲爆）');
+  const fat = progEmpty(); fat.startedAt = 1; fat.lines = new Array(200).fill('old');
+  const p4 = progReduce(fat, 'step', 'Grep', '10:00:03', 4000);
+  say(p4.lines.length === PROG_LINE_MAX && /Grep/.test(p4.lines[p4.lines.length - 1]), '日志上限 ' + PROG_LINE_MAX + ' 行，保留最新');
+  const p5 = progReduce(null, 'meta', { agent: 'claude' }, '10:00:04', 5000);
+  say(/agent=claude/.test(p5.lines[0]), 'meta 事件：记下 agent 名字');
+  const p6 = progReduce(null, 'step', 'x', '10:00:05', 6000);
+  say(p6.startedAt === 6000, '空进度（首次事件）也能自己初始化');
+  const p7 = progReduce(null, 'line', '✓ tests/checks/c4-report-export.js  108/108', '10:00:06', 7000);
+  say(/c4-report-export/.test(p7.lines[0]), 'line 事件（跑红/跑绿的逐行输出）也能记');
+
   console.log(bad ? '\n自检失败：' + bad + ' 项' : '\n自检通过');
   process.exit(bad ? 1 : 0);
 }
