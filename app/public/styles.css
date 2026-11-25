@@ -1906,3 +1906,44 @@ tr.err-row button.expander { color: var(--sev-major); }
    光靠灰不够 —— 所以快捷区还配一行可见原因（#fndToolLock），不能只写在 title 里。 */
 button.mini.off-ui { opacity: 0.5; cursor: not-allowed; }
 button.mini.off-ui:hover { background: transparent; }
+
+/* ================= v2.15.41：设置弹窗加宽 + 工具表单排布 =================
+   起因：工具清单与「添加」区一行 4 个字段（服务商/模型/BaseURL/Key）挤在 460px 里，
+   标签折行、输入框互相压，读起来很累。这里只加宽设置这一个弹窗，别的弹窗不动。 */
+#settingsMask .modal {
+  width: min(880px, calc(100vw - 40px));
+  padding: 22px 28px;
+}
+/* 窄屏仍按视口收，别撑破 */
+@media (max-width: 760px) {
+  #settingsMask .modal { width: calc(100vw - 24px); padding: 16px; }
+}
+/* 添加区：一行放不下就换行，但每个字段至少 180px，避免被压成竖条 */
+#settingsMask .rule-add .row {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+}
+#settingsMask .rule-add .row > input,
+#settingsMask .rule-add .row > select {
+  flex: 1 1 180px; min-width: 0; margin-bottom: 0;
+}
+/* 工具清单：宽屏下每行信息能一行读完，不再折成三行 */
+#settingsMask .tools-list { max-height: 52vh; }
+#settingsMask .tool-row { gap: 10px; }
+/* 环境变量一旦展开就给它足够高度，别只露出两行 */
+#settingsMask .tool-env textarea { min-height: 84px; }
+
+/* v2.15.41：模型区两列排布（label + 输入交替 ⇒ 每行两项），窄屏回退单列 */
+#settingsMask .set-grid {
+  display: grid;
+  grid-template-columns: max-content minmax(200px, 1fr) max-content minmax(200px, 1fr);
+  gap: 4px 14px;
+  align-items: center;
+}
+#settingsMask .set-grid > label { margin: 0; white-space: nowrap; }
+#settingsMask .set-grid > input,
+#settingsMask .set-grid > select { margin: 0; }
+#settingsMask .set-grid > .agent-row,
+#settingsMask .set-grid > .llm-test-diag { grid-column: 1 / -1; }
+@media (max-width: 760px) {
+  #settingsMask .set-grid { grid-template-columns: max-content minmax(0, 1fr); }
+}

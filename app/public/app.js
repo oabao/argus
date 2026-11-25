@@ -5702,11 +5702,13 @@
     $('toolModelFields').classList.toggle('hidden', !isModel);
     $('toolAgentFields').classList.toggle('hidden', isModel);
     $('toolAgentEnvDetails').classList.toggle('hidden', isModel);
+    // v2.15.41：切到 Agent 就把环境变量展开 —— 之前是折叠的，用户以为「没法填」
+    if (!isModel) $('toolAgentEnvDetails').setAttribute('open', '');
     $('toolName').placeholder = isModel ? '标签（如 deepseek-v3）' : '标签（如 claude-深读）';
     // 切换类型时把「填法说明」一起换掉：只把输入框藏起来，用户不知道这一段现在要填什么
     $('toolAddHint').textContent = isModel
-      ? '模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址。'
-      : 'Agent：选 CLI 与模型端点预设；模型名留空跟随预设；环境变量按需展开填（KEY=VALUE）。';
+      ? '模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址。超时统一用上面的「模型请求超时」。'
+      : 'Agent：选 CLI 与端点预设；模型名留空跟随预设；环境变量已展开，按需填 KEY=VALUE；超时按这一行单独设（留空用 240 秒）。';
   }
   $('btnToolKindModel').addEventListener('click', () => setToolAddKind('model'));
   $('btnToolKindAgent').addEventListener('click', () => setToolAddKind('agent'));
@@ -5788,14 +5790,27 @@
     } else {
       const agent = $('toolAgent').value;
       if (!name && agent === 'auto') { $('setMsg').textContent = '先填 Agent 标签或选一个具体 agent，再「添加」'; return; }
+      // v2.15.41：这一行的单次执行超时（秒，留空跟随全局默认 240）
+      const toRaw = String($('toolAgentTimeout').value || '').trim();
+      let timeoutMs = 0;
+      if (toRaw) {
+        const sec = Number(toRaw);
+        if (!Number.isFinite(sec) || sec < 30 || sec > 3600) {
+          $('setMsg').textContent = '超时请填 30~3600 秒（留空用默认 240 秒）';
+          return;
+        }
+        timeoutMs = Math.round(sec * 1000);
+      }
       reviewAgentsDraft.push({
         id: '', name: name || agent, agent,
         preset: $('toolAgentPreset').value,
         model: $('toolAgentModel').value.trim(),
         env: $('toolAgentEnv').value.trim(),
+        ...(timeoutMs ? { timeoutMs } : {}),
         enabled: true
       });
       $('toolAgentModel').value = ''; $('toolAgentEnv').value = '';
+      $('toolAgentTimeout').value = '';
     }
     $('toolName').value = '';
     $('setMsg').textContent = '';

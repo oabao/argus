@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.40">
+<link rel="stylesheet" href="/styles.css?v=2.15.41">
 </head>
 <body>
 <header>
@@ -446,6 +446,7 @@
     <h3>设置</h3>
     <div id="siteInfo" class="site-info hidden"></div>
     <h4 class="sec-title">模型</h4>
+    <div class="set-grid">
     <label>服务商</label>
     <select id="setProvider">
       <option value="glm">GLM（智谱开放平台）</option>
@@ -454,17 +455,18 @@
     </select>
     <label>API Key</label>
     <input id="setApiKey" type="password" placeholder="sk-...">
-    <label>模型名（留空用默认）</label>
+    <label title="留空则用服务商默认模型">模型名</label>
     <input id="setModel" type="text" placeholder="glm-4.6 / deepseek-chat">
-    <label>Base URL 覆盖（自定义 / 内网网关）</label>
+    <label title="自定义端点或内网网关地址；留空用服务商默认">Base URL</label>
     <input id="setBaseUrl" type="text" placeholder="https://llm-gateway.internal/v1">
-    <label>模型请求超时（秒，5~600，默认 120）</label>
+    <label title="单次模型请求的超时，5~600 秒，默认 120">请求超时（秒）</label>
     <input id="setLlmTimeout" type="number" min="5" max="600" step="5" placeholder="120">
     <div class="agent-row" style="margin-top:8px">
       <button id="btnModelTest" type="button" class="ghost">测试模型</button>
       <span id="modelTestMsg" class="hint"></span>
     </div>
     <div id="modelTestDiag" class="llm-test-diag hidden"></div>
+    </div>
 
     <h4 class="sec-title">主 Agent</h4>
     <div class="agent-sec">
@@ -514,7 +516,7 @@
       </div>
     </div>
 
-    <!-- v2.15.40 工具选择：模型与 Agent 合成一份清单（主模型 / 主 Agent 固定在顶部、不可删除） -->
+    <!-- v2.15.41 工具选择：模型与 Agent 合成一份清单（主模型 / 主 Agent 固定在顶部、不可删除） -->
     <h4 class="sec-title">其它工具</h4>
     <div class="agent-sec">
       <p class="hint">这是一份清单：主模型与主 Agent 固定在最上面（始终参与，不可删除），下面是你自己加的副模型 / 副 Agent。生成说明与运行检查时可以逐个勾选本次用哪些。</p>
@@ -551,8 +553,9 @@
             <option value="">跟随桥接配置文件</option>
           </select>
           <input id="toolAgentModel" type="text" placeholder="模型名（可选）">
+          <input id="toolAgentTimeout" type="number" min="30" max="3600" step="30" placeholder="超时秒（默认 240）" title="这一行 agent 的单次执行超时，单位秒；留空用默认 240">
         </div>
-        <details id="toolAgentEnvDetails" class="tool-env hidden">
+        <details id="toolAgentEnvDetails" class="tool-env hidden" open>
           <summary class="hint">环境变量（可选，每行 KEY=VALUE）</summary>
           <textarea id="toolAgentEnv" rows="3" placeholder="ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic&#10;ANTHROPIC_AUTH_TOKEN=sk-..."></textarea>
         </details>
@@ -748,7 +751,7 @@
       <label><input type="radio" name="genScope" value="missing" checked> 仅生成暂无说明的部分（省钱）</label>
       <label><input type="radio" name="genScope" value="all"> 全部重新生成（现有说明也会被覆盖）</label>
     </div>
-    <!-- v2.15.40：生成器多选（原来只有「模型直连 / 本地 agent」二选一）。
+    <!-- v2.15.41：生成器多选（原来只有「模型直连 / 本地 agent」二选一）。
          弹窗已经很长，默认收成一行摘要，点「调整」才展开多选。 -->
     <div class="scope-row" id="genToolGroup">
       <label class="hint">生成器</label>
@@ -785,7 +788,7 @@
     <div id="costNote" class="hint"></div>
     <!-- v2.15.0：当前仓库有 git 知识库来源时才显示（同步到目标分支，缺分支会让你选） -->
     <div id="kbGitHint" class="hint hidden"></div>
-    <!-- v2.15.40：把这个项目的工具选择记下来（下次打开自动预填） -->
+    <!-- v2.15.41：把这个项目的工具选择记下来（下次打开自动预填） -->
     <div class="scope-row tool-remember">
       <label class="kb-toggle" title="记住后，这个项目下次打开本窗会按这次的勾选预填">
         <input type="checkbox" id="chkGenRemember" checked><span>记住这个项目的选择</span>
@@ -844,7 +847,7 @@
         有设计文档或需求文档？<button id="fndKbLink" type="button" class="mini">导入知识库</button>
       </div>
     </div>
-    <!-- v2.15.40：评审器多选（本次用哪几个模型 / agent 去检查）；快捷动作放在标题右侧 -->
+    <!-- v2.15.41：评审器多选（本次用哪几个模型 / agent 去检查）；快捷动作放在标题右侧 -->
     <div class="scope-row" id="fndToolGroup">
       <div class="tool-pick-head">
         <label class="hint">评审器</label>
@@ -1195,7 +1198,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.40"></script>
-<script src="/app.js?v=2.15.40"></script>
+<script src="/preview.js?v=2.15.41"></script>
+<script src="/app.js?v=2.15.41"></script>
 </body>
 </html>
