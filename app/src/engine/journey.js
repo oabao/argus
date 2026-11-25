@@ -24,6 +24,12 @@ const JOURNEY_VERSION = 1;
 const GAP_LINES = 40;          // 同文件行号差 > 40 视为「跳过了一段」
 const BATCH_SIZE = 6;          // ③ 填肉每批 hunk 上限（v2.15.37：12 → 6。实测本地 agent 一次给 12 条
                                // 时只写得出 4~7 条，批越小越完整；6 条约 1.2k 输出，能一次给全）
+// v2.15.38：批大小不能只看「处数」。同一个 6 处的批，diffText 可能是 5KB 也可能是 19KB ——
+// 实测 19KB 那批 agent 直接超时 240 秒（6 处全退回摘要），14.5KB 那批只写回 2/6。
+// 所以按「字符预算」组批：每批 diffText 合计 ≤ MEAT_BATCH_CHARS，单个 hunk 超过就独占一批并截断。
+const MEAT_BATCH_CHARS = 6000;
+const MEAT_BATCH_CHARS_ENV = 'CRG_MEAT_CHARS';
+const MEAT_HUNK_CHARS = 4000;   // 单个 hunk 塞进提示词的上限（超出截断并如实标注）
 const KNOWLEDGE_MAX = 6;       // 基础知识点上限
 const MODULE_MAX = 40;         // 改动简介条目上限（防模型回一堆碎片模块）
 const T_MAX = 36;              // 节点标题字数上限
@@ -387,19 +393,27 @@ function dirKeyOf(file) {
 // v2.15.37：把节点模块名归一到「骨架给的模块名」，并给没名字的节点兜底（零 token）。
 // 实测（starrocks 65 处）：骨架给的是中文模块名（「FE 函数注册与类型系统」），填肉写的是路径片段
 // （catalog / connector-jdbc）—— 两套名字并存 → 模块被撑成 17 个碎片、36 个节点落「未归类」。
-// 归一顺序：完全相等 → 与某个骨架模块名互相包含 → 文件路径包含模块名 → 一级目录兜底。
+// 归一顺序：完全相等 → 与某个骨架模块名互相包含 → 文件路径包含模块名 → 目录兜底。
+//
+// v2.15.38：目录兜底也要收敛。65 处改动里匹配不上骨架的节点会散落在十几个目录
+// （sql/analyzer、exprs/agg、test_decimal/T…）→ 模块数从 7 涨到 26，看起来像一堆碎片。
+// 口径：目录兜底的分组超过 DIRKEY_MAX 时整体退化为一级目录（fe / be / docs / test），保持可读。
+const DIRKEY_MAX = 8;
 function alignModules(nodesObj, modules, byId) {
   const nodes = nodesObj && typeof nodesObj === 'object' ? nodesObj : {};
   const mods = (Array.isArray(modules) ? modules : [])
     .map(m => String((m && (m.n || m.name || m.module)) || '').trim())
     .filter(n => n && n.length <= 60);
   if (!mods.length) return 0;
+  const fileOf = (id) => String(((byId && byId[id]) || {}).file || ((byId && byId[id]) || {}).path || '');
   let changed = 0;
+  const rest = [];
+  // 第一遍：能对上骨架模块的直接归入
   for (const [id, node] of Object.entries(nodes)) {
     if (!node || typeof node !== 'object') continue;
     const cur = String(node.m || '').trim();
     if (cur && mods.includes(cur)) continue;          // 已经对得上，不动
-    const file = String(((byId && byId[id]) || {}).file || ((byId && byId[id]) || {}).path || '');
+    const file = fileOf(id);
     let hit = '';
     if (cur && cur !== '未归类') {
       const lc = cur.toLowerCase();
@@ -416,11 +430,52 @@ function alignModules(nodesObj, modules, byId) {
       }
       hit = best;
     }
-    if (!hit && file) hit = dirKeyOf(file);           // 目录兜底（connector/jdbc 这类，比 fe/be 有信息量）
-    if (hit && hit !== cur) { node.m = hit; changed++; }
+    if (hit) {
+      if (hit !== cur) { node.m = hit; changed++; }
+      continue;
+    }
+    rest.push({ id, node, file });
+  }
+  // 第二遍：对不上骨架的走目录兜底；目录分组过多就退化为一级目录
+  const dirKeys = new Set(rest.map(r => (r.file ? dirKeyOf(r.file) : '')).filter(Boolean));
+  const useTop = dirKeys.size > DIRKEY_MAX;
+  for (const r of rest) {
+    if (!r.file) continue;
+    const key = useTop ? moduleOf(r.file) : dirKeyOf(r.file);
+    if (!key) continue;
+    const cur = String(r.node.m || '').trim();
+    if (key !== cur) { r.node.m = key; changed++; }
   }
   return changed;
 }
+
+// v2.15.38：按「处数 + 字符预算」给填肉组批。
+// 只按处数切会让 diffText 很大的批撑到 19KB —— 实测那种批 agent 会超时（240s）或只写回几条。
+// 规则：保持原顺序；每批 ≤ maxCount 处且 diffText 合计 ≤ maxChars；单个 hunk 超过预算时独占一批。
+function planMeatBatches(list, maxCount, maxChars) {
+const items = Array.isArray(list) ? list : [];
+const cap = Math.max(1, Math.floor(Number(maxCount) || BATCH_SIZE));
+const cmax = Math.max(500, Math.floor(Number(maxChars) || MEAT_BATCH_CHARS));
+const sizeOf = (h) => String((h && h.diffText) || '').length;
+const out = [];
+let cur = [];
+let chars = 0;
+for (const h of items) {
+  const s = sizeOf(h);
+  if (cur.length && (cur.length >= cap || chars + s > cmax)) { out.push(cur); cur = []; chars = 0; }
+  cur.push(h);
+  chars += s;
+}
+if (cur.length) out.push(cur);
+return out;
+}
+function meatBatchChars() {
+const raw = String(process.env[MEAT_BATCH_CHARS_ENV] == null ? '' : process.env[MEAT_BATCH_CHARS_ENV]).trim();
+if (!raw) return MEAT_BATCH_CHARS;
+const n = Number(raw);
+return Number.isFinite(n) && n >= 500 ? Math.floor(n) : MEAT_BATCH_CHARS;
+}
+
 
 // ---- 契约收口：模型产出 → 可落盘的 journey ----
 // raw: {order, nodes, edges, modules, knowledge}；hunks: 清单（数组或 id->hunk）；
@@ -678,11 +733,16 @@ function skeletonLine(h) {
     (preview.length ? `\n    前几行变更：${preview.join(' / ')}` : '');
 }
 
-// 填肉输入：这些 hunk 的完整 diffText
+// 填肉输入：这些 hunk 的完整 diffText（单个 hunk 超过 MEAT_HUNK_CHARS 会截断并标注）
 function meatBlock(list) {
   return list.map(h => {
+    const raw = String(h.diffText || '');
+    const cut0 = raw.length > MEAT_HUNK_CHARS;
+    const body = cut0
+      ? raw.slice(0, MEAT_HUNK_CHARS) + `\n…（这段 diff 共 ${raw.length} 字符，以上为前 ${MEAT_HUNK_CHARS} 字符）`
+      : raw;
     const block = `[HUNK_ID] ${h.id}\n[FILE] ${h.file}:${h.at || '?'}\n[HUNK_HEADER] ${normalizeHeader(h.header)}\n` +
-      '```diff\n' + String(h.diffText || '') + '\n```';
+      '```diff\n' + body + '\n```';
     const total = Number(h.truncated) || 0;
     return total > 0 ? `${block}\n…（此处改动共 ${total} 行，已截断）` : block;
   }).join('\n\n');
@@ -896,7 +956,7 @@ function createJourney(deps) {
     return n;
   }
 
-  // 清单（0 成本）：与说明/检查同口径取 hunk（ref 安全校验 + 同一套过滤规则）
+// 清单（0 成本）：与说明/检查同口径取 hunk（ref 安全校验 + 同一套过滤规则）
   function collectHunks(payload, ctx) {
     for (const ref of [payload.base, payload.target]) {
       if (!isSafeRef(payload.repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
@@ -1342,20 +1402,21 @@ function createJourney(deps) {
     };
   }
 
-  // ③ 填肉：每批 ≤12 个 hunk；edges 只对 gapInfo().need===true 的相邻对索要
+  // ③ 填肉：按「处数 + 字符预算」组批（v2.15.38）；edges 只对 gapInfo().need===true 的相邻对索要
   async function buildMeat(ordered, pairs, payload, ctx) {
     const nodes = {};
     const edges = {};
     let agentName = '';
     let got = 0;
-    const total = Math.max(1, Math.ceil(ordered.length / BATCH_SIZE));
+    const plans = planMeatBatches(ordered, BATCH_SIZE, meatBatchChars());
+    const total = Math.max(1, plans.length);
     for (let bi = 0; bi < total; bi++) {
       if (ctx && typeof ctx.isCanceled === 'function' && ctx.isCanceled()) {
         ctx.report(`已取消：剩余 ${total - bi} 批未处理（已产出的节点仍会保存）`);
         break;
       }
-      const batch = ordered.slice(bi * BATCH_SIZE, (bi + 1) * BATCH_SIZE);
-      if (!batch.length) break;
+      const batch = plans[bi];
+      if (!batch || !batch.length) break;
       const batchIds = new Set(batch.map(h => h.id));
       const batchPairs = pairs.filter(p => batchIds.has(p.cur.id));
       const pairBlock = batchPairs.length ? [
@@ -1732,6 +1793,8 @@ module.exports = {
   normalizeModules,
   alignModules,
   dirKeyOf,
+  planMeatBatches,
+  meatBatchChars,
   fillModuleByPath: alignModules,
   mergeKnowledge,
   knowledgeWhyEmptyOf,

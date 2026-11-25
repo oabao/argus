@@ -1081,6 +1081,24 @@ function knowledgeModel(opts) {
     fs.rmSync(repoX, { recursive: true, force: true });
   });
 
+
+  // ---------- 5g. 按字符预算组批（v2.15.38）：19KB 的批会让 agent 超时 ----------
+  await ok('填肉组批：按「处数 + 字符预算」切，单个超大 hunk 独占一批且顺序不变', () => {
+    const { planMeatBatches, BATCH_SIZE } = require('../src/engine/journey');
+    const mk = (id, n) => ({ id, diffText: 'x'.repeat(n) });
+    const list = [mk('a', 3000), mk('b', 3000), mk('c', 3000), mk('d', 500)];
+    const bs = planMeatBatches(list, 6, 6000);
+    // 3KB+3KB 正好等于 6KB 预算 → 允许同批（等于不超），c 再加 d 会超 → 另起一批
+    assert.deepStrictEqual(bs.map(x => x.map(y => y.id)), [['a', 'b'], ['c', 'd']],
+      '实际 ' + JSON.stringify(bs.map(x => x.map(y => y.id))));
+    const flat = bs.reduce((n, x) => n.concat(x), []);
+    assert.deepStrictEqual(flat.map(y => y.id), list.map(y => y.id), '不丢不重、顺序不变');
+    const big = planMeatBatches([mk('huge', 19000), mk('t', 100)], 6, 6000);
+    assert.deepStrictEqual(big.map(x => x.map(y => y.id)), [['huge'], ['t']], '超大 hunk 独占一批，不连累别人');
+    const capped = planMeatBatches([...Array(9)].map((_, i) => mk('i' + i, 10)), BATCH_SIZE, 6000);
+    assert.strictEqual(capped[0].length, BATCH_SIZE, '处数上限仍然生效');
+  });
+
   console.log(`\n结果：${pass} 通过，${fail} 失败`);
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });
