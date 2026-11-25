@@ -30,6 +30,9 @@ const { createKbSource } = require('../engine/kbsource');   // v2.15.0：知识�
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
 const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = require('../core/site');
 const worktree = require('../core/worktree');
+// v2.17：工具选择（模型/agent 的 id、指纹与重复校验）与「多生成器择优」的成本口径
+const engineTools = require('../engine/tools');
+const explainpick = require('../engine/explainpick');
 
 // 版本号：包根目录的 VERSION（app/ 的上一级）。前端据此分辨「页面是不是旧版」。
 const APP_VERSION = (() => {
@@ -416,6 +419,20 @@ function createApi(deps) {
   }
   function skipActive(skip) { return !!(skip.skipNonCode || skip.skipDirs.length); }
 
+  // ---- v2.17：「每次调用可勾选工具」的请求字段 ----
+  // body.tools = { explain: [id...], check: [id...] }；元素是工具 id（main-model / main-agent / m_xxxxxxxx / a_xxxxxxxx）。
+  // 不传 / 空数组 → { ids: null }，完全沿用旧默认行为（说明按 viaAgent、检查按 mode），老客户端不受影响。
+  function toolSelectionOf(body, kind) {
+    const raw = (body && body.tools && typeof body.tools === 'object') ? body.tools[kind] : undefined;
+    return engineTools.normalizeToolIds(raw, kind);
+  }
+  // 勾选的 id → 真实工具条目（模型 + agent 一起查）。missing = 不存在或已停用。
+  function pickToolEntries(ids) {
+    const models = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
+    const agents = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : [];
+    return engineTools.pickByIds(models.concat(agents), ids || []);
+  }
+
   // ---- v2.11.0（P1）：本次改动背景的长度治理（实现在 engine/intent.js，可单测）----
   const intentPreparer = createIntentPreparer({
     llm,
@@ -744,13 +761,28 @@ function createApi(deps) {
       const s = llm.loadSettings();
       if (s.apiKey) s.apiKey = s.apiKey.slice(0, 6) + '***'; // 接口脱敏（v2 安全设计）
       s.hasApiKey = !!s.apiKey;
-      for (const m of s.reviewModels || []) {
-        if (m.apiKey) m.apiKey = m.apiKey.slice(0, 6) + '***';
-      }
+      // v2.17：每条工具都要带稳定 id（老设置文件里没有 id → 服务端按指纹补算），
+      // 前端勾选工具时只传 id，所以这里必须回传（否则用户勾完下次就打不开了）。
+      s.reviewModels = (s.reviewModels || []).map((m) => {
+        const o = Object.assign({}, m);
+        if (o.apiKey) o.apiKey = o.apiKey.slice(0, 6) + '***';
+        o.id = o.id || engineTools.modelIdOf(m);
+        return o;
+      });
       // 安全（v2.6.30）：桥接 token 同样脱敏；agentEnv 只回显键名（值掩成 ***），防密钥经设置接口泄漏
       if (s.agentToken) s.agentToken = s.agentToken.slice(0, 6) + '***';
       s.hasAgentToken = !!s.agentToken;
       if (s.agentEnv) s.agentEnv = maskEnvText(s.agentEnv);
+      // v2.17 安全修复：此前 reviewAgents 里每条自己的 token / env **完全裸奔**（明文回显）。
+      // 副 agent 的 token 整段掩成 ***（它通常就是桥接口令，没有"前 6 位"这种可展示的部分）；
+      // env 与主 agent 同口径，只回显键名。POST 时按同一口径还原（见 restoreEnvText）。
+      s.reviewAgents = (s.reviewAgents || []).map((a) => {
+        const o = Object.assign({}, a);
+        if (o.token) o.token = '***';
+        if (o.env) o.env = maskEnvText(o.env);
+        o.id = o.id || engineTools.agentIdOf(a);
+        return o;
+      });
       return json(res, 200, s);
     }
     if (req.method === 'POST' && pathname === '/api/settings') {
@@ -772,19 +804,54 @@ function createApi(deps) {
       const curModels = cur.reviewModels || [];
       if (Array.isArray(body.reviewModels)) {
         next.reviewModels = body.reviewModels.map((m, i) => {
-          if (m.apiKey && /\*{3,}/.test(m.apiKey)) {
-            const old = (m.id && curModels.find(x => x.id === m.id)) || curModels[i];
-            m.apiKey = old ? old.apiKey : '';
+          const o = Object.assign({}, m);
+          if (o.apiKey && /\*{3,}/.test(o.apiKey)) {
+            const old = (o.id && curModels.find(x => x.id === o.id)) || curModels[i];
+            o.apiKey = old ? old.apiKey : '';
           }
-          return m;
+          // v2.17：缺 id 时按指纹补算（指纹含密钥摘要，换 key 就是另一个工具）
+          o.id = o.id || engineTools.modelIdOf(o);
+          return o;
         });
       } else {
         next.reviewModels = curModels; // 未提交模型清单时保持原状
       }
       // v2.2：多本地 agent 清单（未提交时保持原状）
-      if (!Array.isArray(body.reviewAgents)) next.reviewAgents = cur.reviewAgents || [];
+      // v2.17：每条同样补 id，并按「掩码原样回传则保留原值」还原 token / env
+      // （GET 已把 token 整段掩成 ***、env 只回显键名，不还原就会把 *** 存进设置）
+      const curAgents = cur.reviewAgents || [];
+      if (Array.isArray(body.reviewAgents)) {
+        next.reviewAgents = body.reviewAgents.map((a, i) => {
+          const o = Object.assign({}, a);
+          const old = (o.id && curAgents.find(x => x.id === o.id)) || curAgents[i];
+          if (o.token && /\*{3,}/.test(o.token)) o.token = old ? (old.token || '') : '';
+          if (o.env !== undefined) {
+            const envIn = (o.env && typeof o.env === 'object')
+              ? Object.entries(o.env).map(([k, v]) => `${k}=${v}`).join('\n')
+              : o.env;
+            o.env = restoreEnvText(envIn, old ? (old.env || '') : '');
+          }
+          o.id = o.id || engineTools.agentIdOf(o);
+          return o;
+        });
+      } else {
+        next.reviewAgents = curAgents;
+      }
       // v2.2：LLM 仲裁开关（未提交时保持原状）
       if (body.arbitratorEnabled === undefined) next.arbitratorEnabled = !!cur.arbitratorEnabled;
+      // v2.17：保存时禁止重复 —— 同 kind 内指纹唯一、副模型不与主模型同指纹、副 agent 不与主 agent 同指纹。
+      // 冲突必须当场 400：否则同一个模型会被并行评审跑两遍（双倍费用、发现去重后仍带两份来源）。
+      const dup = engineTools.findDuplicateTools({
+        mainModel: next,
+        models: next.reviewModels,
+        // 主 agent 只在开启时参与评审；没开时它不构成"两条一样的东西"，不计入重复判定
+        mainAgent: next.agentEnabled ? {
+          bridgeUrl: next.agentBridgeUrl, agent: next.agentName, preset: next.agentPreset,
+          model: next.agentModel, env: next.agentEnv, token: next.agentToken
+        } : null,
+        agents: next.reviewAgents
+      });
+      if (dup) return json(res, 400, dup);
       llm.saveSettings(next); return json(res, 200, { ok: true });
     }
 
@@ -939,8 +1006,11 @@ function createApi(deps) {
       // 「测试模型」原先只测主模型——用户主模型连通正常，副模型（如本地网关 deepseek-xxx-local）
       // 却是 401/404，于是并行检查里每个文件都失败，而测试按钮一直显示正常，根本查不出来。
       if (String(body.testTarget || '') === 'reviewModel' || body.reviewModelId) {
+        // v2.17：勾选窗与工具清单按 **id** 定位工具，所以这里除了已保存的 m.id，
+        // 也接受「按指纹现算出的 id」（老设置文件里的条目还没落 id 时同样能测通）。
+        const wanted = String(body.reviewModelId);
         const saved = (Array.isArray(llm.loadSettings().reviewModels) ? llm.loadSettings().reviewModels : [])
-          .find(m => m && String(m.id) === String(body.reviewModelId)) || {};
+          .find(m => m && (String(m.id || '') === wanted || engineTools.modelIdOf(m) === wanted)) || {};
         if (!body.provider) body.provider = saved.provider || 'custom';
         if (!body.baseUrl) body.baseUrl = saved.baseUrl || '';
         if (!body.model) body.model = saved.model || '';
@@ -1504,6 +1574,43 @@ function createApi(deps) {
           est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入估算）`;
         }
       }
+      // v2.17：勾选了工具时，估算必须吃同一份 tools（否则确认窗的价与实际执行差一倍以上）
+      //   · check：模型数 = 勾了几个模型（只勾 agent 时模型费用为 0）
+      //   · explain：单模型估值 × 生成器数 + 事实核查开销（按每份候选一次计价，与 engine 落盘同口径）
+      // kind 缺省时按请求里实际带了哪一组 tools 来判定（不猜用户的意图，只看发过来的字段）
+      let estKind = kind === 'explain' ? 'explain' : 'findings';
+      const toolsIn = (body && body.tools && typeof body.tools === 'object') ? body.tools : null;
+      if (toolsIn && !toolsIn[estKind]) {
+        if (toolsIn.explain) estKind = 'explain';
+        else if (toolsIn.check) estKind = 'findings';
+      }
+      const selTool = toolSelectionOf(body, estKind);
+      if (selTool.error) return json(res, 400, { error: selTool.error });
+      if (selTool.ids && selTool.ids.length) {
+        const picked = pickToolEntries(selTool.ids);
+        if (picked.missing.length) return json(res, 400, engineTools.unavailable(picked.missing[0]));
+        const modelN = picked.picked.filter(e => e.kind !== 'agent').length;
+        const agentN = picked.picked.filter(e => e.kind === 'agent').length;
+        const labels = picked.picked.map(e => (e.kind === 'agent' ? 'agent:' : '') + (e.label || e.name || e.id));
+        if (estKind === 'explain') {
+          const n = Math.max(1, picked.picked.length);
+          const verifyCost = explainpick.estimateVerifyCost(est, n);
+          est.totalIn *= n; est.totalOut *= n;
+          est.estCost = +(est.estCost * n + verifyCost).toFixed(2);
+          est.generatorCount = picked.picked.length;
+          est.priceNote += n >= 2
+            ? `；多生成器择优 ×${n}（${labels.join('、')}）+ 事实核查（每份候选一次核查，按 ¥${verifyCost} 量级估算）`
+            : `；按勾选的生成器（${labels.join('、')}）计价`;
+        } else {
+          est.modelCount = modelN;
+          est.agentCount = agentN;
+          const modelBase = est.estCost;
+          if (modelN > 1) { est.totalIn *= modelN; est.totalOut *= modelN; est.estCost = +(modelBase * modelN).toFixed(2); }
+          est.priceNote += `；按勾选的 ${picked.picked.length} 个工具计价（模型 ×${modelN}` +
+            (agentN ? `、本地 agent ×${agentN}（按本机 CLI 计费，不计入估算）` : '') + '）';
+        }
+        est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
+      }
       // v2.14.0：走读旅程按「骨架 + 每 hunk」的固定口径换算（覆盖上面的按字符折算）
       if (kind === 'journey') est = journeyEstimateOf(est);
       return json(res, 200, est);
@@ -1512,6 +1619,9 @@ function createApi(deps) {
     // ================= AI 说明生成（队列化，断点续跑） =================
     if (req.method === 'POST' && pathname === '/api/generate') {
       const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart, journey } = body;
+      // v2.17：本次勾选的说明生成器（可选）。1 个 → 单生成器；≥2 → 逐处择优。
+      const explainSel = toolSelectionOf(body, 'explain');
+      if (explainSel.error) return json(res, 400, { error: explainSel.error });
       // v2.10.0：作者填的「本次改动背景」；v2.11.0 起超长会先提炼并落盘（见 engine/intent.js）
       const intentPrep = await intentPreparer.prepare(body.intent, key || '');
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
@@ -1562,10 +1672,26 @@ function createApi(deps) {
       if (!files.length) return json(res, 400, { error: '两个分支没有代码差异' });
 
       // 高成本二次确认（服务端复核，防绕过前端，INV-5）；估算与执行同口径（过滤后的文件集）
-      const est = await estimateCached(repo, base, target, {
+      let est = await estimateCached(repo, base, target, {
         paths: files.map(f => f.path), hunkIds: hunkIds || null, useKb: !!useKb, kind: 'explain', kb,
         kbBranchMap: kbPrep.branchMap
       });
+      // v2.17：勾了生成器 → 校验 id 真实可用，并按「生成器数 + 核查开销」重算估值
+      let explainIds = null;
+      if (explainSel.ids && explainSel.ids.length) {
+        const picked = pickToolEntries(explainSel.ids);
+        if (picked.missing.length) return json(res, 400, engineTools.unavailable(picked.missing[0]));
+        explainIds = picked.picked.map(e => e.id);
+        const n = Math.max(1, explainIds.length);
+        const verifyCost = explainpick.estimateVerifyCost(est, n);
+        est = Object.assign({}, est, { totalIn: est.totalIn * n, totalOut: est.totalOut * n });
+        est.estCost = +((est.estCost * n) + verifyCost).toFixed(2);
+        est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
+        est.generatorCount = explainIds.length;
+        est.priceNote += n >= 2
+          ? `；多生成器择优 ×${n}（${picked.picked.map(e => e.label || e.name).join('、')}）+ 事实核查（每份候选一次核查）`
+          : `；按勾选的生成器（${picked.picked.map(e => e.label || e.name).join('、')}）计价`;
+      }
       if (est.confirmNeeded && !confirmCost) {
         return json(res, 200, { needConfirm: true, estimate: est });
       }
@@ -1579,6 +1705,8 @@ function createApi(deps) {
       const job = queue.enqueue('generate', {
         repo, base, target, key, paths: paths || null, hunkIds: hunkIds || null,
         useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+        // v2.17：勾选的生成器清单（null = 未勾选，引擎走旧默认）
+        tools: explainIds ? { explain: explainIds } : null,
         // v2.15.0：本次实际使用的「知识库来源 → 分支」映射与同步告警（进度里要说给用户看）
         kbBranchMap: kbPrep.branchMap || {}, kbWarnings: kbPrep.warnings || [],
         // v2.14.0：勾选走读旅程 → 说明任务收尾时自动串行入队同 key 的 journey 任务
@@ -1586,7 +1714,9 @@ function createApi(deps) {
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
         intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
         remaining: null
-      }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}${flowchart && viaAgent ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}`);
+      }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
+        `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
+        `${flowchart && viaAgent ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}`);
       return json(res, 200, { jobId: job.id, key });
     }
 
@@ -1788,13 +1918,30 @@ function createApi(deps) {
       const agentOnly = mode === 'agent';
       const parallel = mode === 'parallel';
       const wantAgents = parallel || agentOnly;
-      const models = agentOnly ? [] : llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
-      const agentRunners = wantAgents ? agentRunnersForFindings() : [];
+      // v2.17：勾选优先 —— 「勾选就是勾选」（不再保留「主模型永远参与」的老语义）；
+      // 未勾选（未传/空数组）才回落到 mode 的老逻辑。
+      const checkSel = toolSelectionOf(body, 'check');
+      if (checkSel.error) return json(res, 400, { error: checkSel.error });
+      let models = [];
+      let agentRunners = [];
+      let checkIds = null;
+      if (checkSel.ids && checkSel.ids.length) {
+        const picked = pickToolEntries(checkSel.ids);
+        if (picked.missing.length) return json(res, 400, engineTools.unavailable(picked.missing[0]));
+        checkIds = picked.picked.map(e => e.id);
+        models = picked.picked.filter(e => e.kind !== 'agent').map(e => Object.assign({ id: e.id }, e.cfg));
+        agentRunners = picked.picked.filter(e => e.kind === 'agent').map(e => ({ label: e.label, cfg: e.cfg, id: e.id }));
+      } else {
+        models = agentOnly ? [] : llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
+        agentRunners = wantAgents ? agentRunnersForFindings() : [];
+      }
       if (!models.length && !agentRunners.length) {
         return json(res, 400, {
-          error: agentOnly
-            ? '本地 agent 未开启或不可用（设置 → 本地 Agent 开启「用本地 code agent 解读」）'
-            : '未配置任何可用模型或本地 agent（右上角「设置」）'
+          error: checkIds
+            ? '勾选的工具都不可用（可能已被停用或删除），请重新勾选'
+            : (agentOnly
+              ? '本地 agent 未开启或不可用（设置 → 本地 Agent 开启「用本地 code agent 解读」）'
+              : '未配置任何可用模型或本地 agent（右上角「设置」）')
         });
       }
 
@@ -1836,15 +1983,28 @@ function createApi(deps) {
       if (!files.length) return json(res, 400, { error: '两个分支没有代码差异' });
 
       let est = estimateFromFiles(files, 'findings');
-      if (parallel) {
+      if (checkIds) {
+        // v2.17：勾选时按实际选中的模型数计价（只勾 agent → 模型费用为 0）
+        const n = models.length;
+        if (n > 0) {
+          est.totalIn *= n; est.totalOut *= n;
+          est.estCost = +(est.estCost * n).toFixed(2);
+        } else {
+          est.estCost = 0;
+        }
+        est.modelCount = n;
+      } else if (parallel) {
         const n = Math.max(1, models.length);
         est.totalIn *= n; est.totalOut *= n;
         est.estCost = +(est.estCost * n).toFixed(2);
         est.modelCount = n;
       }
-      if (wantAgents && agentRunners.length) {
+      if ((checkIds || wantAgents) && agentRunners.length) {
         est.agentCount = agentRunners.length;
         est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入上方估算）`;
+      }
+      if (checkIds) {
+        est.priceNote += `；按勾选的 ${checkIds.length} 个工具计价（模型 ×${models.length}${agentRunners.length ? '、本地 agent ×' + agentRunners.length : ''}）`;
       }
       if (est.confirmNeeded && !confirmCost) {
         return json(res, 200, { needConfirm: true, estimate: est });
@@ -1857,12 +2017,16 @@ function createApi(deps) {
       const job = queue.enqueue('findings', {
         repo: repo || null, base, target, key, paths: paths || null, useKb: !!useKb,
         mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
+        // v2.17：勾选的检查工具清单（null = 未勾选，引擎走 mode 老逻辑）
+        tools: checkIds ? { check: checkIds } : null,
         kbBranchMap, kbWarnings,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
         intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
         remaining: null
       }, `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
-        (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : '')));
+        (checkIds
+          ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
+          : (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : ''))));
       return json(res, 200, { jobId: job.id, key });
     }
 
@@ -2536,6 +2700,81 @@ function createApi(deps) {
       sel.thread = [...(sel.thread || []), { q: question, a: r.answer, via: r.via, at: new Date().toISOString() }];
       if (key) await saveStore(key, store);
       return json(res, 200, { answer: r.answer, via: r.via, agent: r.agent, warning: r.warning, kbUsed: kbRes.used });
+    }
+
+    // ================= v2.17：按项目保存的默认工具（说明/检查各一份勾选结果） =================
+    // 落盘：<dataDir>/projects/<repoHash>.json —— 内容 { repo, repoHash, tools:{explain,check}, updatedAt }
+    // 为什么放服务端而不是 localStorage：同一个人换机器/换浏览器还要再勾一次；团队里同一仓库
+    // 的默认组合本来就是「这个项目该怎么评」的一部分，应该跟着站点工作目录一起备份。
+    if (pathname === '/api/project-defaults') {
+      const projDir = () => path.join((site && typeof site.getDataDir === 'function') ? site.getDataDir() : require('os').tmpdir(), 'projects');
+      // 路径穿越防护：文件名只由 repoHash 生成，且必须是 12 位小写十六进制
+      const fileOf = (hash) => {
+        if (!/^[0-9a-f]{12}$/.test(String(hash))) throw new Error('repoHash 不合法');
+        const dir = projDir();
+        const p = path.resolve(dir, hash + '.json');
+        if (!p.startsWith(path.resolve(dir) + path.sep)) throw new Error('产物路径越界（拒绝访问）');
+        return p;
+      };
+      const readOne = (hash) => {
+        try { return JSON.parse(fs.readFileSync(fileOf(hash), 'utf8')); } catch (e) { return null; }
+      };
+      // 原子写（tmp + rename）：与 saveSettings 同因 —— 半截 JSON 会丢掉整份默认值
+      const writeOne = (hash, obj) => {
+        const p = fileOf(hash);
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        const tmp = p + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+        fs.renameSync(tmp, p);
+      };
+      // 保存/读取的 tools 统一成 {explain:[], check:[]}（缺字段补空数组，非法内容一律当空）
+      const shapeTools = (t) => {
+        const src = (t && typeof t === 'object') ? t : {};
+        const pick = (v) => (Array.isArray(v) ? v.map(x => String(x == null ? '' : x)).filter(Boolean) : []);
+        return { explain: pick(src.explain), check: pick(src.check) };
+      };
+
+      if (req.method === 'GET' && pathname === '/api/project-defaults') {
+        const repo = String(q.get('repo') || '').trim();
+        if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+        const hash = artifacts.repoHash(repo);
+        const obj = readOne(hash);
+        // 没有默认值不是错误：返回 tools:null（前端据此用「全局默认」）
+        if (!obj) return json(res, 200, { tools: null });
+        // 防篡改：文件里的 repoHash 必须是同一仓库重算出来的值，否则当作没有
+        if (String(obj.repoHash || '') !== hash) return json(res, 200, { tools: null });
+        return json(res, 200, {
+          repo: obj.repo || path.resolve(repo),
+          repoHash: hash,
+          tools: shapeTools(obj.tools),
+          updatedAt: obj.updatedAt || null
+        });
+      }
+      if (req.method === 'POST' && pathname === '/api/project-defaults') {
+        const repo = String((body && body.repo) || '').trim();
+        if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+        // repoHash 一律服务端重算（不信客户端传的）—— 否则可以拿着 A 仓库的 hash 覆盖 B 的默认值
+        const hash = artifacts.repoHash(repo);
+        const rawTools = (body && body.tools) || {};
+        const fit = shapeTools(rawTools);
+        for (const kind of ['explain', 'check']) {
+          const norm = engineTools.normalizeToolIds(fit[kind], kind);
+          if (norm.error) return json(res, 400, { error: norm.error });
+          const ids = norm.ids || [];
+          if (ids.length) {
+            const picked = pickToolEntries(ids);
+            if (picked.missing.length) return json(res, 400, engineTools.unavailable(picked.missing[0]));
+          }
+          fit[kind] = ids;
+        }
+        const out = { repo: path.resolve(repo), repoHash: hash, tools: fit, updatedAt: new Date().toISOString() };
+        try { writeOne(hash, out); }
+        catch (e) { return json(res, 500, { error: '保存默认工具失败：' + String(e.message).slice(0, 120) }); }
+        return json(res, 200, out);
+      }
+      return json(res, 405, { error: '该方法不支持' });
     }
 
     return json(res, 404, { error: 'API 不存在：' + pathname });

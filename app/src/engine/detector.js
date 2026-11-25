@@ -24,6 +24,7 @@ const { filterFiles, skipNote } = require('../core/pathfilter');
 const { materializeAgentCtx } = require('./agentctx');
 const { hunkBlock, mergeSave } = require('./explainer');
 const worktree = require('../core/worktree');
+const engineTools = require('./tools');
 
 const FINDINGS_SYSTEM =
   '你是严格把关的资深代码评审员（Detector 角色）。下面给你同一文件内的若干处代码变更（带 [HUNK_ID]）作为**检查入口**，' +
@@ -479,24 +480,56 @@ function createDetector(deps) {
     // 参与本轮评审的评审器（模型 + 本地 agent，多评审器并行）
     // v2.9.3：新增 mode='agent'（只用本地 agent 检查）；parallel 下也把设置里开启的**主 agent**
     // 一并纳入（此前只有 reviewAgents 清单生效，开了 agent 的普通用户检查仍是纯模型）
+    // v2.17：payload.tools.check 优先 —— 「勾选就是勾选」：
+    //   · 勾了谁就只跑谁（**不再保留「主模型永远参与」的老语义**：只勾 agent 时就是 agent-only，
+    //     等于旧 mode='agent' 的效果）；
+    //   · 没勾（未传/空数组）才回落到 mode 的老逻辑，保证老客户端行为不变。
     const agentOnly = mode === 'agent';
     const parallel = mode === 'parallel';
     const wantAgents = parallel || agentOnly;
-    const models = agentOnly ? [] : llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
-    let agentRunners = (wantAgents && agent && agent.reviewAgentsInUse) ? agent.reviewAgentsInUse() : [];
-    if (wantAgents && agent && typeof agent.mainRunner === 'function') {
-      const main = agent.mainRunner();
-      if (main && !agentRunners.some(r => r.label === main.label)) agentRunners = [main, ...agentRunners];
+    const checkIds = (payload.tools && Array.isArray(payload.tools.check)) ? payload.tools.check : [];
+    let models = [];
+    let agentRunners = [];
+    let missingTools = [];
+    if (checkIds.length) {
+      const modelEntries = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
+      const agentEntries = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : [];
+      const picked = engineTools.pickByIds(modelEntries.concat(agentEntries), checkIds);
+      for (const e of picked.picked) {
+        if (e.kind === 'agent') agentRunners.push({ kind: 'agent', label: e.label, cfg: e.cfg, id: e.id });
+        else models.push(Object.assign({ id: e.id }, e.cfg));
+      }
+      missingTools = picked.missing;
+    } else {
+      models = agentOnly ? [] : llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
+      agentRunners = (wantAgents && agent && agent.reviewAgentsInUse) ? agent.reviewAgentsInUse() : [];
+      if (wantAgents && agent && typeof agent.mainRunner === 'function') {
+        const main = agent.mainRunner();
+        if (main && !agentRunners.some(r => r.label === main.label)) agentRunners = [main, ...agentRunners];
+      }
+      agentRunners = agentRunners.map(r => ({ kind: 'agent', label: r.label, cfg: r.cfg, id: r.id }));
     }
+    // v2.17：勾选的 id 里有一部分已停用/已删除（入队后用户改了设置）—— 说清楚，能用几个跑几个
+    if (missingTools.length) {
+      ctx.report(`⚠ 有 ${missingTools.length} 个工具已不可用（${missingTools.join('、')}），本次只用剩下的 ${models.length + agentRunners.length} 个`);
+    }
+    // 本轮的「等效模式」：勾选时按实际参与者推导，保证 meta.findingsMode / 报告透明度文案不出现新值
+    const effectiveMode = checkIds.length
+      ? (models.length && agentRunners.length ? 'parallel' : (models.length ? 'single' : 'agent'))
+      : (agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'));
     const runners = [
       ...models.map(m => ({ kind: 'model', cfg: m })),
       ...agentRunners.map(r => ({ kind: 'agent', label: r.label, cfg: r.cfg }))
     ];
     if (!runners.length) {
-      ctx.report(agentOnly
-        ? '✗ 本地 agent 未开启或桥接不可用（右上角「设置 → 本地 Agent」）'
-        : '✗ 未配置任何可用模型或本地 agent（右上角「设置」）');
-      job.error = agentOnly ? '本地 agent 未开启' : '未配置评审器';
+      ctx.report(missingTools.length
+        ? `✗ 勾选的工具都不可用了（${missingTools.join('、')}），请重新勾选`
+        : (agentOnly
+          ? '✗ 本地 agent 未开启或桥接不可用（右上角「设置 → 本地 Agent」）'
+          : '✗ 未配置任何可用模型或本地 agent（右上角「设置」）'));
+      job.error = missingTools.length
+        ? '勾选的工具不可用：' + missingTools.join('、')
+        : (agentOnly ? '本地 agent 未开启' : '未配置评审器');
       return;
     }
     // v2.6.29：本轮只要有本地 agent 参与，就先把它要读的目录对齐到目标提交
@@ -534,7 +567,7 @@ function createDetector(deps) {
       else ctx.report(`并行评审（模型：${mNames}；本地 agent：${aNames}）—— 相同问题自动合并，标注共识来源`);
     }
     const settings = llm.loadSettings();
-    const arbitratorOn = mode === 'parallel' && !!settings.arbitratorEnabled;
+    const arbitratorOn = effectiveMode === 'parallel' && !!settings.arbitratorEnabled;
     if (arbitratorOn) ctx.report('已启用 LLM 仲裁去重（近似重复将由主模型终审合并）');
 
     const files = deriveFiles(payload, ctx);
@@ -765,7 +798,7 @@ function createDetector(deps) {
     }, {
       findingsModel: detectorNames.join(' + '),
       findingsModels: detectorNames,
-      findingsMode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'),
+      findingsMode: effectiveMode,
       // v2.10.0：留存作者填的改动背景（空则清掉，避免旧背景串到新一轮检查）
       // v2.11.0：存原文，并记落盘路径
       intent: String(payload.intentRaw || intent || '').slice(0, 20000),
@@ -787,7 +820,9 @@ function createDetector(deps) {
       estFindingsCost: (() => {
         try {
           const e = require('./cost').estimateFromFiles(files, 'findings');
-          const n = parallel ? Math.max(1, models.length) : 1;
+          // v2.17：按实际选中的模型数计价（勾选时 = 勾了几个模型；只勾 agent 时模型费用为 0）；
+          // 没勾选时沿用旧口径（parallel 按模型数、其余按 1），不改变历史报告的可比性
+          const n = checkIds.length ? models.length : (parallel ? Math.max(1, models.length) : 1);
           return +(e.estCost * n).toFixed(2);
         } catch (e) { return null; }
       })(),

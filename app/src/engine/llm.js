@@ -40,6 +40,11 @@ const PROVIDERS = {
   custom: { baseUrl: '', model: '' }
 };
 
+// v2.17：工具的指纹/重复判定要用「实际会用到的 baseUrl/model」（含服务商预设默认值），
+// 所以把唯一一份预设表交给 engine/tools.js —— 避免两处常量各写一份、改一处漏一处。
+const engineTools = require('./tools');
+engineTools.setPresets(PROVIDERS);
+
 // v2.15.28：运行日志注入点（server.js 装配时 setRunLog）；没装就静默不记，测试不受影响
 let runlog = null;
 function setRunLog(rl) { runlog = rl; }
@@ -64,7 +69,13 @@ function createLlm(dataDir) {
   function saveSettings(s) {
     if (!Array.isArray(s.reviewModels)) s.reviewModels = [];
     if (!Array.isArray(s.reviewAgents)) s.reviewAgents = [];
-    fs.writeFileSync(settingsFile, JSON.stringify(s, null, 2), 'utf8');
+    // v2.17：改成原子写（tmp + rename）。设置文件现在不只被这一个接口写（「按项目默认」的
+    // 工具清单也落在同一目录），非原子写一旦在写入中途被打断，会把整份配置留成半截 JSON ——
+    // 那等于把用户的密钥与模型清单一起丢掉。
+    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
+    const tmp = settingsFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2), 'utf8');
+    fs.renameSync(tmp, settingsFile);
   }
 
   function resolveLLM(settings) {
@@ -88,21 +99,68 @@ function createLlm(dataDir) {
   }
 
   // 参与评审的模型清单（主模型在前）。mode='parallel' 时包含全部启用副模型；'single' 只用主模型。
+  // v2.17：每条带稳定 id；并按指纹去重 —— 「同 provider/模型/密钥」的两条配置只会跑一次
+  // （保存时已经禁止重复，这里是给历史设置文件兜底，避免同一模型被算两次钱）。
   function reviewModelsInUse(mode) {
     const s = loadSettings();
     const out = [];
+    const seen = new Set();
     try {
       const r = resolveLLM(s);
-      out.push({ name: r.model, provider: s.provider, endpoint: r.endpoint, model: r.model, apiKey: r.apiKey });
+      const fp = engineTools.modelFingerprint(s);
+      if (!seen.has(fp)) {
+        seen.add(fp);
+        out.push({
+          id: engineTools.MAIN_MODEL_ID, name: r.model, provider: s.provider,
+          endpoint: r.endpoint, model: r.model, apiKey: r.apiKey
+        });
+      }
     } catch (e) { /* 主模型未配置时允许只用副模型 */ }
     if (mode === 'parallel') {
       for (const m of s.reviewModels) {
         if (m.enabled === false) continue;
+        const fp = engineTools.modelFingerprint(m);
+        if (seen.has(fp)) continue;
         try {
           const r = resolveReviewModel(m);
-          out.push({ name: m.name || r.model, provider: m.provider, endpoint: r.endpoint, model: r.model, apiKey: r.apiKey });
+          seen.add(fp);
+          out.push({
+            id: m.id || engineTools.modelIdOf(m), name: m.name || r.model, provider: m.provider,
+            endpoint: r.endpoint, model: r.model, apiKey: r.apiKey
+          });
         } catch (e) { /* 缺配置的副模型跳过（不阻断整个评审） */ }
       }
+    }
+    return out;
+  }
+
+  // v2.17：可勾选的模型工具清单（主模型 + 启用且配置完整的副模型）。
+  // 与 reviewModelsInUse 的区别：这里**不做 mode 过滤**，纯粹是「有哪些工具可选」，
+  // 供 /api/settings、tools.check/tools.explain 的 id 校验、以及勾选映射 runner 使用。
+  function modelToolEntries() {
+    const s = loadSettings();
+    const out = [];
+    const usedIds = new Set([engineTools.MAIN_MODEL_ID]);
+    try {
+      const r = resolveLLM(s);
+      out.push({
+        id: engineTools.MAIN_MODEL_ID, kind: 'model', main: true,
+        name: r.model, label: engineTools.modelLabelOf({ model: r.model }, true),
+        cfg: { name: r.model, provider: s.provider, endpoint: r.endpoint, model: r.model, apiKey: r.apiKey }
+      });
+    } catch (e) { /* silent-ok: 主模型未配置不该阻断「列出有哪些工具」，勾了它会被判「工具不可用」 */ }
+    for (const m of s.reviewModels || []) {
+      if (m.enabled === false) continue;
+      const id = m.id || engineTools.modelIdOf(m);
+      if (usedIds.has(id)) continue;
+      let r = null;
+      try { r = resolveReviewModel(m); } catch (e) { /* silent-ok: 缺地址/密钥的副模型不进候选，勾了会被判「工具不可用」 */ continue; }
+      usedIds.add(id);
+      out.push({
+        id, kind: 'model', main: false,
+        name: m.name || r.model, label: engineTools.modelLabelOf(m, false),
+        cfg: { name: m.name || r.model, provider: m.provider, endpoint: r.endpoint, model: r.model, apiKey: r.apiKey }
+      });
     }
     return out;
   }
@@ -113,26 +171,28 @@ function createLlm(dataDir) {
     return (s.reviewAgents || []).filter(a => a && a.enabled !== false && (a.name || a.agent));
   }
 
-  async function llmChat(messages) {
+  // v2.17：温度可配（默认 0.3，行为与旧版等价）。
+  // 「多生成器择优」的事实核查与后续 RSI 都需要更确定性的输出（temperature=0）。
+  async function llmChat(messages, opts) {
     const s = loadSettings();
     const { endpoint, model, apiKey } = resolveLLM(s);
-    return llmChatRaw(endpoint, model, apiKey, messages, resolveTimeoutMs(s));
+    return llmChatRaw(endpoint, model, apiKey, messages, resolveTimeoutMs(s), opts);
   }
 
-  async function llmChatWith(cfg, messages) {
+  async function llmChatWith(cfg, messages, opts) {
     // 副模型配置里没有超时字段，统一走 settings.llmTimeoutMs / 模块默认值
-    return llmChatRaw(cfg.endpoint, cfg.model, cfg.apiKey, messages, resolveTimeoutMs(loadSettings()));
+    return llmChatRaw(cfg.endpoint, cfg.model, cfg.apiKey, messages, resolveTimeoutMs(loadSettings()), opts);
   }
 
   // v2.15.28：模型调用的日志外壳 —— 记端点主机、模型名、prompt/回答长度、耗时、失败原因，
   // 以及（截断后的）原始回答，方便排查「模型到底回了什么」。
-  async function llmChatRaw(endpoint, model, apiKey, messages, timeoutMs) {
+  async function llmChatRaw(endpoint, model, apiKey, messages, timeoutMs, opts) {
     const t0 = Date.now();
     let host = endpoint;
     try { host = new URL(endpoint).host; } catch (e) { /* silent-ok: endpoint 不是合法 URL 时原样记录，日志不需要更精确 */ }
     const promptChars = (messages || []).reduce((n, m) => n + String((m && m.content) || '').length, 0);
     try {
-      const out = await llmChatInner(endpoint, model, apiKey, messages, timeoutMs);
+      const out = await llmChatInner(endpoint, model, apiKey, messages, timeoutMs, opts);
       if (runlog) runlog.model({ ok: true, model, host, promptChars, resChars: String(out || '').length, ms: Date.now() - t0, raw: out });
       return out;
     } catch (e) {
@@ -141,8 +201,11 @@ function createLlm(dataDir) {
     }
   }
 
-  async function llmChatInner(endpoint, model, apiKey, messages, timeoutMs) {
+  async function llmChatInner(endpoint, model, apiKey, messages, timeoutMs, opts) {
     const tm = Number(timeoutMs) > 0 ? Number(timeoutMs) : llmTimeoutMs;
+    // 温度默认 0.3（旧行为）；显式传 0 也生效 —— 所以判断用 Number.isFinite，不能用 || 兜底
+    const t = Number(opts && opts.temperature);
+    const temperature = Number.isFinite(t) ? t : 0.3;
     let lastErr = null;
     // 网络层错误（ECONNRESET/ETIMEDOUT/AbortError 等）重试 1 次；其余错误立即抛出
     for (let attempt = 0; attempt <= 1; attempt++) {
@@ -152,7 +215,7 @@ function createLlm(dataDir) {
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
-          body: JSON.stringify({ model, messages, temperature: 0.3, stream: false }),
+          body: JSON.stringify({ model, messages, temperature, stream: false }),
           signal: ac.signal
         });
         const text = await res.text().catch(() => '');
@@ -189,7 +252,10 @@ function createLlm(dataDir) {
     throw lastErr;
   }
 
-  return { loadSettings, saveSettings, resolveLLM, llmChat, llmChatWith, reviewModelsInUse, reviewAgentsInUse, setRoot, PROVIDERS };
+  return {
+    loadSettings, saveSettings, resolveLLM, resolveReviewModel, llmChat, llmChatWith,
+    reviewModelsInUse, reviewAgentsInUse, modelToolEntries, setRoot, PROVIDERS
+  };
 }
 
-module.exports = { createLlm, setRunLog, setLlmTimeoutMs, getLlmTimeoutMs, resolveTimeoutMs };
+module.exports = { createLlm, setRunLog, setLlmTimeoutMs, getLlmTimeoutMs, resolveTimeoutMs, PROVIDERS };

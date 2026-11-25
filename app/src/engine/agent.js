@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const engineTools = require('./tools');
 
 function createAgent(deps) {
   const { llm, config, runlog } = deps;
@@ -311,8 +312,10 @@ function createAgent(deps) {
   }
 
   // v2.2：多本地 agent 并行评审 —— 把 settings.reviewAgents 的一项解析为可执行配置
+  // v2.17：带稳定 id（按指纹补算，用户自带 id 时保留），供「每次调用勾选工具」按 id 映射
   function agentRunnerOf(a) {
     return {
+      id: (a && a.id) || engineTools.agentIdOf(a),
       label: a.name || a.agent || 'agent',
       cfg: {
         enabled: true,
@@ -342,7 +345,20 @@ function createAgent(deps) {
   function mainRunner(label) {
     const cfg = agentConfig();
     if (!cfg.enabled) return null;
-    return { label: label || '本地 agent（主）', cfg };
+    return { id: engineTools.MAIN_AGENT_ID, label: label || '本地 agent（主）', cfg };
+  }
+
+  // v2.17：可勾选的 agent 工具清单（主 agent 开启时 + 启用的副 agent）。
+  // 与 reviewAgentsInUse 的区别：不在开启主 agent 的 runner 里混入清单顺序问题，
+  // 这里是「有哪些 agent 工具可选」的唯一来源（id 校验与勾选映射共用）。
+  function agentToolEntries() {
+    const out = [];
+    const main = mainRunner();
+    if (main) out.push({ id: main.id, kind: 'agent', main: true, label: main.label, cfg: main.cfg });
+    for (const r of reviewAgentsInUse()) {
+      out.push({ id: r.id, kind: 'agent', main: false, label: r.label, cfg: r.cfg });
+    }
+    return out;
   }
 
   // 开了 agent 就走 agent，失败自动退回模型直连（INV-7：来源标记必须真实）
@@ -365,7 +381,7 @@ function createAgent(deps) {
 
   return {
     agentConfig, agentStatus, agentExplain, agentExplainWith, agentRunnerOf, reviewAgentsInUse,
-    mainRunner, aiAnswer, stopBridgeChild, setRoot, resolveAgentTimeoutMs,
+    mainRunner, agentToolEntries, aiAnswer, stopBridgeChild, setRoot, resolveAgentTimeoutMs,
     // v2.12.0：会话复用（便于测试/运维排查）
     pickSession, recordSession, dropSession, SESSION_TTL_MS, SESSION_MAX_USES
   };

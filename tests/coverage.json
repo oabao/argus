@@ -2891,6 +2891,18 @@
       "note": "日志含 prompt 与源码片段 → developer/admin 读、改配置、下载一律 403，未登录 401；retentionDays=0 或 99 返回 400（不静默改值）；5 天前的文件在剪枝后确实消失、当天文件保留；/logs.html 页面与 logs.js 可达。"
     },
     {
+      "id": "TOOL-01",
+      "area": "AI 说明 / AI 检查",
+      "title": "模型与 Agent 集中配置：每条带稳定 id、保存禁止重复、每次调用可勾选工具、按项目保存默认、说明侧多生成器择优",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c16-tools.js"
+      ],
+      "note": "指纹含密钥摘要（同 provider/模型/密钥才算重复，换 key 即另一条）；保存时同 kind 内指纹唯一、副模型不得与主模型同指纹、副 agent 不得与主 agent 同指纹，冲突 400 {error:'工具重复：A 与 B …', field:'reviewModels'|'reviewAgents'}。GET /api/settings 回传 id 并脱敏（副 agent 的 token 整段掩成 ***、env 只回显键名）。请求 tools:{explain:[1~3],check:[1~6]} 的元素是工具 id，不存在/停用 → 400「工具不可用：<id>」；不传/空数组完全沿用旧默认（生成按 viaAgent、检查按 mode）。检查侧「勾选就是勾选」——只勾 agent 时模型 0 次调用；估算与执行同口径。说明侧 explain ≥2 时逐处各写一份，用事实核查（verify.js 的 support−counter）择优，meta 记 explainGenerators/explainChosen/explainScores（前 40 处明细，其余计数）；单侧失败与全部失败都如实降级，不让 job 失败。按项目默认落 <dataDir>/projects/<repoHash>.json（repoHash 服务端重算 + [0-9a-f]{12} 校验 + 原子写），未保存返回 {tools:null} 而非 404；GET viewer / POST developer。"
+    },
+    {
       "id": "AI-PARSE-01",
       "area": "AI 说明",
       "title": "从模型/agent 回答里抽 JSON：容忍工具调用轨迹里的花括号、代码围栏、多对象与截断",

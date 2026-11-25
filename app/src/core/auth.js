@@ -28,6 +28,10 @@ const ROUTE_PERMS = {
   'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
   'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
   'POST /api/generate': 'developer', 'POST /api/estimate': 'developer',
+  // v2.17：按项目保存的默认工具（说明/检查各一份勾选结果）
+  // 读是「这个仓库上次勾了什么」→ 与评审产物同口径，viewer 可读；写会改变后续生成的默认行为 → developer。
+  'GET /api/project-defaults': 'viewer',
+  'POST /api/project-defaults': 'developer',
   // v2.14.0：代码走读旅程 —— 生成会消耗模型额度、写盘，按 developer；
   // 人工顺序与阅读进度都是「改动本次评审产物」的写操作，同样 developer（避免 viewer 改写别人的顺序）。
   // GET /api/journey 是评审产物的只读视图，与 /api/store 同口径 → viewer 可看。
