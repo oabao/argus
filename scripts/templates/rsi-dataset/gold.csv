@@ -1,0 +1,27 @@
+﻿# RSI 基准集 · 金标清单
+#
+# 你只需要写「哪个仓库、哪个 diff、哪个文件、哪个 @@ 头」四件事。
+# hunkId 不用抄 —— 它是 sha256(路径 + @@ 头 + 变更行) 前 8 位，人算不出来；
+# 脚本会用平台同一份算法（app/src/core/anchor.js）算出来，所以你不会写错、也不用核对。
+#
+# kind：
+#   gold    这条是「本应被提出来的问题」→ 召回率的分母
+#   key     这处改动是「关键改动」    → 关键覆盖度的分母
+#   留空    只把这个 diff 登记进基准集，不标金标（先攒题，后补答案）
+#
+# 可以偷懒的三处（脚本支持）：
+#   · hunkHeader 留空 —— 该文件只有一个 hunk 时自动匹配；有多个时必须写明
+#   · alias 留空      —— 沿用上一行的仓库
+#   · base/target 留空 —— 沿用同一 diffId 已填的值（同一批 diff 写一次就够）
+#
+# category：bug / security / perf / correctness / compat / readability / test / doc
+# severity：blocker / major / minor / info   （加权误报率按这个加权：3 / 2 / 1 / 1）
+# source  ：写清出处，将来复核金标只认它（例：MR!314 评审评论）
+#
+# 下面几行是示例：跑之前改掉，或整段删掉从表头重来。
+alias,diffId,base,target,kind,file,hunkHeader,category,severity,note,source
+order-service,d-0001,main,feature/tx-boundary,,,,,
+order-service,,,,gold,src/order/tx.js,@@ -120,7 +120,9 @@,bug,major,同一事务里混用了两个数据源，回滚时只回滚了其中一个,MR!314 评审评论
+order-service,,,,key,src/order/tx.js,@@ -120,7 +120,9 @@,,,事务边界被改写，联动 3 个下游模块,MR!314 评审讨论
+pay-service,d-0002,main,feature/retry-backoff,,,,,
+pay-service,,,,gold,src/pay/callback.js,,compat,major,重试间隔从固定 1s 改成指数退避，老版本对接方会触发重复回调,MR!402 评审评论

@@ -1,0 +1,15 @@
+﻿# RSI 基准集 · 仓库清单
+#
+# 一仓一行。split 决定这个仓库的命运：
+#   dev     —— 调参期间可以反复看（提案器能看到它的 diff）
+#   holdout —— 提案器看不到内容；只在结论出来之后跑一次，用来复现「提升」
+#
+# 同一个仓库只能出现在一个 split 里（by-repo-stratified）。跨两边 = 考前做过真题，
+# 留存集就失去意义了；脚本会按 alias 拦。
+#
+# path 填本地绝对路径（M0 阶段从你这台机器上取 diff）。
+# 下面三行是示例：跑之前**必须**把 path 改成你自己的仓库，或删掉。
+alias,path,split,note
+order-service,/path/to/your-repo/order-service,dev,订单主链路；diff 形态以事务/幂等为主
+pay-service,/path/to/your-repo/pay-service,dev,支付回调；含大量兼容性改动
+txn-core,/path/to/your-repo/txn-core,holdout,只在结论后跑一次，不参与调参
