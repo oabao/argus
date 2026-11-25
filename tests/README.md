@@ -149,5 +149,7 @@ tests/
   guards/g1..g4        四个守卫
   matrix/m1,m2         形态矩阵 / 路径属性
   ui/u1,u2             布局几何 / 数字准确性
+  ui/u14-tools-picker.js  需手工/独立跑（不进 run-all，约 6 分钟）：模型·Agent 集中配置 + 本次勾选 + 禁止重复 + 按项目默认
+                         跑法见文件头；并行用 U12_APP_PORT/U12_FAKE_PORT/U12_AUTH_PORT 挪端口
   reports/             每次发版的报告（latest.* 供闸门读）
 ```
