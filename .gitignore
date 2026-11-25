@@ -21,3 +21,9 @@ manager/session.key
 manager/session.key.tmp
 # 发布包投放目录（v2.15.39：包内没有 dist/，用户可把 tar.gz 丢这里）
 manager/packages/
+
+# RSI 基准集：派生产物由 _src/*.csv 重新生成，不入库（含内部仓库绝对路径与评审评论）
+# 源文件 data/rsi/datasets/_src/ 建议入库——它是金标的唯一真相，改动要留痕
+data/rsi/datasets/dev/
+data/rsi/datasets/holdout/
+data/rsi/datasets/manifest.json

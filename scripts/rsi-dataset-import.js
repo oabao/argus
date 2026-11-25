@@ -9,7 +9,10 @@
 // 用法：
 //   node scripts/rsi-dataset-import.js --check                 # 只校验，不写盘
 //   node scripts/rsi-dataset-import.js                         # 校验 + 写 data/rsi/datasets/
-//   node scripts/rsi-dataset-import.js --src <dir> --out <dir> --owner owner:zhang
+//   node scripts/rsi-dataset-import.js --scan starrocks        # 从 git 历史捞「典型规模」的候选 diff
+//   node scripts/rsi-dataset-import.js --scan starrocks --emit # 把候选写成 _src/gold.csv 骨架（不覆盖已填内容）
+//   node scripts/rsi-dataset-import.js --list-hunks            # 列出每条目的 hunk（挑金标时复制 @@ 头用）
+//   其他参数：--src <dir> --out <dir> --owner owner:zhang --since <ref> --limit <n> --max-files <n>
 //
 // 输入（<src>/）：
 //   repos.csv  alias,path,split,note                        split ∈ {dev,holdout}，按仓库整仓切
@@ -98,13 +101,22 @@ function readCsv(file, need, errors) {
 
 /* ---------------- 参数 ---------------- */
 function parseArgs(argv) {
-  const o = { src: '', out: '', owner: '', check: false, help: false };
+  const o = {
+    src: '', out: '', owner: '', check: false, help: false,
+    scan: '', limit: 60, maxFiles: 15, emit: false, listHunks: false, since: ''
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--src') o.src = argv[++i] || '';
     else if (a === '--out') o.out = argv[++i] || '';
     else if (a === '--owner') o.owner = argv[++i] || '';
     else if (a === '--check') o.check = true;
+    else if (a === '--scan') o.scan = argv[++i] || '';
+    else if (a === '--since') o.since = argv[++i] || '';
+    else if (a === '--limit') o.limit = Number(argv[++i]) || 60;
+    else if (a === '--max-files') o.maxFiles = Number(argv[++i]) || 15;
+    else if (a === '--emit') o.emit = true;
+    else if (a === '--list-hunks') o.listHunks = true;
     else if (a === '--help' || a === '-h') o.help = true;
     else throw new Error('未知参数：' + a + '（见 --help）');
   }
@@ -148,23 +160,11 @@ function matchHunk(files, file, header) {
   return { hunk: h };
 }
 
-/* ---------------- 主流程 ---------------- */
-function main() {
-  const a = parseArgs(process.argv.slice(2));
-  if (a.help) {
-    console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 22).join('\n').replace(/^\/\/ ?/gm, ''));
-    return 0;
-  }
-  const src = path.resolve(a.src || path.join(ROOT, 'data/rsi/datasets/_src'));
-  const out = path.resolve(a.out || path.join(ROOT, 'data/rsi/datasets'));
-  const errors = [], warnings = [];
-
-  const repoRows = readCsv(path.join(src, 'repos.csv'), ['alias', 'path', 'split'], errors);
-  const goldRows = readCsv(path.join(src, 'gold.csv'), ['alias', 'diffid', 'kind', 'file'], errors);
-
-  // ---- 仓库 ----
+/* ---------------- 仓库清单（main / --scan / --list-hunks 共用） ---------------- */
+function readRepos(src, errors) {
+  const rows = readCsv(path.join(src, 'repos.csv'), ['alias', 'path', 'split'], errors);
   const repos = new Map();
-  for (const r of repoRows) {
+  for (const r of rows) {
     const alias = r.alias || '';
     const split = (r.split || '').toLowerCase();
     if (!alias) { errors.push('repos.csv 第 ' + r.__line + ' 行：alias 不能为空'); continue; }
@@ -174,6 +174,156 @@ function main() {
     if (!r.path) errors.push('repos.csv 第 ' + r.__line + ' 行：path 不能为空');
     repos.set(alias, { alias, repoPath: r.path, split, note: r.note || '' });
   }
+  return repos;
+}
+
+function gitOut(repoPath, args) {
+  return execFileSync('git', ['-C', repoPath].concat(args),
+    { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+/* ---------------- --scan：题目从哪来 ----------------
+   文档说基准集要 30~50 个 diff，但没说这些 diff 怎么捞。拿一个 release 的整包 diff 不行：
+   实测 starrocks 一个版本间 diff = 352 文件 / 755 hunk，是「一次典型评审」的 60 倍，
+   评估成本与方差都会失控。所以从 commit 历史里按「文件数 1~maxFiles」筛典型规模。 */
+function scanCandidates(a, src) {
+  const errors = [];
+  const repos = readRepos(src, errors);
+  if (errors.length) { errors.forEach(e => console.log('  - ' + e)); return 1; }
+  const repo = repos.get(a.scan);
+  if (!repo) { console.log('repos.csv 里没有 alias「' + a.scan + '」；现有：' + [...repos.keys()].join(' / ')); return 1; }
+  const since = a.since || 'HEAD';
+
+  let log = '';
+  try {
+    log = gitOut(repo.repoPath, ['log', '--no-merges', '--date=short', '--format=%H%x1f%ad%x1f%an%x1f%s', '-n', String(a.limit), since]);
+  } catch (e) {
+    console.log('取 git log 失败：' + String((e && e.stderr) || e.message).split('\n')[0]);
+    return 1;
+  }
+  const commits = log.split('\n').filter(Boolean).map(l => {
+    const p = l.split('\x1f');
+    return { sha: p[0] || '', date: p[1] || '', author: p[2] || '', subject: p[3] || '' };
+  });
+
+  const picked = [], skipped = [];
+  for (const c of commits) {
+    let numstat = '';
+    try { numstat = gitOut(repo.repoPath, ['show', '--numstat', '--format=', c.sha]); } catch (e) { skipped.push({ c, why: '取不到 diff（可能是根提交）' }); continue; }
+    const lines = numstat.split('\n').filter(Boolean);
+    const files = lines.length;
+    if (!files) { skipped.push({ c, why: '空改动' }); continue; }
+    if (files > a.maxFiles) { skipped.push({ c, why: files + ' 个文件，超过典型规模' }); continue; }
+    let add = 0, del = 0, binary = 0;
+    for (const l of lines) {
+      const p = l.split('\t');
+      if (p[0] === '-' || p[1] === '-') { binary++; continue; }
+      add += Number(p[0]) || 0; del += Number(p[1]) || 0;
+    }
+    let hunks = 0, dirs = [];
+    try {
+      const text = gitOut(repo.repoPath, ['show', '--format=', c.sha]);
+      hunks = text.split('\n').filter(l => l.indexOf('@@') === 0).length;
+      dirs = [...new Set(lines.map(l => (l.split('\t')[2] || '').split('/').slice(0, 2).join('/')))].slice(0, 3);
+    } catch (e) { skipped.push({ c, why: '解析 diff 失败' }); continue; }
+    if (!hunks) { skipped.push({ c, why: '没有 hunk（纯重命名/权限）' }); continue; }
+    picked.push({ c, files, hunks, add, del, binary, dirs });
+  }
+
+  picked.sort((x, y) => x.hunks - y.hunks);
+  console.log('扫描 ' + a.scan + '（' + repo.repoPath + '）最近 ' + commits.length + ' 个非合并提交（' + since + '）：');
+  console.log('入选 ' + picked.length + ' 个（文件 1~' + a.maxFiles + '，按 hunk 数升序）：');
+  picked.forEach(p => {
+    console.log('  ' + p.c.sha.slice(0, 8) + '  ' + p.c.date + '  ' + p.files + ' 文件 / ' + p.hunks + ' hunk / +' + p.add + ' −' + p.del
+      + (p.binary ? ' / 含二进制 ' + p.binary : '') + '  ' + (p.dirs.join(' ') || ''));
+    console.log('            ' + p.c.subject.slice(0, 70));
+  });
+  console.log('跳过 ' + skipped.length + ' 个（文件数超限 / 空改动 / 无 hunk）');
+  if (!picked.length) { console.log('\n没有可用候选：把 --max-files 放宽，或换 --since 到更早的提交。'); return 0; }
+  console.log('\n金标门槛是 30~50 条应有发现、每仓 20~30 个 diff：建议从这里挑 20~30 个，跨模块、含少量文档/测试改动。');
+
+  if (!a.emit) {
+    console.log('加 --emit 会把入选项写成 _src/gold.csv 骨架（kind 全留空，你只需补金标）。');
+    return 0;
+  }
+  const goldPath = path.join(src, 'gold.csv');
+  if (fs.existsSync(goldPath)) {
+    // 必须用 readCsv（跳过注释与表头）来数金标行：直接 parseCsv 会把表头的 kind 列算成一条金标
+    const tmpErr = [];
+    const filled = readCsv(goldPath, ['alias', 'diffid'], tmpErr).filter(r => String(r.kind || '').trim());
+    if (filled.length) {
+      console.log('\n拒绝 --emit：' + goldPath + ' 已有 ' + filled.length + ' 行金标，覆盖等于丢考卷答案。');
+      console.log('要重来就先把该文件改名或删掉。');
+      return 1;
+    }
+  }
+  const head = ['# RSI 基准集 · 金标清单（--emit 生成的骨架：只登记了 diff，kind 留空）',
+    '# 补答案时在对应 diffId 下面加行，kind=gold 写应有发现、kind=key 写关键改动；hunkHeader 从 --list-hunks 里复制',
+    'alias,diffId,base,target,kind,file,hunkHeader,category,severity,note,source'];
+  picked.forEach((p, i) => {
+    const id = 'd-' + String(i + 1).padStart(4, '0');
+    head.push([a.scan, id, p.c.sha + '^', p.c.sha, '', '', '', '', '', '', ''].join(','));
+  });
+  fs.writeFileSync(goldPath, head.join('\n') + '\n');
+  console.log('\n✓ 已写 ' + goldPath + '（' + picked.length + ' 个候选 diff，kind 留空）');
+  return 0;
+}
+
+/* ---------------- --list-hunks：挑金标时复制 @@ 头 ---------------- */
+function listHunks(a, src) {
+  const errors = [];
+  const repos = readRepos(src, errors);
+  const rows = readCsv(path.join(src, 'gold.csv'), ['alias', 'diffid'], errors);
+  if (errors.length) { errors.forEach(e => console.log('  - ' + e)); return 1; }
+  const seen = new Set();
+  let lastAlias = '', lastDiff = '';
+  for (const r of rows) {
+    if (r.alias && r.alias !== lastAlias) { lastAlias = r.alias; lastDiff = ''; }
+    const alias = r.alias || lastAlias;
+    const diffId = r.diffid || lastDiff;
+    if (r.diffid) lastDiff = r.diffid;
+    if (!diffId || seen.has(diffId)) continue;
+    seen.add(diffId);
+    const repo = repos.get(alias);
+    if (!repo || !r.base || !r.target) { console.log(diffId + '：缺少 alias/base/target，跳过'); continue; }
+    let info = null;
+    try { info = indexDiff(repo.repoPath, r.base, r.target); } catch (e) {
+      console.log(diffId + '：取 diff 失败 —— ' + String((e && e.stderr) || e.message).split('\n')[0]);
+      continue;
+    }
+    console.log('\n=== ' + diffId + '  ' + alias + '  ' + r.base.slice(0, 10) + '..' + r.target.slice(0, 10)
+      + '  ' + info.files.length + ' 文件 / ' + info.hunks + ' hunk ===');
+    for (const f of info.files) {
+      if (!(f.hunks || []).length) continue;
+      console.log('  ' + f.path);
+      for (const h of f.hunks) {
+        // decorateHunks 只在有变更行时才填 changed，空的时候要用 lines 兜底
+        const src = (h.changed && h.changed.length) ? h.changed : (h.lines || []);
+        const changed = src.filter(l => l[0] === '+' || l[0] === '-');
+        const sample = (changed[0] || '').slice(0, 64).replace(/\s+$/, '');
+        console.log('    ' + h.header + '   (' + changed.length + ' 行)  ' + sample);
+      }
+    }
+  }
+  console.log('\n把上面某一行的 @@ 头整段复制进 _src/gold.csv 的 hunkHeader 列即可（含引号更保险）。');
+  return 0;
+}
+
+/* ---------------- 主流程 ---------------- */
+function main() {
+  const a = parseArgs(process.argv.slice(2));
+  if (a.help) {
+    console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 22).join('\n').replace(/^\/\/ ?/gm, ''));
+    return 0;
+  }
+  const src = path.resolve(a.src || path.join(ROOT, 'data/rsi/datasets/_src'));
+  const out = path.resolve(a.out || path.join(ROOT, 'data/rsi/datasets'));
+  if (a.scan) return scanCandidates(a, src);
+  if (a.listHunks) return listHunks(a, src);
+  const errors = [], warnings = [];
+
+  const repos = readRepos(src, errors);
+  const goldRows = readCsv(path.join(src, 'gold.csv'), ['alias', 'diffid', 'kind', 'file'], errors);
 
   // ---- 条目 + 金标 ----
   const items = new Map();   // alias \0 diffId

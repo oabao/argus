@@ -208,6 +208,47 @@ const HEADER_A = '@@ -1,2 +1,5 @@';
     const r10d = imp(w10);
     await R.checkAsync('DS-03 删掉一个 diff 后，对应的旧条目文件被清理',
       r10d.code === 0 && !exists(path.join(w10.out, 'holdout/d-0002.json')), r10d.out.slice(-300));
+
+    // ---- DS-04 题目从哪来：--scan 从 commit 历史里捞「典型规模」的 diff ----
+    // 真实教训：拿一个 release 的整包 diff 当条目，starrocks 上是 352 文件 / 755 hunk，
+    // 是「一次典型评审」的 60 倍。基准集的题目必须是「一次评审的规模」，所以从 commit 里挑。
+    const repoC = makeRepo({ 'src/a.js': 'x\n' }, { change: { files: { 'src/a.js': 'x\ny\n' } } });
+    repoC.git('checkout', '-q', 'feature');
+    fs.writeFileSync(path.join(repoC.dir, 'src/b.js'), 'z\n');
+    repoC.git('add', '-A'); repoC.git('commit', '-q', '-m', 'add b');
+    repoC.git('checkout', '-q', 'main');
+
+    const w11 = ws();
+    put(w11.src, 'repos.csv', ['alias,path,split,note', 'ordC,' + repoC.dir + ',dev,扫描用']);
+    put(w11.src, 'gold.csv', ['alias,diffId,base,target,kind,file,hunkHeader,category,severity,note,source']);
+    const before11 = fs.readFileSync(path.join(w11.src, 'gold.csv'), 'utf8');
+    const r11 = run(NODE, [SCRIPT, '--src', w11.src, '--scan', 'ordC', '--limit', '10', '--since', 'feature'], { cwd: ROOT, env: rc() });
+    await R.checkAsync('DS-04 --scan 列出候选 diff（含 hunk 数与提交说明）',
+      r11.code === 0 && /入选 \d+ 个/.test(r11.out) && /hunk \//.test(r11.out) && /add b/.test(r11.out), r11.out.slice(-300));
+    await R.checkAsync('DS-04 --scan 未加 --emit 时不写 gold.csv',
+      fs.readFileSync(path.join(w11.src, 'gold.csv'), 'utf8') === before11, '被写了');
+
+    // ---- DS-04 --emit 生成骨架；已有金标时拒绝覆盖（这是丢考卷答案级别的错误） ----
+    const r12 = run(NODE, [SCRIPT, '--src', w11.src, '--scan', 'ordC', '--limit', '10', '--since', 'feature', '--emit'], { cwd: ROOT, env: rc() });
+    const emitted = fs.readFileSync(path.join(w11.src, 'gold.csv'), 'utf8');
+    await R.checkAsync('DS-04 --emit 写出带 diffId 与两个分支的骨架行',
+      r12.code === 0 && /ordC,d-0001,/.test(emitted) && /\^,/.test(emitted), emitted.slice(0, 200));
+    fs.writeFileSync(path.join(w11.src, 'gold.csv'), emitted.replace('starrocks', 'ordC')
+      .replace(/^(ordC,d-0001,[^,]*,[^,]*,,,,,,)$/m, '$1') + 'ordC,,,,gold,src/a.js,"@@ -1 +1,2 @@",bug,minor,答案,MR!9\n');
+    const r13 = run(NODE, [SCRIPT, '--src', w11.src, '--scan', 'ordC', '--limit', '10', '--since', 'feature', '--emit'], { cwd: ROOT, env: rc() });
+    await R.checkAsync('DS-04 已填过金标时 --emit 拒绝覆盖（不许把答案冲掉）',
+      r13.code === 1 && /已有 1 行金标/.test(r13.out), r13.out.slice(-300));
+
+    // ---- DS-04 --list-hunks：挑金标时不用自己去翻 git diff ----
+    const w12 = ws();
+    put(w12.src, 'repos.csv', REPOS);
+    put(w12.src, 'gold.csv', GOLD);
+    const r14 = run(NODE, [SCRIPT, '--src', w12.src, '--list-hunks'], { cwd: ROOT, env: rc() });
+    await R.checkAsync('DS-04 --list-hunks 列出 @@ 头与变更行摘要（挑金标可直接复制）',
+      r14.code === 0 && r14.out.indexOf(HEADER_A) >= 0 && /\(\d+ 行\)/.test(r14.out) && /src\/order\/tx\.js/.test(r14.out),
+      r14.out.slice(0, 300));
+
+    try { repoC.rm(); } catch (e) { /* 忽略 */ }
   } catch (e) {
     const where = String((e && e.stack) || '').split('\n').slice(0, 3).join(' ⏎ ');
     await R.checkAsync('用例未抛异常', false, ((e && e.message) || String(e)) + ' @ ' + where);

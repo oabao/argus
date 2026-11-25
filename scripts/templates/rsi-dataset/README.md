@@ -4,11 +4,34 @@
 
 配套设计文档：`docs/RSI设计.md` 第 3.3 节（指标口径）、第 8.1 节（基准集组织）。
 
-## 三句话说完
+## 四步走
 
-1. 复制本目录的 `repos.csv` 和 `gold.csv` 到 `data/rsi/datasets/_src/`；
-2. 填两个表：**哪些仓库当考卷**（dev / holdout）、**哪些问题是标准答案**（gold）；
-3. 跑 `node scripts/rsi-dataset-import.js --check`，按报错改；改干净了去掉 `--check` 写盘。
+1. 建 `data/rsi/datasets/_src/repos.csv`，填**哪些仓库当考卷**（dev / holdout）；
+2. `node scripts/rsi-dataset-import.js --scan <alias> --emit` —— 从提交历史里自动捞 20~30 个「一次评审规模」的 diff，写成 gold.csv 骨架；
+3. `node scripts/rsi-dataset-import.js --list-hunks` —— 照着清单补**标准答案**（复制 `@@` 头，写清问题）；
+4. `node scripts/rsi-dataset-import.js --check`，按报错改；干净了去掉 `--check` 写盘。
+
+## 题目从哪来：不要让一个 release diff 当一条
+
+这一步最容易做错。实测：把 starrocks 两个版本间的**整包 diff** 当成一个基准条目，是 **352 文件 / 755 hunk**，而一次典型评审是 1~10 文件 / 1~10 hunk —— 差了 60 倍。评估成本、单条结论的方差都会失控。
+
+所以基准集的题目要从**提交历史**里筛：
+
+```
+node scripts/rsi-dataset-import.js --scan starrocks --limit 40 --max-files 10
+```
+
+输出每个候选的「文件数 / hunk 数 / +− 行数 / 涉及目录 / 提交说明」，按 hunk 数升序。挑的标准是**跨模块、规模均匀、含少量文档与测试改动**（文档类 diff 也要有，旅程质量的文档形态靠它测）。
+
+确认清单后加 `--emit` 写成 `_src/gold.csv` 骨架（kind 全留空）。**已有金标时 `--emit` 会拒绝执行**——覆盖等于把考卷答案冲掉。
+
+## 挑金标：`--list-hunks` 替你翻 diff
+
+```
+node scripts/rsi-dataset-import.js --list-hunks
+```
+
+按条目列出每一处改动：文件 → `@@` 头 → 变更行数 → 首条变更行。看到哪处是「本应提出来的问题」，就把那行的 `@@` 头整段复制进 gold.csv 的 `hunkHeader` 列。不用自己去 `git diff | less` 里找。
 
 ## 最重要的一件事：你不用抄 hash
 
@@ -52,7 +75,7 @@ hunkId = sha256(文件路径 + 规范化 @@ 头 + 变更行) 前 8 位      // a
 
 ### 建议的填法（省力路径）
 
-先别追求完整。**第一遍只填 `kind` 留空的行**——把 20~30 个典型 diff 攒进考卷（这一步半小时，纯体力）。跑一次 `--check`，确认 diff 都能取到、条数够。然后再回头逐仓补 `gold` / `key`。
+先别追求完整。**第一遍只跑 `--scan --emit`**——20~30 个典型 diff 半小时就能攒进考卷（这步是纯命令，不用手写）。跑一次 `--check`，确认 diff 都能取到、条数够。然后 `--list-hunks`，逐仓补 `gold` / `key`。
 
 金标从哪挖：翻历史 MR 评论，挑「当时有人指出、事后确认成立」的。这些东西本来就存在，只是没被整理成数据。**不要凭印象编**——`source` 填不出来的，说明它不是真的金标。
 
@@ -97,4 +120,4 @@ data/rsi/datasets/
 
 条目结构与设计文档 8.1 一致，额外多了两个字段便于排查腐烂：`goldFindings[].hunkHeader`（原始 `@@` 头）和 `keyChanges[].hunkHeader`。
 
-**`data/rsi/` 建议不进 git**（含内部仓库路径与评审评论）。要纳管就单独一个私有仓库存。
+**版本控制**：`dev/`、`holdout/`、`manifest.json` 是派生产物，已在 `.gitignore` 里排除（可由 `_src/*.csv` 随时重建，且含内部仓库绝对路径与评审评论）。**`_src/` 是你的源，建议入库**——金标的唯一真相在那里，任何改动都该留痕（对应 4.3 C 档）。
