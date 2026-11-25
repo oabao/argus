@@ -3058,6 +3058,18 @@
         "app/test/journey_test.js"
       ],
       "note": "用户指出「10/65 还是有 10 个失败」（其实是 10 个节点退回摘要）。查真实日志：第 9 批 diffText=19476 字符 → agent 超时 240s（6 处全丢），第 7 批 14542 字符 → 只写回 2/6，合计正好 10。根因是按「处数」组批不保证输入规模。修法：planMeatBatches(list, maxCount=6, maxChars=6000) 按字符预算切批（单个超 4000 字符的 hunk 独占一批并截断标注），MEAT_BATCH_CHARS 可被 CRG_MEAT_CHARS 覆盖。实测同一 diff：15 批全部 100%（6/6、3/3、2/2…），patched 0/65、模块 9 个（5 骨架名 + fe/be/docs/test）、未归类 0、耗时 226s。另：alignModules 的目录兜底加收敛——目录分组 >8 时退化为一级目录，避免 26 个碎片模块。"
+    },
+    {
+      "id": "MGR-04",
+      "area": "平台管理服务",
+      "title": "导入发布包的投放目录：dist/ 与 manager/packages/ 双目录扫描，空态显示实际绝对路径",
+      "type": "功能",
+      "priority": "P2",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c20-manager.js"
+      ],
+      "note": "用户问「这里的 dist 是哪个目录」——页面空态只写「（dist/ 里没有 tar.gz）」，从发布包跑管理服务的人不知道往哪放（包里没有 dist/）。现在 packageDirs() 扫两个目录：<仓库根>/dist（源码仓库 pack-all 产物）与 <仓库根>/manager/packages（包里已预建，给用户丢包用）；同名以 dist 优先。state 增 pkgDirs（path/label/exists/count），页面把绝对路径与各自包数量直接列出来，都没有时写「把 argus-vX.Y.Z-linux.tar.gz 放到上面任一目录」。/api/import 用 packagePathOf(file) 在两个目录里找回实际路径，找不到时报错带上「找过哪些目录」。manager/packages/ 已加 .gitignore（运行时投放目录）。"
     }
   ]
 }

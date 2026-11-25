@@ -19,3 +19,5 @@ manager/dev-state.json
 # v2.15.34：管理页会话签名密钥（每台机器各自生成，绝不进仓库/发布包）
 manager/session.key
 manager/session.key.tmp
+# 发布包投放目录（v2.15.39：包内没有 dist/，用户可把 tar.gz 丢这里）
+manager/packages/

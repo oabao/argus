@@ -50,7 +50,7 @@ fi
 
 # ---- 平台管理服务（v2.15.34 起随包发布）----
 # 只带运行必需的四件；不带 config.json / versions / logs / app.pid / dev-state.json（都是运行时产物）。
-mkdir -p "$STAGE/manager"
+mkdir -p "$STAGE/manager" "$STAGE/manager/packages"   # 投放目录：包内没有 dist/，用户把新包丢这里就能导入
 for f in manager.js ui.html login.html README.md; do
   cp "$ROOT/manager/$f" "$STAGE/manager/$f"
 done

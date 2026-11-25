@@ -159,8 +159,9 @@
       <div class="row">
         <select id="pkgSel" style="min-width:320px"></select>
         <button id="btnImport">解压为可启动版本</button>
-        <span class="hint">来自仓库 dist/ 的 tar.gz，解压到 manager/versions/&lt;名字&gt;/</span>
+        <span class="hint">解压到 manager/versions/&lt;名字&gt;/</span>
       </div>
+      <p class="hint" id="pkgDirs" style="margin:8px 0 0"></p>
     </div>
   </section>
 
@@ -339,9 +340,16 @@
 
     const pk = $('pkgSel');
     if (pk.dataset.sig !== (s.packages||[]).join(',')) {
-      pk.innerHTML = (s.packages||[]).map(f=>'<option>'+esc(f)+'</option>').join('') || '<option value="">（dist/ 里没有 tar.gz）</option>';
+      pk.innerHTML = (s.packages||[]).map(f=>'<option>'+esc(f)+'</option>').join('') || '<option value="">（没有找到发布包）</option>';
       pk.dataset.sig = (s.packages||[]).join(',');
     }
+    // 空态必须说清「找的是哪个目录」：从发布包里跑管理服务时没有 dist/，用户不知道自己该往哪放
+    const dirs = s.pkgDirs || [];
+    $('pkgDirs').innerHTML = dirs.length
+      ? ('找这两个目录：' + dirs.map(d => '<code>' + esc(d.path) + '</code>' +
+          (d.exists ? '（' + d.count + ' 个）' : '（不存在）')).join(' 与 ') +
+          ((s.packages||[]).length ? '' : '<br>把 <code>argus-vX.Y.Z-linux.tar.gz</code> 放到上面任一目录，刷新即出现；<code>manager/packages/</code> 可以自己建。'))
+      : '';
 
     // 开发状态（TDD）
     renderDev(s.dev || {}, (s.dev && s.dev.stage) || 'idle');

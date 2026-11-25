@@ -273,20 +273,46 @@ function cmpVer(a, b) {
   }
   return 0;
 }
+// 发布包的两个投放目录（v2.15.39）：
+//   <仓库根>/dist     —— 源码仓库打出来的包（pack-all.sh 的产物）
+//   manager/packages  —— 发布包里没有 dist，给用户一个能自己丢包进来的地方
+// 空态必须把这些**绝对路径**告诉页面：之前只写「dist/ 里没有 tar.gz」，
+// 从包里跑管理服务的人根本不知道自己该往哪放（实测提问过一次）。
+function packageDirs() {
+  const list = [{ path: path.join(ROOT, 'dist'), label: '仓库 dist/' }, { path: path.join(DIR, 'packages'), label: 'manager/packages' }];
+  return list.map(d => {
+    let files = [];
+    try { files = fs.readdirSync(d.path).filter(f => /\.(tar\.gz|tgz)$/.test(f)); }
+    catch (e) { files = []; }
+    return { path: d.path, label: d.label, exists: (() => { try { return fs.statSync(d.path).isDirectory(); } catch (e) { return false; } })(), count: files.length };
+  });
+}
 function listPackages() {
-  try {
-    const dir = path.join(ROOT, 'dist');
-    return fs.readdirSync(dir)
-      .filter(f => /\.(tar\.gz|tgz)$/.test(f))
-      .map(f => {
-        let t = 0;
-        try { t = fs.statSync(path.join(dir, f)).mtimeMs; } catch (e) { t = 0; }
-        return { f, v: (/(\d+(?:\.\d+)*)/.exec(f) || [])[1] || '', t };
-      })
-      .sort((a, b) => cmpVer(b.v, a.v) || (b.t - a.t))   // 新版本在前；同版本按文件时间
-      .slice(0, 30)
-      .map(x => x.f);
-  } catch (e) { return []; }
+  const seen = new Set();
+  const rows = [];
+  for (const d of packageDirs()) {
+    let files = [];
+    try { files = fs.readdirSync(d.path); } catch (e) { continue; }
+    for (const f of files) {
+      if (!/\.(tar\.gz|tgz)$/.test(f) || seen.has(f)) continue;   // 同名以先找到的为准（dist 优先）
+      seen.add(f);
+      let t = 0;
+      try { t = fs.statSync(path.join(d.path, f)).mtimeMs; } catch (e) { t = 0; }
+      rows.push({ f, dir: d.path, v: (/(\d+(?:\.\d+)*)/.exec(f) || [])[1] || '', t });
+    }
+  }
+  return rows
+    .sort((a, b) => cmpVer(b.v, a.v) || (b.t - a.t))   // 新版本在前；同版本按文件时间
+    .slice(0, 30);
+}
+// 导入时按文件名找回实际所在目录（两个投放目录都要找）
+function packagePathOf(file) {
+  const name = String(file || '');
+  for (const d of packageDirs()) {
+    const p = path.join(d.path, name);
+    try { if (fs.statSync(p).isFile()) return p; } catch (e) { /* 不在这个目录 */ }
+  }
+  return '';
 }
 
 // v1.1（线上事故）：**绝对不能**改写「源码工作区」自己的 data/site.json。
@@ -424,7 +450,8 @@ function stateOf() {
     lastExit: st.lastExit,
     health: st.health,
     versions: listVersions(),
-    packages: listPackages(),
+    packages: listPackages().map(x => x.f),
+    pkgDirs: packageDirs(),
     dev: devState()
   };
 }
@@ -788,7 +815,9 @@ const server = http.createServer(async (req, res) => {
       const name = file.replace(/\.tar\.gz$/, '');
       const dest = path.join(VERS_DIR, name);
       try { fs.mkdirSync(dest, { recursive: true }); } catch (e) { /* silent-ok: 已存在 */ }
-      const r = await sh('tar', ['-xzf', path.join(ROOT, 'dist', file), '-C', dest, '--strip-components=1'], { cwd: ROOT });
+      const srcPkg = packagePathOf(file);
+      if (!srcPkg) return json(res, 400, { ok: false, error: '找不到这个包：' + file + '（找过 ' + packageDirs().map(d => d.path).join(' 与 ') + '）' });
+      const r = await sh('tar', ['-xzf', srcPkg, '-C', dest, '--strip-components=1'], { cwd: ROOT });
       if (r.code !== 0) return json(res, 500, { ok: false, error: '解压失败：' + (r.err || r.out).slice(0, 200) });
       return json(res, 200, { ok: true, name: name, versions: listVersions() });
     }

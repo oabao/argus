@@ -36,7 +36,7 @@ mkdir -p "$STAGE/app/data"                    # 空数据目录，首次启动�
 # 只带运行必需的四件：manager.js / ui.html / login.html / README.md。
 # 不带 config.json（首次启动按默认生成）、versions/（导入的历史版本）、logs/、app.pid、dev-state.json。
 # 访问控制：管理页只认站点里的所有者账号，且默认只监听 127.0.0.1（详见 manager/README.md）。
-mkdir -p "$STAGE/manager"
+mkdir -p "$STAGE/manager" "$STAGE/manager/packages"   # 投放目录：包内没有 dist/，用户把新包丢这里就能导入
 for f in manager.js ui.html login.html README.md; do
   cp "$ROOT/manager/$f" "$STAGE/manager/$f"
 done

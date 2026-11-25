@@ -81,6 +81,13 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
     /devProgCard[^>]*style="display:none"/.test(ui) && /card\.style\.display = 'none'/.test(ui));
   await R.checkAsync('MGR-01 卡住时有「没有新动静」提示（区分慢与挂）', /没有新动静/.test(ui));
 
+  // v2.15.39：导入发布包的两个投放目录 + 空态必须说明「找的是哪个目录」
+  await R.checkAsync('MGR-01 发布包投放目录：dist/ 与 manager/packages/ 都会扫',
+    /function packageDirs/.test(mgr) && /path\.join\(DIR, 'packages'\)/.test(mgr) && /pkgDirs: packageDirs\(\)/.test(mgr));
+  await R.checkAsync('MGR-01 页面空态列出实际的绝对查找路径（不再只写「dist/ 里没有」）',
+    /id="pkgDirs"/.test(ui) && /找这两个目录/.test(ui) && /没有找到发布包/.test(ui));
+  await R.checkAsync('MGR-01 导入时按文件名在两个目录里找回实际路径', /packagePathOf\(file\)/.test(mgr));
+
   const fail = R.done();
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error('异常：', (e && e.stack) || e); process.exit(2); });
