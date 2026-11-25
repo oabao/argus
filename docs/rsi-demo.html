@@ -269,7 +269,7 @@ table.metrics th:nth-child(2),table.metrics th:nth-child(3){width:86px}
         </div>
         <div class="chartcard">
           <div class="chart-head">
-            <b>事实准确率</b><span class="mini">越高越好</span><span class="mini delta" id="accDelta">累计 +0.6</span>
+            <b>事实准确率</b><span class="mini">越高越好 · 判定看胜率</span><span class="mini delta" id="accDelta">累计 +0.6</span>
             <span class="lg"><i></i>在任策略</span>
             <span class="lg"><i class="cand"></i>候选实测</span>
           </div>
@@ -985,7 +985,9 @@ function renderConsole() {
   $('consoleEl').classList.toggle('stale', tampered);
   $('cFoot').innerHTML = tampered
     ? '考卷 hash 变了，这一轮的曲线只能冻结：<b>不许拿失效证据谈涨跌</b>。'
-    : '实线＝本轮结束后的<b>在任策略</b>；被驳回的候选不会前移，所以它只会单调改善。虚线＝<b>本轮候选的实测值</b>，驳回那轮会翘起来——这就是「评分不是一路向上」的地方，藏起来才是撒谎。';
+    : '实线＝本轮结束后的<b>在任策略</b>；被驳回的候选不会前移，所以它只会单调改善。虚线＝<b>本轮候选的实测值</b>，驳回那轮会翘起来——这就是「评分不是一路向上」的地方，藏起来才是撒谎。'
+      + '<br>口径：<b>加权误报率</b>是客观比率（Σ 被驳回的发现×严重度权重 ÷ Σ 已处置的发现×权重，blocker 3 / major 2 / minor 1 / info 1），分母只含人已处置的，未处置单列不算对错；同一批 diff 下可以跨轮比。'
+      + '<b>事实准确率</b>是评委打分（factual 维度 1~5 分），跨轮比绝对分会被评委尺度漂移带偏，所以它只解释不判定——判定看 A/B 盲评胜率。';
 }
 
 function renderAll() {
