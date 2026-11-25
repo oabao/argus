@@ -5647,15 +5647,18 @@
       ? `<span class="tool-en" title="${kind === 'model' ? '主模型始终参与评审' : '主 Agent 的开关在「主 Agent」区'}">${
         t.enabled ? (kind === 'model' ? '始终参与' : '已开启') : '未开启'}</span>`
       : `<label class="kb-toggle"><input type="checkbox" data-tool-en="${kind}:${idx}" ${t.enabled ? 'checked' : ''}><span>启用</span></label>`;
-    return `<div class="rm-item tool-row${dup ? ' dup' : ''}" data-tool-key="${rowKey}">` +
-      `<span class="tool-kind">${TOOL_KIND_LABEL[kind]}</span>` +
-      `<b>${esc(t.name)}</b>` +
-      (main ? '<span class="tool-main">主</span>' : '') +
-      `<span class="hint">${esc(toolSubLine(t))}</span>` +
-      en +
+    // v2.15.42：把「启用 / 测试 / 删除」包进同一个动作区 —— 之前它们和名称、副标题混在一条 flex 里，
+    // 空的消息 span 还夹在中间，导致按钮高低不齐、右边参差（用户截图反馈「不整齐」）。
+    const acts = '<span class="tool-acts">' + en +
       `<button class="mini" type="button" data-tool-test="${kind}:${main ? 'main' : idx}" title="用这一行的配置发一次最小请求">测试</button>` +
       `<span class="rm-test-msg" data-tool-msg="${rowKey}"></span>` +
       (main ? '' : `<button class="mini danger" type="button" data-tool-del="${kind}:${idx}" title="从清单里删掉这一行">删除</button>`) +
+      '</span>';
+    return `<div class="rm-item tool-row${dup ? ' dup' : ''}" data-tool-key="${rowKey}">` +
+      `<span class="tool-kind">${TOOL_KIND_LABEL[kind]}</span>` +
+      `<span class="tool-name"><b>${esc(t.name)}</b>` + (main ? '<span class="tool-main">主</span>' : '') + '</span>' +
+      `<span class="hint tool-sub">${esc(toolSubLine(t))}</span>` +
+      acts +
       '</div>';
   }
   function renderToolsList(extraDupKeys) {

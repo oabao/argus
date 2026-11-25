@@ -1947,3 +1947,47 @@ button.mini.off-ui:hover { background: transparent; }
 @media (max-width: 760px) {
   #settingsMask .set-grid { grid-template-columns: max-content minmax(0, 1fr); }
 }
+
+/* ================= v2.15.42：工具行对齐 =================
+   起因（用户截图）：一行里「名称 / 副标题 / 启用 / 测试 / 删除」混在一条 flex 里，
+   空的测试结果 span 夹在中间，按钮高低不齐、右边参差；「启用」还继承了 .modal label 的
+   margin-top:10px，比旁边的按钮低一截。这里改成四列 grid：类型 | 名称 | 副标题 | 动作区。 */
+#settingsMask .tool-row {
+  display: grid;
+  /* 固定列宽：每行是独立 grid，只有列宽一致，名称/副标题才能跨行纵向对齐 */
+  grid-template-columns: 56px minmax(120px, 200px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+#settingsMask .tool-row .tool-name { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#settingsMask .tool-row .tool-name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#settingsMask .tool-row .tool-sub {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 动作区整体靠右、内部等间距；所有子元素统一 26px 高，不再有的高有的矮 */
+#settingsMask .tool-row .tool-acts {
+  display: flex; align-items: center; gap: 8px; justify-self: end; white-space: nowrap;
+}
+#settingsMask .tool-row .tool-acts > * { margin: 0 !important; }
+#settingsMask .tool-row .tool-acts .kb-toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 26px; padding: 0 10px; box-sizing: border-box; font-weight: 400;
+}
+#settingsMask .tool-row .tool-acts .kb-toggle input { margin: 0; }
+#settingsMask .tool-row .tool-en {
+  display: inline-flex; align-items: center; height: 26px; padding: 0 8px;
+  font-size: 12px; box-sizing: border-box;
+}
+#settingsMask .tool-row .tool-acts button.mini {
+  height: 26px; padding: 0 10px; box-sizing: border-box; white-space: nowrap;
+}
+#settingsMask .tool-row .rm-test-msg { max-width: 180px; }
+@media (max-width: 760px) {
+  #settingsMask .tool-row { grid-template-columns: auto minmax(0, 1fr); }
+  #settingsMask .tool-row .tool-sub { grid-column: 1 / -1; }
+  #settingsMask .tool-row .tool-acts { grid-column: 1 / -1; justify-self: start; flex-wrap: wrap; }
+}
+#settingsMask .tool-row .tool-kind {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 56px; height: 22px; padding: 0; box-sizing: border-box;
+}
