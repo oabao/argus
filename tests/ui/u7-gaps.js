@@ -299,6 +299,21 @@ R.begin();
       return { single: /单模型/.test(txt), parallel: /并行/.test(txt), agent: /纯 agent|仅 agent|本地 agent/.test(txt) };
     });
     R.checkAsync('FND-13 评审策略三档可见（单模型 / 并行 / 本地 agent）', seg.single && seg.parallel, JSON.stringify(seg));
+    // v2.15.40：三档从「模式开关」变成「快捷预设」—— 勾选落在检查确认窗的「评审器」多选里，
+    // 所以两边必须同时存在：只有段控没有多选 = 预设点了不知道落到哪；只有多选没有段控 = 老入口丢了。
+    const fndTools = await page.evaluate(() => {
+      const acts = ['btnFndPickAll', 'btnFndPickModels', 'btnFndPickAgents', 'btnFndPickDefault'];
+      return {
+        seg: !!document.getElementById('findingsModeSeg'),
+        picks: !!document.getElementById('fndToolPicks'),
+        hint: !!document.getElementById('fndToolHint'),
+        missingActs: acts.filter(id => !document.getElementById(id)),
+        remember: !!document.getElementById('chkFndRemember')
+      };
+    });
+    R.checkAsync('FND-13 三档作为快捷预设：检查确认窗有「评审器」多选 + 全选/仅模型/仅 Agent/恢复默认 + 记住本项目',
+      fndTools.seg && fndTools.picks && fndTools.hint && fndTools.remember && fndTools.missingActs.length === 0,
+      JSON.stringify(fndTools));
 
     // ---------- ROB-07 服务断开提示 ----------
     // 用前端已有的 health 探针：把 fetch 打断一次，看是否给出「无法连接本地服务」这类可读提示

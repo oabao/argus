@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.39">
+<link rel="stylesheet" href="/styles.css?v=2.15.40">
 </head>
 <body>
 <header>
@@ -466,7 +466,7 @@
     </div>
     <div id="modelTestDiag" class="llm-test-diag hidden"></div>
 
-    <h4 class="sec-title">本地 Agent</h4>
+    <h4 class="sec-title">主 Agent</h4>
     <div class="agent-sec">
       <label class="agent-switch">
         <input type="checkbox" id="setAgentOn">
@@ -514,52 +514,52 @@
       </div>
     </div>
 
-    <h4 class="sec-title">并行评审</h4>
+    <!-- v2.15.40 工具选择：模型与 Agent 合成一份清单（主模型 / 主 Agent 固定在顶部、不可删除） -->
+    <h4 class="sec-title">其它工具</h4>
     <div class="agent-sec">
-      <p class="hint">在下方添加参与并行评审的副模型（主模型始终参与）。评审栏「AI 评审发现」旁可选择单模型/并行模式。</p>
-      <p class="hint">每行右侧的「测试」只测<b>这一个</b>副模型——并行评审跑的是它们，<b>主模型测通不代表副模型能用</b>（各自的地址 / 模型名 / Key 互不相干）。</p>
-      <div id="modelsBox">
-        <div id="reviewModelsList"></div>
-        <div class="rule-add">
-          <div class="row">
-            <input id="rmName" type="text" placeholder="模型标签（如 deepseek-v3）">
-            <select id="rmProvider">
-              <option value="glm">GLM</option>
-              <option value="deepseek">DeepSeek</option>
-              <option value="custom">自定义</option>
-            </select>
-            <input id="rmModel" type="text" placeholder="模型名（deepseek-chat）">
-          </div>
-          <div class="row">
-            <input id="rmBaseUrl" type="text" placeholder="Base URL（留空用服务商默认）">
-            <input id="rmApiKey" type="password" placeholder="API Key（sk-...）">
-            <button id="btnRmAdd" type="button" class="ghost">添加副模型</button>
-          </div>
+      <p class="hint">这是一份清单：主模型与主 Agent 固定在最上面（始终参与，不可删除），下面是你自己加的副模型 / 副 Agent。生成说明与运行检查时可以逐个勾选本次用哪些。</p>
+      <p class="hint">每行的「测试」只测<b>这一行</b>——评审跑的就是它们，<b>主模型测通不代表副模型能用</b>（各自的地址 / 模型名 / 密钥互不相干）。同一份配置不能存两条（provider / 模型 / 密钥全一样会被判重复）。</p>
+      <div id="toolsList" class="tools-list"></div>
+      <div class="rule-add">
+        <div class="row">
+          <span class="seg seg-sm" id="toolAddKind" title="要添加的是模型还是本地 Agent">
+            <button id="btnToolKindModel" class="seg-btn active" type="button" disabled title="当前就是「模型」">模型</button>
+            <button id="btnToolKindAgent" class="seg-btn" type="button" title="切换到 Agent">Agent</button>
+          </span>
+          <input id="toolName" type="text" placeholder="标签（如 deepseek-v3 / claude-深读）">
         </div>
-      </div>
-    </div>
-
-    <div class="agent-sec">
-      <p class="hint">每个 agent 可用不同的 CLI、模型与环境变量；并行评审时它们的发现与模型发现合并去重，<span style="color:var(--ai)">detectedBy 标注 agent 名</span>。agent 失败不影响其他评审器。需先开启上方「用本地 code agent 解读」的桥接服务（同一桥接，多 agent 共用）。</p>
-      <div id="agentsBox">
-        <div id="reviewAgentsList"></div>
-        <div class="rule-add">
-          <div class="row">
-            <input id="raName" type="text" placeholder="Agent 标签（如 claude-深读）">
-            <select id="raAgent">
-              <option value="auto">auto（自动挑选）</option>
-              <option value="claude">claude</option>
-              <option value="costrict">costrict</option>
-              <option value="opencode">opencode</option>
-              <option value="codex">codex</option>
-              <option value="custom">custom</option>
-            </select>
-            <input id="raModel" type="text" placeholder="模型名（可选）">
-          </div>
-          <textarea id="raEnv" rows="3" placeholder="环境变量（每行 KEY=VALUE，可选，如 ANTHROPIC_BASE_URL=...）"></textarea>
-          <div class="modal-actions">
-            <button id="btnRaAdd" type="button" class="ghost">添加本地 Agent</button>
-          </div>
+        <div class="row" id="toolModelFields">
+          <select id="toolProvider">
+            <option value="glm">GLM</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="custom">自定义</option>
+          </select>
+          <input id="toolModel" type="text" placeholder="模型名（deepseek-chat）">
+          <input id="toolBaseUrl" type="text" placeholder="Base URL（留空用服务商默认）">
+          <input id="toolApiKey" type="password" placeholder="API Key（sk-...）">
+        </div>
+        <div class="row hidden" id="toolAgentFields">
+          <select id="toolAgent">
+            <option value="auto">auto（自动挑选）</option>
+            <option value="claude">claude</option>
+            <option value="costrict">costrict</option>
+            <option value="opencode">opencode</option>
+            <option value="codex">codex</option>
+            <option value="custom">custom</option>
+          </select>
+          <select id="toolAgentPreset" title="模型端点预设（跟主 Agent 用同一份预设清单）">
+            <option value="">跟随桥接配置文件</option>
+          </select>
+          <input id="toolAgentModel" type="text" placeholder="模型名（可选）">
+        </div>
+        <details id="toolAgentEnvDetails" class="tool-env hidden">
+          <summary class="hint">环境变量（可选，每行 KEY=VALUE）</summary>
+          <textarea id="toolAgentEnv" rows="3" placeholder="ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic&#10;ANTHROPIC_AUTH_TOKEN=sk-..."></textarea>
+        </details>
+        <!-- 切换「模型 / Agent」时这里会换成对应的填法说明（比只切输入框更好懂） -->
+        <p id="toolAddHint" class="hint">模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址。</p>
+        <div class="modal-actions">
+          <button id="btnToolAdd" type="button" class="ghost">添加</button>
         </div>
       </div>
     </div>
@@ -569,7 +569,7 @@
         <input type="checkbox" id="setArbitrator">
         <span><b>LLM 仲裁去重</b>（并行评审后，由主模型终审合并近似重复、校准严重度）</span>
       </label>
-      <p class="hint">仅并行模式生效：确定性合并后，若同一文件存在多条来自不同评审器的发现，交主模型仲裁一次。仲裁失败自动回退确定性结果，不会丢发现。</p>
+      <p class="hint">勾了 2 个以上评审器（等效并行）时生效：确定性合并后，若同一文件存在多条来自不同评审器的发现，交主模型仲裁一次。仲裁失败自动回退确定性结果，不会丢发现。</p>
     </div>
 
     <h4 class="sec-title">其他</h4>
@@ -610,6 +610,7 @@
     <p class="hint">数据目录与代码克隆目录是两回事：前者存本平台的产物，后者存被评审的代码。数据目录只在首次启动时选一次，之后要改请手动改 config.yaml 并重启服务。</p>
 
     <div class="modal-actions">
+      <span id="toolsDupMsg" class="msg tools-dup-msg"></span>
       <button id="btnSettingsSave" class="primary">保存</button>
       <button id="btnSettingsCancel" class="ghost">取消</button>
     </div>
@@ -747,13 +748,19 @@
       <label><input type="radio" name="genScope" value="missing" checked> 仅生成暂无说明的部分（省钱）</label>
       <label><input type="radio" name="genScope" value="all"> 全部重新生成（现有说明也会被覆盖）</label>
     </div>
-    <div class="scope-row" id="modeGroup">
-      <label class="hint">生成方式</label>
-      <label><input type="radio" name="genMode" value="model" checked> 模型直连（快）</label>
-      <label id="lblGenAgent"><input type="radio" name="genMode" value="agent"> 本地 agent（逐文件深读仓库，慢但更能落到业务）</label>
+    <!-- v2.15.40：生成器多选（原来只有「模型直连 / 本地 agent」二选一）。
+         弹窗已经很长，默认收成一行摘要，点「调整」才展开多选。 -->
+    <div class="scope-row" id="genToolGroup">
+      <label class="hint">生成器</label>
+      <div class="tool-pick-sum">
+        <span id="genToolSumText">生成器：主模型 · 1 个</span>
+        <button id="btnGenToolEdit" class="mini" type="button" title="展开/收起生成器多选">调整</button>
+      </div>
+      <div id="genToolPicks" class="tool-picks hidden"></div>
+      <div id="genToolHint" class="hint"></div>
     </div>
-    <!-- v2.6：流程图 —— 仅本地 agent 模式可选（直连模型读不到仓库全貌，画不出真实调用链） -->
-    <div class="scope-row hidden" id="fcGroup">
+    <!-- v2.6：流程图 —— 只有勾了本地 agent 才可勾（直连模型读不到仓库全貌，画不出真实调用链） -->
+    <div class="scope-row" id="fcGroup">
       <label class="hint">附加产物</label>
       <label id="lblGenFc"><input type="checkbox" id="chkFlowchart"> 同时生成流程图（代码调用链 + 业务链路，每处非测试改动一份 HTML）</label>
     </div>
@@ -778,6 +785,13 @@
     <div id="costNote" class="hint"></div>
     <!-- v2.15.0：当前仓库有 git 知识库来源时才显示（同步到目标分支，缺分支会让你选） -->
     <div id="kbGitHint" class="hint hidden"></div>
+    <!-- v2.15.40：把这个项目的工具选择记下来（下次打开自动预填） -->
+    <div class="scope-row tool-remember">
+      <label class="kb-toggle" title="记住后，这个项目下次打开本窗会按这次的勾选预填">
+        <input type="checkbox" id="chkGenRemember" checked><span>记住这个项目的选择</span>
+      </label>
+      <span id="genDefaultChip" class="tool-chip hidden">已按本项目默认预填</span>
+    </div>
     <div class="modal-actions">
       <button id="btnCostGo" class="primary">确认生成</button>
       <button id="btnCostCancel" class="ghost">取消</button>
@@ -830,6 +844,20 @@
         有设计文档或需求文档？<button id="fndKbLink" type="button" class="mini">导入知识库</button>
       </div>
     </div>
+    <!-- v2.15.40：评审器多选（本次用哪几个模型 / agent 去检查）；快捷动作放在标题右侧 -->
+    <div class="scope-row" id="fndToolGroup">
+      <div class="tool-pick-head">
+        <label class="hint">评审器</label>
+        <span class="tool-pick-acts">
+          <button id="btnFndPickAll" class="mini" type="button" title="勾上全部已启用的模型与 Agent">全选</button>
+          <button id="btnFndPickModels" class="mini" type="button" title="只勾模型（主模型 + 已启用的副模型）">仅模型</button>
+          <button id="btnFndPickAgents" class="mini" type="button" title="只勾本地 Agent（主 Agent + 已启用的副 Agent）">仅 Agent</button>
+          <button id="btnFndPickDefault" class="mini" type="button" title="按这个项目保存过的默认重新勾选">恢复项目默认</button>
+        </span>
+      </div>
+      <div id="fndToolPicks" class="tool-picks"></div>
+      <div id="fndToolHint" class="hint"></div>
+    </div>
     <div class="scope-row">
       <label class="hint">文件过滤</label>
       <label><input type="checkbox" id="chkFndSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
@@ -839,10 +867,17 @@
       </label>
     </div>
     <div id="fndSkipNote" class="hint"></div>
+    <div class="scope-row tool-remember">
+      <label class="kb-toggle" title="记住后，这个项目下次打开本窗会按这次的勾选预填">
+        <input type="checkbox" id="chkFndRemember" checked><span>记住这个项目的选择</span>
+      </label>
+      <span id="fndDefaultChip" class="tool-chip hidden">已按本项目默认预填</span>
+    </div>
     <div class="modal-actions">
       <button id="btnFndGo" class="primary">开始检查</button>
       <button id="btnFndCancel" class="ghost">取消</button>
     </div>
+    <div id="fndToolMsg" class="msg"></div>
   </div>
 </div>
 
@@ -1158,7 +1193,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.39"></script>
-<script src="/app.js?v=2.15.39"></script>
+<script src="/preview.js?v=2.15.40"></script>
+<script src="/app.js?v=2.15.40"></script>
 </body>
 </html>

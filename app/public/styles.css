@@ -1847,3 +1847,57 @@ tr.err-row button.expander { color: var(--sev-major); }
   .fd-nav{width:auto;border-right:none;border-bottom:1px solid var(--border);display:flex;gap:6px;overflow-x:auto;padding:8px}
   .fd-nav button{width:auto;white-space:nowrap;margin:0}
 }
+
+/* ===== v2.15.40 工具选择：设置里的一份清单 + 生成/检查时的勾选 ===== */
+/* 修一个老缺陷：设置弹窗里的 .row 一直没有 flex（.row 只在 .config / .kb-add / .kb-git-sec
+   等 scope 里定义过），导致「添加副模型」的四个输入竖排堆叠。 */
+#settingsMask .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+#settingsMask .row > input, #settingsMask .row > select { flex: 1 1 150px; min-width: 110px; width: auto; margin-bottom: 0; }
+#settingsMask .row > button { flex: 0 0 auto; white-space: nowrap; }
+
+.tools-list { margin: 6px 0 10px; max-height: 46vh; overflow: auto; }
+.tool-row { align-items: flex-start; }
+.tool-row > b { line-height: 1.8; }
+/* 冲突的重复工具：整行标红（border + 底色），别只把字变红 —— 长清单里看不见 */
+.tool-row.dup { border-color: var(--sev-blocker); background: var(--sev-blocker-soft); }
+.tool-kind {
+  flex: 0 0 auto; font-size: 11px; line-height: 18px; padding: 0 6px; border-radius: 4px;
+  background: var(--panel-2); color: var(--muted); border: 1px solid var(--border-2); white-space: nowrap;
+}
+.tool-row .tool-kind { margin-top: 2px; }
+.tool-main {
+  flex: 0 0 auto; font-size: 11px; line-height: 18px; padding: 0 6px; border-radius: 4px;
+  background: var(--primary-soft); color: var(--primary); border: 1px solid var(--primary); margin-top: 2px;
+}
+/* 主角色那一行的启用状态是只读的：主模型始终参与，主 Agent 由上方开关控制 */
+.tool-en { flex: 0 0 auto; font-size: 12px; color: var(--faint); }
+.tool-env { margin: 2px 0 8px; }
+.tool-env > summary { cursor: pointer; list-style: none; }
+.tool-env > summary::-webkit-details-marker { display: none; }
+.tool-env > summary::after { content: ' ▾'; }
+.tool-env[open] > summary::after { content: ' ▴'; }
+.tool-env textarea { width: 100%; margin-top: 6px; }
+/* 保存按钮旁的重复提示：占满剩余宽度，不把按钮挤到下一行 */
+.tools-dup-msg { flex: 1 1 40%; margin: 0 auto 0 0; text-align: left; }
+
+/* 勾选窗里的多选（沿用 .kb-toggle 视觉，只加状态与间距） */
+.tool-picks { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 2px; }
+.tool-pick.off { opacity: 0.5; cursor: not-allowed; }
+.tool-pick.on { border-color: var(--primary); color: var(--primary); }
+.tool-pick .tool-kind { border: 0; background: transparent; padding: 0 0 0 2px; color: var(--faint); }
+.tool-pick-acts { display: inline-flex; gap: 4px; flex-wrap: wrap; margin-left: auto; }
+.tool-pick-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tool-pick-head > .hint { margin: 0; }
+/* 折叠的一行摘要：默认只显示「生成器：主模型 · 去重后 1 个 [调整]」 */
+.tool-pick-sum { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tool-pick-sum > span { font-size: 12px; color: var(--text); }
+.tool-remember { flex-direction: row; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tool-remember .kb-toggle { font-size: 12px; }
+/* 「已按本项目默认预填」：.chip 只在 .agent-status 下有定义，这里给独立的 .tool-chip */
+.tool-chip {
+  flex: 0 0 auto; font-size: 11.5px; line-height: 18px; padding: 0 8px; border-radius: 999px;
+  background: var(--primary-soft); color: var(--primary); border: 1px solid var(--primary);
+}
+/* 分段控里「当前这一档」是禁用的（点了等于没变化），但视觉上必须仍是选中的强样式 */
+.seg-btn.active:disabled { opacity: 1; cursor: default; }
+.seg-btn:disabled { cursor: not-allowed; }

@@ -203,6 +203,9 @@ const STUB_JOB_TRUNC = {
     fs.writeFileSync(path.join(APP, 'config.yaml'), 'title: FNDFAIL\nauth:\n  enabled: false\n', 'utf8');
     fs.mkdirSync(DATA, { recursive: true });
     // 两个评审器（主模型 + 1 个副模型）都指向假端点：并行模式下「2/2 评审器失败」
+    // v2.15.40：这里刻意不写 id —— 后端会给每条配置补算稳定 id（m_xxxxxxxx），
+    // 前端确认窗按 id 勾选、请求里带 tools:{check:[...]}；这条用例仍从真实 UI 点「并行评审」，
+    // 走的是「快捷预设 → 勾选 → 提交」全链路，等价于主模型 + 副模型 2 个评审器。
     fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({
       provider: 'custom',
       baseUrl: 'http://127.0.0.1:' + fake.port,
