@@ -1901,7 +1901,8 @@ tr.err-row button.expander { color: var(--sev-major); }
 /* 分段控里「当前这一档」是禁用的（点了等于没变化），但视觉上必须仍是选中的强样式 */
 .seg-btn.active:disabled { opacity: 1; cursor: default; }
 .seg-btn:disabled { cursor: not-allowed; }
-/* v2.15.40（补）：快捷动作在当前没有该类工具时标灰 —— 但不设 disabled，
-   点了会给「为什么不行」的说明（灰着没反应比说明更难懂，也会卡住自动化点击） */
-button.mini.off-ui { opacity: 0.5; cursor: help; }
+/* 快捷动作（全选 / 仅模型 / 仅 Agent）在当前没有这一类可用工具时置灰：
+   按钮本身是 disabled 的，这里再降一档透明度让「不可用」在深色主题下也看得出来；
+   光靠灰不够 —— 所以快捷区还配一行可见原因（#fndToolLock），不能只写在 title 里。 */
+button.mini.off-ui { opacity: 0.5; cursor: not-allowed; }
 button.mini.off-ui:hover { background: transparent; }

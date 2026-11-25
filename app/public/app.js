@@ -3792,7 +3792,7 @@
     // 默认只勾主模型；调用方显式要求 agent（单文件/局部重建跟随上次 agent 产物）时勾主 Agent。
     const wantAgent = viaAgent !== undefined && !!viaAgent;
     const defId = wantAgent ? 'main-agent' : 'main-model';
-    state.genPicks = toolCatalog().some(t => t.id === defId && t.enabled) ? [defId] : [];
+    state.genPicks = toolCatalog().some(t => t.id === defId && t.usable) ? [defId] : [];
     $('genToolPicks').classList.add('hidden');
     $('btnGenToolEdit').textContent = '调整';
     $('chkGenRemember').checked = true;
@@ -5567,13 +5567,31 @@
   }
   function toolFingerprint(t) { return t.kind === 'model' ? modelFingerprint(t) : agentFingerprint(t); }
 
+  // 「这一项后端真的能跑吗」—— 与 engine 的 modelToolEntries / agentToolEntries 同口径：
+  //   模型：有 baseUrl（含服务商预设）+ 有 apiKey（掩码也算有，真值在服务端）；副模型另要启用；
+  //   Agent：只看「启用了没有」（桥接连不通用运行时才知道）。
+  // 为什么要区分 enabled 与 usable：主模型「启用」是常量真（它一直参与），但没配 Key 时
+  // 后端 `resolveLLM` 会抛错、把它从候选里剔除 —— 这时勾它就是必然 400「工具不可用」。
+  function toolUsable(t) {
+    if (!t) return false;
+    if (t.kind === 'model') {
+      if (!t.main && !t.enabled) return false;   // 副模型：用户在设置里停用了，就不进候选
+      const base = normBaseUrl(t.baseUrl || PROVIDER_BASE[t.provider] || '');
+      return !!base && !!String(t.apiKey || '').trim();
+    }
+    return !!t.enabled;
+  }
   // 已保存设置里的工具清单（勾选窗用）。主模型 / 主 Agent 在顶部，其余按保存顺序。
   function toolCatalog() {
     const s = settingsCache || {};
-    return [mainModelInfo(false), mainAgentInfo(false)]
+    const list = [mainModelInfo(false), mainAgentInfo(false)]
       .concat((s.reviewModels || []).map((m, i) => subModelInfo(m, i)))
       .concat((s.reviewAgents || []).map((a, i) => subAgentInfo(a, i)));
+    list.forEach(t => { t.usable = toolUsable(t); });
+    return list;
   }
+  // 能勾的清单：启用了 + 真的能用（与后端候选集同源，避免「勾了必 400」）
+  function usableTools() { return toolCatalog().filter(t => t.usable); }
   function toolById(id) { return toolCatalog().find(t => t.id === id) || null; }
 
   // ---------- 设置弹窗里的清单（增删改 + 保存前查重） ----------
@@ -5789,13 +5807,16 @@
   // kind: 'explain'（生成器，最多 3）| 'check'（评审器，最多 6）
   // 勾满后其余项置灰并在 title 里说原因 —— 不下掉选项，否则用户以为工具丢了
   function pickTitle(t, on, full, max) {
-    if (!t || !t.enabled) return '这个工具没启用（设置 → 其它工具里勾「启用」）';
+    if (!t) return '这个工具不在清单里了（设置可能刚改过，重开一次本窗）';
+    if (!t.usable) return t.kind === 'model'
+      ? '这个模型还没配好（缺 Base URL 或 API Key），先在设置里补齐'
+      : '这个工具没启用（设置 → 其它工具里勾「启用」）';
     if (full) return `本次最多选 ${max} 个，先取消一个再勾它`;
     return on ? '点击取消这一项'
       : (t.kind === 'agent' ? '本地 Agent：深读仓库找问题 / 写说明，按本机 CLI 计费' : '模型直连：快，按 token 计费');
   }
   function toolPickHtml(t, on, full, max) {
-    const off = !t.enabled || full;
+    const off = !t.usable || full;
     return `<label class="kb-toggle tool-pick${on ? ' on' : ''}${off ? ' off' : ''}" title="${esc(pickTitle(t, on, full, max))}">` +
       `<input type="checkbox" data-tool-pick="${esc(t.id)}" ${on ? 'checked' : ''} ${off ? 'disabled' : ''}>` +
       `<span>${esc(t.name)}</span><span class="tool-kind">${TOOL_KIND_LABEL[t.kind]}</span></label>`;
@@ -5821,7 +5842,7 @@
       const t = toolById(input.dataset.toolPick);
       const on = sel.has(input.dataset.toolPick);
       const full = !on && sel.size >= max;
-      const off = !t || !t.enabled || full;
+      const off = !t || !t.usable || full;
       input.checked = on;
       input.disabled = off;
       label.classList.toggle('on', on);
@@ -5885,7 +5906,7 @@
   // 只保留还存在的、且已启用的工具 id（设置改过之后旧默认会失效）
   function filterToolIds(ids) {
     const cat = toolCatalog();
-    return (ids || []).filter(id => cat.some(t => t.id === id && t.enabled));
+    return (ids || []).filter(id => cat.some(t => t.id === id && t.usable));
   }
   async function saveProjectDefaults(kind, ids) {
     const repo = state.repo || '';
@@ -5931,7 +5952,7 @@
   //   策略预设（single/agent）仍然兜底 —— 那是打开窗时的初始值，空勾选会让窗一开就不可用。
   function presetToolIds(mode) {
     const cat = toolCatalog();
-    const on = cat.filter(t => t.enabled);
+    const on = cat.filter(t => t.usable);
     const models = on.filter(t => t.kind === 'model').map(t => t.id);
     const agents = on.filter(t => t.kind === 'agent').map(t => t.id);
     const max = TOOL_PICK_MAX.check;
@@ -5951,25 +5972,37 @@
     });
     return { model, agent };
   }
-  // 快捷动作的可点性说明：没有可用 Agent / 模型时，按钮标灰并说明原因 ——
-  // 但**不设 disabled、也不设 aria-disabled**：这两种都会让按钮真的不可点
-  //（aria-disabled 连自动化/辅助技术都按 disabled 处理），而我们要的是「点了告诉你为什么不行」。
-  // 只做视觉降权 + title 说明，静默无反应比灰着更让人困惑。
+  // 快捷动作在「当前没有这类工具」时置灰 + title 写明原因，并在快捷区给一行**看得见**的说明。
+  // 为什么置灰而不是「点了再解释」：这类按钮的语义是「只勾这一类」，没有这一类时它本就不该可用；
+  // 灰着 + 一行可见的原因，比让人点一下才知道自己刚把勾选清空了更不容易误操作。
   function decoratePresetBtn(id, ok, okTitle, whyTitle) {
     const b = $(id);
     if (!b) return;
+    b.disabled = !ok;
     b.classList.toggle('off-ui', !ok);
     b.title = ok ? okTitle : whyTitle;
   }
-  // 两个快捷动作按钮的状态跟着「当前有没有这类工具」走
+  // 两个快捷动作按钮 + 一行可见提示，状态跟着「当前有没有这类工具」走
   function syncPresetBtnState() {
-    const on = toolCatalog().filter(t => t.enabled);
-    decoratePresetBtn('btnFndPickAgents', on.some(t => t.kind === 'agent'),
-      '只勾本地 Agent（主 Agent + 已启用的副 Agent）', '设置里没有启用本地 Agent');
-    decoratePresetBtn('btnFndPickModels', on.some(t => t.kind === 'model'),
-      '只勾模型（主模型 + 已启用的副模型）', '设置里没有可用的模型（先配好主模型）');
-    decoratePresetBtn('btnFndPickAll', on.length > 0,
+    const on = usableTools();
+    const hasModel = on.some(t => t.kind === 'model');
+    const hasAgent = on.some(t => t.kind === 'agent');
+    decoratePresetBtn('btnFndPickAgents', hasAgent,
+      '只勾本地 Agent（主 Agent + 已启用的副 Agent）',
+      '设置里没有启用的本地 Agent，「仅 Agent」暂不可用');
+    decoratePresetBtn('btnFndPickModels', hasModel,
+      '只勾模型（主模型 + 已启用的副模型）',
+      '设置里没有可用的模型（主模型没配好或副模型都停用了），「仅模型」暂不可用');
+    decoratePresetBtn('btnFndPickAll', hasModel || hasAgent,
       '勾上全部已启用的模型与 Agent', '设置里还没有可用的工具');
+    const lock = $('fndToolLock');
+    if (!lock) return;
+    let why = '';
+    if (!hasModel && !hasAgent) why = '设置里没有可用的模型，也没有启用的本地 Agent；先去设置里的「其它工具」配好一项。';
+    else if (!hasAgent) why = '设置里没有启用的本地 Agent，「仅 Agent」暂不可用。';
+    else if (!hasModel) why = '设置里没有可用的模型（主模型没配 Key / 副模型都停用了），「仅模型」暂不可用。';
+    lock.textContent = why;
+    lock.classList.toggle('hidden', !why);
   }
 
   // 生成确认窗：折叠行摘要 + 多选提示 + 流程图可用性
@@ -5987,7 +6020,7 @@
     $('fndToolHint').textContent = n ? `实际调用 ${n} 个评审器` : '至少选择一个评审器';
     $('fndToolMsg').textContent = n ? '' : '至少选择一个评审器';
     syncFndGoEnabled();
-    syncPresetBtnState();
+    syncPresetBtnState();   // 快捷动作的可用性跟着工具清单走（没有这类工具就置灰 + 给可见原因）
     // 段控只是快捷预设：勾选变了就让它显示当前实际策略
     if (n) { state.findingsMode = modeFromToolIds(state.fndPicks); syncFindingsModeSeg(); }
   }
@@ -6098,9 +6131,9 @@
   // 报出与实际勾选相反的结论（修过一次真实缺陷：曾出现「已勾选 4 个Agent」实际是 4 个模型）。
   function applyFndPreset(mode) {
     const wantKind = mode === 'agents' ? 'agent' : (mode === 'models' ? 'model' : null);
-    const on = toolCatalog().filter(t => t.enabled);
-    // 这一类根本没有可用项：不跨类型兜底（那正好是用户不想花的钱），清空并说清下一步。
-    // 「开始检查」随之为禁用 + .msg「至少选择一个评审器」，用户不会误以为已经选好了。
+    const on = usableTools();
+    // 兜底：没有这一类可用项时**绝不跨类型兜底**（点「仅 Agent」的语义就是「只走本地 CLI、不花模型钱」）。
+    // 正常情况下按钮已经是禁用态（syncPresetBtnState），走不到这里；留这条是防程序化调用/竞态。
     if (wantKind && !on.some(t => t.kind === wantKind)) {
       state.fndPicks = [];
       redrawToolPicks('check');
