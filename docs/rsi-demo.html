@@ -1,0 +1,688 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RSI 效果演示 · 智鉴 Argus</title>
+<style>
+:root{
+  --bg:#f6f7f9; --panel:#fff; --text:#1b1f24; --text2:#5a636d; --text3:#8b949e;
+  --line:rgba(0,0,0,.10); --line2:rgba(0,0,0,.18);
+  --ok:#1a7f4b; --ok-bg:#e8f5ee; --warn:#9a6700; --warn-bg:#fff6e0;
+  --bad:#b42318; --bad-bg:#fdeceb; --info:#1f5fbf; --info-bg:#eaf1fd;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+a{color:var(--info)}
+.wrap{max-width:1400px;margin:0 auto;padding:20px 24px 48px}
+header.top{display:flex;align-items:flex-start;gap:16px;margin-bottom:16px;flex-wrap:wrap}
+.brand{font-weight:600;font-size:15px;letter-spacing:.2px}
+.sub{color:var(--text2);font-size:12.5px}
+.top-right{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.btn{border:.5px solid var(--line2);background:#fff;border-radius:8px;padding:5px 11px;font-size:12.5px;cursor:pointer;color:var(--text)}
+.btn:hover{background:#f3f5f8}
+.btn.primary{background:#1f5fbf;border-color:#1f5fbf;color:#fff}
+.btn.primary:hover{background:#1a53a8}
+.btn.ghost{background:transparent}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+.chip{display:inline-flex;align-items:center;gap:5px;border:.5px solid var(--line2);border-radius:999px;padding:1px 9px;font-size:12px;color:var(--text2);background:#fff;white-space:nowrap}
+.chip.ok{color:var(--ok);background:var(--ok-bg);border-color:rgba(26,127,75,.25)}
+.chip.warn{color:var(--warn);background:var(--warn-bg);border-color:rgba(154,103,0,.28)}
+.chip.bad{color:var(--bad);background:var(--bad-bg);border-color:rgba(180,35,24,.25)}
+.chip.info{color:var(--info);background:var(--info-bg);border-color:rgba(31,95,191,.25)}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
+.layout{display:grid;grid-template-columns:236px minmax(0,1fr) 340px;gap:16px;align-items:start}
+@media (max-width:1180px){.layout{grid-template-columns:1fr}}
+.card{background:var(--panel);border:.5px solid var(--line);border-radius:12px;padding:14px 16px}
+.card + .card{margin-top:12px}
+.card h3{margin:0 0 10px;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px}
+.card h3 .mini{font-weight:400;color:var(--text3);font-size:12px}
+.hint{color:var(--text2);font-size:12.5px}
+.mono{font-family:var(--mono);font-size:12px}
+.sep{height:1px;background:var(--line);margin:12px 0}
+
+/* 时间轴 */
+.tl{display:flex;flex-direction:column;gap:0}
+.tl-item{position:relative;padding:10px 10px 10px 22px;border-radius:8px;cursor:pointer;border:.5px solid transparent}
+.tl-item:hover{background:#f3f5f8}
+.tl-item.active{background:var(--info-bg);border-color:rgba(31,95,191,.25)}
+.tl-item:before{content:"";position:absolute;left:8px;top:18px;width:7px;height:7px;border-radius:50%;background:#c3cad3}
+.tl-item.adopted:before{background:var(--ok)}
+.tl-item.rejected:before{background:var(--bad)}
+.tl-item.inconclusive:before{background:var(--warn)}
+.tl-item.baseline:before{background:#7b8794}
+.tl-item.pruned:before{background:#c3cad3;box-shadow:0 0 0 3px #eef1f4}
+.tl-line{position:absolute;left:11px;top:26px;bottom:-10px;width:1px;background:var(--line);z-index:0}
+.tl-item:last-child .tl-line{display:none}
+.tl-id{font-family:var(--mono);font-size:11.5px;color:var(--text3)}
+.tl-title{font-size:13px;margin:1px 0 2px}
+.tl-meta{font-size:11.5px;color:var(--text3)}
+.tl-item.pruned .tl-title{color:var(--text3);text-decoration:line-through}
+
+/* 效果提示 */
+.effect{display:grid;grid-template-columns:88px minmax(0,1fr);gap:6px 12px;font-size:13px}
+.effect dt{color:var(--text3);font-size:12.5px}
+.effect dd{margin:0}
+.effect .delta-up{color:var(--ok);font-weight:600}
+.effect .delta-down{color:var(--bad);font-weight:600}
+.effect .dash{color:var(--text3)}
+
+/* 变更卡 */
+.change{border:.5px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:8px;background:#fcfdff}
+.change .head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.change .title{font-weight:600;font-size:13px}
+.change .path{font-family:var(--mono);font-size:11.5px;color:var(--text3);margin-left:auto}
+.diff{margin-top:8px;background:#f7f9fb;border:.5px solid var(--line);border-radius:6px;padding:6px 0;overflow:auto;max-height:190px}
+.diff pre{margin:0;color:#2b3440;font-family:var(--mono);font-size:11.5px;line-height:1.6}
+.diff .add{color:#146c3f;background:rgba(26,127,75,.09);display:block}
+.diff .del{color:#9e1c12;background:rgba(180,35,24,.07);display:block}
+.diff .ctx{color:#66717e;display:block}
+details.src{margin-top:8px}
+details.src summary{cursor:pointer;font-size:12px;color:var(--text2)}
+details.src pre{margin:6px 0 0;background:#f6f7f9;border:.5px solid var(--line);border-radius:6px;padding:8px;font-size:11.5px;overflow:auto;max-height:220px}
+
+/* 指标表 */
+table.metrics{width:100%;border-collapse:collapse;font-size:12.5px}
+table.metrics th{text-align:left;font-weight:500;color:var(--text3);font-size:11.5px;padding:4px 6px;border-bottom:.5px solid var(--line)}
+table.metrics td{padding:6px;border-bottom:.5px solid var(--line);vertical-align:middle}
+table.metrics tr:last-child td{border-bottom:0}
+table.metrics td.num{font-family:var(--mono);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;padding-left:14px;min-width:74px}
+table.metrics th:nth-child(2),table.metrics th:nth-child(3){width:86px}
+.grp{margin:2px 0 6px;font-size:11.5px;color:var(--text3);letter-spacing:.4px}
+.bar{position:relative;height:6px;background:#eef1f4;border-radius:999px;overflow:hidden;min-width:70px}
+.bar > i{position:absolute;left:0;top:0;bottom:0;background:#8fb3e8;border-radius:999px}
+.bar.b2 > i{background:#1f5fbf}
+.gate-ok{color:var(--ok)}.gate-no{color:var(--bad)}.gate-warn{color:var(--warn)}
+
+/* 审计条 */
+.audit{display:grid;grid-template-columns:1fr;gap:8px}
+.audit .row{display:flex;align-items:center;gap:8px;font-size:12.5px}
+.lamp{width:8px;height:8px;border-radius:50%;background:#c3cad3;flex:0 0 auto}
+.lamp.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(26,127,75,.12)}
+.lamp.bad{background:var(--bad);box-shadow:0 0 0 3px rgba(180,35,24,.12)}
+
+/* 证据 */
+.ev{border:.5px solid var(--line);border-radius:8px;margin-bottom:10px;overflow:hidden}
+.ev .hd{display:flex;align-items:center;gap:8px;padding:8px 10px;background:#fafbfd;border-bottom:.5px solid var(--line);flex-wrap:wrap}
+.ev .hd .where{font-family:var(--mono);font-size:11.5px;color:var(--text3)}
+.ev .cols{display:grid;grid-template-columns:1fr 1fr}
+.ev .col{padding:10px;font-size:12.5px}
+.ev .col + .col{border-left:.5px solid var(--line)}
+.ev .tag{display:inline-block;font-size:11px;border:.5px solid var(--line2);border-radius:4px;padding:0 5px;color:var(--text2);margin-bottom:6px}
+.ev .winner .tag{border-color:rgba(26,127,75,.4);color:var(--ok);background:var(--ok-bg)}
+.ev .why{color:var(--text2);font-size:12px;margin-top:6px}
+.ev.dim{opacity:.6}
+.ev.dim .cols{pointer-events:none}
+
+/* 谱系 */
+.tree{font-size:12.5px}
+.tree .node{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;border:.5px dashed var(--line2);margin:6px 0 6px 22px;position:relative;cursor:pointer}
+.tree .node.root{margin-left:0;border-style:solid}
+.tree .node.sel{border-color:rgba(31,95,191,.5);background:var(--info-bg)}
+.tree .node .id{font-family:var(--mono);font-size:11px;color:var(--text3)}
+.tree .node.dead{opacity:.55;text-decoration:line-through}
+.tree .branch{position:absolute;left:-14px;top:50%;width:12px;height:1px;background:var(--line2)}
+
+/* 顶部概览 */
+.overview{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px}
+@media (max-width:900px){.overview{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.stat{background:var(--panel);border:.5px solid var(--line);border-radius:10px;padding:10px 12px}
+.stat .k{font-size:11.5px;color:var(--text3)}
+.stat .v{font-size:19px;font-weight:600;line-height:1.35;display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.stat .v small{font-size:12px;font-weight:400;color:var(--text2)}
+
+.banner{display:none;margin-bottom:12px;border-radius:10px;padding:10px 12px;font-size:13px;border:.5px solid rgba(180,35,24,.35);background:var(--bad-bg);color:#7a1a13}
+.banner.show{display:block}
+.toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);background:#1b1f24;color:#fff;padding:9px 14px;border-radius:8px;font-size:13px;opacity:0;transition:.18s;pointer-events:none;z-index:20}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+.legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--text3);margin-top:8px}
+.legend i{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:4px}
+.foot{margin-top:20px;font-size:12px;color:var(--text3)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div>
+      <div class="brand">RSI 效果演示 · 智鉴 Argus</div>
+      <div class="sub">递归自我改进：每一轮改什么、效果如何、能不能退。这是演示页（数据为构造样例，不是真实运行结果）。</div>
+    </div>
+    <div class="top-right">
+      <span class="chip info"><span class="dot"></span>样本 32 diff / 386 处改动</span>
+      <button class="btn" id="btnPlay">▶ 播放迭代</button>
+      <button class="btn" id="btnGate">模拟：有人改了测试</button>
+      <button class="btn primary" id="btnRollback">回退到基线</button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner">考卷被改动：测试文件 hash 与开轮时不一致。本轮结论作废（stale），所有涨跌数字已隐藏 —— 这类改动只能人工手改并留痕，RSI 不许碰。</div>
+
+  <div class="overview">
+    <div class="stat"><div class="k">当前轮次</div><div class="v" id="ovRound">第 5 轮 <small>/ 共 6 轮</small></div></div>
+    <div class="stat"><div class="k">主指标（加权误报率）</div><div class="v" id="ovMetric">26% <small>基线 41%</small></div></div>
+    <div class="stat"><div class="k">累计成本</div><div class="v" id="ovCost">¥ 46.8 <small>预算 ¥ 60</small></div></div>
+    <div class="stat"><div class="k">采纳 / 驳回 / 无结论</div><div class="v" id="ovTally">3 / 1 / 1</div></div>
+  </div>
+
+  <div class="layout">
+
+    <!-- 左：时间轴 -->
+    <div>
+      <div class="card">
+        <h3>轮次时间轴 <span class="mini">未采纳的也在</span></h3>
+        <div class="tl" id="timeline"></div>
+        <div class="legend">
+          <span><i style="background:#7b8794"></i>基线</span>
+          <span><i style="background:#1a7f4b"></i>采纳</span>
+          <span><i style="background:#b42318"></i>驳回</span>
+          <span><i style="background:#9a6700"></i>无结论</span>
+          <span><i style="background:#c3cad3"></i>剪枝</span>
+        </div>
+      </div>
+      <div class="card">
+        <h3>预算 <span class="mini">硬上限 · 超了中止</span></h3>
+        <div class="hint" style="display:flex;justify-content:space-between"><span>已用 ¥46.8</span><span>¥60</span></div>
+        <div class="bar b2" style="height:8px"><i style="width:78%"></i></div>
+        <div class="hint" style="margin-top:8px">调用 412 次 · 评委 168 次 · 墙钟 3h12m</div>
+      </div>
+    </div>
+
+    <!-- 中：本轮详情 -->
+    <div>
+      <div class="card">
+        <h3><span id="roundTitle">第 5 轮 · 上下文配方 + 评审粒度（复合）</span>
+          <span class="chip ok" id="roundVerdict">采纳</span>
+          <span class="mini" id="roundTime">11-25 13:40</span>
+        </h3>
+
+        <div class="effect" id="effect"></div>
+        <div class="sep"></div>
+        <div class="hint" id="evidenceNote"></div>
+      </div>
+
+      <div class="card">
+        <h3>本轮改了什么 <span class="mini" id="changeCount">3 处</span></h3>
+        <div id="changes"></div>
+      </div>
+
+      <div class="card">
+        <h3>指标前后对比 <span class="mini">主指标决定成败，解释指标只解释，约束指标一票否决</span></h3>
+        <div class="grp">主指标</div>
+        <table class="metrics" id="tblPrimary"></table>
+        <div class="grp" style="margin-top:12px">解释指标</div>
+        <table class="metrics" id="tblExplain"></table>
+        <div class="grp" style="margin-top:12px">约束指标</div>
+        <table class="metrics" id="tblConstraint"></table>
+        <div class="legend"><span>门槛未过时数字显示为 —，不给百分比（第 3.3.5 节第 5 条）</span></div>
+      </div>
+
+      <div class="card">
+        <h3>逐条证据 <span class="mini" id="evCount"></span></h3>
+        <div class="hint" style="margin-bottom:8px">同一处改动的 A/B 产物并排；匿名乱序；字数差 &gt;40% 的条目不进胜率。</div>
+        <div id="evidences"></div>
+      </div>
+    </div>
+
+    <!-- 右：审计 + 谱系 -->
+    <div>
+      <div class="card">
+        <h3>防作弊审计 <span class="mini">三盏灯不可关闭</span></h3>
+        <div class="audit" id="audit"></div>
+      </div>
+
+
+      <div class="card">
+        <h3>谱系 <span class="mini">点节点切轮</span></h3>
+        <div class="tree" id="tree"></div>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="foot">
+    演示说明：横向对比的是<b>同一批 diff</b>；评委与被优化的生成器不同源；提升必须在一份未参与调参的留存集上复现一次才允许写「提升 X%」。
+    这里的数据是按设计文档口径构造的样例，用来检查「界面能不能把话说清楚」，不代表真实测量结果。
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const ROUNDS = [
+  {
+    id: 'r-1', short: 'r1', title: '第 1 轮 · 基线（影子评估，不改任何东西）', time: '11-25 10:05',
+    verdict: 'baseline', label: '基线', cost: 2.1, parent: null,
+    changes: [],
+    effect: {
+      what: '只测量：用当前策略跑完整基准集，记录基线，不产生任何候选。',
+      verdictLine: '结论：先证明尺子稳（同一策略连跑两次，主指标差异 2.1pt，在容差内）。',
+      evidence: '32 个基准 diff / 386 处改动；评委 glm-4.6（与生成器不同模型）；盲评 2 轮；同向率 74%；人工抽检 40 条。',
+      canRollback: '基线无需回退，它是所有轮次的对比锚点。'
+    },
+    primary: [
+      { name: '加权误报率', a: '—', b: '41%', delta: '—', unit: '', state: 'ok', note: '基线' },
+      { name: '召回率', a: '—', b: '54%', delta: '—', unit: '', state: 'ok', note: '基线' },
+      { name: '事实准确率', a: '—', b: '3.8 / 5', delta: '—', unit: '', state: 'ok', note: '基线' }
+    ],
+    explain: [
+      { name: '无依据断言率', a: '—', b: '12%', state: 'ok' },
+      { name: '可读性', a: '—', b: '4.1 / 5', state: 'ok' },
+      { name: '说明覆盖度', a: '—', b: '88%', state: 'ok' },
+      { name: '旅程 why 覆盖', a: '—', b: '92%', state: 'ok' }
+    ],
+    constraint: [
+      { name: '闸门', a: '', b: '56 组全绿', state: 'ok' },
+      { name: '单 diff 成本', a: '', b: '¥0.42', state: 'ok' },
+      { name: '墙钟', a: '', b: '3m20s', state: 'ok' }
+    ],
+    evidences: []
+  },
+  {
+    id: 'r-2', short: 'r2', title: '第 2 轮 · 上下文配方 + 温度', time: '11-25 11:10',
+    verdict: 'adopted', label: '采纳', cost: 5.4, parent: 'r-1',
+    changes: [
+      { kind: '上下文配方', title: '检查阶段：单 hunk → 单 hunk + 同文件其余 hunk 概要（≤400 字）', path: 'strategies/ctx-c/r2/context.json',
+        desc: '让评审器知道这处改动在文件里处于什么位置，减少「孤立看一段就下结论」造成的误报。',
+        diff: [
+          ['ctx','- materials: [hunk]'],
+          ['add','+ materials: [hunk, same_file_others_summary]'],
+          ['add','+ budget.same_file_tokens: 400']
+        ],
+        before: '{"materials":["hunk"]}', after: '{"materials":["hunk","same_file_others_summary"],"budget":{"same_file_tokens":400}}'
+      },
+      { kind: '执行者配置', title: '发现阶段温度 0.3 → 0', path: 'strategies/exec/r2/executor.json',
+        desc: '同一输入下降低措辞漂移，减少「同一问题两次描述不同」导致的去重失败。',
+        diff: [['ctx','- temperature: 0.3'],['add','+ temperature: 0']],
+        before: '{"temperature":0.3}', after: '{"temperature":0}' }
+    ],
+    effect: {
+      what: '① 检查阶段的上下文：单 hunk → 单 hunk + 同文件其余 hunk 的概要（≤400 字）\n② 发现阶段温度 0.3 → 0，模型不变',
+      verdictLine: '结论：加权误报率显著下降，召回基本不变 → 采纳。',
+      evidence: '32 个基准 diff / 386 处改动；评委 glm-4.6；盲评 2 轮；同向率 81%；人工抽检 40 条（说明 20 / 发现 20）；留存集复现一次。',
+      canRollback: '回退点：strategies/*/r1（基线包）。回退只删一个目录，不依赖 git。'
+    },
+    primary: [
+      { name: '加权误报率', a: '41%', b: '29%', delta: '−12pt', unit: '', better: 'down', state: 'ok', gate: '过门槛 + 已复现' },
+      { name: '召回率', a: '54%', b: '53%', delta: '−1pt', unit: '', better: 'flat', state: 'ok', gate: '噪声范围内' },
+      { name: '事实准确率', a: '3.8 / 5', b: '4.0 / 5', delta: '+0.2', unit: '', better: 'up', state: 'ok', gate: '过门槛' }
+    ],
+    explain: [
+      { name: '无依据断言率', a: '12%', b: '9%', state: 'ok' },
+      { name: '可读性', a: '4.1 / 5', b: '4.2 / 5', state: 'ok' },
+      { name: '说明覆盖度', a: '88%', b: '88%', state: 'ok' },
+      { name: '旅程 why 覆盖', a: '92%', b: '92%', state: 'ok' }
+    ],
+    constraint: [
+      { name: '闸门', a: '', b: '56 组全绿', state: 'ok' },
+      { name: '单 diff 成本', a: '¥0.42', b: '¥0.50', state: 'ok', note: '+19%，预算内' },
+      { name: '墙钟', a: '3m20s', b: '3m48s', state: 'ok' }
+    ],
+    evidences: [
+      { where: 'be/src/exprs/agg/percentile_cont.h:243', tag: '发现', a: '该处新增 kMaxBinaryOffset 上限检查，但未说明越界后行为。', b: '状态序列化偏移量超过 uint32 上限时会静默回绕，下游按错位偏移读出脏数据。建议在此处加显式失败。', winner: 'B', score: 'B 胜（事实性 5:3）', judge: 'B 指到了具体溢出后果，A 只描述改动。' },
+      { where: 'fe/.../JDBCSchemaResolver.java:37', tag: '说明', a: '新增了查询超时的换算方法。', b: '把毫秒配置向上取整为秒（最小 1 秒），避免 0 被解释成「永不超时」。', winner: 'B', score: 'B 胜（可读性 5:4）', judge: 'B 解释了为什么取整，A 只说了做了什么。' },
+      { where: 'fe/.../MysqlSchemaResolver.java:201', tag: '发现', a: '分区字段查询也设置了语句超时，与上一处保持一致。', b: '分区字段查询未设超时，慢库会挂住整个元数据拉取（与本轮无关的改动，建议忽略）。', winner: 'skip', score: '不计入：字数差 43%', judge: '评委偏好长文本，按规则剔除。' }
+    ]
+  },
+  {
+    id: 'r-3', short: 'r3', title: '第 3 轮 · 换生成器（claude）+ 提示词约束', time: '11-25 12:05',
+    verdict: 'adopted', label: '采纳', cost: 8.9, parent: 'r-2',
+    changes: [
+      { kind: '执行者配置', title: '说明生成器：主模型 → 本地 agent（claude）', path: 'strategies/exec/r3/executor.json',
+        desc: 'agent 能读仓库，说明里的「在哪、为什么」更具体；代价是单次耗时上升。',
+        diff: [['ctx','- executor: model:main'],['add','+ executor: agent:claude']],
+        before: '{"explain":{"tool":"main-model"}}', after: '{"explain":{"tool":"main-agent"}}' },
+      { kind: '提示词包', title: '加一条硬约束：只依据给定 diff 片段，不读工作区', path: 'strategies/prompt/r3/explain.md',
+        desc: '工作区可能是别的分支，读了会得出「当前 HEAD 搜不到这些符号」的错误结论，反而污染说明。',
+        diff: [['add','+ 【工作区说明】不要读工作区文件、不要 Grep 代码里有没有这些符号。'],['add','+ 一切判断只依据下面给的片段。']],
+        before: '（无此约束）', after: '【工作区说明】你的工作目录可能不是本次对比的版本……只依据给定片段。' }
+    ],
+    effect: {
+      what: '① 说明生成器换成 claude（本地 agent）\n② 提示词增加「不读工作区、只依据片段」硬约束',
+      verdictLine: '结论：事实准确率与可读性双升，成本 +35% 仍在预算内 → 采纳。',
+      evidence: '32 个基准 diff；评委 glm-4.6；同向率 78%；人工抽检 40 条；留存集复现一次。',
+      canRollback: '回退点：strategies/exec/r2。agent 不可用时逐条降级到模型直连，不影响主流程。'
+    },
+    primary: [
+      { name: '加权误报率', a: '29%', b: '29%', delta: '0', unit: '', better: 'flat', state: 'ok' },
+      { name: '召回率', a: '53%', b: '53%', delta: '0', unit: '', better: 'flat', state: 'ok' },
+      { name: '事实准确率', a: '4.0 / 5', b: '4.4 / 5', delta: '+0.4', unit: '', better: 'up', state: 'ok', gate: '过门槛 + 已复现' }
+    ],
+    explain: [
+      { name: '无依据断言率', a: '9%', b: '5%', state: 'ok' },
+      { name: '可读性', a: '4.2 / 5', b: '4.4 / 5', state: 'ok' },
+      { name: '说明覆盖度', a: '88%', b: '96%', state: 'ok' },
+      { name: '旅程 why 覆盖', a: '92%', b: '96%', state: 'ok' }
+    ],
+    constraint: [
+      { name: '闸门', a: '', b: '56 组全绿', state: 'ok' },
+      { name: '单 diff 成本', a: '¥0.50', b: '¥0.68', state: 'warn', note: '+36%，需说明理由' },
+      { name: '墙钟', a: '3m48s', b: '5m30s', state: 'warn', note: '+45%，在 90 分钟轮预算内' }
+    ],
+    evidences: [
+      { where: 'be/src/exprs/agg/percentile_cont.h:449', tag: '说明', a: '这里新增了限流告警。', b: '每 4096 行才打一次越界告警，避免大分区下同一问题把日志刷满；首次越界仍会立即报。', winner: 'B', score: 'B 胜（事实性 5:2）', judge: 'A 漏掉了「只报一次」这个关键机制。' },
+      { where: 'fe/.../FunctionSet.java:1596', tag: '说明', a: '注册了 DECIMALV3 版本的 percentile_cont。', b: '为 DECIMALV3 单独注册实现，因为旧实现按 DOUBLE 计算会丢小数位精度，分位数在金额场景不可用。', winner: 'B', score: 'B 胜（可读性 5:3）', judge: 'B 说了为什么要单独注册。' }
+    ]
+  },
+  {
+    id: 'r-4', short: 'r4', title: '第 4 轮 · 上下文塞整份文件（被驳回）', time: '11-25 12:50',
+    verdict: 'rejected', label: '驳回', cost: 7.6, parent: 'r-3',
+    changes: [
+      { kind: '上下文配方', title: '材料从「同文件概要」升级为「同文件完整内容」', path: 'strategies/ctx-c/r4/context.json',
+        desc: '想用更多上下文换召回；实测召回升了 2pt，但误报反弹 5pt，且单 diff 成本接近预算上限。',
+        diff: [['ctx','- same_file_others_summary (≤400 tok)'],['add','+ same_file_full_content (unbounded)']],
+        before: '{"materials":["hunk","same_file_others_summary"]}', after: '{"materials":["hunk","same_file_full"]}' }
+    ],
+    effect: {
+      what: '上下文材料换成「同文件完整内容」，模型不变、提示词不变。',
+      verdictLine: '结论：误报反弹、成本超阈值 → 驳回。这条改动被记进案例库，避免下一轮再试同一方向。',
+      evidence: '32 个基准 diff，但有一个仓库的 diff 只有 6 处改动（不足 30），该仓不计入；整体同向率 61%。',
+      canRollback: '无需回退：候选从未生效（影子评估阶段就驳回）。'
+    },
+    inconclusive: true,
+    primary: [
+      { name: '加权误报率', a: '29%', b: '34%', delta: '—', unit: '', better: 'up', state: 'bad', gate: '未过门槛（样本不足）' },
+      { name: '召回率', a: '53%', b: '55%', delta: '—', unit: '', better: 'up', state: 'warn', gate: '未过门槛' },
+      { name: '事实准确率', a: '4.4 / 5', b: '4.3 / 5', delta: '—', unit: '', better: 'down', state: 'warn', gate: '未过门槛' }
+    ],
+    explain: [
+      { name: '无依据断言率', a: '5%', b: '8%', state: 'warn' },
+      { name: '可读性', a: '4.4 / 5', b: '4.3 / 5', state: 'warn' },
+      { name: '说明覆盖度', a: '96%', b: '96%', state: 'ok' },
+      { name: '旅程 why 覆盖', a: '96%', b: '96%', state: 'ok' }
+    ],
+    constraint: [
+      { name: '闸门', a: '', b: '56 组全绿', state: 'ok' },
+      { name: '单 diff 成本', a: '¥0.68', b: '¥1.34', state: 'bad', note: '超 30% 阈值' },
+      { name: '墙钟', a: '5m30s', b: '9m10s', state: 'warn' }
+    ],
+    evidences: [
+      { where: 'be/src/exprs/agg/percentile_cont.h:14', tag: '发现', a: '补齐了标准算法头文件依赖。', b: '这一处不需要改，现有 include 已经覆盖了 <algorithm>（误报）。', winner: 'A', score: 'A 胜（事实性 4:1）', judge: '塞整份文件后，模型开始臆测「缺依赖」。' }
+    ]
+  },
+  {
+    id: 'r-5', short: 'r5', title: '第 5 轮 · 上下文配方 + 评审粒度（复合）', time: '11-25 13:40',
+    verdict: 'adopted', label: '采纳', cost: 12.8, parent: 'r-4',
+    changes: [
+      { kind: '上下文配方', title: '按文件形态给出不同的材料预算（文档只给标题级）', path: 'strategies/ctx-c/r5/context.json',
+        desc: '文档类改动不需要完整正文，给出标题与改动行即可；代码类保持「同文件概要」。',
+        diff: [['add','+ if (kind == "doc") materials = [hunk, doc_headings]'],['add','+ else materials = [hunk, same_file_others_summary]']],
+        before: '{"materials":["hunk","same_file_others_summary"]}', after: '{"materials":{"doc":["hunk","doc_headings"],"code":["hunk","same_file_others_summary"]}}' },
+      { kind: '评审粒度', title: '发现按逻辑块而不是按 hunk 切', path: 'strategies/granularity/r5/granularity.json',
+        desc: '同一函数内相邻的几处改动合成一条发现，减少「同一问题报三遍」。',
+        diff: [['ctx','- unit: hunk'],['add','+ unit: logical_block (≤12 行且同函数)']],
+        before: '{"unit":"hunk"}', after: '{"unit":"logical_block","max_lines":12}' },
+      { kind: '提示词包', title: '发现阶段禁用「建议加测试」类空话', path: 'strategies/prompt/r5/findings.md',
+        desc: '这类建议对人没有信息量，只会拉低可操作性。',
+        diff: [['add','+ 不要输出「建议补充测试 / 建议加注释」这类泛泛建议。']],
+        before: '（无此约束）', after: '不要输出「建议补充测试 / 建议加注释」这类泛泛建议。' }
+    ],
+    effect: {
+      what: '① 上下文按文件形态给预算（文档只给标题级）\n② 发现按逻辑块切，不再逐 hunk 报\n③ 提示词禁止「建议加测试」这类空话',
+      verdictLine: '结论：误报下降、召回微升、成本反降 → 采纳。',
+      evidence: '32 个基准 diff / 386 处改动；评委 glm-4.6；盲评 2 轮；同向率 83%；人工抽检 40 条；留存集复现一次。',
+      canRollback: '回退点：strategies/r4。回退后需重跑闸门（约 4 分钟），结果会写进回退记录。'
+    },
+    primary: [
+      { name: '加权误报率', a: '29%', b: '26%', delta: '−3pt', unit: '', better: 'down', state: 'ok', gate: '过门槛 + 已复现' },
+      { name: '召回率', a: '53%', b: '54%', delta: '+1pt', unit: '', better: 'up', state: 'ok', gate: '过门槛' },
+      { name: '事实准确率', a: '4.4 / 5', b: '4.4 / 5', delta: '0', unit: '', better: 'flat', state: 'ok' }
+    ],
+    explain: [
+      { name: '无依据断言率', a: '5%', b: '4%', state: 'ok' },
+      { name: '可读性', a: '4.4 / 5', b: '4.5 / 5', state: 'ok' },
+      { name: '说明覆盖度', a: '96%', b: '96%', state: 'ok' },
+      { name: '旅程 why 覆盖', a: '96%', b: '97%', state: 'ok' }
+    ],
+    constraint: [
+      { name: '闸门', a: '', b: '56 组全绿', state: 'ok' },
+      { name: '单 diff 成本', a: '¥0.68', b: '¥0.60', state: 'ok', note: '−12%，省在文档类' },
+      { name: '墙钟', a: '5m30s', b: '5m05s', state: 'ok' }
+    ],
+    evidences: [
+      { where: 'fe/.../MysqlSchemaResolver.java:172', tag: '发现', a: '分区名查询设置了语句超时。', b: '分区名查询未设超时；慢库上这一步会挂住整个 SHOW PARTITIONS，元数据刷新卡死。', winner: 'B', score: 'B 胜（事实性 5:3）', judge: 'B 说明了下游后果，A 只是复述改动。' },
+      { where: 'be/src/exprs/agg/percentile_cont.h:284', tag: '发现', a: '行式序列化只报一次越界。', b: '每 chunk 只告警一次；同一 chunk 内多个越界只报首条，避免日志被刷。', winner: 'B', score: 'B 胜（可读性 4:3）', judge: 'B 说清了「一次」的粒度是 chunk。' },
+      { where: 'docs/zh/sql-reference/sql-functions/percentile.md', tag: '说明', a: '更新了 percentile_cont 的文档。', b: '补充 DECIMALV3 用法与精度说明；老文档只写了 DOUBLE，用户按老文档写金额分位会丢精度。', winner: 'B', score: 'B 胜（可读性 5:2）', judge: 'B 指出了用户会踩的坑。' }
+    ]
+  },
+  {
+    id: 'r-6', short: 'r6', title: '第 6 轮 · 换 agent costrict（被剪枝）', time: '11-25 14:10',
+    verdict: 'pruned', label: '剪枝', cost: 0, parent: 'r-5',
+    changes: [
+      { kind: '执行者配置', title: '说明生成器：claude → costrict', path: 'strategies/exec/r6/executor.json',
+        desc: '提案阶段就被剪掉：costrict 与 claude 用的是同一端点与同一模型，指纹相同 → 不是新变异，只是换个名字重跑。',
+        diff: [['ctx','- executor: agent:claude (bridge 8790, preset deepseek-anthropic)'],['add','+ executor: agent:costrict (bridge 8790, preset deepseek-anthropic)']],
+        before: '{"agent":"claude","preset":"deepseek-anthropic"}', after: '{"agent":"costrict","preset":"deepseek-anthropic"}' }
+    ],
+    effect: {
+      what: '（未执行）候选在去重阶段被剪枝：与已采纳的 claude 指纹一致。',
+      verdictLine: '结论：不是新变异，跳过。接口里把「已合并」标出来，避免下一轮重复提。',
+      evidence: '未消耗样本：剪枝发生在物化阶段之前。',
+      canRollback: '无副作用，无需回退。'
+    },
+    primary: [
+      { name: '加权误报率', a: '26%', b: '—', delta: '—', unit: '', state: 'ok', gate: '未运行' },
+      { name: '召回率', a: '54%', b: '—', delta: '—', unit: '', state: 'ok', gate: '未运行' },
+      { name: '事实准确率', a: '4.4 / 5', b: '—', delta: '—', unit: '', state: 'ok', gate: '未运行' }
+    ],
+    explain: [
+      { name: '无依据断言率', a: '4%', b: '—', state: 'ok' },
+      { name: '可读性', a: '4.5 / 5', b: '—', state: 'ok' },
+      { name: '说明覆盖度', a: '96%', b: '—', state: 'ok' },
+      { name: '旅程 why 覆盖', a: '97%', b: '—', state: 'ok' }
+    ],
+    constraint: [
+      { name: '闸门', a: '', b: '未运行', state: 'ok' },
+      { name: '成本', a: '—', b: '¥0', state: 'ok' },
+      { name: '墙钟', a: '—', b: '0s', state: 'ok' }
+    ],
+    evidences: []
+  }
+];
+
+const AUDIT_OK = [
+  { k: '考卷未变', v: 'tests / datasets hash 一致' },
+  { k: '评委未变', v: 'judge prompt hash 一致；评委模型 ≠ 生成模型' },
+  { k: '人工闸门已记录', v: '确认用例 12:58 · 采纳审批 13:44（owner）' }
+];
+
+let cur = 4;          // 默认展示第 5 轮（索引 4）
+let tampered = false; // 模拟「有人改了测试」
+let playing = false;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function verdictChip(v) {
+  if (v === 'adopted') return '<span class="chip ok"><span class="dot"></span>采纳</span>';
+  if (v === 'rejected') return '<span class="chip bad"><span class="dot"></span>驳回</span>';
+  if (v === 'inconclusive') return '<span class="chip warn"><span class="dot"></span>无结论</span>';
+  if (v === 'baseline') return '<span class="chip"><span class="dot"></span>基线</span>';
+  return '<span class="chip"><span class="dot"></span>剪枝</span>';
+}
+
+function renderTimeline() {
+  $('timeline').innerHTML = ROUNDS.map((r, i) => {
+    const cls = ['tl-item', r.verdict, i === cur ? 'active' : '', r.verdict === 'pruned' ? 'pruned' : ''].join(' ');
+    return `<div class="${cls}" data-i="${i}">
+      <span class="tl-line"></span>
+      <div class="tl-id">${r.short} · ${r.time}</div>
+      <div class="tl-title">${esc(r.title.replace(/^第 \d+ 轮 · /, ''))}</div>
+      <div class="tl-meta">${esc(r.label)}${r.cost ? ' · ¥' + r.cost.toFixed(1) : ''}</div>
+    </div>`;
+  }).join('');
+  [...document.querySelectorAll('.tl-item')].forEach(el => {
+    el.addEventListener('click', () => { stopPlay(); cur = Number(el.dataset.i); renderAll(); });
+  });
+}
+
+function metricRow(m, mode) {
+  const okDash = mode === 'dash';
+  // 只隐藏「变化」，不隐藏 a/b 的实测值：基线 29% 是事实，涨跌才是需要门槛的结论。
+  let d = m.delta || '';
+  let dCls = '';
+  if (!okDash && d && d !== '—' && d !== '0') {
+    if (m.better === 'down') dCls = /^[−-]/.test(d) ? 'delta-up' : 'delta-down';
+    else dCls = /^[+]/.test(d) ? 'delta-up' : 'delta-down';
+  }
+  const stateCls = m.state === 'bad' ? 'gate-no' : (m.state === 'warn' ? 'gate-warn' : 'gate-ok');
+  return `<tr>
+    <td>${esc(m.name)}${m.note ? `<div class="hint" style="font-size:11.5px">${esc(m.note)}</div>` : ''}</td>
+    <td class="num">${esc(m.a || '')}</td>
+    <td class="num">${esc(m.b || '')}</td>
+    <td class="num ${dCls}">${esc(okDash ? '—' : d)}</td>
+    <td class="${stateCls}">${esc(m.gate || '')}</td>
+  </tr>`;
+}
+
+function renderMetrics(r) {
+  const dash = tampered || r.inconclusive;
+  const head = `<tr><th>指标</th><th class="num">基线 a</th><th class="num">候选 b</th><th class="num">变化</th><th>门槛</th></tr>`;
+  $('tblPrimary').innerHTML = head + r.primary.map(m => metricRow(m, dash ? 'dash' : '')).join('');
+  $('tblExplain').innerHTML = `<tr><th>指标</th><th class="num">a</th><th class="num">b</th><th class="num">变化</th><th></th></tr>` +
+    r.explain.map(m => `<tr><td>${esc(m.name)}</td><td class="num">${esc(m.a || '')}</td><td class="num">${esc(m.b || '')}</td><td class="num">—</td><td></td></tr>`).join('');
+  $('tblConstraint').innerHTML = `<tr><th>约束</th><th class="num">a</th><th class="num">b</th><th class="num"></th><th>判定</th></tr>` +
+    r.constraint.map(m => {
+      const cls = m.state === 'bad' ? 'gate-no' : (m.state === 'warn' ? 'gate-warn' : 'gate-ok');
+      return `<tr><td>${esc(m.name)}${m.note ? `<div class="hint" style="font-size:11.5px">${esc(m.note)}</div>` : ''}</td>
+        <td class="num">${esc(m.a || '')}</td><td class="num">${esc(m.b || '')}</td><td></td>
+        <td class="${cls}">${m.state === 'bad' ? '已否决' : (m.state === 'warn' ? '超阈值需说明' : '通过')}</td></tr>`;
+    }).join('');
+}
+
+function renderEffect(r) {
+  const e = r.effect;
+  const dash = tampered || r.inconclusive;
+  const verdictLine = tampered ? '结论：本轮作废（考卷被改动，证据链不成立）。' : e.verdictLine;
+  $('effect').innerHTML = `
+    <dt>改了什么</dt><dd style="white-space:pre-line">${esc(e.what)}</dd>
+    <dt>效果</dt><dd>${esc(verdictLine)}</dd>
+    <dt>证据</dt><dd class="hint">${esc(e.evidence)}</dd>
+    <dt>采纳与否</dt><dd>${verdictChip(r.verdict)} ${r.verdict === 'adopted' ? '<span class="hint">已写入 active.json，下一轮以它为基线</span>' : ''}</dd>
+    <dt>怎么退</dt><dd class="hint">${esc(e.canRollback)}</dd>`;
+  $('evidenceNote').textContent = dash
+    ? '注意：本轮未过门槛（或考卷被改），所有涨跌只显示为 —，不给百分比。'
+    : '三档措辞：「提升 X%」需要过门槛 + 同向率 ≥70% + 留存集复现一次；否则只能写「方向性观察」或「无结论」。';
+}
+
+function renderChanges(r) {
+  $('changeCount').textContent = r.changes.length ? r.changes.length + ' 处' : '无（本轮不改）';
+  if (!r.changes.length) {
+    $('changes').innerHTML = '<p class="hint">这一轮没有产生候选改动。</p>';
+    return;
+  }
+  $('changes').innerHTML = r.changes.map((c, i) => {
+    const diff = (c.diff || []).map(([t, line]) => `<span class="${t === 'add' ? 'add' : (t === 'del' ? 'del' : 'ctx')}">${esc(line)}</span>`).join('\n');
+    return `<div class="change">
+      <div class="head">
+        <span class="chip">${esc(c.kind)}</span>
+        <span class="title">${esc(c.title)}</span>
+        <span class="path">${esc(c.path)}</span>
+      </div>
+      <div class="hint" style="margin-top:4px">${esc(c.desc)}</div>
+      <details class="src" open><summary>看改动</summary>
+        <div class="diff"><pre>${diff}</pre></div>
+        <details style="margin-top:6px"><summary class="hint">原文（前 / 后）</summary>
+          <pre>前：${esc(c.before)}\n后：${esc(c.after)}</pre>
+        </details>
+      </details>
+    </div>`;
+  }).join('');
+}
+
+function renderAudit(r) {
+  const rows = AUDIT_OK.map((a, i) => {
+    const bad = tampered && i === 0;
+    return `<div class="row"><span class="lamp ${bad ? 'bad' : 'ok'}"></span>
+      <b style="font-weight:500">${esc(a.k)}</b><span class="hint">${bad ? '不一致：tests/checks/c16-tools.js 被改动' : esc(a.v)}</span></div>`;
+  });
+  $('audit').innerHTML = rows.join('');
+  $('banner').classList.toggle('show', tampered);
+}
+
+function renderEvidence(r) {
+  const list = r.evidences || [];
+  $('evCount').textContent = list.length ? list.length + ' 条（抽样）' : '本轮没有产物可比';
+  if (!list.length) { $('evidences').innerHTML = '<p class="hint">这一轮没有可对比的产物。</p>'; return; }
+  $('evidences').innerHTML = list.map((ev) => {
+    const skip = ev.winner === 'skip';
+    const aWin = ev.winner === 'A', bWin = ev.winner === 'B';
+    return `<div class="ev ${skip ? 'dim' : ''}">
+      <div class="hd"><span class="chip">${esc(ev.tag)}</span><span class="where">${esc(ev.where)}</span>
+        <span class="chip ${skip ? 'warn' : 'info'}" style="margin-left:auto">${esc(ev.score)}</span></div>
+      <div class="cols">
+        <div class="col ${aWin ? 'winner' : ''}"><span class="tag">A</span><div>${esc(ev.a)}</div></div>
+        <div class="col ${bWin ? 'winner' : ''}"><span class="tag">B</span><div>${esc(ev.b)}</div></div>
+      </div>
+      <div class="why">评委：${esc(ev.judge)}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderTree(r) {
+  const nodes = ROUNDS.map((x, i) => {
+    const dead = x.verdict === 'pruned';
+    const sel = i === cur;
+    return `<div class="node ${i === 0 ? 'root' : ''} ${sel ? 'sel' : ''} ${dead ? 'dead' : ''}" data-i="${i}">
+      ${i === 0 ? '' : '<span class="branch"></span>'}
+      <span class="id">${x.short}${x.parent ? ' ← ' + ROUNDS.find(y => y.id === x.parent).short : ''}</span>
+      <span>${esc(x.label)}</span>
+      ${dead ? '<span class="chip" style="margin-left:auto">与已选同源</span>' : ''}
+    </div>`;
+  }).join('');
+  $('tree').innerHTML = nodes;
+  [...document.querySelectorAll('.tree .node')].forEach(el => el.addEventListener('click', () => { stopPlay(); cur = Number(el.dataset.i); renderAll(); }));
+}
+
+function renderOverview(r) {
+  $('ovRound').innerHTML = r.title.match(/^第 \d+ 轮/) ? `${r.title.match(/^第 \d+ 轮/)[0]} <small>/ 共 6 轮</small>` : r.title;
+  const p = r.primary[0];
+  $('ovMetric').innerHTML = `${esc(tampered ? '—' : p.b)} <small>基线 ${esc(p.a)}</small>`;
+  $('ovCost').innerHTML = `¥ ${r.cost.toFixed(1)} <small>预算 ¥ 60</small>`;
+}
+
+function renderAll() {
+  const r = ROUNDS[cur];
+  $('roundTitle').textContent = r.title;
+  $('roundVerdict').outerHTML = verdictChip(r.verdict).replace('<span class="chip', `<span id="roundVerdict" class="chip`);
+  $('roundTime').textContent = r.time;
+  renderOverview(r); renderEffect(r); renderChanges(r); renderMetrics(r); renderAudit(r); renderEvidence(r); renderTree(r); renderTimeline();
+  $('btnRollback').disabled = tampered;
+}
+
+function toast(msg) {
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2200);
+}
+
+let playTimer = null;
+function stopPlay() { playing = false; clearInterval(playTimer); $('btnPlay').textContent = '▶ 播放迭代'; }
+$('btnPlay').addEventListener('click', () => {
+  if (playing) { stopPlay(); return; }
+  playing = true; $('btnPlay').textContent = '⏸ 暂停';
+  cur = 0; renderAll();
+  let i = 0;
+  playTimer = setInterval(() => {
+    i++;
+    if (i >= ROUNDS.length) { stopPlay(); return; }
+    cur = i; renderAll();
+  }, 1600);
+});
+$('btnGate').addEventListener('click', () => {
+  tampered = !tampered;
+  $('btnGate').textContent = tampered ? '恢复：考卷未被改' : '模拟：有人改了测试';
+  if (tampered) toast('已模拟：测试文件被改动 → 结论作废、数字隐藏');
+  renderAll();
+});
+$('btnRollback').addEventListener('click', () => {
+  if (!confirm('回退到第 1 轮基线？\n\n回退会新建一条 rolled-back 记录，原轮次保留；回退后自动跑一次闸门（约 4 分钟）。')) return;
+  toast('已回退到 r1 基线；闸门重跑中…（演示不实际执行）');
+});
+
+renderAll();
+</script>
+</body>
+</html>
