@@ -1555,6 +1555,10 @@ function createApi(deps) {
           });
         }
       }
+      // v2.17：勾了工具时要以「纯单模型口径」为基准重算，所以先把基准值留一份 ——
+      // 上面的 mode 分支会把 est 乘过（parallel）或清零（agent），拿它当基准会算错。
+      const baseEst = { totalIn: est.totalIn, totalOut: est.totalOut, estCost: est.estCost, totalHunks: est.totalHunks };
+      const basePriceNote = est.priceNote;
       if (mode === 'agent') {
         // v2.9.3：只用本地 agent 检查 —— 模型费用为 0，按本机 CLI 计费
         const runners = agentRunnersForFindings();
@@ -1577,14 +1581,17 @@ function createApi(deps) {
       // v2.17：勾选了工具时，估算必须吃同一份 tools（否则确认窗的价与实际执行差一倍以上）
       //   · check：模型数 = 勾了几个模型（只勾 agent 时模型费用为 0）
       //   · explain：单模型估值 × 生成器数 + 事实核查开销（按每份候选一次计价，与 engine 落盘同口径）
-      // kind 缺省时按请求里实际带了哪一组 tools 来判定（不猜用户的意图，只看发过来的字段）
+      // 注意两套命名不要混：**估值口径**叫 explain/findings（决定算式），**请求字段**叫 explain/check
+      // （决定的读 body.tools 的哪一项、以及上限表用哪一行）。此前这里把 findings 当字段名去读，
+      // 导致 `{kind:'findings', tools:{check:[…]}}` 完全走了空分支（勾选不影响估价、也不校验 id）。
       let estKind = kind === 'explain' ? 'explain' : 'findings';
       const toolsIn = (body && body.tools && typeof body.tools === 'object') ? body.tools : null;
-      if (toolsIn && !toolsIn[estKind]) {
+      if (toolsIn && !toolsIn[estKind === 'explain' ? 'explain' : 'check']) {
         if (toolsIn.explain) estKind = 'explain';
         else if (toolsIn.check) estKind = 'findings';
       }
-      const selTool = toolSelectionOf(body, estKind);
+      const selKey = estKind === 'explain' ? 'explain' : 'check';
+      const selTool = toolSelectionOf(body, selKey);
       if (selTool.error) return json(res, 400, { error: selTool.error });
       if (selTool.ids && selTool.ids.length) {
         const picked = pickToolEntries(selTool.ids);
@@ -1594,19 +1601,22 @@ function createApi(deps) {
         const labels = picked.picked.map(e => (e.kind === 'agent' ? 'agent:' : '') + (e.label || e.name || e.id));
         if (estKind === 'explain') {
           const n = Math.max(1, picked.picked.length);
-          const verifyCost = explainpick.estimateVerifyCost(est, n);
-          est.totalIn *= n; est.totalOut *= n;
-          est.estCost = +(est.estCost * n + verifyCost).toFixed(2);
+          const verifyCost = explainpick.estimateVerifyCost(baseEst, n);
+          est.totalIn = baseEst.totalIn * n;
+          est.totalOut = baseEst.totalOut * n;
+          est.estCost = +(baseEst.estCost * n + verifyCost).toFixed(2);
           est.generatorCount = picked.picked.length;
-          est.priceNote += n >= 2
+          est.priceNote = basePriceNote + (n >= 2
             ? `；多生成器择优 ×${n}（${labels.join('、')}）+ 事实核查（每份候选一次核查，按 ¥${verifyCost} 量级估算）`
-            : `；按勾选的生成器（${labels.join('、')}）计价`;
+            : `；按勾选的生成器（${labels.join('、')}）计价`);
         } else {
+          // 以单模型基准重算：勾了 N 个模型就是 N 倍；只勾 agent 时模型费用为 0
           est.modelCount = modelN;
           est.agentCount = agentN;
-          const modelBase = est.estCost;
-          if (modelN > 1) { est.totalIn *= modelN; est.totalOut *= modelN; est.estCost = +(modelBase * modelN).toFixed(2); }
-          est.priceNote += `；按勾选的 ${picked.picked.length} 个工具计价（模型 ×${modelN}` +
+          est.totalIn = baseEst.totalIn * Math.max(1, modelN);
+          est.totalOut = baseEst.totalOut * Math.max(1, modelN);
+          est.estCost = modelN > 0 ? +(baseEst.estCost * modelN).toFixed(2) : 0;
+          est.priceNote = basePriceNote + `；按勾选的 ${picked.picked.length} 个工具计价（模型 ×${modelN}` +
             (agentN ? `、本地 agent ×${agentN}（按本机 CLI 计费，不计入估算）` : '') + '）';
         }
         est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;

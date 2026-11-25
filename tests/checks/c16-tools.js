@@ -330,6 +330,43 @@ const progressText = (job) => ((job && job.progress) || []).map(x => String(x)).
       JSON.stringify({ chosen, scores }).slice(0, 400));
     await R.checkAsync('TOOL-01 进度里交代「逐处择优」的口径（几处 × 几个生成器）',
       /逐处择优/.test(progressText(jg)) && /个生成器/.test(progressText(jg)), progressText(jg).slice(-400));
+
+    // ---------- 8. /api/estimate 必须吃同一份 tools（回归：曾把 findings 当字段名去读 body.tools，导致整支走空） ----------
+    const estBase = await httpJsonAs(inst.port, 'POST', '/api/estimate',
+      { repo: repo.dir, base: 'main', target: 'feature', kind: 'findings' }, owner);
+    const estOne = await httpJsonAs(inst.port, 'POST', '/api/estimate',
+      { repo: repo.dir, base: 'main', target: 'feature', kind: 'findings', tools: { check: ['main-model'] } }, owner);
+    const estTwo = await httpJsonAs(inst.port, 'POST', '/api/estimate',
+      { repo: repo.dir, base: 'main', target: 'feature', kind: 'findings', tools: { check: ['main-model', subIds[0]] } }, owner);
+    const e0 = estBase.json || {}, e1 = estOne.json || {}, e2 = estTwo.json || {};
+    await R.checkAsync('TOOL-01 检查侧估算吃 tools.check：勾 1 个模型 → modelCount=1 且带「按勾选的 … 个工具计价」',
+      estOne.status === 200 && e1.modelCount === 1 && /按勾选的 1 个工具计价/.test(String(e1.priceNote || '')),
+      JSON.stringify({ modelCount: e1.modelCount, note: String(e1.priceNote || '').slice(-80) }).slice(0, 240));
+    await R.checkAsync('TOOL-01 勾 2 个模型 → modelCount=2、token 翻倍（勾几个就按几个算，不再固定 1）',
+      estTwo.status === 200 && e2.modelCount === 2 && Number(e2.totalIn) === Number(e1.totalIn) * 2 &&
+      Number(e1.totalIn) > 0,
+      JSON.stringify({ baseIn: e0.totalIn, oneIn: e1.totalIn, twoIn: e2.totalIn }).slice(0, 240));
+    await R.checkAsync('TOOL-01 勾选确实改变了估价（不带 tools ≠ 带 tools，否则说明完全没生效）',
+      Number(e2.totalIn) !== Number(e0.totalIn) || String(e2.priceNote) !== String(e0.priceNote),
+      JSON.stringify({ base: [e0.totalIn, e0.priceNote], two: [e2.totalIn, e2.priceNote] }).slice(0, 300));
+    const estAgent = await httpJsonAs(inst.port, 'POST', '/api/estimate',
+      { repo: repo.dir, base: 'main', target: 'feature', kind: 'findings', tools: { check: [agentId] } }, owner);
+    await R.checkAsync('TOOL-01 只勾 agent 的估算：模型费用 0、agentCount=1（按本机 CLI 计费）',
+      estAgent.status === 200 && Number((estAgent.json || {}).estCost) === 0 &&
+      (estAgent.json || {}).modelCount === 0 && (estAgent.json || {}).agentCount === 1,
+      JSON.stringify({ estCost: (estAgent.json || {}).estCost, modelCount: (estAgent.json || {}).modelCount, agentCount: (estAgent.json || {}).agentCount }));
+    const estBadTool = await httpJsonAs(inst.port, 'POST', '/api/estimate',
+      { repo: repo.dir, base: 'main', target: 'feature', kind: 'findings', tools: { check: ['m_deadbeef'] } }, owner);
+    await R.checkAsync('TOOL-01 估算也校验工具 id：不存在的 id → 400「工具不可用：<id>」（不是静默 200）',
+      estBadTool.status === 400 && /工具不可用：m_deadbeef/.test(String((estBadTool.json || {}).error || '')),
+      estBadTool.status + ' ' + bodyText(estBadTool).slice(0, 200));
+    const estExplain = await httpJsonAs(inst.port, 'POST', '/api/estimate',
+      { repo: repo.dir, base: 'main', target: 'feature', kind: 'explain', tools: { explain: [subIds[0], 'main-model'] } }, owner);
+    await R.checkAsync('TOOL-01 说明侧估算：多生成器 → generatorCount=2 且 priceNote 写明择优 + 核查开销',
+      estExplain.status === 200 && (estExplain.json || {}).generatorCount === 2 &&
+      /多生成器择优/.test(String((estExplain.json || {}).priceNote || '')) &&
+      /事实核查/.test(String((estExplain.json || {}).priceNote || '')),
+      String((estExplain.json || {}).priceNote || '').slice(-140));
   } catch (e) {
     const where = String((e && e.stack) || '').split('\n').slice(0, 3).join(' ⏎ ');
     await R.checkAsync('用例未抛异常', false, ((e && e.message) || String(e)) + ' @ ' + where);
