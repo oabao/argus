@@ -141,6 +141,85 @@ table.metrics th:nth-child(2),table.metrics th:nth-child(3){width:86px}
 .legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--text3);margin-top:8px}
 .legend i{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:4px}
 .foot{margin-top:20px;font-size:12px;color:var(--text3)}
+
+/* ===== 迭代控制台：深色 hero（流转 + 曲线） ===== */
+.console{position:relative;margin:0 0 16px;border-radius:14px;overflow:hidden;color:#dbe7f5;
+  background:radial-gradient(120% 165% at 8% -12%,#17263f 0%,#0e1727 46%,#0a101c 100%);
+  border:.5px solid rgba(120,180,255,.20);box-shadow:0 20px 44px -30px rgba(8,20,40,.85)}
+.console:before{content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:linear-gradient(rgba(120,180,255,.055) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(120,180,255,.055) 1px,transparent 1px);
+  background-size:28px 28px;
+  -webkit-mask-image:radial-gradient(92% 115% at 50% 0%,#000 8%,transparent 86%);
+  mask-image:radial-gradient(92% 115% at 50% 0%,#000 8%,transparent 86%)}
+.console-head{position:relative;display:flex;align-items:center;gap:10px;padding:11px 16px;border-bottom:.5px solid rgba(120,180,255,.14)}
+.console-head .ttl{font-family:var(--mono);font-size:10.5px;letter-spacing:2.2px;color:#8fb8ff}
+.console-head .mini{color:#7c93ae;font-size:11.5px}
+.console-head .mini b{color:#b9cdE6;font-weight:500}
+.live{width:7px;height:7px;border-radius:50%;background:#37d0ff;flex:0 0 auto;animation:live 2.2s infinite}
+@keyframes live{0%{box-shadow:0 0 0 0 rgba(55,208,255,.55)}70%{box-shadow:0 0 0 7px rgba(55,208,255,0)}100%{box-shadow:0 0 0 0 rgba(55,208,255,0)}}
+.console-body{position:relative;padding:10px 14px 12px}
+.svgwrap svg{width:100%;height:auto;display:block}
+/* 窄屏别把流转图压成蚂蚁字：允许横向滑动 */
+@media (max-width:1100px){
+  #flowWrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  #flowWrap svg{min-width:1000px}
+}
+.console-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:12px;margin-top:6px}
+@media (max-width:1000px){.console-grid{grid-template-columns:1fr}}
+.chartcard{border:.5px solid rgba(120,180,255,.14);border-radius:10px;padding:9px 12px 4px;background:rgba(255,255,255,.018)}
+.chart-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:2px}
+.chart-head b{font-size:12.5px;font-weight:600;color:#e6f0fb}
+.chart-head .mini{font-size:11px;color:#7c93ae}
+.chart-head .mini.delta{font-family:var(--mono);color:#7fe3ff;letter-spacing:.3px}
+.chart-head .mini.delta.bad{color:#ff9a9a}
+.chart-head .lg:first-of-type{margin-left:auto}
+.lg{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#8fa8c4;white-space:nowrap}
+.lg i{width:13px;height:0;border-top:2px solid #37d0ff;display:inline-block;border-radius:2px}
+.lg i.cand{border-top:2px dashed #ffb84d}
+.lg i.bad{border-top:2px solid #ff6b6b}
+.lg i.band{border-top:0;height:8px;width:13px;border-radius:2px;background:rgba(120,180,255,.28)}
+.console-foot{margin-top:8px;font-size:11.5px;color:#7c93ae;line-height:1.55}
+.console-foot b{color:#a9c3e0;font-weight:500}
+
+/* 流转图 */
+.fnode-rect{fill:rgba(255,255,255,.028);stroke:rgba(120,180,255,.24);stroke-width:1}
+.fnode-rect.on{fill:rgba(55,208,255,.07);stroke:rgba(55,208,255,.55)}
+.fnode-rect.stop{fill:rgba(255,184,77,.07);stroke:rgba(255,184,77,.55);stroke-dasharray:4 3}
+.fnode-rect.good{fill:rgba(61,220,151,.085);stroke:rgba(61,220,151,.55)}
+.fnode-rect.bad{fill:rgba(255,107,107,.085);stroke:rgba(255,107,107,.58)}
+.fnode-rect.off{fill:rgba(255,255,255,.012);stroke:rgba(120,180,255,.13);stroke-dasharray:3 4}
+.fidx{font-family:var(--mono);font-size:10px;fill:#5b8cff}
+.fttl{font-size:13px;fill:#e8f1fb;font-weight:600}
+.fval{font-size:11.5px;fill:#93aac6}
+.fdt{font-family:var(--mono);font-size:9.5px;fill:#54718f}
+.flow-line{fill:none;stroke:rgba(55,208,255,.52);stroke-width:1.4;stroke-dasharray:5 6;animation:dashflow 1.05s linear infinite}
+.flow-line.off{stroke:rgba(120,180,255,.15);stroke-dasharray:3 6;animation:none}
+@keyframes dashflow{to{stroke-dashoffset:-22}}
+.pulse-dot{fill:#9fe9ff}
+
+/* 曲线图 */
+.chart .axis{stroke:rgba(120,180,255,.15);stroke-width:1}
+.chart text{font-family:var(--mono);font-size:10px;fill:#7d93ad}
+.chart .clabel{font-size:10px;fill:#ff9a9a}
+.chart .cnone{font-size:10px;fill:#93a8c0}
+/* 文字压在面积图上时给一圈深色描边，保证任何底色都读得清 */
+.chart .clabel,.chart .cnone{paint-order:stroke;stroke:#0b1220;stroke-width:3px;stroke-linejoin:round}
+.chart .draw{stroke-dasharray:100;stroke-dashoffset:100;animation:drawin 1.05s ease-out forwards}
+@keyframes drawin{to{stroke-dashoffset:0}}
+.chart .marker{stroke:#9fc6ff;stroke-width:1;stroke-dasharray:3 4;opacity:.75}
+
+/* 考卷被改：曲线冻结 */
+.console.stale .console-body{filter:grayscale(.62) brightness(.82)}
+.console.stale .live{background:#ff6b6b}
+.stale-badge{display:none;font-size:11px;padding:2px 9px;border-radius:999px;white-space:nowrap;
+  background:rgba(255,107,107,.13);border:.5px solid rgba(255,107,107,.5);color:#ffb3b3}
+.console.stale .stale-badge{display:inline-block}
+
+@media (prefers-reduced-motion:reduce){
+  .flow-line,.live,.chart .draw{animation:none!important}
+  .chart .draw{stroke-dashoffset:0}
+}
 </style>
 </head>
 <body>
@@ -163,10 +242,43 @@ table.metrics th:nth-child(2),table.metrics th:nth-child(3){width:86px}
 
   <div class="overview">
     <div class="stat"><div class="k">当前轮次</div><div class="v" id="ovRound">第 5 轮 <small>/ 共 6 轮</small></div></div>
-    <div class="stat"><div class="k">主指标（加权误报率）</div><div class="v" id="ovMetric">26% <small>基线 41%</small></div></div>
-    <div class="stat"><div class="k">累计成本</div><div class="v" id="ovCost">¥ 46.8 <small>预算 ¥ 60</small></div></div>
-    <div class="stat"><div class="k">采纳 / 驳回 / 无结论</div><div class="v" id="ovTally">3 / 1 / 1</div></div>
+    <div class="stat"><div class="k">在任策略 · 加权误报率</div><div class="v" id="ovMetric">26% <small>基线 41%</small></div></div>
+    <div class="stat"><div class="k">累计成本</div><div class="v" id="ovCost">¥ 36.8 <small>预算 ¥ 60</small></div></div>
+    <div class="stat"><div class="k">采纳 / 驳回 / 剪枝</div><div class="v" id="ovTally">3 / 1 / 1</div></div>
   </div>
+
+  <section class="console" id="consoleEl" aria-label="迭代控制台">
+    <div class="console-head">
+      <span class="live"></span>
+      <span class="ttl">ITERATION CONSOLE</span>
+      <span class="mini" id="cHead">R5 · 采纳 · 11-25 13:40</span>
+      <span class="mini" style="margin-left:auto" id="cCost">本轮 ¥12.8 · 累计 ¥36.8 / 60</span>
+      <span class="stale-badge">证据链失效 · 曲线已冻结</span>
+    </div>
+    <div class="console-body">
+      <div class="svgwrap" id="flowWrap"></div>
+      <div class="console-grid">
+        <div class="chartcard">
+          <div class="chart-head">
+            <b>加权误报率</b><span class="mini">越低越好 · 主指标</span><span class="mini delta" id="faDelta">累计 −15pt</span>
+            <span class="lg"><i></i>在任策略</span>
+            <span class="lg"><i class="cand"></i>候选实测</span>
+            <span class="lg"><i class="band"></i>噪声带 ±3pt</span>
+          </div>
+          <div class="svgwrap" id="chartFa"></div>
+        </div>
+        <div class="chartcard">
+          <div class="chart-head">
+            <b>事实准确率</b><span class="mini">越高越好</span><span class="mini delta" id="accDelta">累计 +0.6</span>
+            <span class="lg"><i></i>在任策略</span>
+            <span class="lg"><i class="cand"></i>候选实测</span>
+          </div>
+          <div class="svgwrap" id="chartAcc"></div>
+        </div>
+      </div>
+      <div class="console-foot" id="cFoot"></div>
+    </div>
+  </section>
 
   <div class="layout">
 
@@ -185,9 +297,9 @@ table.metrics th:nth-child(2),table.metrics th:nth-child(3){width:86px}
       </div>
       <div class="card">
         <h3>预算 <span class="mini">硬上限 · 超了中止</span></h3>
-        <div class="hint" style="display:flex;justify-content:space-between"><span>已用 ¥46.8</span><span>¥60</span></div>
-        <div class="bar b2" style="height:8px"><i style="width:78%"></i></div>
-        <div class="hint" style="margin-top:8px">调用 412 次 · 评委 168 次 · 墙钟 3h12m</div>
+        <div class="hint" style="display:flex;justify-content:space-between"><span id="budgetUsed">已用 ¥36.8</span><span>¥60</span></div>
+        <div class="bar b2" style="height:8px"><i id="budgetBar" style="width:61%"></i></div>
+        <div class="hint" style="margin-top:8px">调用 412 次 · 评委 168 次 · 墙钟 4h05m</div>
       </div>
     </div>
 
@@ -483,14 +595,90 @@ const ROUNDS = [
   }
 ];
 
+/* ===== 控制台数据：本轮流转动线（6 段固定）+ 每轮指标轨迹 =====
+   轨迹与上面 primary 表同源：
+   active = 本轮结束后的「在任策略」实测；cand = 本轮候选的实测（无测量为 null）。
+   两者不是一条线：候选被驳回时不前移，所以 active 只会单调改善，cand 会翘起来。 */
+const STAGES = ['提案', '剪枝 / 去重', '物化', '影子评估', '盲评比较', '结论'];
+
+const FLOWS = [
+  [ // r1 基线
+    { v: '不产生候选\n（只测量）', s: 'off', dt: '' },
+    { v: '—', s: 'off', dt: '' },
+    { v: '—', s: 'off', dt: '' },
+    { v: '32 diff · 386 处', s: 'on', dt: '2:41' },
+    { v: '同向率 74%\n盲评 2 轮', s: 'on', dt: '0:39' },
+    { v: '基线已记录\n41% / 54% / 3.8', s: 'good', dt: '' }
+  ],
+  [ // r2
+    { v: '2 个方向\n上下文 / 温度', s: 'on', dt: '0:14' },
+    { v: '0 剔除\n指纹不重复', s: 'on', dt: '0:02' },
+    { v: '2 个策略包 · 68 行', s: 'on', dt: '0:31' },
+    { v: '32 diff · 386 处', s: 'on', dt: '3:02' },
+    { v: '同向率 81%\n留存集复现', s: 'on', dt: '0:46' },
+    { v: '采纳 · 误报 −12pt', s: 'good', dt: '' }
+  ],
+  [ // r3
+    { v: '2 个方向\n执行者 / 提示词', s: 'on', dt: '0:11' },
+    { v: '0 剔除\n指纹不重复', s: 'on', dt: '0:02' },
+    { v: '2 个策略包 · 41 行', s: 'on', dt: '0:28' },
+    { v: '32 diff · 386 处', s: 'on', dt: '4:47' },
+    { v: '同向率 78%', s: 'on', dt: '0:52' },
+    { v: '采纳 · 准确率 +0.4', s: 'good', dt: '' }
+  ],
+  [ // r4 驳回
+    { v: '1 个方向\n塞整份文件', s: 'on', dt: '0:09' },
+    { v: '0 剔除', s: 'on', dt: '0:02' },
+    { v: '1 个策略包 · 12 行', s: 'on', dt: '0:19' },
+    { v: '31 diff（1 仓不计）', s: 'on', dt: '7:54' },
+    { v: '同向率 61%\n低于 70% 门槛', s: 'on', dt: '0:55' },
+    { v: '驳回 · 记入案例库', s: 'bad', dt: '' }
+  ],
+  [ // r5
+    { v: '3 个方向（复合）', s: 'on', dt: '0:22' },
+    { v: '0 剔除\n指纹不重复', s: 'on', dt: '0:03' },
+    { v: '3 个策略包 · 57 行', s: 'on', dt: '0:40' },
+    { v: '32 diff · 386 处', s: 'on', dt: '4:12' },
+    { v: '同向率 83%\n留存集复现', s: 'on', dt: '0:48' },
+    { v: '采纳 · 误报 −3pt', s: 'good', dt: '' }
+  ],
+  [ // r6 剪枝：第 2 段就停
+    { v: '1 个方向\n换 agent', s: 'on', dt: '0:07' },
+    { v: '物化前剪掉\n与 claude 同指纹', s: 'stop', dt: '0:01' },
+    { v: '未执行', s: 'off', dt: '' },
+    { v: '未执行', s: 'off', dt: '' },
+    { v: '未执行', s: 'off', dt: '' },
+    { v: '剪枝 · ¥0', s: 'off', dt: '' }
+  ]
+];
+
+const TRACK = [
+  {
+    id: 'fa', title: '加权误报率', min: 20, max: 44, tol: 3, better: 'down',
+    fmt: v => Math.round(v) + '%',
+    active: [41, 29, 29, 29, 26, 26],
+    cand: [null, 29, 29, 34, 26, null]
+  },
+  {
+    id: 'acc', title: '事实准确率', min: 3.6, max: 4.8, tol: .2, better: 'up',
+    fmt: v => v.toFixed(1),
+    active: [3.8, 4.0, 4.4, 4.4, 4.4, 4.4],
+    cand: [null, 4.0, 4.4, 4.3, 4.4, null]
+  }
+];
+
+const VCOLOR = { adopted: '#3ddc97', rejected: '#ff6b6b', inconclusive: '#ffb84d', baseline: '#7f93aa', pruned: '#5a6b80' };
+
 const AUDIT_OK = [
   { k: '考卷未变', v: 'tests / datasets hash 一致' },
   { k: '评委未变', v: 'judge prompt hash 一致；评委模型 ≠ 生成模型' },
   { k: '人工闸门已记录', v: '确认用例 12:58 · 采纳审批 13:44（owner）' }
 ];
 
-let cur = 4;          // 默认展示第 5 轮（索引 4）
-let tampered = false; // 模拟「有人改了测试」
+// 支持 #r3 直达某一轮（方便分享与复现）；默认展示第 5 轮（索引 4）
+const hashN = parseInt(String(location.hash || '').replace(/[^0-9]/g, ''), 10);
+let cur = (hashN >= 1 && hashN <= ROUNDS.length) ? hashN - 1 : 4;
+let tampered = /stale/.test(String(location.hash || '')); // 「有人改了测试」的演示态，也可用 #r3-stale 直达
 let playing = false;
 
 const $ = (id) => document.getElementById(id);
@@ -639,9 +827,165 @@ function renderTree(r) {
 
 function renderOverview(r) {
   $('ovRound').innerHTML = r.title.match(/^第 \d+ 轮/) ? `${r.title.match(/^第 \d+ 轮/)[0]} <small>/ 共 6 轮</small>` : r.title;
-  const p = r.primary[0];
-  $('ovMetric').innerHTML = `${esc(tampered ? '—' : p.b)} <small>基线 ${esc(p.a)}</small>`;
-  $('ovCost').innerHTML = `¥ ${r.cost.toFixed(1)} <small>预算 ¥ 60</small>`;
+  const fa = TRACK[0].active[cur], fa0 = TRACK[0].active[0];
+  $('ovMetric').innerHTML = `${tampered ? '—' : Math.round(fa) + '%'} <small>基线 ${Math.round(fa0)}%</small>`;
+  const cum = ROUNDS.slice(0, cur + 1).reduce((a, b) => a + (b.cost || 0), 0);
+  $('ovCost').innerHTML = `¥ ${cum.toFixed(1)} <small>预算 ¥ 60</small>`;
+  $('budgetUsed').textContent = `已用 ¥${cum.toFixed(1)}`;
+  $('budgetBar').style.width = Math.min(100, cum / 60 * 100).toFixed(0) + '%';
+  const t = { adopted: 0, rejected: 0, pruned: 0 };
+  ROUNDS.slice(0, cur + 1).forEach(x => { if (t[x.verdict] != null) t[x.verdict]++; });
+  $('ovTally').innerHTML = `${t.adopted} / ${t.rejected} / ${t.pruned}`;
+}
+
+/* ---------- 本轮流转图：主线 + 流动虚线 + 沿线光点 ---------- */
+function renderFlow(idx) {
+  const W = 1300, ny = 40, nh = 78, nw = 176, padX = 20, gap = (W - padX * 2 - nw * 6) / 5;
+  const xs = i => padX + i * (nw + gap);
+  const cy = ny + nh / 2;
+  const flow = FLOWS[idx];
+  let s = `<svg viewBox="0 0 ${W} ${ny + nh + 24}" role="img" aria-label="本轮执行流转">`;
+  s += `<defs>
+      <marker id="ahOn" viewBox="0 0 8 8" refX="6.4" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M0 0 L8 4 L0 8 z" fill="rgba(90,200,255,.7)"/></marker>
+      <marker id="ahOff" viewBox="0 0 8 8" refX="6.4" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M0 0 L8 4 L0 8 z" fill="rgba(120,180,255,.22)"/></marker>
+    </defs>`;
+
+  // 连接线：只有两侧节点都真的执行过，才算「通电」
+  for (let i = 0; i < 5; i++) {
+    const live = flow[i].s !== 'off' && flow[i + 1].s !== 'off';
+    const d = `M ${xs(i) + nw + 5} ${cy} H ${xs(i + 1) - 7}`;
+    s += `<path class="flow-line ${live ? '' : 'off'}" d="${d}" marker-end="url(#${live ? 'ahOn' : 'ahOff'})"/>`;
+    if (live) {
+      s += `<circle class="pulse-dot" r="2.6"><animateMotion dur="1.5s" begin="${(i * 0.24).toFixed(2)}s" repeatCount="indefinite" path="${d}"/></circle>`;
+    }
+  }
+
+  // 节点
+  flow.forEach((st, i) => {
+    const x = xs(i), cls = ['on', 'off', 'stop', 'good', 'bad'].includes(st.s) ? st.s : 'on';
+    const glow = cls === 'on' || cls === 'good' || cls === 'stop';
+    s += `<g opacity="${cls === 'off' ? '.42' : '1'}">`;
+    s += `<rect class="fnode-rect ${cls}" x="${x}" y="${ny}" width="${nw}" height="${nh}" rx="10"/>`;
+    if (glow) {
+      s += `<rect x="${x}" y="${ny}" width="${nw}" height="${nh}" rx="10" fill="rgba(55,208,255,.10)">
+        <animate attributeName="opacity" values=".18;.62;.18" dur="2.8s" begin="${(i * 0.3).toFixed(2)}s" repeatCount="indefinite"/></rect>`;
+    }
+    s += `<text class="fidx" x="${x + 12}" y="${ny + 18}">${String(i + 1).padStart(2, '0')}</text>`;
+    if (st.dt) s += `<text class="fdt" x="${x + nw - 12}" y="${ny + 18}" text-anchor="end">${esc(st.dt)}</text>`;
+    s += `<text class="fttl" x="${x + 12}" y="${ny + 41}">${esc(STAGES[i])}</text>`;
+    String(st.v || '').split('\n').slice(0, 2).forEach((ln, k) => {
+      s += `<text class="fval" x="${x + 12}" y="${ny + 58 + k * 14}">${esc(ln)}</text>`;
+    });
+    s += '</g>';
+  });
+  return s + '</svg>';
+}
+
+/* ---------- 效果曲线：在任策略（实线）+ 候选实测（虚线）+ 噪声带 ---------- */
+function renderChart(cfg, curIdx) {
+  const W = 620, H = 196, padL = 40, padR = 14, padT = 16, padB = 34, n = 6;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const X = i => padL + iw * i / (n - 1);
+  const Y = v => padT + ih * (1 - (v - cfg.min) / (cfg.max - cfg.min));
+  const gid = 'grad-' + cfg.id;
+  let s = `<svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="${esc(cfg.title)}逐轮走势">`;
+  s += `<defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="rgba(55,208,255,.34)"/><stop offset="1" stop-color="rgba(55,208,255,0)"/>
+    </linearGradient>
+    <filter id="glow-${cfg.id}" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="3.2" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter></defs>`;
+
+  // 纵向刻度 + 横向网格 + y 轴刻度
+  ROUNDS.forEach((_, i) => {
+    s += `<line class="axis" x1="${X(i)}" y1="${padT}" x2="${X(i)}" y2="${H - padB}" opacity=".28"/>`;
+  });
+  for (let k = 0; k <= 4; k++) {
+    const v = cfg.min + (cfg.max - cfg.min) * k / 4, y = Y(v);
+    s += `<line class="axis" x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" ${k && k < 4 ? 'opacity=".45"' : ''}/>`;
+    s += `<text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end">${esc(cfg.fmt(v))}</text>`;
+  }
+
+  // 噪声带：±tol 以内的变化不算变化
+  const tolPx = ih * cfg.tol / (cfg.max - cfg.min);
+  const band = cfg.active.map((v, i) => `${X(i)},${(Y(v) - tolPx).toFixed(1)}`)
+    .concat(cfg.active.map((v, i) => `${X(i)},${(Y(v) + tolPx).toFixed(1)}`).reverse());
+  s += `<polygon points="${band.join(' ')}" fill="rgba(120,180,255,.11)"/>`;
+
+  // 在任策略线（面积 + 发光底层 + 实线；线用 pathLength 归一，进场时自己画出来）
+  const activeD = cfg.active.map((v, i) => `${i ? 'L' : 'M'} ${X(i)} ${Y(v).toFixed(1)}`).join(' ');
+  const pts = cfg.active.map((v, i) => `${X(i)},${Y(v).toFixed(1)}`).join(' ');
+  s += `<path d="M ${X(0)} ${Y(cfg.active[0]).toFixed(1)} L ${pts.split(' ').join(' L ')} L ${X(n - 1)} ${H - padB} L ${X(0)} ${H - padB} Z" fill="url(#${gid})"/>`;
+  s += `<path d="${activeD}" fill="none" stroke="#37d0ff" stroke-width="5" opacity=".30" stroke-linejoin="round" filter="url(#glow-${cfg.id})"/>`;
+  s += `<path d="${activeD}" fill="none" stroke="#37d0ff" stroke-width="2" stroke-linejoin="round" pathLength="100" class="draw"/>`;
+
+  // 候选实测：虚线 + 空心点；驳回那轮用红点并把结论写在图上
+  const idxs = cfg.cand.map((v, i) => (v == null ? -1 : i)).filter(i => i >= 0);
+  let seg = [], segs = [];
+  idxs.forEach((i, k) => {
+    if (k && i === idxs[k - 1] + 1) seg.push(i); else { if (seg.length > 1) segs.push(seg); seg = [i]; }
+  });
+  if (seg.length > 1) segs.push(seg);
+  segs.forEach(sg => {
+    s += `<path d="${sg.map((i, k) => `${k ? 'L' : 'M'} ${X(i)} ${Y(cfg.cand[i]).toFixed(1)}`).join(' ')}"
+      fill="none" stroke="#ffb84d" stroke-width="1.6" stroke-dasharray="5 5" opacity=".9"/>`;
+  });
+  idxs.forEach(i => {
+    const rej = ROUNDS[i].verdict === 'rejected';
+    const cy2 = Y(cfg.cand[i]);
+    s += `<circle cx="${X(i)}" cy="${cy2.toFixed(1)}" r="${rej ? 4.6 : 3.6}"
+      fill="#0d1526" stroke="${rej ? '#ff6b6b' : '#ffb84d'}" stroke-width="1.8"/>`;
+    if (rej) {
+      // 候选点比在任线高就标在上面，低了标在下面 —— 免得压住曲线
+      const above = cfg.cand[i] >= cfg.active[i];
+      const ty = above ? cy2 - 11 : cy2 + 16;
+      s += `<text class="clabel" x="${X(i)}" y="${ty.toFixed(1)}" text-anchor="middle">${esc(cfg.fmt(cfg.cand[i]))} 候选未采纳</text>`;
+    }
+  });
+  // r6 未测量的说明只写在误报率图上（另一张图重复一遍就是噪音）
+  if (cfg.id === 'fa' && ROUNDS[5].verdict === 'pruned') {
+    s += `<text class="cnone" x="${X(n - 1)}" y="${(Y(cfg.active[n - 1]) + 17).toFixed(1)}" text-anchor="end">r6 剪枝 · 未测量</text>`;
+  }
+
+  // 当前轮标尺
+  s += `<line class="marker" x1="${X(curIdx)}" y1="${padT - 6}" x2="${X(curIdx)}" y2="${H - padB}"/>`;
+  s += `<circle cx="${X(curIdx)}" cy="${Y(cfg.active[curIdx]).toFixed(1)}" r="4.2" fill="#37d0ff" stroke="#0d1526" stroke-width="1.6"/>`;
+
+  // x 轴：轮次 + 结论色点
+  ROUNDS.forEach((r, i) => {
+    s += `<text x="${X(i)}" y="${H - 13}" text-anchor="middle" ${i === curIdx ? 'style="fill:#dbe7f5"' : ''}>${r.short}</text>`;
+    s += `<circle cx="${X(i)}" cy="${H - 6}" r="2.4" fill="${VCOLOR[r.verdict]}"/>`;
+  });
+  return s + '</svg>';
+}
+
+function deltaText(cfg) {
+  const a = cfg.active, d = a[a.length - 1] - a[0];
+  const ok = (cfg.better === 'up' ? d > 0 : d < 0) && d !== 0;
+  const t = cfg.id === 'fa' ? Math.abs(Math.round(d)) + 'pt' : Math.abs(d).toFixed(1);
+  return { txt: '累计 ' + (d < 0 ? '−' : '+') + t, ok };
+}
+
+function renderConsole() {
+  const r = ROUNDS[cur];
+  $('flowWrap').innerHTML = renderFlow(cur);
+  $('chartFa').innerHTML = renderChart(TRACK[0], cur);
+  $('chartAcc').innerHTML = renderChart(TRACK[1], cur);
+  [['faDelta', TRACK[0]], ['accDelta', TRACK[1]]].forEach(([id, cfg]) => {
+    const el = $(id), dl = deltaText(cfg);
+    // 证据失效时不给涨跌，只给 —（与指标表口径一致）
+    el.textContent = tampered ? '累计 —' : dl.txt;
+    el.classList.toggle('bad', !tampered && !dl.ok);
+  });
+  $('cHead').innerHTML = `R${cur + 1} · <b>${esc(r.label)}</b> · ${esc(r.time)}`;
+  const cum = ROUNDS.slice(0, cur + 1).reduce((a, b) => a + (b.cost || 0), 0);
+  $('cCost').innerHTML = `本轮 ¥${r.cost.toFixed(1)} · 累计 ¥${cum.toFixed(1)} / 60`;
+  $('consoleEl').classList.toggle('stale', tampered);
+  $('cFoot').innerHTML = tampered
+    ? '考卷 hash 变了，这一轮的曲线只能冻结：<b>不许拿失效证据谈涨跌</b>。'
+    : '实线＝本轮结束后的<b>在任策略</b>；被驳回的候选不会前移，所以它只会单调改善。虚线＝<b>本轮候选的实测值</b>，驳回那轮会翘起来——这就是「评分不是一路向上」的地方，藏起来才是撒谎。';
 }
 
 function renderAll() {
@@ -649,8 +993,9 @@ function renderAll() {
   $('roundTitle').textContent = r.title;
   $('roundVerdict').outerHTML = verdictChip(r.verdict).replace('<span class="chip', `<span id="roundVerdict" class="chip`);
   $('roundTime').textContent = r.time;
-  renderOverview(r); renderEffect(r); renderChanges(r); renderMetrics(r); renderAudit(r); renderEvidence(r); renderTree(r); renderTimeline();
+  renderOverview(r); renderConsole(); renderEffect(r); renderChanges(r); renderMetrics(r); renderAudit(r); renderEvidence(r); renderTree(r); renderTimeline();
   $('btnRollback').disabled = tampered;
+  try { history.replaceState(null, '', '#r' + (cur + 1)); } catch (e) { /* file:// 下可能不允许，忽略 */ }
 }
 
 function toast(msg) {
