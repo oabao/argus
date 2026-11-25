@@ -5926,16 +5926,50 @@
   }
   // mode 语义：single / parallel / agent 是「策略预设」（老后端也认）；
   // models / agents 是确认窗里的快捷动作「仅模型 / 仅 Agent」（勾上该类型的全部启用项）
+  // ⚠ 快捷动作**绝不跨类型兜底**：用户点「仅 Agent」就是「只走本地 CLI、不花模型钱」，
+  //   没有可用 agent 时给它勾上一堆模型，等于把钱花在他明确不想花的地方（且与按钮文案相反）。
+  //   策略预设（single/agent）仍然兜底 —— 那是打开窗时的初始值，空勾选会让窗一开就不可用。
   function presetToolIds(mode) {
     const cat = toolCatalog();
     const on = cat.filter(t => t.enabled);
     const models = on.filter(t => t.kind === 'model').map(t => t.id);
     const agents = on.filter(t => t.kind === 'agent').map(t => t.id);
     const max = TOOL_PICK_MAX.check;
-    if (mode === 'agents' || mode === 'agent') return (agents.length ? agents : models).slice(0, max);
-    if (mode === 'models') return (models.length ? models : agents).slice(0, max);
+    if (mode === 'agents') return agents.slice(0, max);
+    if (mode === 'models') return models.slice(0, max);
+    if (mode === 'agent') return (agents.length ? agents : models).slice(0, max);
     if (mode === 'parallel') return models.concat(agents).slice(0, max);
     return models.slice(0, 1);
+  }
+  // 按实际勾选的 id 统计类型（toast 要跟勾选一致，不能按按钮文案猜）
+  function pickKindCounts(ids) {
+    let model = 0, agent = 0;
+    (ids || []).forEach(id => {
+      const t = toolById(id);
+      if (!t) return;
+      if (t.kind === 'agent') agent++; else model++;
+    });
+    return { model, agent };
+  }
+  // 快捷动作的可点性说明：没有可用 Agent / 模型时，按钮标灰并说明原因 ——
+  // 但**不设 disabled、也不设 aria-disabled**：这两种都会让按钮真的不可点
+  //（aria-disabled 连自动化/辅助技术都按 disabled 处理），而我们要的是「点了告诉你为什么不行」。
+  // 只做视觉降权 + title 说明，静默无反应比灰着更让人困惑。
+  function decoratePresetBtn(id, ok, okTitle, whyTitle) {
+    const b = $(id);
+    if (!b) return;
+    b.classList.toggle('off-ui', !ok);
+    b.title = ok ? okTitle : whyTitle;
+  }
+  // 两个快捷动作按钮的状态跟着「当前有没有这类工具」走
+  function syncPresetBtnState() {
+    const on = toolCatalog().filter(t => t.enabled);
+    decoratePresetBtn('btnFndPickAgents', on.some(t => t.kind === 'agent'),
+      '只勾本地 Agent（主 Agent + 已启用的副 Agent）', '设置里没有启用本地 Agent');
+    decoratePresetBtn('btnFndPickModels', on.some(t => t.kind === 'model'),
+      '只勾模型（主模型 + 已启用的副模型）', '设置里没有可用的模型（先配好主模型）');
+    decoratePresetBtn('btnFndPickAll', on.length > 0,
+      '勾上全部已启用的模型与 Agent', '设置里还没有可用的工具');
   }
 
   // 生成确认窗：折叠行摘要 + 多选提示 + 流程图可用性
@@ -5953,6 +5987,7 @@
     $('fndToolHint').textContent = n ? `实际调用 ${n} 个评审器` : '至少选择一个评审器';
     $('fndToolMsg').textContent = n ? '' : '至少选择一个评审器';
     syncFndGoEnabled();
+    syncPresetBtnState();
     // 段控只是快捷预设：勾选变了就让它显示当前实际策略
     if (n) { state.findingsMode = modeFromToolIds(state.fndPicks); syncFindingsModeSeg(); }
   }
@@ -6059,15 +6094,33 @@
   $('btnFndCancel').addEventListener('click', () => closeModal($('fndGoMask')));
 
   // v2.15.40：评审器快捷动作（全选 / 仅模型 / 仅 Agent / 恢复项目默认）
-  // 每次都 toast 一句「勾了 N 个什么」—— 快捷动作只改勾选状态，不给一句话用户看不出发生了什么。
+  // toast 一律按**实际勾选**统计类型：按按钮文案拼数字，会在「该类型没有可用项」时
+  // 报出与实际勾选相反的结论（修过一次真实缺陷：曾出现「已勾选 4 个Agent」实际是 4 个模型）。
   function applyFndPreset(mode) {
+    const wantKind = mode === 'agents' ? 'agent' : (mode === 'models' ? 'model' : null);
+    const on = toolCatalog().filter(t => t.enabled);
+    // 这一类根本没有可用项：不跨类型兜底（那正好是用户不想花的钱），清空并说清下一步。
+    // 「开始检查」随之为禁用 + .msg「至少选择一个评审器」，用户不会误以为已经选好了。
+    if (wantKind && !on.some(t => t.kind === wantKind)) {
+      state.fndPicks = [];
+      redrawToolPicks('check');
+      syncFndToolHint();
+      refreshFndEstimate();
+      toast(wantKind === 'agent'
+        ? '当前没有可用的本地 Agent，请先在设置里启用'
+        : '当前没有可用的模型，请先在设置里配好主模型');
+      return;
+    }
     state.fndPicks = presetToolIds(mode);
     redrawToolPicks('check');
     syncFndToolHint();
     refreshFndEstimate();
-    const n = state.fndPicks.length;
-    const who = mode === 'models' ? '模型' : (mode === 'agents' ? 'Agent' : '评审器');
-    toast(n ? `已勾选 ${n} 个${who}` : '当前没有可勾的评审器，先去设置里启用');
+    const c = pickKindCounts(state.fndPicks);
+    if (!c.model && !c.agent) { toast('当前没有可勾的评审器，先去设置里启用'); return; }
+    const parts = [];
+    if (c.model) parts.push(`${c.model} 个模型`);
+    if (c.agent) parts.push(`${c.agent} 个 Agent`);
+    toast(`已勾选 ${parts.join('、')}`);
   }
   $('btnFndPickAll').addEventListener('click', () => applyFndPreset('parallel'));
   $('btnFndPickModels').addEventListener('click', () => applyFndPreset('models'));

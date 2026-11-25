@@ -823,6 +823,10 @@ function createApi(deps) {
       if (Array.isArray(body.reviewAgents)) {
         next.reviewAgents = body.reviewAgents.map((a, i) => {
           const o = Object.assign({}, a);
+          // 兜底顺序：id 命中 → 数组下标。
+          // 下标分支在真实链路上不可达：掩码只可能来自 GET /api/settings，而 GET 一定回 id。
+          // 保留它是为了兼容「客户端自造带 *** 且无 id 的数组」，已知局限：可能把两条副 agent 的
+          // token/env 还原到彼此身上（不外泄、不越权），故不为此改动主链路。
           const old = (o.id && curAgents.find(x => x.id === o.id)) || curAgents[i];
           if (o.token && /\*{3,}/.test(o.token)) o.token = old ? (old.token || '') : '';
           if (o.env !== undefined) {
