@@ -227,6 +227,29 @@ function describeFailure(entry) {
   return c.text;
 }
 
+// v2.17：多批文件「全部批次失败」时的可读原因（返回 {text, raw}）。
+// 只取**首条**真实原因（同一文件同一评审器通常同因：桥接没起 / 端点 401 / 连不上），
+// 后面补「等 N 条原因」交代条数 —— 把每一批的原因都拼进一句会让进度行与 failureSummary 爆长度。
+// text 用于进度展示：归类文案（如「连不上端点」）不足以定位时，括号里保留一段脱敏原文
+//   （如「桥接请求失败」），否则「agent 桥接不可用」这类关键线索会被归类吃掉。
+// raw 用于 failureSummary 的原因归类（保持既有「按原因分组计数」的口径）。
+function batchFailureInfo(r) {
+  const res = r || {};
+  const n = res.batches || 1;
+  const errs = (res.batchErrors || []).map(x => redactErr(x)).filter(Boolean);
+  const total = Math.max(Number(res.batchFails) || 0, errs.length);
+  if (!errs.length) return { text: `该文件 ${n} 批全部失败`, raw: '' };
+  const first = errs[0];
+  const cls = classifyError(first);
+  const cat = cls.code === 'other' ? first.slice(0, 80) : cls.text;
+  // 归类文案已经把原文覆盖掉时（cat 与原文无包含关系才补），补一段原文，别让线索丢
+  const rawNote = first.includes(cat) ? '' : `（${first.slice(0, 80)}）`;
+  return {
+    text: `该文件 ${n} 批全部失败：${cat}${rawNote}` + (total > 1 ? ` 等 ${total} 条原因` : ''),
+    raw: first
+  };
+}
+
 function createDetector(deps) {
   const { artifacts, llm, kb, queue, rules, agent } = deps;
 
@@ -319,14 +342,23 @@ function createDetector(deps) {
     const parts = splitFileHunks(f);
     if (parts.length === 1) return runOnce(parts[0]); // 单批：异常向上抛，由 runHandler 按文件失败计
     const findings = []; let dropped = 0, ok = false, batchFails = 0;
+    // v2.17（QA TOOL-C11）：多批文件里每一批的异常此前只 `batchFails++` 就丢了 ——
+    // 于是「全部批次失败」的文件在界面上只能说「该文件 2 批全部失败」，
+    // 真正原因（agent 桥接不可用 / 端点 401 / 连不上）全被吞掉。这里保留**前 3 条**脱敏后的原因，
+    // 拼文件级摘要时用它（只取首因 + 总条数，不把 N 条塞进一句把消息撑爆）。
+    const batchErrors = [];
     for (const p of parts) {
       try {
         const r = await runOnce(p);
         findings.push(...r.findings); dropped += r.dropped; ok = ok || r.ok;
-      } catch (e) { batchFails++; /* 单批失败不阻断 */ }
+      } catch (e) {
+        batchFails++; /* 单批失败不阻断其它批 —— 但原因要留下（见 batchErrors） */
+        const msg = redactErr(e);
+        if (msg && batchErrors.length < 3) batchErrors.push(msg);
+      }
     }
     // batchFails/batches（P1-5）：全部批次都失败且零产出 ≠ 「没问题」，是文件级失败信号
-    return { ok, findings, dropped, batchFails, batches: parts.length };
+    return { ok, findings, dropped, batchFails, batches: parts.length, batchErrors };
   }
 
   // 评审器①：模型直连
@@ -392,7 +424,23 @@ function createDetector(deps) {
       const r = r0
         ? (r0.kind === 'agent' ? await detectWithAgent(f, repo, useKb, r0, agentRepo) : await detectWithModel(f, repo, useKb, r0.cfg || null))
         : await detectWithModel(f, repo, useKb, null);
-      return { ...r, runnerCount: 1, failedRunners: [], failures: [] };
+      // v2.17（QA TOOL-C11）：单评审器的多批文件，此前把 failures 硬编码成 [] ——
+      // 于是「N 批全部失败」时 runHandler 只能退化成拼「评审器 — 该文件 N 批全部失败」，
+      // 真实原因（桥接不可用/连不上端点）在单批文件上有、多批文件上消失。
+      // 这里按与多评审器路径相同的形状把首因交出去。
+      const label = r0 ? (r0.kind === 'agent' ? r0.label : (r0.cfg ? r0.cfg.name : 'model')) : 'model';
+      const allBatchesFailed = r.batchFails > 0 && r.batchFails >= (r.batches || 1);
+      let failures = [];
+      if (allBatchesFailed) {
+        const info = batchFailureInfo(r);
+        failures = [{ label, error: info.raw, text: info.text }];
+      }
+      return {
+        ...r, runnerCount: 1,
+        failedRunners: allBatchesFailed ? [label] : [],
+        failures,
+        allBatchesFailed
+      };
     }
     const results = await Promise.allSettled(runners.map(rn =>
       rn.kind === 'agent' ? detectWithAgent(f, repo, useKb, rn, agentRepo) : detectWithModel(f, repo, useKb, rn.cfg)));
@@ -416,7 +464,9 @@ function createDetector(deps) {
         // 逐批评审时「全部批次都抛异常」= 该评审器对文件的检查整体失败
         if (r.value.batchFails > 0 && r.value.batchFails >= (r.value.batches || 1)) {
           batchDead++;
-          failures.push({ label, error: `该文件 ${r.value.batches || 1} 批全部失败` });
+          // v2.17：带上首条真实原因（此前只有一句「N 批全部失败」，界面说不出为什么）
+          const info = batchFailureInfo(r.value);
+          failures.push({ label, error: info.raw, text: info.text });
         }
       }
     });
@@ -680,7 +730,9 @@ function createDetector(deps) {
         // 文件级失败 = 全部评审器抛异常，或全部批次都失败（此时「零发现」不等于「没问题」）
         const fileFailed = !!r.allRunnersFailed || !!r.allBatchesFailed ||
           (r.batchFails > 0 && r.batchFails >= (r.batches || 1));
-        const detailOf = (list) => list.map(e => `${e.label || '评审器'} — ${describeFailure(e)}`).join('；');
+        // v2.17：e.text 是已经拼好的可读原因（多批全失败时带首条真实原因 + 条数）；
+        // 没有 text 的老路径仍走 describeFailure（归类文案 / 脱敏原文）。
+        const detailOf = (list) => list.map(e => `${e.label || '评审器'} — ${e.text || describeFailure(e)}`).join('；');
         if (fileFailed) {
           // 有失败原因的写原因；只有 label 的（老路径）退化成「该文件 N 批全部失败」
           const known = failures.filter(e => e.error);
