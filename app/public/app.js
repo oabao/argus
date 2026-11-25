@@ -5895,9 +5895,23 @@
       explain: kind === 'explain' ? ids.slice() : (cur.explain || []).slice(),
       check: kind === 'check' ? ids.slice() : (cur.check || []).slice()
     };
+    // 先乐观更新缓存（用户已经出发了，后面的窗应该立刻按这次的勾选走）
     state.projDef = { repo, loaded: true, tools, updatedAt: new Date().toISOString() };
     try {
-      await api('/api/project-defaults', { repo, tools });
+      // 成功时服务端回的是完整对象 {repo, repoHash, tools:{explain,check}, updatedAt}
+      // （只有「没默认」时的 GET 才回 {tools:null}；写盘失败是 500 + {error}）。
+      const r = await api('/api/project-defaults', { repo, tools });
+      if (r && r.tools && typeof r.tools === 'object') {
+        // 用服务端的形态覆盖本地缓存：顺带拿到它算的 repoHash / updatedAt，省一次 GET
+        state.projDef = {
+          repo: r.repo || repo, loaded: true,
+          tools: {
+            explain: (r.tools.explain || []).slice(),
+            check: (r.tools.check || []).slice()
+          },
+          updatedAt: r.updatedAt || ''
+        };
+      }
     } catch (e) {
       toast('项目默认没存上：' + (e.message || String(e)));
     }
