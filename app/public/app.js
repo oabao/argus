@@ -5808,9 +5808,14 @@
   // 勾满后其余项置灰并在 title 里说原因 —— 不下掉选项，否则用户以为工具丢了
   function pickTitle(t, on, full, max) {
     if (!t) return '这个工具不在清单里了（设置可能刚改过，重开一次本窗）';
-    if (!t.usable) return t.kind === 'model'
-      ? '这个模型还没配好（缺 Base URL 或 API Key），先在设置里补齐'
-      : '这个工具没启用（设置 → 其它工具里勾「启用」）';
+    if (!t.usable) {
+      if (t.main) return '主模型还没配好（设置里填 API Key 后即可使用）';
+      if (t.kind === 'model') {
+        return !t.enabled ? '这个副模型在设置里停用了（勾「启用」后可勾选）'
+          : '这个模型还没配好（缺 Base URL 或 API Key），先在设置里补齐';
+      }
+      return '这个 Agent 在设置里停用了（勾「启用」后可勾选）';
+    }
     if (full) return `本次最多选 ${max} 个，先取消一个再勾它`;
     return on ? '点击取消这一项'
       : (t.kind === 'agent' ? '本地 Agent：深读仓库找问题 / 写说明，按本机 CLI 计费' : '模型直连：快，按 token 计费');
@@ -5947,9 +5952,10 @@
   }
   // mode 语义：single / parallel / agent 是「策略预设」（老后端也认）；
   // models / agents 是确认窗里的快捷动作「仅模型 / 仅 Agent」（勾上该类型的全部启用项）
-  // ⚠ 快捷动作**绝不跨类型兜底**：用户点「仅 Agent」就是「只走本地 CLI、不花模型钱」，
+  // ⚠ **任何预设都不跨类型兜底**：用户点「仅 Agent」就是「只走本地 CLI、不花模型钱」，
   //   没有可用 agent 时给它勾上一堆模型，等于把钱花在他明确不想花的地方（且与按钮文案相反）。
-  //   策略预设（single/agent）仍然兜底 —— 那是打开窗时的初始值，空勾选会让窗一开就不可用。
+  //   single 预设（打开窗的默认）除外 —— 它本来就是「用模型」，没有模型时返回空，
+  //   由「开始检查」禁用 + 可见提示兜住，同样不静默换类型。
   function presetToolIds(mode) {
     const cat = toolCatalog();
     const on = cat.filter(t => t.usable);
@@ -5958,7 +5964,8 @@
     const max = TOOL_PICK_MAX.check;
     if (mode === 'agents') return agents.slice(0, max);
     if (mode === 'models') return models.slice(0, max);
-    if (mode === 'agent') return (agents.length ? agents : models).slice(0, max);
+    // 策略预设同样不跨类型：没有可用 agent 就返回空，让「开始检查」禁用并提示，而不是静默换模型
+    if (mode === 'agent') return agents.slice(0, max);
     if (mode === 'parallel') return models.concat(agents).slice(0, max);
     return models.slice(0, 1);
   }
@@ -6132,13 +6139,10 @@
   function applyFndPreset(mode) {
     const wantKind = mode === 'agents' ? 'agent' : (mode === 'models' ? 'model' : null);
     const on = usableTools();
-    // 兜底：没有这一类可用项时**绝不跨类型兜底**（点「仅 Agent」的语义就是「只走本地 CLI、不花模型钱」）。
-    // 正常情况下按钮已经是禁用态（syncPresetBtnState），走不到这里；留这条是防程序化调用/竞态。
+    // 没有这一类可用项：**不动勾选、不跨类型兜底、只说明原因**。
+    // 按钮此时已是禁用态（syncPresetBtnState），正常用户点不到；这里兜的是程序化/键盘触发。
+    // 为什么不清空：用户可能刚精挑了几项，点一下快捷按钮就全没了，比"没反应"更糟。
     if (wantKind && !on.some(t => t.kind === wantKind)) {
-      state.fndPicks = [];
-      redrawToolPicks('check');
-      syncFndToolHint();
-      refreshFndEstimate();
       toast(wantKind === 'agent'
         ? '当前没有可用的本地 Agent，请先在设置里启用'
         : '当前没有可用的模型，请先在设置里配好主模型');
