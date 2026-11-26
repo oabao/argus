@@ -2341,24 +2341,30 @@
     const box = $('cardExpFind');
     if (!box) return;
     const id = state.currentHunkId;
-    const all = findingsOf(id).filter(f => f.status !== 'dismissed');
+    // v2.15.46：带原始下标（filter 后的下标与 findingsOf 对不上，详情/引用都要按原下标定位）
+    const all = findingsOf(id).map((f, li) => ({ f, li })).filter(x => x.f.status !== 'dismissed');
     const cnt = $('cardExpFindCount');
     if (cnt) cnt.textContent = all.length ? '（' + all.length + ' 条）' : '';
     if (!all.length) {
       box.innerHTML = '<div class="fd-empty">这处改动没有检查发现。</div>';
       return;
     }
-    box.innerHTML = all.map(f => {
+    box.innerHTML = all.map(({ f, li }) => {
       const sev = f.severity || 'info';
       const label = SEV_LABEL[sev] || sev;
       const st = f.status && f.status !== 'draft' ? '<span class="exp-find-st">' + esc(ST_LABEL[f.status] || f.status) + '</span>' : '';
       const cat = f.category ? esc(CAT_LABEL[f.category] || f.category) + ' · ' : '';
       const ev = f.evidence ? '<div class="exp-find-ev" title="' + esc(f.evidence) + '">' + esc(f.evidence) + '</div>'
         : (f.description ? '<div class="exp-find-ev">' + esc(f.description) + '</div>' : '');
-      return '<div class="exp-find sev-' + esc(sev) + '">' +
+      return '<div class="exp-find sev-' + esc(sev) + '" data-find-hid="' + esc(id) + '" data-find-li="' + li +
+        '" role="button" tabindex="0" title="打开详情：完整描述、依据、复核记录">' +
         '<div class="exp-find-h"><span class="exp-find-sev" style="background:var(--sev-' + esc(sev) + '-soft);color:var(--sev-' + esc(sev) + ')">' +
-        cat + esc(label) + '</span>' + esc(f.title || '') + st + '</div>' + ev + '</div>';
+        cat + esc(label) + '</span>' + esc(f.title || '') + st + '</div>' + ev +
+        '<div class="cf-acts"><button type="button" class="mini cf-quote" data-quote-li="' + li +
+        '" title="把这条问题的完整内容带进追问框">引用到追问</button><span class="cf-more">详情 ›</span></div>' +
+        '</div>';
     }).join('');
+    bindCardFindings(box, id);
   }
 
   // v2.15.24：左右分栏可拖拽 —— 「追问想宽一点」是高频诉求，固定 46% 不可能每次都合适。
@@ -2769,16 +2775,23 @@
       html = '<div class="loading">该处暂无预生成说明，可点击下方按钮实时解读。</div>';
     }
     // v2：本处 AI 发现（若有）
+    // v2.15.46：条目改成**整条可点**（打开发现详情弹窗 #fdMask），另给一个「引用到追问」。
+    // 起因（用户原话）：卡片里这版是截断的，画词选中信息不全，想去详情还得退回发现清单再点进去。
     const fs = findingsOf(id);
     if (fs.length) {
-      html += '<div class="card-findings"><div class="cf-title">本处 AI 发现（' + fs.length + ' 条 · 处置在「发现清单」）</div>' +
-        fs.map(f =>
+      html += '<div class="card-findings"><div class="cf-title">本处 AI 发现（' + fs.length + ' 条 · 点条目看详情）</div>' +
+        fs.map((f, i) =>
+          `<div class="card-finding" data-find-hid="${esc(id)}" data-find-li="${i}" role="button" tabindex="0" title="打开详情：完整描述、依据、复核记录，可直接采纳/驳回">` +
           `<div class="card-sec"><span class="t" style="background:var(--sev-${f.severity}-soft);color:var(--sev-${f.severity})">${esc(SEV_LABEL[f.severity] || f.severity)} · ${esc(CAT_LABEL[f.category] || f.category)}</span>` +
           `${esc(f.title)}${f.status !== 'draft' ? '（' + esc(ST_LABEL[f.status] || f.status) + '）' : ''}</div>` +
-          (f.description ? `<div class="card-sec" style="color:var(--muted)">${esc(f.description)}</div>` : '')
+          (f.description ? `<div class="card-sec" style="color:var(--muted)">${esc(f.description)}</div>` : '') +
+          `<div class="cf-acts"><button type="button" class="mini cf-quote" data-quote-li="${i}" title="把这条问题的完整内容（含依据与建议）带进追问框">引用到追问</button>` +
+          `<span class="cf-more">详情 ›</span></div>` +
+          `</div>`
         ).join('') + '</div>';
     }
     body.innerHTML = html;
+    bindCardFindings(body, id);
   }
 
   // v2.6.30：答案区三种态 —— pending（思考中）/ failed（超时或断网，给「点击重试」重发同一请求）/ 正常
@@ -6595,6 +6608,58 @@
     });
   }
 
+  // v2.15.46：从说明卡里点一条发现 → 直接开详情弹窗。
+  // allFindings() 的索引会随排序变化，所以用 (hunkId, 该 hunk 内的下标) 定位，比按 id 稳
+  // （findings 存储在 store.findings[hunkId] 数组里，同一个 id 未必全局唯一）。
+  async function openFindingAt(hid, li) {
+    const idx = allFindings().findIndex(x => x._hid === hid && x._li === Number(li));
+    if (idx < 0) { toast('这条发现已不存在，请刷新'); return; }
+    return openFindingDetail(idx);
+  }
+
+  // 把一条发现的**完整**内容拼进追问框（解决画词/截断导致的信息缺失：
+  // 只拿半截依据去问，模型很容易判错）。拼的是库里存的原文，不是卡片上截断的显示文本。
+  function quoteFinding(hid, li) {
+    const f = (findingsOf(hid) || [])[Number(li)];
+    if (!f) { toast('这条发现已不存在，请刷新'); return; }
+    const ctx = (state.store && state.store.contexts) || {};
+    const file = (ctx[hid] && ctx[hid].file) || f.file || '';
+    const lines = [];
+    lines.push('【' + (SEV_LABEL[f.severity] || f.severity) + ' · ' + (CAT_LABEL[f.category] || f.category) + '】' + (f.title || ''));
+    if (file) lines.push('位置：' + file + (findingPosText(hid) ? ' · ' + findingPosText(hid) : ''));
+    if (f.description) lines.push('问题：' + f.description);
+    if (f.evidence) lines.push('依据：' + f.evidence);
+    if (f.suggestion) lines.push('建议：' + f.suggestion);
+    if (f.status && f.status !== 'draft') lines.push('当前状态：' + (ST_LABEL[f.status] || f.status));
+    lines.push('请判断这条发现是否成立；若不成立请说明依据（不要只凭印象，指出具体代码位置）。');
+    const input = $('askInput');
+    if (!input) { toast('追问框不可用'); return; }
+    input.value = lines.join('\n');
+    input.focus();
+    try { input.setSelectionRange(input.value.length, input.value.length); } catch (e) { /* 忽略 */ }
+    toast('已把这条发现的完整内容带进追问框');
+  }
+
+  // 说明卡里的发现条目：整条点击开详情、Enter/Space 同样（键盘可达）；「引用」按钮单独处理
+  function bindCardFindings(box, hid) {
+    box.querySelectorAll('.card-finding').forEach(el => {
+      const open = () => openFindingAt(el.dataset.findHid || hid, el.dataset.findLi);
+      el.addEventListener('click', ev => {
+        if (ev.target && ev.target.closest && ev.target.closest('.cf-quote')) return;
+        open();
+      });
+      el.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+      });
+    });
+    box.querySelectorAll('.cf-quote').forEach(btn => {
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();                     // 别顺带把详情弹窗也打开
+        quoteFinding(hid, btn.dataset.quoteLi);
+      });
+    });
+  }
+
   async function openFindingDetail(idx) {
     const all = allFindings();
     const f = all[idx];
@@ -7556,6 +7621,11 @@
       return true;
     }
     if (hintOn) { hideSelHint(); return true; }
+    // v2.15.46 修：弹窗（.mask）盖在说明卡之上（openModal 会把它的 z-index 提到卡片上层），
+    // Esc 必须先关最上面那层。原来先判 card 再判 mask —— 从说明卡的发现条目打开详情弹窗后按 Esc，
+    // 关掉的是**背后的说明卡**，上面的弹窗还在（2026-11-26 实测，u8 断言抓到）。
+    const m = topVisibleMask();
+    if (m && m.id !== 'siteMask') { hideMask(m); return true; }
     if (!card.classList.contains('hidden')) {
       if (card.classList.contains('expanded')) { setExpanded('card', false); return true; }
       state.pinned = false;
@@ -7564,8 +7634,6 @@
       state.findNav = null; renderFindNav();
       return true;
     }
-    const m = topVisibleMask();
-    if (m && m.id !== 'siteMask') { hideMask(m); return true; }
     const mm = $('moreMenu'), rm = $('reportMenu');
     if (mm && mm.open) { mm.open = false; return true; }
     if (rm && rm.open) { rm.open = false; return true; }

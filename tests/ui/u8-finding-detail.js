@@ -182,6 +182,39 @@ const PWD = 'qa-pass-123456';
     await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
 
+    // ---------- v2.15.46：从说明卡直接进详情 / 引用到追问 ----------
+    // 用户诉求：卡片里显示的是截断版，画词选不全；想看详情还得退回发现清单再点进去。
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    const rowSel = '#diffView tr[data-hunk-id="' + hunks[0] + '"]';
+    const row = await page.$(rowSel);
+    if (row) {
+      const rb = await row.boundingBox();
+      if (rb) await page.mouse.click(rb.x + 60, rb.y + rb.height / 2);
+    }
+    await page.waitForFunction(() => !document.getElementById('card').classList.contains('hidden'), null, { timeout: 8000 }).catch(() => null);
+    await page.waitForTimeout(500);
+    const inCard = await page.evaluate(() => document.querySelectorAll('#card .card-finding').length);
+    await R.checkAsync('u8 说明卡里列出本处发现，且每条都是可点的整条（不是纯文本）', inCard >= 1, inCard);
+
+    await page.evaluate(() => { const el = document.querySelector('#card .card-finding'); if (el) el.click(); });
+    await page.waitForTimeout(800);
+    await R.checkAsync('u8 从说明卡点条目直接打开详情弹窗（不用退回发现清单）', await vis('#fdMask'), await vis('#fdMask'));
+    const fdTitle2 = await page.evaluate(() => (document.getElementById('fdTitle') || {}).textContent || '');
+    await R.checkAsync('u8 打开的就是点的那一条（标题对得上）', fdTitle2.indexOf('迁移缺列') >= 0, fdTitle2);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(400);
+
+    await page.evaluate(() => { const b = document.querySelector('#card .card-finding .cf-quote'); if (b) b.click(); });
+    await page.waitForTimeout(400);
+    const quoted = await page.evaluate(() => (document.getElementById('askInput') || {}).value || '');
+    // 关键：带进追问的必须是库里的**完整**内容（标题 + 依据 + 建议），而不是卡片上截断的显示文本
+    await R.checkAsync('u8 「引用到追问」带的是完整内容（标题 + 依据 + 建议都在）',
+      quoted.indexOf('迁移缺列') >= 0 && quoted.indexOf('models.py:7613') >= 0 && quoted.indexOf('补一个迁移') >= 0,
+      quoted.slice(0, 200));
+    await R.checkAsync('u8 「引用到追问」不会顺带把详情弹窗也打开（按钮事件不该冒泡）',
+      !(await vis('#fdMask')), 'fdMask 被打开了');
+
     R.checkAsync('u8 全程无未捕获前端异常', errs.length === 0, errs.slice(0, 3).join(' | '));
   } finally {
     try { await browser.close(); } catch (e) { /* silent-ok */ }

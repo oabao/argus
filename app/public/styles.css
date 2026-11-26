@@ -2002,3 +2002,26 @@ button.mini.off-ui:hover { background: transparent; }
   display: inline-flex; align-items: center; justify-content: center;
   width: 56px; height: 22px; padding: 0; box-sizing: border-box;
 }
+
+/* ===== v2.15.46：说明卡里的发现条目「整条可点开详情 + 引用到追问」 =====
+   起因：卡片里显示的是截断版，画词选不全；想去看详情还得退回发现清单再点进去。
+   做法：整条当按钮（role=button + tabindex，键盘可达），另给一个「引用到追问」。
+   注意 :focus-visible 必须留——这是纯键盘用户唯一能看出焦点在哪的线索。 */
+.card-finding {
+  border-left: 3px solid transparent; border-radius: 6px;
+  padding: 2px 6px 4px; margin: 2px 0; cursor: pointer;
+}
+.card-finding:hover { background: var(--bg); border-left-color: var(--border-2); }
+.card-finding:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.card-finding .cf-acts { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
+.card-finding .cf-quote { font-size: 11px; padding: 0 7px; line-height: 1.7; }
+.card-finding .cf-more { margin-left: auto; font-size: 11px; color: var(--faint); }
+.card-finding:hover .cf-more { color: var(--primary); }
+/* 放大态的「检查发现」段同理（那里显示的是证据全文，但同样需要一键进详情/引用） */
+.exp-find { cursor: pointer; border-radius: 6px; }
+.exp-find:hover { background: var(--bg); }
+.exp-find:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.exp-find .cf-acts { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
+.exp-find .cf-quote { font-size: 11px; padding: 0 7px; line-height: 1.7; }
+.exp-find .cf-more { margin-left: auto; font-size: 11px; color: var(--faint); }
+.exp-find:hover .cf-more { color: var(--primary); }
