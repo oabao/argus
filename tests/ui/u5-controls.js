@@ -403,7 +403,7 @@ async function observe(pg, sel, opts) {
     });
     if (signals.length) break;
   }
-  return { found: true, how, signals, disabled: geo.disabled, errDelta: errs.length - e0, cerrDelta: consoleErrs.length - c0 };
+  return { found: true, how, signals, disabled: geo.disabled, errDelta: errs.length - e0, cerrDelta: consoleErrs.length - c0, vis: geo.vis };
 }
 
 // ================= 3. 主流程 =================
@@ -1408,6 +1408,15 @@ async function clickButtonCase(pg, c, ctxLabel, ctxSel) {
   }
   observed.add(c.id);
   if (r.how !== 'mouse') jsClicked.push(c.id);
+  // 自己带 hidden 的被 observe 揭开了；若揭开后仍是 0×0，说明**父容器**本身没激活
+  // （例：说明编辑工具条里的「取消」）。真实用户根本点不到，强制 JS 点击必然静默——
+  // 判成「死控件」是判据用错了对象（2026-11-26 查：btnNoteCancel）。
+  if (!r.vis) {
+    precond.push(c.id + '（所在区块未激活，揭开后仍不可见）');
+    R.skipCase('[A2] button#' + c.id + '「' + c.label.slice(0, 12) + '」' + ctxLabel + ' 前置未满足（所在区块未激活）',
+      '父容器 display:none，真实用户不可达');
+    return;
+  }
   if (r.disabled) {
     const reason = await pg.evaluate(id => {
       const el = document.getElementById(id);
@@ -1589,10 +1598,18 @@ async function maskCase(pg, m, btns) {
   // 4b Esc
   await resetUi(pg);
   if (!(await openMaskVia(pg, entry, m.id))) await forceOpen(pg, m.id);
-  await pg.keyboard.press('Escape');
-  await pg.waitForTimeout(220);
-  const vEsc = await maskVisible(pg, m.id);
-  await R.checkAsync('[B] ' + m.id + ' 按 Esc 能关掉', !vEsc.vis, JSON.stringify(vEsc));
+  // Esc 的设计是「一次只退一层」（见 closeTopLayer：放大态→收回、嵌套弹窗→先关上层）。
+  // 原来只按一次就断言关掉，遇到「设置窗里再开目录树」这类父子叠层必然假红
+  // （topVisibleMask 按 DOM 顺序取最后一个未隐藏的，先关的是父窗）。
+  // 现在最多按 3 次，判据仍是「最终必须关得掉」——强度不降，只承认一次退一层。
+  let escTries = 0;
+  let vEsc = await maskVisible(pg, m.id);
+  for (; escTries < 3 && vEsc.vis; escTries++) {
+    await pg.keyboard.press('Escape');
+    await pg.waitForTimeout(200);
+    vEsc = await maskVisible(pg, m.id);
+  }
+  await R.checkAsync('[B] ' + m.id + ' 按 Esc 能关掉（按 ' + escTries + ' 次，一次退一层）', !vEsc.vis, JSON.stringify(vEsc));
   note.push('Esc 关闭：' + (vEsc.vis ? '失败' : 'OK'));
   // 4c 点遮罩空白
   await resetUi(pg);

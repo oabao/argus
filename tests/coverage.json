@@ -3082,6 +3082,18 @@
         "tests/checks/c20-manager.js"
       ],
       "note": "用户问「这里的 dist 是哪个目录」——页面空态只写「（dist/ 里没有 tar.gz）」，从发布包跑管理服务的人不知道往哪放（包里没有 dist/）。现在 packageDirs() 扫两个目录：<仓库根>/dist（源码仓库 pack-all 产物）与 <仓库根>/manager/packages（包里已预建，给用户丢包用）；同名以 dist 优先。state 增 pkgDirs（path/label/exists/count），页面把绝对路径与各自包数量直接列出来，都没有时写「把 argus-vX.Y.Z-linux.tar.gz 放到上面任一目录」。/api/import 用 packagePathOf(file) 在两个目录里找回实际路径，找不到时报错带上「找过哪些目录」。manager/packages/ 已加 .gitignore（运行时投放目录）。"
+    },
+    {
+      "id": "CARD-01",
+      "area": "UI 布局",
+      "title": "说明卡：审稿意见很长时不得把说明挤掉，两块各自可滚",
+      "type": "修复",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c24-card-layout.js"
+      ],
+      "note": "2026-11-26 用户报「审稿之后说明看不到了、也不能滑动」。根因：审稿块没有 flex 限高，作为 .card-main 的 flex item 时 min-height:auto 不肯收缩，把 #cardBody 压到 48px 以下；#card 又是 overflow:hidden，说明滚不动（高度不够）、审稿也滚不动（visible）→ 整卡卡死。c24 把真实 styles.css 套在还原的 DOM 上，用无头浏览器量高度，并含「放大态不得出现嵌套滚动」的反向断言"
     }
   ]
 }
