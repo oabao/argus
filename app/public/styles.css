@@ -771,6 +771,17 @@ body.split-dragging * { cursor: col-resize !important; }
 
 /* ---------- v2.9.5：审稿意见（说明卡内） ---------- */
 .card-critic { border-top: 1px dashed var(--border-2); padding-top: 8px; margin-bottom: 8px; font-size: 12px; }
+/* 修复（用户报）：审稿一轮跑完，说明「看不到了，也不能滑动」。
+   根因：审稿块没有限高，作为 .card-main 的 flex item 时 min-height:auto 让它不肯收缩，
+   一次 6~8 条依据核查就能占 400px+；而 #cardBody 是 flex:1 1 auto + min-height:0，
+   会被压到 48px 甚至 0（说明内容 190px 却只剩一行半）。
+   更糟的是 #card 是 overflow:hidden + max-height，超出部分被裁掉：说明滚不动（高度不够），
+   审稿也滚不动（overflow:visible），整张卡片卡死。
+   修法：审稿块自己限高可滚，且给说明留一条下限——两块长内容各自滚，互不挤占。
+   注意只作用常态（:not(.expanded)）：放大态是把审稿搬进左栏、整栏一起滚，
+   那里再给块级限高就变成「滚动里再滚」，反而更难用。 */
+#card:not(.expanded) .card-critic { flex: 0 0 auto; max-height: min(40vh, 280px); overflow: auto; }
+#card:not(.expanded) .card-body { min-height: 72px; }
 .critic-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
 .critic-title { font-weight: 600; }
 .critic-badge { border-radius: 4px; padding: 0 6px; font-size: 11px; color: #fff; background: var(--sev-minor); }
