@@ -3094,6 +3094,18 @@
         "tests/checks/c24-card-layout.js"
       ],
       "note": "2026-11-26 用户报「审稿之后说明看不到了、也不能滑动」。根因：审稿块没有 flex 限高，作为 .card-main 的 flex item 时 min-height:auto 不肯收缩，把 #cardBody 压到 48px 以下；#card 又是 overflow:hidden，说明滚不动（高度不够）、审稿也滚不动（visible）→ 整卡卡死。c24 把真实 styles.css 套在还原的 DOM 上，用无头浏览器量高度，并含「放大态不得出现嵌套滚动」的反向断言"
+    },
+    {
+      "id": "FND-14",
+      "area": "AI 评审发现",
+      "title": "检查提示词按执行者分版：agent 必须读仓库核实，模型直连上下文缺失一律不报",
+      "type": "修复",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c9-gaps.js"
+      ],
+      "note": "2026-11-26 用户反馈：一条「严重」发现的依据写着「未在本次 diff 中给出」，追问为何说扫全库。根因是提示词对模型直连也写着「你有权读取仓库/必须结合全库代码」，而模型没有读取能力。现按执行者分版：agent 版保留全库取证与反例搜索；模型版如实声明材料范围，且上下文缺失的条目**一律不报**（不是降级 minor）；落库前再兜一道 ctxGap 过滤。c9 的 PROMPT-01~06 钉住两版差异，并抓真实请求体防 via 传错"
     }
   ]
 }
