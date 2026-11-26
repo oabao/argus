@@ -247,6 +247,15 @@ async function waitUp(port, ms) {
       /id="mgrHost"/.test(ui) && /id="mgrPort"/.test(ui) && /id="mgrAllowRemote"/.test(ui) && /id="btnMgrSave"/.test(ui));
     await R.checkAsync('MGR-03 页面显示「当前实际监听」与「需重启才生效」',
       /id="mgrNow"/.test(ui) && /重启管理服务后生效/.test(ui));
+    // 2026-11-26 用户实测：在「启动参数」的版本下拉里选了 argus-v2.15.44，2 秒后自己跳回「源码工作区」，
+    // 来不及点保存 —— 因为 refresh() 每 2 秒轮询，而那一行是无条件赋值（旁边三个 input 都有 activeElement 保护，唯独 select 漏了）。
+    await R.checkAsync('MGR-03 版本下拉不会被 2 秒轮询冲掉（焦点保护 + 改动未保存标记）',
+      /!sel\.dataset\.dirty\)\s*sel\.value\s*=\s*s\.cfg\.version/.test(ui) &&
+      /verSel'\)\.addEventListener\('change'/.test(ui) &&
+      /delete \$\('verSel'\)\.dataset\.dirty/.test(ui),
+      '版本下拉仍会被轮询无条件重置：' + (ui.match(/sel\.value = s\.cfg\.version[^\n]*/) || [''])[0]);
+    await R.checkAsync('MGR-03 切换版本后明确提示「需点重启才生效」（原来只提示监听/端口）',
+      /切版本需点「重启」才生效/.test(ui), '提示文案没区分切版本');
     await R.checkAsync('MGR-03 站点监听仍在「启动参数」里（两处独立，可只开放一处）',
       /id="appHost"/.test(ui) && /id="appPort"/.test(ui));
     const mgr = fs.readFileSync(path.join(ROOT, 'manager', 'manager.js'), 'utf8');

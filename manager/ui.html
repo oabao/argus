@@ -320,7 +320,12 @@
       sel.innerHTML = (s.versions||[]).map(x=>'<option value="'+esc(x.id)+'">'+esc(x.label)+(x.version?(' · v'+esc(x.version)):'')+'</option>').join('');
       sel.dataset.sig = JSON.stringify((s.versions||[]).map(x=>x.id));
     }
-    sel.value = s.cfg.version;
+    // v2.15.45 修（用户实测：选了 argus-v2.15.44 没效果，2 秒后自动跳回「源码工作区」）：
+    // 下面三个 input 一直有 activeElement 保护，唯独这个 select 是无条件赋值 ——
+    // 而 refresh() 每 2 秒跑一次，用户选完还没点「保存参数」就被冲回 cfg.version。
+    // 两道保护：① 焦点还在下拉上时不覆盖；② 加「已改未保存」标记 —— 用户点下拉以外的地方后
+    // 焦点会立刻离开，只看 activeElement 仍然会被冲掉。
+    if (document.activeElement !== sel && !sel.dataset.dirty) sel.value = s.cfg.version;
     if (document.activeElement !== $('appHost')) $('appHost').value = s.cfg.appHost;
     if (document.activeElement !== $('appPort')) $('appPort').value = s.cfg.appPort;
     if (document.activeElement !== $('dataDir')) $('dataDir').value = s.cfg.dataDir;
@@ -370,13 +375,21 @@
   $('autoRestart').addEventListener('change', async e=>{
     try { await api('/api/config', { autoRestart: e.target.checked }); toast('已' + (e.target.checked?'开启':'关闭') + '崩溃自动重启'); } catch(err){ toast(err.message); }
   });
+  // 版本下拉：一旦用户改过就置脏，轮询期间不再覆盖（保存成功后清掉）
+  $('verSel').addEventListener('change', ()=>{ $('verSel').dataset.dirty = '1'; });
   $('btnSave').addEventListener('click', async ()=>{
+    const prevVer = (S && S.cfg) ? String(S.cfg.version || '') : '';
+    const nextVer = $('verSel').value;
     try {
       await api('/api/config', {
         appHost: $('appHost').value.trim(), appPort: Number($('appPort').value),
-        dataDir: $('dataDir').value.trim(), version: $('verSel').value
+        dataDir: $('dataDir').value.trim(), version: nextVer
       });
-      toast('参数已保存' + (S && S.running ? '（改监听/端口需重启生效）' : ''));
+      delete $('verSel').dataset.dirty;
+      // 切版本和改端口一样都只在重启后生效，原来的提示只提「监听/端口」，切了版本的人会以为已经生效
+      const verChanged = prevVer !== nextVer;
+      toast('参数已保存' +
+        (verChanged ? '（切版本需点「重启」才生效）' : (S && S.running ? '（改监听/端口需重启生效）' : '')));
       refresh();
     } catch(e){ toast('保存失败：' + e.message); }
   });
