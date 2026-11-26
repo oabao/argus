@@ -257,6 +257,32 @@ function bigHunkDiff(n) {
     assert.ok(tail.includes('evidence') && tail.includes('禁止'), '第 4 条要强调依据必须来自给定材料');
   });
 
+  // 2026-11-26 线上反馈：用户看到一条「严重」发现，依据写着「未在本次 diff 中给出」，
+  // 追问「运行 AI 检查不是要求扫描整个代码库吗」。根因是提示词对**模型直连**也写着
+  // 「你有权读取仓库 / 必须结合全库代码判断」——而模型没有任何读取能力。
+  // 后果：诚实的模型只能写「未在 diff 中给出」，不诚实的会编造「我查了 xxx 文件」。
+  ok('Detector 提示词：能力边界按执行者分两版（模型直连不得被要求读仓库）', () => {
+    const { FINDINGS_SYSTEM, FINDINGS_SYSTEM_MODEL } = require(path.join(APP, 'src/engine/detector'));
+    // agent 版：必须保留「去读仓库」的强要求（不能为了模型退让）
+    assert.ok(FINDINGS_SYSTEM.includes('你有权读取仓库里的任意文件'), 'agent 版要保留读仓库授权');
+    assert.ok(FINDINGS_SYSTEM.includes('判断必须结合全库代码'), 'agent 版要保留全库取证要求');
+    // 模型版：如实声明看不到仓库，且把「待核对」的严重度压到 minor
+    assert.ok(FINDINGS_SYSTEM_MODEL.includes('你只能看到我给出的材料'), '模型版要如实说明材料范围');
+    assert.ok(!FINDINGS_SYSTEM_MODEL.includes('你有权读取'), '模型版不得声称能读仓库');
+    assert.ok(!FINDINGS_SYSTEM_MODEL.includes('结合全库代码'), '模型版不得要求全库取证');
+    assert.ok(FINDINGS_SYSTEM_MODEL.includes('不得声称你查看过某个没有被给出的文件') ||
+      FINDINGS_SYSTEM_MODEL.includes('不要假装能看别处'), '模型版要禁止伪造取证');
+    // 口径（用户 2026-11-26 拍板）：上下文缺失的**不要标记为问题**——不是降级成 minor/待核对，
+    // 而是直接不报。理由是这类条目对评审人是噪音，且按指标口径必然被驳回、计成误报。
+    assert.ok(FINDINGS_SYSTEM_MODEL.includes('以下一律**不要报**'), '模型版要明确「上下文不足不报」');
+    assert.ok(FINDINGS_SYSTEM_MODEL.includes('来凑一条'), '模型版要禁止用「需要核对/待确认」凑条目');
+    assert.ok(!FINDINGS_SYSTEM_MODEL.includes('severity 最高只能给 minor'), '不该退化成「降级 minor」的老口径');
+    // 两版的输出契约必须一致（否则解析侧要分叉）
+    const ev = 'evidence（判断依据：引用相关代码或行为事实，≤300字）';
+    assert.ok(FINDINGS_SYSTEM_MODEL.includes(ev), '模型版的字段清单要与 agent 版一致');
+    assert.ok(/evidence[^\n]*禁止/.test(FINDINGS_SYSTEM_MODEL.split('\n').pop()), '模型版末条同样要禁止编造');
+  });
+
   // ---------- 6. 成本估算口径 ----------
   ok('成本：有截断 hunk 时 priceNote 追加说明', () => {
     const files = decorateHunks(parseUnifiedDiff(bigHunkDiff(200)));

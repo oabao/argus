@@ -26,18 +26,49 @@ const { hunkBlock, mergeSave } = require('./explainer');
 const worktree = require('../core/worktree');
 const engineTools = require('./tools');
 
-const FINDINGS_SYSTEM =
+// 提示词分两版：agent 能真读仓库，模型直连不能。
+//
+// 2026-11-26 用户反馈（截图）：一条「严重」发现的依据写着「_running_caps 成员声明与初始化位置
+// （未在本次 diff 中给出）」。追问「运行 AI 检查不是要求扫描整个代码库吗」。
+// 查下来是**提示词与执行能力不匹配**：FINDINGS_SYSTEM 与 buildPrompt 两处都写着
+// 「你有权读取仓库里的任意文件 / 请结合全仓库代码判断」，但那句话只对 agent 成立；
+// 模型直连（detectedBy=模型名）拿到的只有 diff 片段，无法执行任何读取。
+// 后果有两个：诚实的模型只能写「未在 diff 中给出」（就是用户看到的那条），
+// 不诚实的模型会直接编造「我查了 xxx 文件」——后者更要命。
+// 所以按执行者拆开：agent 版保留「必须去读」，模型版如实声明能力边界，并要求
+// 「需要改动之外的信息才能定性时，severity 不高于 minor、confidence 必须 low」。
+const FINDINGS_HEAD =
   '你是严格把关的资深代码评审员（Detector 角色）。下面给你同一文件内的若干处代码变更（带 [HUNK_ID]）作为**检查入口**，' +
-  '请逐处检查并只报告真实存在的问题。\n' +
+  '请逐处检查并只报告真实存在的问题。\n';
+const FINDINGS_SCOPE_AGENT =
   '【范围：改动是入口，不是检查范围】你有权读取仓库里的任意文件，包括本次没有改动、以及被「跳过目录 / 跳过非代码」过滤掉的文件' +
-  '（过滤只用于少生成说明、让界面简洁，不限制你能看什么）。判断必须结合全库代码，不得只在改动行附近下结论。\n' +
+  '（过滤只用于少生成说明、让界面简洁，不限制你能看什么）。判断必须结合全库代码，不得只在改动行附近下结论。\n';
+const FINDINGS_RULES_AGENT =
   '【取证优先于省 token】准确性和质量优先，允许变慢、允许多读文件；宁可多查几个文件，也不许凭印象推断。硬要求：\n' +
   'a) 任何结论若依赖「别处没有做某事」（缺列 / 缺校验 / 未注册 / 不一致 / 没被清理 / 没有迁移），' +
   '必须先在仓库里搜索确认别处是否已有处理（同目录同前缀的迁移、兄弟模块、配置默认值、路由与权限表）；' +
   '找到反例就撤销或改写这条结论，找不到才允许下结论。\n' +
   'b) 结论依赖仓库其它文件时（调用方、迁移链、序列化契约、权限表），必须真的去读那些文件，不许推断。\n' +
   'c) evidence 必须可核对：写清「文件路径:行号」与关键代码片段；写不出具体位置就不要报这条。\n' +
-  'd) 取证没做完不许把猜测写成事实：可以把 confidence 标 low 并写明「未验证的前提：…」，但不能给出确定语气。\n' +
+  'd) 取证没做完不许把猜测写成事实：可以把 confidence 标 low 并写明「未验证的前提：…」，但不能给出确定语气。\n';
+// 模型直连版：如实说明能力边界，并把「报不报」的门槛写死
+// 口径（用户 2026-11-26 拍板）：看不到上下文就只看本 diff 与材料里的关联上下文；
+// **只有非常明确的代码逻辑问题才落为问题，上下文缺失的一律不报**（不是降级成 minor/待核对）。
+// 理由：一条「我怀疑 X 没初始化，但我看不到」的条目对评审人是纯噪音，按口径它还会被驳回、计成误报。
+const FINDINGS_SCOPE_MODEL =
+  '【范围：你只能看到我给出的材料】你没有读取仓库、执行命令或搜索代码的能力，能看到的只有下面这些内容' +
+  '（本次 diff 的片段、作者填的改动背景、规则库、知识库摘录）。不要假装能看别处。\n' +
+  '【报还是不报 —— 这条比多报几条重要】只报「完全靠这份材料就能确证」的代码逻辑问题。可以报的典型：\n' +
+  '· 本次改动自己引入的明确逻辑错误：空值解引用、越界、条件写反、异常被吞掉、资源未释放、并发竞态、参数顺序或单位错、边界差一；\n' +
+  '· 同一份材料里两处改动自相矛盾（例如一处判空、另一处直接解引用同一个值）；\n' +
+  '· 改动删掉了必要的校验或错误处理，而「删掉」本身就是缺陷。\n' +
+  '以下一律**不要报**（也不要写成「需要核对」「待确认」「建议确认」来凑一条，直接不输出）：\n' +
+  '· 需要改动之外的代码才能判断的：某个成员在哪声明/在哪初始化、别处有没有校验、调用方怎么用、是否已有迁移或注册；\n' +
+  '· 只能靠推测代码之外行为的：运行时表现、历史意图、没给出的配置默认值；\n' +
+  '· 材料里找不到依据、你自己也拿不准的任何内容。\n' +
+  '一句话：**看不到就不猜，也不要把「待核对」丢给读者** —— 只报你能指到具体行、并且逻辑上确实错的问题。\n' +
+  'evidence 只能用材料里真实出现的内容与行号；写不出就说明这条本来就不该报。';
+const FINDINGS_TAIL =
   '检查维度：bug（逻辑/边界/空值/错误处理）、security（注入/越权/密钥泄露）、' +
   'concurrency（竞态/锁）、performance（N+1/循环重活/无界内存）、design（职责混乱/破坏抽象）、test-missing（改动无测试覆盖）、' +
   'style（仅当会误导维护者时才报，不做风格吹毛求疵）。\n' +
@@ -47,11 +78,13 @@ const FINDINGS_SYSTEM =
   'minor=一般可后补 / info=仅提示）、category（bug|security|performance|concurrency|style|design|test-missing）、' +
   'confidence（high|medium|low）、title（≤40 字）、description（问题说明，必须引用相关代码作依据）、' +
   'evidence（判断依据：引用相关代码或行为事实，≤300字）、suggestion（建议修法，可给代码片段）\n' +
-  // 说明：「必须带 文件:行号」的要求写在下面的取证要求 c) 里；字段清单这段字符串有单测钉着，别改。
-
+  // 说明：「必须带 文件:行号」的要求写在上面取证要求里；字段清单这段字符串有单测钉着，别改。
   '3. 没有值得报告的问题就输出 {"findings":[]}，宁缺毋滥；拿不准的问题 severity 不升级、confidence 用 low\n' +
   '4. 用中文，客观克制，禁止编造仓库里不存在的代码与行号。evidence 必须来自你实际读到的 diff、参考资料与仓库文件：' +
   '引用不到就留空串，禁止臆测函数行为、禁止虚构行号或调用关系 —— 依据造假比漏报更严重';
+
+const FINDINGS_SYSTEM = FINDINGS_HEAD + FINDINGS_SCOPE_AGENT + FINDINGS_RULES_AGENT + FINDINGS_TAIL;
+const FINDINGS_SYSTEM_MODEL = FINDINGS_HEAD + FINDINGS_SCOPE_MODEL + FINDINGS_TAIL;
 
 // 从模型回复里抽 JSON（容忍代码围栏、前后杂话、**以及工具调用轨迹里的花括号**）
 //
@@ -287,7 +320,7 @@ function createDetector(deps) {
   }
 
   // 组装评审提示词（模型与 agent 共用同一份内容，保证口径一致）
-  async function buildPrompt(f, useKb, repo, extra) {
+  async function buildPrompt(f, useKb, repo, extra, opts) {
     const diffAll = f.hunks.map(h => h.diffText).join('\n');
     // v2.10.0：本次改动背景（作者填的意图）——检查时据此判断「是否达成目标/是否偏离需求」
     const intent = String(f.intent || '').trim();
@@ -311,13 +344,22 @@ function createDetector(deps) {
     // 每次请求都重申一次取证范围：系统提示在长 prompt 里容易被稀释，而这条直接决定「报得准不准」。
     // 依据：2026-11-20 一条真误报——评审只读了 ORM 与调用方，没去扫同批迁移，就把「本迁移缺列」推成「上线必炸」；
     // 而只跑一次 grep 就能发现后续迁移已补列。所以「改动是入口，取证到全仓库」必须写进每一次请求。
-    prompt.push('【取证要求（优先于省 token，允许变慢）】\n' +
-      '· 这里的改动只是检查入口，不是你的检查范围：请结合全仓库代码判断，可以读取本次未改动、' +
-      '以及被「跳过目录 / 跳过非代码」过滤掉的文件（过滤只影响少生成说明，不影响你能看什么）。\n' +
-      '· 若你的结论是「缺某列 / 缺校验 / 未注册 / 与某处不一致 / 没被清理」，请先搜索仓库确认别处是否已有处理（同批迁移、兄弟模块、配置默认值、路由权限表）；' +
-      '找到反例就撤销这条结论。\n' +
-      '· evidence 要写清 文件路径:行号 + 关键代码；写不出具体位置就不要报。\n' +
-      '· 取证没做完就标 confidence=low 并写明「未验证的前提：…」，不要用确定语气。');
+    // 同理反过来（2026-11-26）：模型直连没有读取能力，不能对它说「请结合全仓库」——
+    // 那会逼出两种坏结果：写「未在本次 diff 中给出」（用户困惑）或编造「我查了 xxx 文件」（更危险）。
+    const viaAgent = (opts && opts.via) === 'agent';
+    prompt.push(viaAgent
+      ? '【取证要求（优先于省 token，允许变慢）】\n' +
+        '· 这里的改动只是检查入口，不是你的检查范围：请结合全仓库代码判断，可以读取本次未改动、' +
+        '以及被「跳过目录 / 跳过非代码」过滤掉的文件（过滤只影响少生成说明，不影响你能看什么）。\n' +
+        '· 若你的结论是「缺某列 / 缺校验 / 未注册 / 与某处不一致 / 没被清理」，请先搜索仓库确认别处是否已有处理（同批迁移、兄弟模块、配置默认值、路由权限表）；' +
+        '找到反例就撤销这条结论。\n' +
+        '· evidence 要写清 文件路径:行号 + 关键代码；写不出具体位置就不要报。\n' +
+        '· 取证没做完就标 confidence=low 并写明「未验证的前提：…」，不要用确定语气。'
+      : '【取证边界（你只能看材料，不能读仓库）】\n' +
+        '· 你没有读取文件、执行命令、搜索代码的能力；能用的只有上面这些材料。\n' +
+        '· 只在「靠这些材料就能确证」时才报；需要改动之外的代码才能判断的（成员在哪声明/初始化、别处有没有校验、调用方怎么用、是否已有迁移），**直接不报**。\n' +
+        '· 不要写「需要核对」「待确认」「可能」来凑一条，也不要把「待核对」丢给读者——看不到就不猜。\n' +
+        '· 不要声称你查看了某个没被给出的文件；材料没写的就直说没写。');
     if (rulesBlock) prompt.push(rulesBlock);
     if (extra) prompt.push(extra);
     return { text: prompt.join('\n'), kbUsed: kbRes.used };
@@ -365,9 +407,9 @@ function createDetector(deps) {
   async function detectModelOnce(f, repo, useKb, modelCfg) {
     const validIds = new Set(f.hunks.map(h => h.id));
     const ask = async (extra) => {
-      const { text } = await buildPrompt(f, useKb, repo, extra);
+      const { text } = await buildPrompt(f, useKb, repo, extra, { via: 'model' });
       const messages = [
-        { role: 'system', content: FINDINGS_SYSTEM },
+        { role: 'system', content: FINDINGS_SYSTEM_MODEL },
         { role: 'user', content: text }
       ];
       return modelCfg ? llm.llmChatWith(modelCfg, messages) : llm.llmChat(messages);
@@ -382,7 +424,20 @@ function createDetector(deps) {
       } catch (e) { /* 重试失败保留首轮结果 */ }
     }
     for (const x of result.findings) x.detectedBy = modelCfg ? modelCfg.name : 'model';
-    return { ok: result.ok, findings: result.findings, dropped: result.dropped.length };
+    // 用户口径（2026-11-26）：上下文缺失的不要标记为问题。
+    // 提示词已经写了「看不到就不猜、不要写需要核对来凑一条」，但模型偶尔仍会输出
+    // 「需核对 X（未在本次 diff 中给出）」这种条目 —— 它对评审人是纯噪音，按口径也会被驳回、计成误报。
+    // 所以在落库前直接丢掉，并单独计数（便于在日志里看出「模型想报但拿不准」的量）。
+    // 词表刻意收窄：只认「明确表示无法判定」的措辞，避免误杀「该处未提供空值判断」这种真发现。
+    const CTX_GAP_RE = /(未在本次\s*diff|不在本次\s*diff|需要?核对|待核对|无法确认|未验证的前提)/;
+    const kept = [];
+    let ctxGap = 0;
+    for (const x of result.findings) {
+      const blob = String(x.evidence || '') + ' ' + String(x.description || '');
+      if (CTX_GAP_RE.test(blob)) { ctxGap++; continue; }
+      kept.push(x);
+    }
+    return { ok: result.ok, findings: kept, dropped: result.dropped.length, ctxGap };
   }
 
   // 评审器②：本地 code agent（深读仓库后输出同一 JSON 契约）
@@ -392,7 +447,7 @@ function createDetector(deps) {
     const header = f.hunks.map(h => h.header).join(' / ').slice(0, 200);
     const diffAll = f.hunks.map(h => h.diffText).join('\n').slice(0, 24000);
     const ask = async (extra) => {
-      const { text } = await buildPrompt(f, useKb, repo, extra);
+      const { text } = await buildPrompt(f, useKb, repo, extra, { via: 'agent' });
       const question = FINDINGS_SYSTEM + '\n\n【评审材料】\n' + text;
       const r = await agent.agentExplainWith(runner.cfg, {
         kind: 'findings',
@@ -918,12 +973,12 @@ function createDetector(deps) {
 
   queue.on('findings', handler);
   return {
-    handler, detectFile, detectWithModel, detectWithAgent, deriveFiles, extractJson, mergeFindings, arbitrate, FINDINGS_SYSTEM,
+    handler, detectFile, detectWithModel, detectWithAgent, deriveFiles, extractJson, mergeFindings, arbitrate, FINDINGS_SYSTEM, FINDINGS_SYSTEM_MODEL,
     classifyError, redactErr, describeFailure
   };
 }
 
 module.exports = {
-  createDetector, extractJson, mergeFindings, FINDINGS_SYSTEM,
+  createDetector, extractJson, mergeFindings, FINDINGS_SYSTEM, FINDINGS_SYSTEM_MODEL,
   classifyError, redactErr, describeFailure
 };

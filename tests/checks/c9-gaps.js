@@ -292,16 +292,31 @@ function startStub() {
     // ---------- 7. PROMPT：取证范围与反例搜索（防回退） ----------
     // 背景：2026-11-20 一条真误报——只读了 ORM 与调用方，没扫同批迁移，把「本迁移缺列」推成「上线必炸」。
     // 所以「改动是入口、取证到全仓库」「负面结论必须先搜反例」必须写进每一次请求，且不许被后人删掉。
+    // 2026-11-26 改判据：提示词按**执行者**分两版，所以不能再笼统断言「所有请求都要求全仓库取证」。
+    //   · agent 有读取能力 → 必须要求「改动是入口、取证到全仓库、负面结论先搜反例」（防回退）；
+    //   · 模型直连没有读取能力 → 必须要求「看不到就不猜、上下文缺失一律不报」，且不得声称能读仓库。
+    //     用户口径：上下文缺失的不要标记为问题（不是降级 minor，是不报）。
     const allPrompts = stub.state.llmCalls.join('\n');
-    R.check('PROMPT-01 检查提示词声明「改动只是入口、取证到全仓库/任意文件」（防回退）',
-      /改动只是\**检查\**?入口|改动只是入口|不是你的检查范围/.test(allPrompts) && /全仓库|任意文件/.test(allPrompts),
-      '提示词里找不到「改动是入口 + 全仓库取证」的表述');
-    R.check('PROMPT-02 检查提示词要求「负面结论先搜反例」（缺列/不一致/未注册类必须先确认别处有没有）',
-      /找到反例就撤销|别处是否已有处理|先搜索仓库确认/.test(allPrompts),
-      '提示词里找不到「反例搜索」要求');
-    R.check('PROMPT-03 提示词明确过滤不限制取证（跳过目录只影响少生成说明，不影响能看什么）',
-      /过滤只(?:用于|影响)|不影响你能看什么|跳过目录/.test(allPrompts),
-      '提示词里没有说明「过滤不影响取证范围」');
+    const { FINDINGS_SYSTEM, FINDINGS_SYSTEM_MODEL } = require(path.join(APP, 'src/engine/detector'));
+    R.check('PROMPT-01 agent 版提示词声明「改动只是入口、取证到全仓库/任意文件」（防回退）',
+      /改动(?:只是)?(?:检查)?入口|不是(?:你的)?检查范围/.test(FINDINGS_SYSTEM) && /全仓库|任意文件/.test(FINDINGS_SYSTEM),
+      'agent 版找不到「改动是入口 + 全仓库取证」的表述');
+    R.check('PROMPT-02 agent 版要求「负面结论先搜反例」（缺列/不一致/未注册类必须先确认别处有没有）',
+      /找到反例就撤销|别处是否已有处理|先搜索仓库确认/.test(FINDINGS_SYSTEM),
+      'agent 版找不到「反例搜索」要求');
+    R.check('PROMPT-03 agent 版明确过滤不限制取证（跳过目录只影响少生成说明，不影响能看什么）',
+      /过滤只(?:用于|影响)|不影响你能看什么|跳过目录/.test(FINDINGS_SYSTEM),
+      'agent 版没有说明「过滤不影响取证范围」');
+    R.check('PROMPT-04 模型直连版：如实声明看不到仓库（不得被要求全库取证）',
+      /只能看到我给出的材料|没有读取仓库/.test(FINDINGS_SYSTEM_MODEL) &&
+      !/你有权读取仓库/.test(FINDINGS_SYSTEM_MODEL),
+      '模型版仍在假装能读仓库，或没说明材料范围');
+    R.check('PROMPT-05 模型直连版：上下文缺失一律不报（不是降级成 minor/待核对）',
+      /不要报/.test(FINDINGS_SYSTEM_MODEL) && /来凑一条|看不到就不猜/.test(FINDINGS_SYSTEM_MODEL),
+      '模型版没有写「上下文不足就不报」的门槛');
+    R.check('PROMPT-06 实际发给模型直连的请求里确实用的是模型版（不是 agent 版）',
+      /只能看到我给出的材料|没有读取仓库/.test(allPrompts) && !/你有权读取仓库里的任意文件/.test(allPrompts),
+      '模型请求里出现了「你有权读取仓库」——说明 via 没传对，提示词仍在越权授权');
   } finally {
     inst.stop();
     if (repo) repo.rm();
