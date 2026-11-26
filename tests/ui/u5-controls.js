@@ -54,6 +54,9 @@ const EXE = process.env.CHROME_PATH ||
   '/Users/zmb/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell';
 const R = H.createRunner('u5 全控件 / 全弹窗巡检（135 按钮 · 79 输入 · 27 遮罩）');
 const SABOTAGE = process.env.U5_SABOTAGE || '';
+// 慢 IO 控件：点了会走真实文件系统列举（/api/fs），600ms 窗口在目录大时不够。
+// 给它们延长观察窗到 1.6s —— 判据不变（仍必须有可观察反馈），只是承认 IO 有延迟。
+const SLOW_IO = new Set(['fsUp', 'fsOk', 'btnPickRepo', 'btnPickWorkspace']);
 
 // ================= 1. 测试数据 =================
 function fileBody(tag, lines, changed) {
@@ -384,9 +387,10 @@ async function observe(pg, sel, opts) {
     await pg.evaluate(s => { const el = document.querySelector(s); if (el) el.click(); }, sel);
   }
   // 轮询：60 / 140 / 260 / 420 / 600ms —— 有反馈就立刻停，死控件才走满 600ms
+  // 慢 IO 控件（o.slow）把窗口延到 1600ms：仍是「必须有可观察反馈」，只承认 IO 延迟
   let signals = [];
   let last = 0;
-  for (const t of [60, 140, 260, 420, 600]) {
+  for (const t of (o.slow ? [60, 140, 260, 420, 600, 900, 1200, 1600] : [60, 140, 260, 420, 600])) {
     await pg.waitForTimeout(t - last); last = t;
     let after;
     try {
@@ -1400,7 +1404,7 @@ async function maskCaseOpen(pg, maskId, entry) {
 async function clickButtonCase(pg, c, ctxLabel, ctxSel) {
   const sel = '#' + c.id;
   lastAction = 'button#' + c.id + (ctxLabel || '') + (ctxSel ? '（容器 ' + ctxSel + '）' : '');
-  const r = await observe(pg, sel, ctxSel ? { extra: ctxSel } : {});
+  const r = await observe(pg, sel, Object.assign(ctxSel ? { extra: ctxSel } : {}, SLOW_IO.has(c.id) ? { slow: true } : {}));
   if (!r.found) {
     observed.add(c.id);
     await R.checkAsync('[A2] button#' + c.id + '「' + c.label.slice(0, 14) + '」' + ctxLabel + ' 能点到', false, 'DOM 里找不到该按钮');
