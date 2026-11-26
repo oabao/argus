@@ -13,6 +13,8 @@ node manager/manager.js 9000       # 换管理端口
 
 首次启动会生成 `manager/config.json`；页面里改参数也会写回它。
 
+生成的默认配置里就带着 `"allowRemote": false`（只允许回环）。老版本留下的配置如果缺这一项，启动时会自动补上 `false`，**不会**改动你已经设过的其它值，也不会把你显式开成 `true` 的配置改回去。
+
 发布包里随附 `start-manager.sh` / `start-manager.bat`，直接跑即可（包内 `manager/` 只带
 `manager.js`、`ui.html`、`login.html`、`README.md` 四件，配置与运行时产物首次启动生成）。
 

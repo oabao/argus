@@ -43,7 +43,12 @@ const DEFAULT_CFG = {
   version: 'source',
   bridgeUrl: 'http://127.0.0.1:8790',
   testCmd: 'node tests/run-all.js --fast',
-  autoRestart: false
+  autoRestart: false,
+  // v2.15.44：把「对局域网开放」这个硬开关**显式写进配置文件**，默认 false。
+  // 以前它只是代码里的隐含默认（缺字段 = 非回环拒绝启动），文件里根本没有这一项：
+  // 用户想开放时只能照着报错文案自己拼字段名，或者在管理页勾选后由保存逻辑补上。
+  // 语义没有任何变化（false = 只允许回环），只是让这个开关在配置里看得见、改得着。
+  allowRemote: false
 };
 
 // ---------------- 基础工具 ----------------
@@ -54,6 +59,21 @@ function readCfg() {
 function writeCfg(cfg) {
   try { fs.mkdirSync(DIR, { recursive: true }); fs.writeFileSync(CFG_FILE, JSON.stringify(cfg, null, 2), 'utf8'); }
   catch (e) { /* silent-ok: 配置写失败只影响下次启动的默认值，当前进程用内存里的 */ }
+}
+// 配置落盘时的「补默认值」：首次启动写全量；已有文件只补缺失字段，不覆盖用户设过的值。
+// 为什么需要这一步：allowRemote 这类开关以前只存在于代码里的隐含默认，
+// 老配置里没有这一项 → 用户想改都不知道字段叫什么，只能照着报错文案猜。
+function ensureCfgDefaults() {
+  if (!fs.existsSync(CFG_FILE)) { writeCfg(cfg); return; }
+  let raw = null;
+  try { raw = JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')); } catch (e) { raw = null; }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;   // 文件坏了：不擅自重写，留给 readCfg 的兜底
+  const missing = Object.keys(DEFAULT_CFG).filter(k => raw[k] === undefined);
+  if (!missing.length) return;
+  for (const k of missing) raw[k] = DEFAULT_CFG[k];
+  writeCfg(raw);
+  console.log('  已把缺失的配置项写进 ' + CFG_FILE + '：' + missing.join(', ') +
+    (missing.indexOf('allowRemote') >= 0 ? '（allowRemote=false 表示只允许回环，要开放局域网自己改成 true）' : ''));
 }
 let cfg = readCfg();
 
@@ -1163,9 +1183,9 @@ function listen() {
   MGR_HOST_NOW = host;
   MGR_PORT_NOW = port;
   server.listen(port, host, () => {
-    // 首次启动落盘默认配置：README 说了「首次启动会生成 config.json」，用户要改 allowRemote
-    // 也得先有文件可改。只在缺失时写，不覆盖已有配置。
-    try { if (!fs.existsSync(CFG_FILE)) writeCfg(cfg); }
+    // 默认配置落盘：README 说「首次启动会生成 config.json」，用户要改 allowRemote 也得先有文件可改。
+    // 已有配置则只补**缺失的字段**（v2.15.44 起补 allowRemote），绝不覆盖用户显式设过的值。
+    try { ensureCfgDefaults(); }
     catch (e) { /* silent-ok: 配置写不了不影响启动（内存里有一份默认值），只是没法手改 allowRemote */ }
     console.log('智鉴 Argus 平台管理服务已启动：' + listenUrls(host, port).join('  |  '));
     if (!isLoopbackHost(host)) {

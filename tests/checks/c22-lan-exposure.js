@@ -114,6 +114,52 @@ async function waitUp(port, ms) {
     }
     inst.stop(); inst = null;
 
+    // ---------- 3a. allowRemote 默认值必须落盘（用户 2026-11-26 要求） ----------
+    // 「默认写入 manager/config.json，默认 false」。以前它只是代码里的隐含默认
+    // （缺字段 = 非回环拒绝启动），文件里根本没有这一项 —— 想开放的人只能照着报错文案猜字段名。
+    {
+      const t2 = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-cfgdef-'));
+      const f2 = path.join(t2, 'config.json');
+      const d2 = path.join(t2, 'data');
+      fs.mkdirSync(d2, { recursive: true });
+      const base = { managerHost: '127.0.0.1', appHost: '127.0.0.1', dataDir: d2, version: 'source',
+        bridgeUrl: 'http://127.0.0.1:1', testCmd: 'false', autoRestart: false };
+      const boot = async (port, seed) => {
+        if (seed) fs.writeFileSync(f2, JSON.stringify(seed, null, 2), 'utf8');
+        const k = require('child_process').spawn(NODE, [path.join(ROOT, 'manager', 'manager.js')],
+          { cwd: ROOT, env: Object.assign({}, process.env, { MGR_CFG: f2 }), stdio: ['ignore', 'pipe', 'pipe'] });
+        mgrKids.push(k);
+        const ok = await waitUp(port);
+        await sleep(200);                       // 落盘发生在 listen 回调里
+        let o = null;
+        try { o = JSON.parse(fs.readFileSync(f2, 'utf8')); } catch (e) { o = null; }
+        try { k.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
+        return { ok, cfg: o };
+      };
+
+      // (a) 首次启动：没有 config.json → 生成的文件里必须有 allowRemote: false
+      const pA = await freePort();
+      const a = await boot(pA, Object.assign({ managerPort: pA, appPort: await freePort() }));
+      await R.checkAsync('MGR-03 首次启动生成的 config.json 里显式写着 allowRemote: false',
+        a.ok && a.cfg && a.cfg.allowRemote === false, JSON.stringify(a.cfg));
+
+      // (b) 老配置缺这个字段 → 启动后补上 false，且其它字段（含用户自定义项）一律不动
+      const pB = await freePort();
+      const b = await boot(pB, Object.assign({ managerPort: pB, appPort: await freePort() },
+        { autoRestart: true, keepMe: 'do-not-touch' }));
+      await R.checkAsync('MGR-03 老配置缺 allowRemote 时启动补齐为 false（不改用户已设的其它值）',
+        b.ok && b.cfg && b.cfg.allowRemote === false && b.cfg.autoRestart === true && b.cfg.keepMe === 'do-not-touch',
+        JSON.stringify(b.cfg));
+
+      // (c) 已经显式开着的不能被「补默认」改回 false（否则等于偷偷关掉用户开好的口子）
+      const pC = await freePort();
+      const c = await boot(pC, Object.assign({ managerPort: pC, appPort: await freePort() }, { allowRemote: true }));
+      await R.checkAsync('MGR-03 已显式设 allowRemote: true 的配置不被补默认覆盖',
+        c.ok && c.cfg && c.cfg.allowRemote === true, JSON.stringify(c.cfg));
+
+      try { fs.rmSync(t2, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
+    }
+
     // ---------- 3. manager 配置接口：开放必须显式确认 ----------
     const cfgFile = path.join(tmp, 'config.json');
     const dataDir = path.join(tmp, 'data');
