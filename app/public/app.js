@@ -4079,6 +4079,8 @@
       intent: intentText,
       // v2.14.0：成本确认窗里的「同时生成代码走读旅程」（说明任务完成后服务端串行入队同 key 的 journey 任务）
       journey: !!(($('chkJourney') || {}).checked),
+      // v2.15.46：完成后自动审稿并改写（服务端串行入队 critic → criticfix）
+      autoCritic: !!(($('chkAutoCritic') || {}).checked),
       ...(skip ? { skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode } : {}),
       ...(state.genPicks.length ? { tools: { explain: state.genPicks.slice() } } : {})
     };

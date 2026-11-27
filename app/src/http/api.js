@@ -1632,7 +1632,7 @@ function createApi(deps) {
 
     // ================= AI 说明生成（队列化，断点续跑） =================
     if (req.method === 'POST' && pathname === '/api/generate') {
-      const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart, journey } = body;
+      const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart, journey, autoCritic } = body;
       // v2.17：本次勾选的说明生成器（可选）。1 个 → 单生成器；≥2 → 逐处择优。
       const explainSel = toolSelectionOf(body, 'explain');
       if (explainSel.error) return json(res, 400, { error: explainSel.error });
@@ -1723,6 +1723,8 @@ function createApi(deps) {
         tools: explainIds ? { explain: explainIds } : null,
         // v2.15.0：本次实际使用的「知识库来源 → 分支」映射与同步告警（进度里要说给用户看）
         kbBranchMap: kbPrep.branchMap || {}, kbWarnings: kbPrep.warnings || [],
+        // v2.15.46：勾选「完成后自动审稿并改写」→ 收尾自动串行入队 critic → criticfix
+        autoCritic: !!autoCritic,
         // v2.14.0：勾选走读旅程 → 说明任务收尾时自动串行入队同 key 的 journey 任务
         journey: !!journey,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
@@ -1730,7 +1732,7 @@ function createApi(deps) {
         remaining: null
       }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
         `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
-        `${flowchart && viaAgent ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}`);
+        `${flowchart && viaAgent ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`);
       return json(res, 200, { jobId: job.id, key });
     }
 

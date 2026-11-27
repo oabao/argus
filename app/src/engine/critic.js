@@ -126,7 +126,8 @@ function createCritic(deps) {
 
   // 队列任务：对当前评审里所有已有说明的改动逐处审稿
   async function handler(job, ctx) {
-    const { key, hunkIds, force } = job.payload || {};
+    const payload = job.payload || {};
+    const { key, hunkIds, force } = payload;
     const store = await artifacts.loadReview(key);
     if (!store || !store.hunks || !Object.keys(store.hunks).length) {
       ctx.report('还没有 AI 说明，先把说明生成出来再审稿');
@@ -169,6 +170,18 @@ function createCritic(deps) {
       ctx.report(`审稿完成：${done} 处已审，${weak} 处建议改进${failed ? `，${failed} 处失败` : ''}`);
     }
     if (failed && !done) job.error = '全部审稿失败';
+    // v2.15.46：自动链路第二棒 —— 自动审稿（payload.autoFix）判出「建议改进」就接着改写。
+    // fixHandler 内部每轮都复审、且**只在分数严格提高时写回**，所以「越改越差」不会发生。
+    // 只自动跑一轮：多轮留给用户手动（避免成本失控与半夜长跑）。
+    if (payload.autoFix && !job.error && !ctx.isCanceled() && weak > 0) {
+      try {
+        queue.enqueue('criticfix', { key, useAgent, rounds: 1, autoChain: true },
+          `按审稿意见重写 ${weak} 处说明`);
+        ctx.report(`已入队「按审稿意见重写」：${weak} 处（改完自动复审，只有分数提高才写回）`);
+      } catch (e) {
+        ctx.report('⚠ 改写入队失败：' + String(e.message).slice(0, 80));
+      }
+    }
   }
 
   if (queue) queue.on('critic', handler);

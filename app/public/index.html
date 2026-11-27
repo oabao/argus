@@ -137,8 +137,10 @@
     <!-- v2.14.0：只生成走读旅程（不生成逐处说明）—— 右侧抽屉就是它的产物 -->
     <button id="btnJourney" class="secondary" title="只生成「代码走读旅程」：基础知识点 + 改动简介 + 全量走读顺序（不生成逐处说明），产物在右侧抽屉里看">只生成旅程</button>
     <button id="btnFindings" class="secondary" title="让 AI 按评审规则找问题（bug/安全/并发/性能…），输出结构化发现：严重度+置信度+依据+建议；采纳前只是待处置（草稿），人守门">运行 AI 检查</button>
-    <button id="btnCritic" class="secondary" title="审稿：检查 AI 说明是否「人能看懂、不偷懒」（机械复述 / 空话 / 歧义 / 遗漏），给出意见并可一键重写">审稿<span id="criticBadge" class="cnt-chip"></span></button>
-    <button id="btnCriticFix" class="secondary hidden" title="把审稿判为「建议改进」的说明按意见重写，改完自动复审；只有变好才写回">修正待改进</button>
+    <!-- v2.15.46：默认已在「生成 AI 说明」收尾时自动审稿并改写（成本确认窗里的「质量」勾选）。
+         这两个按钮降级为**补救入口**：换了模型配置想重跑、或想多改几轮时才用。 -->
+    <button id="btnCritic" class="secondary" title="重新审稿：检查说明是否「人能看懂、不偷懒」（机械复述 / 空话 / 歧义 / 遗漏）。生成说明时默认已自动跑过，这里是手动重跑">重新审稿<span id="criticBadge" class="cnt-chip"></span></button>
+    <button id="btnCriticFix" class="secondary hidden" title="多轮改写：把判为「建议改进」的说明按意见重写，改完自动复审；只有变好才写回。自动链路默认只改一轮，这里可以手动多改">多轮改写</button>
     <details class="more-menu" id="moreMenu">
       <summary class="mini" title="回写 MR 评论 / 全部重算 / 清除记录">更多</summary>
       <div class="more-body">
@@ -772,6 +774,12 @@
       <label class="hint">附加产物</label>
       <label id="lblChkJourney"><input type="checkbox" id="chkJourney" checked> 同时生成代码走读旅程（知识点 + 改动简介 + 全量走读顺序，右侧抽屉里看）</label>
       <div class="hint" id="jrGenNote">只想要旅程、不想要逐处说明？关掉本窗后点评审栏的「只生成旅程」。被文件过滤跳过的文件不产生节点。</div>
+    </div>
+    <!-- v2.15.46：质量前置（用户口径：人看到的第一版就该是准确的，不该先生成再手点审稿再手点修正） -->
+    <div class="scope-row" id="qaGroup">
+      <label class="hint">质量</label>
+      <label id="lblChkAutoCritic"><input type="checkbox" id="chkAutoCritic" checked> 完成后自动审稿；判「建议改进」的按意见重写</label>
+      <div class="hint" id="qaNote">审稿会逐处检查机械复述 / 空话 / 歧义 / 漏关键信息；<b>改写只在分数提高时写回</b>，越改越差会保留原稿。<br>成本：审稿约等于把说明再审一遍（每处一次调用）；判「建议改进」的每处再加「重写 + 复审」两次。整体通常是纯生成的 <b>1~3 倍</b>，上面的预估值只算了生成那部分。</div>
     </div>
     <!-- v2.9.0：本次生成的文件过滤（预填设置默认，只影响本次；固定文件/改动时隐藏） -->
     <div class="scope-row" id="skipGroup">

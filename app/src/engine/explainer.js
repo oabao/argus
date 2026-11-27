@@ -888,6 +888,18 @@ function createExplainer(deps) {
     } else if (failCount > 0) {
       job.partial = { failed: failCount, total: files.length };
     }
+    // v2.15.46：勾选「完成后自动审稿并改写」→ 收尾自动入队同 key 的 critic。
+    // 用户口径：人看到的第一版就该是准确的，不该「先生成、再手动点审稿、再手动点修正」。
+    // 链路：generate → critic（判 weak）→ criticfix（只有分数严格提高才写回原文）。
+    // 放**在 journey 之前**入队：说明一出来就先去审，用户更早看到改好的版本。
+    if (payload.autoCritic && !job.error) {
+      try {
+        queue.enqueue('critic', { key, hunkIds: null, force: false, autoFix: true }, '审稿：检查说明是否人看得懂');
+        ctx.report('已入队「审稿」：说明完成后自动执行；判「建议改进」的会按意见重写（更好才写回）');
+      } catch (e) {
+        ctx.report('⚠ 审稿入队失败：' + String(e.message).slice(0, 80));
+      }
+    }
     // v2.14.0：勾选「代码走读旅程」时，说明任务收尾自动串行入队同 key 的 journey 任务
     // （队列并发默认 1，天然串行；payload 带同一套过滤口径，保证旅程分母 === 说明覆盖面）
     if (payload.journey && !job.error) {
