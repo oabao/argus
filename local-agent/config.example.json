@@ -1,6 +1,6 @@
 {
   "_说明": "复制到 ~/.gde-agent/config.json 后按需修改；也可用 GDE_CONFIG 环境变量指向别处",
-  "_agent可选值": "auto | claude | costrict | opencode | codex | custom（auto 按 claude→costrict→opencode→codex 找第一个装了的）",
+  "_agent可选值": "auto | claude | costrict | opencode | codex | dsh | custom（auto 按 claude→costrict→opencode→codex→dsh 找第一个装了的）",
   "agent": "auto",
 
   "reposRoot": "/Users/zmb/WorkBuddy",
@@ -46,6 +46,17 @@
       "env": {},
       "sandbox": "workspace-write",
       "reasoningEffort": "low"
+    },
+    "dsh": {
+      "_说明": "DeepSeek Harness（dsh）。model 在这里无效——headless 没有 --model，模型由 dsh profile 决定",
+      "binPath": "",
+      "model": "",
+      "provider": "deepseek-api",
+      "env": {
+        "DEEPSEEK_API_KEY": "sk-你的-deepseek-key"
+      },
+      "permissionMode": "read-only",
+      "approvalPolicy": "never"
     }
   },
 

@@ -130,6 +130,85 @@ done
 [ -n "$prompt" ] || { echo "error: prompt required (claude)" >&2; exit 1; }
 printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK-CLAUDE"}}}'
 printf '%s\\n' '{"type":"result","is_error":false,"result":"OK-CLAUDE"}'
+`,
+
+  // dsh（DeepSeek Harness）：--profile headless --json 输出 NDJSON 投影。
+  // 这里复刻真实契约（读 dsh-headless 源码 + 实跑确认）：session / status / thinking /
+  // text / tool_call / tool_result / final，失败时 exit 0、错因只在 reason.error 里。
+  'dsh/dsh': `#!/bin/sh
+prompt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile|--permission-mode|--approval-policy|--session-id|--add-dir)
+      [ $# -ge 2 ] || { echo "error: option '$1' argument missing" >&2; exit 1; }
+      shift 2 ;;
+    --json|--help|-h) shift ;;
+    -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
+    *) prompt="$1"; shift ;;
+  esac
+done
+[ -n "$prompt" ] || { echo "error: prompt required" >&2; exit 1; }
+printf '%s\\n' '{"type":"session","sessionId":"session-fake","cwd":"/tmp"}'
+printf '%s\\n' '{"type":"status","phase":"turn_start","turn":1}'
+printf '%s\\n' '{"type":"status","phase":"step_start","turn":1,"step":1}'
+printf '%s\\n' '{"type":"thinking","text":"THINKING-SHOULD-NOT-APPEAR"}'
+printf '%s\\n' '{"type":"tool_call","callId":"c1","tool":"Grep","input":{"pattern":"orderId"}}'
+printf '%s\\n' '{"type":"tool_result","callId":"c1","status":"completed","result":"..."}'
+printf '%s\\n' '{"type":"status","phase":"step_end","turn":1,"step":1,"usage":{"totalTokens":42}}'
+printf '%s\\n' '{"type":"text","text":"OK-DSH"}'
+printf '%s\\n' '{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}'
+printf '%s\\n' '{"type":"final","sessionId":"session-fake","reason":{"kind":"completed"},"text":"OK-DSH"}'
+`,
+
+  // dsh 老版本：不认 --permission-mode / --approval-policy → 应降到第 2 级（只 --json）
+  'dsh-old/dsh': `#!/bin/sh
+prompt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --permission-mode|--approval-policy) echo "error: unknown option '$1'" >&2; exit 1 ;;
+    --profile|--session-id) shift 2 ;;
+    --json) shift ;;
+    -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
+    *) prompt="$1"; shift ;;
+  esac
+done
+[ -n "$prompt" ] || { echo "error: prompt required" >&2; exit 1; }
+printf '%s\\n' '{"type":"session","sessionId":"session-fake","cwd":"/tmp"}'
+printf '%s\\n' '{"type":"text","text":"OK-DSH-OLD"}'
+printf '%s\\n' '{"type":"final","sessionId":"session-fake","reason":{"kind":"completed"},"text":"OK-DSH-OLD"}'
+`,
+
+  // dsh 只发 final、不发 text 事件 → 正文必须靠 final.text 兜底（否则 chars:0 假成功）
+  'dsh-finalonly/dsh': `#!/bin/sh
+prompt=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile|--permission-mode|--approval-policy|--session-id) shift 2 ;;
+    --json) shift ;;
+    -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
+    *) prompt="$1"; shift ;;
+  esac
+done
+[ -n "$prompt" ] || { echo "error: prompt required" >&2; exit 1; }
+printf '%s\\n' '{"type":"session","sessionId":"session-fake","cwd":"/tmp"}'
+printf '%s\\n' '{"type":"final","sessionId":"session-fake","reason":{"kind":"completed"},"text":"OK-DSH-FINALONLY"}'
+`,
+
+  // dsh 缺凭证：真实行为是 exit 0 + reason.kind=error —— 桥接必须判失败，不能当空成功
+  'dsh-nocred/dsh': `#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile|--permission-mode|--approval-policy|--session-id) shift 2 ;;
+    --json) shift ;;
+    -*) shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\\n' '{"type":"session","sessionId":"session-fake","cwd":"/tmp"}'
+printf '%s\\n' '{"type":"status","phase":"turn_start","turn":1}'
+printf '%s\\n' '{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"error","error":{"message":"llm-deepseek: no API key for provider route","code":"MISSING_CREDENTIAL"}}}'
+printf '%s\\n' '{"type":"final","sessionId":"session-fake","reason":{"kind":"error","error":{"message":"llm-deepseek: no API key for provider route","code":"MISSING_CREDENTIAL"}},"text":""}'
+exit 0
 `
 };
 
@@ -154,7 +233,8 @@ const baseCfg = {
     claude: { binPath: '', model: '', provider: 'none', env: {} },
     costrict: { binPath: '', model: '', provider: 'none', env: {} },
     opencode: { binPath: '', model: '', provider: 'none', env: {} },
-    codex: { binPath: '', model: '', provider: 'none', env: {} }
+    codex: { binPath: '', model: '', provider: 'none', env: {} },
+    dsh: { binPath: '', model: '', provider: 'none', env: {}, permissionMode: 'read-only', approvalPolicy: 'never' }
   }
 };
 
@@ -244,6 +324,26 @@ const CASES = [
     expect: { marker: 'OK-CS', degraded: 2 }
   },
   {
+    name: 'dsh（headless --json）→ NDJSON 正常解析，思考过程不进正文、正文不重复',
+    cfg: (c) => { c.agent = 'dsh'; c.agents.dsh.binPath = path.join(ROOT, 'bin/dsh/dsh'); },
+    expect: { marker: 'OK-DSH', degraded: 0, absent: 'THINKING-SHOULD-NOT-APPEAR', once: true }
+  },
+  {
+    name: 'dsh 老版本不认 --permission-mode → 降到第 2 级（1 次降级）',
+    cfg: (c) => { c.agent = 'dsh'; c.agents.dsh.binPath = path.join(ROOT, 'bin/dsh-old/dsh'); },
+    expect: { marker: 'OK-DSH-OLD', degraded: 1 }
+  },
+  {
+    name: 'dsh 只发 final 不发 text → 正文靠 final.text 兜底（不是 chars:0 假成功）',
+    cfg: (c) => { c.agent = 'dsh'; c.agents.dsh.binPath = path.join(ROOT, 'bin/dsh-finalonly/dsh'); },
+    expect: { marker: 'OK-DSH-FINALONLY', degraded: 0 }
+  },
+  {
+    name: 'dsh 缺凭证（exit 0 + reason.error）→ 必须报错，不能当成功',
+    cfg: (c) => { c.agent = 'dsh'; c.agents.dsh.binPath = path.join(ROOT, 'bin/dsh-nocred/dsh'); },
+    expect: { error: /凭据|api key|MISSING_CREDENTIAL/i }
+  },
+  {
     name: 'claude（--allowedTools 可变长，且无预算参数夹在中间）→ 0 次降级',
     cfg: (c) => {
       c.agent = 'claude';
@@ -282,12 +382,19 @@ const CASES = [
   for (const c of CASES) {
     writeCfg(c.cfg);
     const r = parseSse(await post(BODY));
-    const ok = r.errors.length === 0 && r.text.includes(c.expect.marker) && r.degraded === c.expect.degraded;
+    const e = c.expect;
+    // 「必须失败」的用例（dsh 缺凭证这种 exit 0 的假成功）单独走一条判据
+    const ok = e.error
+      ? (r.errors.length > 0 && e.error.test(r.errors.join(' ')))
+      : (r.errors.length === 0 && r.text.includes(e.marker) && r.degraded === (e.degraded || 0)
+        && (!e.absent || !r.text.includes(e.absent))
+        // once：正文里只能出现一次（防止 final.text 把已流过的正文再说一遍）
+        && (!e.once || r.text.split(e.marker).length === 2));
     if (ok) { pass++; console.log(`  ✓ ${c.name}`); }
     else {
       fail++;
       console.log(`  ✗ ${c.name}`);
-      console.log(`      errors=${JSON.stringify(r.errors)} text=${JSON.stringify(r.text.slice(0, 120))} degraded=${r.degraded}（期望 ${c.expect.degraded}）`);
+      console.log(`      errors=${JSON.stringify(r.errors)} text=${JSON.stringify(r.text.slice(0, 160))} degraded=${r.degraded}（期望 ${e.degraded || 0}）`);
       console.log(`      steps=${JSON.stringify(r.steps)}`);
     }
   }

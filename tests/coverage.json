@@ -3130,6 +3130,31 @@
         "tests/checks/c26-suppressed.js"
       ],
       "note": "用户口径：上下文缺失的不要作为问题呈现（不是降级、不是标待核对）。实现：检查收尾对 confidence<high 或 evidence 摘不出『文件:行号』的 draft 发现逐条 verifyOne（只用本地 agent，不用模型自证；agent 不可用整轮跳过并说明），R1 反证→refuted、R2 无证据→unverified，两者都打 suppressed 标记（不删数据）；解析失败（unverified 技术故障）不 suppress。契约层把 suppressed 加进 validateFinding 白名单，findingsSummary 的 total/bySeverity/open 排除它、单列 suppressed 与 suppressedAll，前端发现清单底部给『已自动复核过滤 N 条』折叠区并可点开看证据链。"
+    },
+    {
+      "id": "AG-02",
+      "area": "本地 agent 桥接",
+      "title": "桥接已随包分发后「自动探测」可显式关闭（GDE_BRIDGE_AUTODETECT=0），找不到脚本时仍自解释并列出未尝试位置",
+      "type": "修复",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/agent_bridge_test.js"
+      ],
+      "note": "local-agent/ 并入仓库后，四个相对位置候选通常必然存在 → 用户显式填的路径不生效很难察觉（猜到的脚本总能顶上）。加 GDE_BRIDGE_AUTODETECT=0/false/off/no：只认设置/环境变量/config，不再猜；报错文案把「未尝试的位置」一并列出，避免「我明明有 local-agent/ 啊」的困惑。用例第 4 条据此隔离自动探测，另加第 6 条（默认能命中仓库自带 local-agent/server.js）、第 7 条（关探测不影响显式路径）；端口由固定 1887x 改为运行时取空闲端口，避免上一轮泄漏的桥接进程占住端口让「应该失败」的用例假成功。"
+    },
+    {
+      "id": "AG-03",
+      "area": "本地 agent 桥接",
+      "title": "接入 dsh（DeepSeek Harness）：headless --json 事件流解析、只读权限、exit 0 的失败必须判失败",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c27-dsh.js",
+        "app/test/bridge_compat.js"
+      ],
+      "note": "dsh = DeepSeek 官方开源 agent harness。桥接按 `dsh --profile headless --json --permission-mode read-only --approval-policy never <prompt>` 调用；会话复用走 --session-id。解析 NDJSON 七类事件（session/status/thinking/text/tool_call/tool_result/final），dsh 分支必须排在「{text} 当正文」的兜底之前，否则 thinking 会被当答案吐出去；opencode 的 {type:'text',part:{text}} 不能被同一条分支吞掉（要求顶层 o.text 是字符串）。两个坑：①失败也 exit 0，错因只在 reason.kind=error —— 靠 ctx.fail 判死，否则 chars:0 假成功；②final.text 就是最后一条 assistant 文本、已随 text 事件流过 —— 只在没流式过时兜底，避免正文重复。权限压到 read-only + never（非交互下 approval=ask 会卡住等人批）。模型不能由平台指定（headless 无 --model），cli 降级 4 级（完整 → 去权限 → 去 --json → headless 位置参数）。用例 4 条：正常解析（思考不进正文、正文只出现一次）、老版本不认权限参数降 1 级、只发 final 时靠 final.text 兜底、缺凭证（exit 0 + reason.error）必须报错。"
     }
   ]
 }

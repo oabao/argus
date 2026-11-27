@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.45">
+<link rel="stylesheet" href="/styles.css?v=2.15.46">
 </head>
 <body>
 <header>
@@ -481,7 +481,7 @@
         <input type="checkbox" id="setAgentOn">
         <span><b>用本地 code agent 解读</b>（能读你本机的整个仓库，而不是只看 diff）</span>
       </label>
-      <p class="hint">开启后，「实时解读 / 追问 / 划词分析」交给本地 agent（claude / costrict / opencode / codex）跑：它会自己 Read / Grep / git log，能指到 文件:行。<b>桥接服务会自动启动</b>（本机 127.0.0.1，日志在 data/bridge.log），无需手动执行；agent 请求失败会自动退回上面的模型直连。</p>
+      <p class="hint">开启后，「实时解读 / 追问 / 划词分析」交给本地 agent（claude / costrict / opencode / codex / dsh）跑：它会自己 Read / Grep / git log，能指到 文件:行。<b>桥接服务会自动启动</b>（本机 127.0.0.1，日志在 data/bridge.log），无需手动执行；agent 请求失败会自动退回上面的模型直连。</p>
       <div id="agentBox" class="agent-box hidden">
         <label>桥接地址</label>
         <input id="setAgentUrl" type="text" placeholder="http://127.0.0.1:8790">
@@ -495,6 +495,7 @@
           <option value="costrict">costrict（CoStrict）</option>
           <option value="opencode">opencode</option>
           <option value="codex">codex</option>
+          <option value="dsh">dsh（DeepSeek Harness）</option>
           <option value="custom">custom（桥接里配置的自定义命令）</option>
         </select>
         <label>模型端点预设</label>
@@ -554,6 +555,7 @@
             <option value="costrict">costrict</option>
             <option value="opencode">opencode</option>
             <option value="codex">codex</option>
+            <option value="dsh">dsh</option>
             <option value="custom">custom</option>
           </select>
           <select id="toolAgentPreset" title="模型端点预设（跟主 Agent 用同一份预设清单）">
@@ -1211,7 +1213,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.45"></script>
-<script src="/app.js?v=2.15.45"></script>
+<script src="/preview.js?v=2.15.46"></script>
+<script src="/app.js?v=2.15.46"></script>
 </body>
 </html>

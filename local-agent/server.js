@@ -23,7 +23,7 @@ const { spawn } = require('child_process');
 const PORT = Number(process.env.GDE_PORT || 8790);
 const HOST = '127.0.0.1';
 const CONFIG_PATH = process.env.GDE_CONFIG || path.join(os.homedir(), '.gde-agent', 'config.json');
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 
 // 保证 node 子进程能找到 homebrew / 系统里的 CLI
 process.env.PATH = [
@@ -133,6 +133,19 @@ const PRESETS = {
       return e;
     }
   },
+  // dsh（DeepSeek Harness）自己就是 DeepSeek 官方 harness：只认 DEEPSEEK_API_KEY，
+  // 端点可用 DEEPSEEK_BASE_URL 覆盖。模型不走命令行参数（headless 没有 --model），
+  // 由 dsh profile 里的默认模型决定 —— 所以这里只给 Key，不假装能改模型。
+  'deepseek-api': {
+    label: 'DeepSeek 官方 API（dsh）',
+    forAgents: ['dsh'],
+    model: '',
+    env(apiKey) {
+      const e = {};
+      if (apiKey) e.DEEPSEEK_API_KEY = apiKey;
+      return e;
+    }
+  },
   none: { label: '不套预设（用 CLI 自己的登录态/配置）', forAgents: [], env: () => ({}) }
 };
 
@@ -153,6 +166,8 @@ function sessionArgs(agentName, cfg) {
   if (agentName === 'claude') return ['--resume', id];
   if (agentName === 'costrict') return isCscStyle(cfg) ? ['--resume', id] : ['--session', id];
   if (agentName === 'opencode') return ['--session', id];
+  // dsh：--session-id 采纳指定 Session（未知 id 直接报错，由 runAgent 的「全新会话」兜底级接住）
+  if (agentName === 'dsh') return ['--session-id', id];
   return [];
 }
 
@@ -270,6 +285,44 @@ const AGENTS = {
     }
   },
 
+  // dsh（DeepSeek Harness，DeepSeek 官方开源 agent harness）—— v0.4.2
+  //
+  // headless 是「答一个任务就退出」的 profile，`--json` 把运行过程投影成 NDJSON 事件：
+  //   {type:'session',sessionId,cwd} / {type:'status',phase:turn_start|step_start|step_end|turn_end}
+  //   {type:'thinking',text} / {type:'text',text} / {type:'tool_call',callId,tool,input}
+  //   {type:'tool_result',callId,status,result} / {type:'final',sessionId,reason,text}
+  // 两个坑（实测 + 读 dsh-headless 源码确认）：
+  //   1) 失败也 exit 0 —— 错因只在 status/final 的 reason.kind='error' 里，必须靠 ctx.fail 判死，
+  //      否则会变成 chars:0 的假成功（和 cs 401 一个套路）。
+  //   2) 正文只在 assistant/message 落库后才发 text 事件，final.text 是「最后一条 assistant 文本」，
+  //      已经随 text 事件流过了 —— 所以 final 只在没流式过时兜底，避免正文出现两遍。
+  //
+  // 权限：headless 默认 workspace-write + approval 'ask'，在非交互场景会卡住等人批。
+  // 解读场景要的是「只读、不等人」，所以显式压到 read-only + never（写操作直接被拒，不是被挂起）。
+  dsh: {
+    label: 'dsh（DeepSeek Harness）',
+    bins: ['dsh'],
+    install: 'npm i -g @deepseek-ai/dsh（首次运行需 DEEPSEEK_API_KEY，或用 dsh web 登录一次）',
+    build(prompt, repo, cfg) {
+      const a = ['--profile', 'headless', '--json'];
+      a.push('--permission-mode', cfg.dshPermissionMode || 'read-only');
+      a.push('--approval-policy', cfg.dshApprovalPolicy || 'never');
+      a.push(...sessionArgs('dsh', cfg));
+      a.push(prompt);
+      return a;
+    },
+    buildLadder(prompt, repo, cfg) {
+      const full = this.build(prompt, repo, cfg);
+      // 第 2 级：老版本不认权限参数 → 用 profile 自己的默认权限（可能 workspace-write + ask）
+      const mid = ['--profile', 'headless', '--json', ...sessionArgs('dsh', cfg), prompt];
+      // 第 3 级：连 --json 都不认（很早的版本）→ 纯文本 stdout，正文靠兜底解析接住
+      const bare = ['--profile', 'headless', ...sessionArgs('dsh', cfg), prompt];
+      // 第 4 级：不带 --profile，直接把 headless 当位置参数（`dsh headless "task"` 的写法）
+      const positional = ['headless', ...(cfg.sessionId ? ['--session-id', cfg.sessionId] : []), prompt];
+      return [full, mid, bare, positional];
+    }
+  },
+
   custom: {
     label: '自定义命令（stdout 原样回传）',
     bins: [],
@@ -285,7 +338,7 @@ const AGENTS = {
   }
 };
 
-const AGENT_ORDER = ['claude', 'costrict', 'opencode', 'codex'];
+const AGENT_ORDER = ['claude', 'costrict', 'opencode', 'codex', 'dsh'];
 
 // CoStrict 有两个形态完全不同的 CLI，靠可执行文件名区分（v0.3.3）：
 //   cs  —— opencode 内核：cs run [message..] --format json，输出 {type:'text',part:{text}}
@@ -345,7 +398,7 @@ const DEFAULT_CONFIG = {
   projects: {},
   // 兜底仓库（找不到映射时使用；留空则不兜底）
   defaultRepo: '',
-  // 用哪个 agent：auto（按 AGENT_ORDER 找第一个装了的）| claude | costrict | opencode | codex | custom
+  // 用哪个 agent：auto（按 AGENT_ORDER 找第一个装了的）| claude | costrict | opencode | codex | dsh | custom
   agent: 'auto',
   // 全局 env：对所有 agent 生效（代理等）
   env: {},
@@ -354,7 +407,10 @@ const DEFAULT_CONFIG = {
     claude: { binPath: '', model: '', provider: 'none', env: {} },
     costrict: { binPath: '', model: '', provider: 'none', env: {}, bare: false },
     opencode: { binPath: '', model: '', provider: 'none', env: {}, variant: '' },
-    codex: { binPath: '', model: '', provider: 'none', env: {} }
+    codex: { binPath: '', model: '', provider: 'none', env: {} },
+    // dsh：模型不在这里配（headless 没有 --model），由 dsh profile 的默认模型决定；
+    // permissionMode 默认 read-only（解读只读），approvalPolicy=never（不等交互批准）
+    dsh: { binPath: '', model: '', provider: 'none', env: {}, permissionMode: 'read-only', approvalPolicy: 'never' }
   },
   // claude 单次解读预算上限（美元）
   maxBudgetUsd: 0.35,
@@ -545,6 +601,9 @@ function effectiveConfig(cfg, override) {
     opencodeVariant: o.variant || aCfg.variant || cfg.opencodeVariant || '',
     codexSandbox: aCfg.sandbox || cfg.codexSandbox || 'workspace-write',
     codexReasoningEffort: aCfg.reasoningEffort || cfg.codexReasoningEffort || 'low',
+    // dsh：只读 + 不等批准是解读场景的默认；要让它改代码时在 config 里显式放开
+    dshPermissionMode: aCfg.permissionMode || cfg.dshPermissionMode || 'read-only',
+    dshApprovalPolicy: aCfg.approvalPolicy || cfg.dshApprovalPolicy || 'never',
     // v0.4.0：会话复用（调用方传上次的 sessionId；空 = 新会话）
     sessionId: String(o.sessionId || '').trim().slice(0, 200)
   };
@@ -646,8 +705,9 @@ function describeTool(b) {
 // "statusCode":401}}}，以前被吞成「agent 退出码 1：agent 返回错误」，用户完全无从下手。
 function humanizeAgentError(msg) {
   const m = String(msg == null ? '' : msg).trim() || 'agent 报错';
-  if (/credential|unauthor|401|not logged|login required|api key/i.test(m)) {
-    return m + ' —— 本地 agent 未登录或凭证失效：在终端执行 `cs providers login` 重新登录（或改用 claude / codex），然后重试';
+  if (/credential|unauthor|401|not logged|login required|api key|missing_credential/i.test(m)) {
+    return m + ' —— 本地 agent 未登录或凭证失效：claude/cs 执行 `cs providers login` 重新登录，'
+      + 'dsh 需要 DEEPSEEK_API_KEY（在设置的环境变量里填，或先用 dsh web 登录一次），然后重试';
   }
   if (/timed? ?out|ETIMEDOUT|timeout/i.test(m)) {
     return m + ' —— 可能模型或网络超时：可在设置里调大 agent 超时，或先用较小的文件范围重试';
@@ -702,6 +762,49 @@ function parseLine(line, ctx) {
     return;
   }
   if (o.type === 'system' && o.subtype === 'api_retry') { ctx.step('接口重试中…'); return; }
+
+  // 1.5) dsh（DeepSeek Harness）--json 投影。必须排在最前面的兜底（{text} 原样当正文）之前：
+  //      thinking 事件也带 text 字段，落到兜底会把思考过程当答案吐出去。
+  if (o.type === 'session') return;                    // sessionId 已在上面统一抓取
+  if (o.type === 'status') {
+    const ph = o.phase;
+    if (ph === 'turn_start') ctx.step(`第 ${o.turn || 1} 轮开始`);
+    else if (ph === 'step_start') ctx.step(`第 ${o.step || 1} 步`);
+    else if (ph === 'step_end' && o.usage && o.usage.totalTokens) ctx.step(`已用 ${o.usage.totalTokens} tokens`);
+    else if (ph === 'turn_end' && o.reason && o.reason.kind === 'error') {
+      // dsh 失败也 exit 0：错因只在这里（和 final.reason 同源，取到一次即可）
+      const err = o.reason.error || {};
+      ctx.fail(humanizeAgentError(`${err.message || 'dsh 运行失败'}${err.code ? `（${err.code}）` : ''}`));
+    }
+    return;
+  }
+  if (o.type === 'thinking') { if (o.text && ctx.thinking) ctx.thinking(o.text); return; }
+  // 只认「顶层就是正文」的形态；opencode 的 {type:'text',part:{text}} 走下面第 3 段，别在这儿吞掉
+  if (o.type === 'text' && typeof o.text === 'string') {
+    if (o.text) { ctx.streamed = true; ctx.delta(o.text); }
+    return;
+  }
+  if (o.type === 'tool_call') {
+    ctx.step(describeTool({ name: o.tool, input: o.input || {} }));
+    return;
+  }
+  if (o.type === 'tool_result') {
+    if (o.status === 'error') {
+      const msg = (o.error && (o.error.message || o.error.code)) || String(o.result || '').slice(0, 120);
+      if (msg) ctx.step('工具失败：' + String(msg).slice(0, 100));
+    }
+    return;
+  }
+  if (o.type === 'final') {
+    if (o.reason && o.reason.kind === 'error') {
+      const err = o.reason.error || {};
+      ctx.fail(humanizeAgentError(`${err.message || 'dsh 运行失败'}${err.code ? `（${err.code}）` : ''}`));
+      return;
+    }
+    // final.text 就是最后一条 assistant 文本，正常已随 text 事件流过 —— 只在没流式过时兜底
+    if (o.text && !ctx.streamed) ctx.delta(o.text);
+    return;
+  }
 
   // 2) codex：item.started / item.completed
   if (o.item && (o.type === 'item.started' || o.type === 'item.completed' || o.type === 'item.updated')) {
@@ -914,7 +1017,7 @@ function runWithFallback({ cfg, prompt, repo, onEvent, onDone }) {
     if (i >= order.length) {
       const hint = order.length
         ? `试过 ${[...new Set(tried)].join(' / ')}，都失败了：${lastErr || '未知原因'}`
-        : `没有可用的 agent。请安装 claude / csc / opencode / codex，或在 config.json 里配置 customCmd`;
+        : `没有可用的 agent。请安装 claude / csc / opencode / codex / dsh，或在 config.json 里配置 customCmd`;
       return onDone({ error: hint });
     }
     const name = order[i];

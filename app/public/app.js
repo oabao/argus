@@ -5199,6 +5199,7 @@
     { name: 'glm-anthropic', label: '智谱 GLM（Anthropic 兼容端点）' },
     { name: 'kimi-anthropic', label: '月之暗面 Kimi（Anthropic 兼容端点）' },
     { name: 'openai-compatible', label: 'OpenAI 兼容端点' },
+    { name: 'deepseek-api', label: 'DeepSeek 官方 API（dsh）' },
     { name: 'none', label: '不带预设（只用自定义环境变量）' }
   ];
 
