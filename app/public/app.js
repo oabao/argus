@@ -84,10 +84,16 @@
   const ST_LABEL = { draft: '待处置（草稿）', adopted: '已采纳', dismissed: '已驳回' };
 
   // 全部发现（拍平），按严重度排序；附带 _hid/_li 便于处置时定位原条目
-  function allFindings() {
+  // opts.includeSuppressed：连被自动复核过滤掉的一起取（详情面板与「已过滤」区要用它定位）
+  function allFindings(opts) {
+    const withSup = !!(opts && opts.includeSuppressed);
     const out = [];
     for (const [hid, list] of Object.entries((state.store && state.store.findings) || {})) {
-      (list || []).forEach((f, li) => { f._hid = hid; f._li = li; out.push(f); });
+      (list || []).forEach((f, li) => {
+        f._hid = hid; f._li = li;
+        // v2.15.47：被自动复核判定「证据不足/有反证」的不进主列表（数据仍在，走 suppressedFindings 查）
+        if (withSup || !f.suppressed) out.push(f);
+      });
     }
     const rank = { blocker: 0, major: 1, minor: 2, info: 3 };
     out.sort((a, b) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9));
@@ -95,6 +101,16 @@
   }
   function findingsOf(hunkId) {
     return ((state.store && state.store.findings) || {})[hunkId] || [];
+  }
+  // 被自动复核过滤掉的条目（带原始下标，点开仍能看详情与复核结论）
+  function suppressedFindings() {
+    const out = [];
+    for (const [hid, list] of Object.entries((state.store && state.store.findings) || {})) {
+      (list || []).forEach((f, li) => {
+        if (f && f.suppressed) { f._hid = hid; f._li = li; out.push(f); }
+      });
+    }
+    return out;
   }
 
   // ---------- 基础 ----------
@@ -2342,7 +2358,8 @@
     if (!box) return;
     const id = state.currentHunkId;
     // v2.15.46：带原始下标（filter 后的下标与 findingsOf 对不上，详情/引用都要按原下标定位）
-    const all = findingsOf(id).map((f, li) => ({ f, li })).filter(x => x.f.status !== 'dismissed');
+    const all = findingsOf(id).map((f, li) => ({ f, li }))
+      .filter(x => x.f.status !== 'dismissed' && !x.f.suppressed);
     const cnt = $('cardExpFindCount');
     if (cnt) cnt.textContent = all.length ? '（' + all.length + ' 条）' : '';
     if (!all.length) {
@@ -2777,15 +2794,15 @@
     // v2：本处 AI 发现（若有）
     // v2.15.46：条目改成**整条可点**（打开发现详情弹窗 #fdMask），另给一个「引用到追问」。
     // 起因（用户原话）：卡片里这版是截断的，画词选中信息不全，想去详情还得退回发现清单再点进去。
-    const fs = findingsOf(id);
+    const fs = findingsOf(id).map((f, li) => ({ f, li })).filter(x => x.f && !x.f.suppressed);
     if (fs.length) {
       html += '<div class="card-findings"><div class="cf-title">本处 AI 发现（' + fs.length + ' 条 · 点条目看详情）</div>' +
-        fs.map((f, i) =>
-          `<div class="card-finding" data-find-hid="${esc(id)}" data-find-li="${i}" role="button" tabindex="0" title="打开详情：完整描述、依据、复核记录，可直接采纳/驳回">` +
+        fs.map(({ f, li }) =>
+          `<div class="card-finding" data-find-hid="${esc(id)}" data-find-li="${li}" role="button" tabindex="0" title="打开详情：完整描述、依据、复核记录，可直接采纳/驳回">` +
           `<div class="card-sec"><span class="t" style="background:var(--sev-${f.severity}-soft);color:var(--sev-${f.severity})">${esc(SEV_LABEL[f.severity] || f.severity)} · ${esc(CAT_LABEL[f.category] || f.category)}</span>` +
           `${esc(f.title)}${f.status !== 'draft' ? '（' + esc(ST_LABEL[f.status] || f.status) + '）' : ''}</div>` +
           (f.description ? `<div class="card-sec" style="color:var(--muted)">${esc(f.description)}</div>` : '') +
-          `<div class="cf-acts"><button type="button" class="mini cf-quote" data-quote-li="${i}" title="把这条问题的完整内容（含依据与建议）带进追问框">引用到追问</button>` +
+          `<div class="cf-acts"><button type="button" class="mini cf-quote" data-quote-li="${li}" title="把这条问题的完整内容（含依据与建议）带进追问框">引用到追问</button>` +
           `<span class="cf-more">详情 ›</span></div>` +
           `</div>`
         ).join('') + '</div>';
@@ -3567,7 +3584,15 @@
           (meta.findingsModel ? ` · 发现模型 ${meta.findingsModel}` : '')
         : `尚未生成说明（共 ${total} 处改动可解读）`;
     }
-    $('kbToggle').checked = state.useKb;
+    // v2.15.47：「复核证据不足」记住上次选择（默认开）
+  (function wireAutoVerify() {
+    const box = $('autoVerify');
+    if (!box) return;
+    try { const v = localStorage.getItem('argus_auto_verify'); if (v !== null) box.checked = v !== '0'; } catch (e) { /* 忽略 */ }
+    box.addEventListener('change', () => { try { localStorage.setItem('argus_auto_verify', box.checked ? '1' : '0'); } catch (e) { /* 忽略 */ } });
+  })();
+
+  $('kbToggle').checked = state.useKb;
     updateKbCountLabel();
     updateCriticBadge();   // v2.9.5：审稿待改进数
     // MR 模式：说明生成/知识库不可用（无本地 git），显示 MR 徽章与回写按钮
@@ -6240,7 +6265,9 @@
     return Object.assign({
       repo: state.repo, base: state.base, target: state.target, key: state.key,
       useKb: state.useKb, confirmCost: true, mode, mr: mrParam,
-      skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
+      skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
+      // v2.15.47：检查完自动复核「证据不足」的发现（评审栏开关，默认开）
+      autoVerify: !!(($('autoVerify') || {}).checked)
     }, fndToolsParam(), extra || {});
   }
   // body 里已经带 confirmCost（成本已在确认窗或用户点重试时确认过）；
@@ -6630,9 +6657,9 @@
   // allFindings() 的索引会随排序变化，所以用 (hunkId, 该 hunk 内的下标) 定位，比按 id 稳
   // （findings 存储在 store.findings[hunkId] 数组里，同一个 id 未必全局唯一）。
   async function openFindingAt(hid, li) {
-    const idx = allFindings().findIndex(x => x._hid === hid && x._li === Number(li));
+    const idx = allFindings({ includeSuppressed: true }).findIndex(x => x._hid === hid && x._li === Number(li));
     if (idx < 0) { toast('这条发现已不存在，请刷新'); return; }
-    return openFindingDetail(idx);
+    return openFindingDetail(idx, { includeSuppressed: true });
   }
 
   // 把一条发现的**完整**内容拼进追问框（解决画词/截断导致的信息缺失：
@@ -6678,8 +6705,8 @@
     });
   }
 
-  async function openFindingDetail(idx) {
-    const all = allFindings();
+  async function openFindingDetail(idx, opts) {
+    const all = allFindings(opts);
     const f = all[idx];
     if (!f) { toast('这条发现已不存在，请刷新'); return; }
     fdCur = idx;
@@ -6920,6 +6947,33 @@
           `<button class="mini" data-detail="${idx}" title="查看这条发现的完整证据链（依据 / 反例 / 前提 / 代码）">详情</button>` +
         '</div></div>';
     }).join('') : `<div class="empty">「${esc(SEV_LABEL[state.sevFilter] || state.sevFilter)}」等级下没有发现。点上方「清除筛选」查看全部。</div>`;
+
+    // v2.15.47：被自动复核过滤掉的条目 —— 必须**可查**。
+    // 用户口径是「上下文缺失的不作为问题呈现」，但静默消失会让人以为模型漏报，所以留一个折叠区：
+    // 每条给出原因（有反证 / 搜不到证据）、复核结论原文，还能点开看完整证据链。
+    const sup = suppressedFindings();
+    if (sup.length) {
+      const why = (f) => (f.suppressed && f.suppressed.reason === 'refuted') ? '搜到反证' : '搜不到证据支撑';
+      list.innerHTML += `<details class="fnd-suppressed"><summary>已自动复核过滤 ${sup.length} 条（不作为问题呈现 · 点开看原因）</summary>` +
+        sup.map(f => {
+          const c = (state.store && state.store.contexts) || {};
+          const file = (c[f._hid] && c[f._hid].file) || f.file || '';
+          return `<div class="fitem suppressed">
+            <div class="fi-head">
+              <span class="sev-tag">${esc(SEV_LABEL[f.severity] || f.severity)}</span>
+              <span class="cat-tag">${esc(CAT_LABEL[f.category] || f.category)}</span>
+              <span class="st-tag">已过滤 · ${esc(why(f))}${f.suppressed && f.suppressed.rule ? ' · ' + esc(f.suppressed.rule) : ''}</span>
+            </div>
+            <div class="fi-title">${esc(f.title)}</div>
+            <div class="fi-file">${esc(file)}${f.detectedBy ? ' · ' + esc(f.detectedBy) : ''}</div>
+            ${f.suppressed && f.suppressed.note ? `<div class="fi-desc">复核结论：${esc(f.suppressed.note)}</div>` : ''}
+            <div class="fi-acts"><button class="mini" data-sup-detail="1" data-hid="${esc(f._hid)}" data-li="${f._li}">看完整证据链</button></div>
+          </div>`;
+        }).join('') + '</details>';
+      list.querySelectorAll('button[data-sup-detail]').forEach(btn => {
+        btn.addEventListener('click', () => openFindingAt(btn.dataset.hid, btn.dataset.li));
+      });
+    }
 
     list.querySelectorAll('button[data-act]').forEach(btn => {
       btn.addEventListener('click', () => {

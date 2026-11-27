@@ -3118,6 +3118,18 @@
         "tests/checks/c25-auto-critic.js"
       ],
       "note": "用户口径：人看到的第一版就该准确，不该「先生成→手动点审稿→手动点修正」。实现为队列串行 generate → critic(autoFix) → criticfix(rounds=1)，开关在成本确认窗「质量」里，默认开。两道护栏由 c25 钉住：① autoCritic=false 时绝不偷偷入队审稿（不白花调用费）；② 改写只在分数严格提高时写回（越改越差保留原稿，fixHandler 原有逻辑）。"
+    },
+    {
+      "id": "AQA-02",
+      "area": "AI 评审发现",
+      "title": "检查完自动让 agent 复核「证据不足」的发现：无证据/有反证的不作为问题呈现，但过滤必须可查",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c26-suppressed.js"
+      ],
+      "note": "用户口径：上下文缺失的不要作为问题呈现（不是降级、不是标待核对）。实现：检查收尾对 confidence<high 或 evidence 摘不出『文件:行号』的 draft 发现逐条 verifyOne（只用本地 agent，不用模型自证；agent 不可用整轮跳过并说明），R1 反证→refuted、R2 无证据→unverified，两者都打 suppressed 标记（不删数据）；解析失败（unverified 技术故障）不 suppress。契约层把 suppressed 加进 validateFinding 白名单，findingsSummary 的 total/bySeverity/open 排除它、单列 suppressed 与 suppressedAll，前端发现清单底部给『已自动复核过滤 N 条』折叠区并可点开看证据链。"
     }
   ]
 }

@@ -1927,7 +1927,7 @@ function createApi(deps) {
 
     // ================= v2：AI 评审发现（Findings）生成（+ 多模型并行 + MR 模式） =================
     if (req.method === 'POST' && pathname === '/api/findings/generate') {
-      const { repo, base, target, key, paths, useKb, confirmCost, mode, mr: mrParam } = body;
+      const { repo, base, target, key, paths, useKb, confirmCost, mode, mr: mrParam, autoVerify } = body;
       // v2.10.0：作者填的「本次改动背景」；v2.11.0 超长会先提炼并落盘
       const intentPrep = await intentPreparer.prepare(body.intent, key || '');
       // v2.9.3：mode 三态 —— single（主模型）/ parallel（模型+agent）/ agent（只用本地 agent）
@@ -2035,6 +2035,8 @@ function createApi(deps) {
         mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
         // v2.17：勾选的检查工具清单（null = 未勾选，引擎走 mode 老逻辑）
         tools: checkIds ? { check: checkIds } : null,
+        // v2.15.47：检查完自动让 agent 复核「证据不足」的发现（证据不足的不当作问题呈现）
+        autoVerify: !!autoVerify,
         kbBranchMap, kbWarnings,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
         intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,

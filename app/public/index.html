@@ -131,6 +131,11 @@
     <label class="kb-toggle" id="kbToggleWrap" title="生成说明与提问时自动检索知识库相关片段注入模型上下文">
       <input type="checkbox" id="kbToggle"><span>知识库</span><span id="kbCount" class="kb-count"></span>
     </label>
+    <!-- v2.15.47：检查完自动让本地 agent 复核「证据不足」的发现。
+         用户口径：上下文缺失的不作为问题呈现；但过滤必须可查（发现清单底部有「已过滤 N 条」）。 -->
+    <label class="kb-toggle" id="autoVerifyWrap" title="检查完自动让本地 agent 去仓库搜证据：搜不到证据、或搜到反证的，不作为问题呈现（需要启用本地 agent）。默认开">
+      <input type="checkbox" id="autoVerify" checked><span>复核证据不足</span>
+    </label>
     <span class="spacer"></span>
     <span id="genEstimate" class="estimate"></span>
     <button id="btnGenerate" class="primary" title="为差异生成 AI 改动说明（可先查看成本评估）">生成 AI 说明</button>

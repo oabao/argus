@@ -67,6 +67,16 @@ function validateFinding(raw) {
       verifiedAt: cleanStr(raw.verification.verifiedAt, 40),
       ms: Number(raw.verification.ms) || 0
     } : undefined,
+    // v2.15.47：自动复核判定「不当作问题呈现」的标记。
+    // 注意：**不删数据**，只标记 —— 静默消失会让人以为模型漏报，必须能在「已过滤」里查回来。
+    suppressed: (raw.suppressed && typeof raw.suppressed === 'object') ? {
+      by: cleanStr(raw.suppressed.by, 40),
+      reason: ['refuted', 'unverified'].includes(String(raw.suppressed.reason))
+        ? String(raw.suppressed.reason) : 'unverified',
+      rule: cleanStr(raw.suppressed.rule, 40),
+      note: cleanStr(raw.suppressed.note, 300),
+      at: cleanStr(raw.suppressed.at, 40)
+    } : undefined,
     status: FINDING_STATUS.includes(raw.status) ? raw.status : 'draft',
     foundAt: raw.foundAt || new Date().toISOString()
   };
@@ -171,17 +181,28 @@ function ensureStoreShape(store) {
 }
 
 function findingsSummary(store) {
-  const all = [];
+  const every = [];
   for (const list of Object.values((store && store.findings) || {})) {
-    for (const f of list || []) all.push(f);
+    for (const f of list || []) every.push(f);
   }
+  // v2.15.47：被自动复核过滤掉的不计入任何「待处理/按严重度」口径，
+  // 否则界面会出现「说有 10 条，列表里只有 6 条」的错位。
+  const suppressedAll = every.filter(f => f && f.suppressed);
+  const all = every.filter(f => f && !f.suppressed);
   const bySeverity = { blocker: 0, major: 0, minor: 0, info: 0 };
   for (const f of all) if (bySeverity[f.severity] !== undefined) bySeverity[f.severity]++;
   const open = all.filter(f => f.status === 'draft');
   const adopted = all.filter(f => f.status === 'adopted');
   const dismissed = all.filter(f => f.status === 'dismissed');
   all.sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
-  return { total: all.length, bySeverity, open: open.length, adopted: adopted.length, dismissed: dismissed.length, all };
+  return {
+    total: all.length, bySeverity, open: open.length, adopted: adopted.length, dismissed: dismissed.length,
+    all,
+    // 被过滤的：数量 + 明细（前端「已过滤 N 条」与展开列表用它）
+    suppressed: suppressedAll.length,
+    suppressedRefuted: suppressedAll.filter(f => f.suppressed.reason === 'refuted').length,
+    suppressedAll
+  };
 }
 
 module.exports = {

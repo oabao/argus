@@ -2025,3 +2025,10 @@ button.mini.off-ui:hover { background: transparent; }
 .exp-find .cf-quote { font-size: 11px; padding: 0 7px; line-height: 1.7; }
 .exp-find .cf-more { margin-left: auto; font-size: 11px; color: var(--faint); }
 .exp-find:hover .cf-more { color: var(--primary); }
+
+/* ===== v2.15.47：被自动复核过滤的发现（不作为问题呈现，但必须可查） ===== */
+details.fnd-suppressed { margin-top: 10px; border-top: 1px dashed var(--border-2); padding-top: 8px; }
+details.fnd-suppressed > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+details.fnd-suppressed > summary:hover { color: var(--text); }
+.fitem.suppressed { opacity: .72; border-left: 3px solid var(--border-2); }
+.fitem.suppressed .fi-title { text-decoration: line-through; text-decoration-color: var(--faint); }

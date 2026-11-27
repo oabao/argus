@@ -947,6 +947,16 @@ function createDetector(deps) {
       job.partial = { failed: failCount, total: files.length };
     }
 
+    // v2.15.47：检查完自动复核「证据不足」的发现（只在勾了 autoVerify 且启用本地 agent 时生效）
+    if (payload.autoVerify && !job.error) {
+      try {
+        const ar = await autoVerifyFindings({ store: finalStore, key, repo, limit: 10, ctx });
+        if (ar && ar.note) ctx.report(ar.note);
+      } catch (e) {
+        ctx.report('⚠ 自动复核中断（不影响本次检查结果）：' + String((e && e.message) || e).slice(0, 120));
+      }
+    }
+
     const sum = findingsSummary(finalStore);
     // v2.16.0：失败时把「多少文件没成功 + 为什么 + 旧发现没被动 + 可重试」写清楚；
     // 全成功时这段为空，播报与旧文案逐字相同（不制造噪音）
@@ -969,6 +979,107 @@ function createDetector(deps) {
       if (state.actx) state.actx.cleanup();   // v2.11.1：清掉 .argus/ 参考资料
       if (state.ws) await worktree.releaseAgentWorkspace(state.ws);
     }
+  }
+
+  // ================= v2.15.47：检查完自动复核「证据不足」的发现 =================
+  // 用户口径（2026-11-26）：「大模型提的问题要能让 agent 去搜证据；上下文缺失的不要作为问题呈现」。
+  //
+  // 分工：agent 去仓库搜证据 → 复用 verify.js 的规则判定（R1 反例 → refuted / R2 未验证前提 → need_confirm /
+  // R4 → confirmed）→ 按结论决定「呈现 / 不呈现」。不新造判定逻辑，避免出现两套口径。
+  //
+  // 三条硬规矩（都是踩过的坑）：
+  //   ① **只用 agent 的结论**：agent 不可用就整轮跳过并明说，绝不让模型自己复核自己（自证）；
+  //   ② **不删数据**：不呈现的条目标 suppressed（含原因与结论原文），随时能在「已过滤」里查，
+  //      静默消失会让人以为漏报；
+  //   ③ **技术故障不算判定**：解析失败（status=unverified）不 suppress —— 没查成 ≠ 查无实据。
+  const CITE_RE = /(?:^|[\s(（"'`])([A-Za-z0-9_./@+-]+\.[A-Za-z0-9]{1,10}:\d+)/;
+
+  // 「证据不足」= 没写依据 / 置信不是 high / 依据里摘不出「文件:行号」
+  function lacksEvidence(f) {
+    const ev = String((f && f.evidence) || '').trim();
+    if (!ev) return true;
+    if (String((f && f.confidence) || '') !== 'high') return true;
+    return !CITE_RE.test(ev);
+  }
+
+  async function autoVerifyFindings({ store, key, repo, limit, ctx }) {
+    const verifyMod = require('./verify');
+    const settings = llm.loadSettings ? llm.loadSettings() : {};
+    const agentOn = !!(agent && settings.agentEnabled);
+    if (!agentOn) {
+      return { note: '未启用本地 agent，已跳过自动复核（不用模型自证；要这项就在设置里开启「用本地 code agent 解读」）', touched: 0 };
+    }
+    // 候选：仍未处置、还没复核过、且证据不足
+    const cands = [];
+    for (const [hid, list] of Object.entries(store.findings || {})) {
+      (list || []).forEach((f, i) => {
+        if (!f || f.status !== 'draft' || f.suppressed) return;
+        if (f.verification && f.verification.status && f.verification.status !== 'unverified') return;
+        if (!lacksEvidence(f)) return;
+        cands.push({ hid, i, f });
+      });
+    }
+    if (!cands.length) return { note: '自动复核：没有「证据不足」的发现需要复核', touched: 0 };
+    const targets = cands.slice(0, Math.max(1, Math.min(20, Number(limit) || 10)));
+    const finder = async (prompt) => {
+      const r = await agent.ask({ repo, question: prompt, mode: 'verify' });
+      if (r && r.answer) return r.answer;
+      throw new Error((r && r.error) || '本地 agent 没有返回内容');
+    };
+    let confirmed = 0, refuted = 0, needConfirm = 0, failed = 0;
+    const changed = new Map();     // hid -> findings 数组（整列替换，保持 mergeSave 的语义）
+    ctx.report(`自动复核 ${targets.length}/${cands.length} 条「证据不足」的发现（复核方：本地 agent，会去仓库搜证据）`);
+    for (const t of targets) {
+      if (ctx.isCanceled && ctx.isCanceled()) break;
+      const c = (store.contexts || {})[t.hid] || {};
+      let v;
+      try {
+        v = await verifyMod.verifyOne(
+          { finder, judge: null, verifierType: 'agent', verifierName: '本地 agent', judgeType: 'rule', judgeName: 'rule' },
+          t.f, { file: c.file || t.f.file || '', diffText: c.diffText || '', repo }, {}
+        );
+      } catch (e) {
+        failed++;
+        ctx.report(`  ⚠ 复核失败（不影响这条发现，按未核实处理）：${String(e.message).slice(0, 100)}`);
+        continue;
+      }
+      const nf = Object.assign({}, t.f, { verification: v });
+      const st = String(v && v.status || '');
+      if (st === 'refuted') {
+        nf.suppressed = { by: 'auto-verify', reason: 'refuted', rule: v.rule || '', note: String(v.note || '').slice(0, 200), at: new Date().toISOString() };
+        refuted++;
+        ctx.report(`  ✗ 过滤「${String(t.f.title || '').slice(0, 24)}」：搜索到反证（${v.rule || 'R1'}）`);
+      } else if (st === 'need_confirm') {
+        // 搜不到证据支撑 = 上下文缺失 → 按用户口径**不作为问题呈现**，但保留可查
+        nf.suppressed = { by: 'auto-verify', reason: 'unverified', rule: v.rule || '', note: String(v.note || '').slice(0, 200), at: new Date().toISOString() };
+        needConfirm++;
+        ctx.report(`  ✗ 过滤「${String(t.f.title || '').slice(0, 24)}」：搜不到证据支撑（${v.rule || 'R2'}），不当作问题呈现`);
+      } else if (st === 'confirmed') {
+        confirmed++;
+      } else {
+        // unverified（解析失败等）：技术故障，不算「查无实据」——保留原样，别丢
+        failed++;
+        ctx.report(`  ⚠ 复核未得出结论（按未核实保留）：${String(t.f.title || '').slice(0, 24)}`);
+        continue;
+      }
+      // 就地改 store：后面 findingsSummary(finalStore) 要统计到「已过滤」，
+      // 只改副本再落盘会让内存里的数字和界面对不上。
+      const arr = store.findings[t.hid] || (store.findings[t.hid] = []);
+      arr[t.i] = nf;
+      changed.set(t.hid, arr);
+    }
+    // 落盘：只覆盖被动过的 hunk 的发现列
+    if (changed.size) {
+      const findingsPatch = {};
+      for (const [hid, list] of changed) findingsPatch[hid] = list;
+      await mergeSave(artifacts, key, { findings: findingsPatch });
+    }
+    const filtered = refuted + needConfirm;
+    const note = `自动复核完成：确认 ${confirmed} 条、过滤 ${filtered} 条` +
+      (refuted ? `（其中反证 ${refuted}` + (needConfirm ? `、证据不足 ${needConfirm}` : '') + '）' : '') +
+      (failed ? `、${failed} 条未能判定（按未核实保留）` : '') + '；被过滤的可在「已过滤」里查';
+    ctx.report(note);
+    return { note, touched: targets.length, confirmed, refuted, needConfirm, failed };
   }
 
   queue.on('findings', handler);
