@@ -3192,6 +3192,18 @@
         "tests/ui/u16-card-find-actions.js"
       ],
       "note": "用户实测两处：①放大态左栏点「详情 ›」没反应；②点「引用到追问」把整条发现（标题/位置/问题/依据/建议/指令）一股脑塞进输入框，用户还要补自己的问题，前面压一大坨，还会冲掉已打的字。根因：①bindCardFindings 只选 .card-finding（常态说明卡），放大态左栏条目 class 是 .exp-find → 整条与「详情 ›」都没绑事件；②quoteFinding 直接 input.value = 整段。做法：绑定扩到 .card-finding,.exp-find（两种形态 data-find-hid/li 一致）；引用改为 setCardRef({kind:'finding', text:完整内容, label:'【严重度·类别】标题 · 文件'})，引用条只显示一行摘要、全文挂 title，输入框留空或保留用户草稿；发送时按类型拼装（新增 buildAskQuestion）。顺带修掉两个既有问题：原来「AI 说明」也被套 ``` 代码围栏发给模型；withCardRef 是从未被调用的死代码，与 doAsk 内联拼装是两份口径，现已收敛成 buildAskQuestion 一份。u16 15 条（详情可开、输入框留空、摘要一行、title 有全文、草稿不被冲、/api/ask 请求体含完整内容且只有一段材料、发送后清空）。 v2.15.49 复盘后改成**事件委托**（治本）：病根是「同一语义两份渲染，各自按自己的 class 重新绑定」——v2.15.46 只改了常态 .card-finding，放大态 .exp-find 漏绑；而 u8 只覆盖常态，测试也拦不住。现在在 #card 上委托一次、按属性（data-find-hid + data-find-li）找条目，任何新增形态只要带这两个属性就自动可用，不再依赖「某个 render 记得调用绑定」（幂等，重复调用不重复绑）。u16 新增一条断言直接验这个机制：现插一个「假想的新形态」节点，点击应能打开详情。 v2.15.50：用户要求「不准跟着实现写」。补 tests/acceptance/{README,card-find-actions}.md（模板 + 24 条用户视角验收点 + 形态矩阵），u16 按清单重写为 31 条（断言名带编号，定位改用 data-find-hid 属性 + 按钮文案，不认实现里的 class）。清单首跑即抓出 E1：常态卡显示已驳回的发现、放大态不显示（两处过滤口径不一致），已统一为「驳回的与自动过滤的都不算本处发现」。三处反向验证（改回漏绑 → A4/A7 红；改回塞满输入框 → A6/C1/C3/C4/C5 红；改回旧过滤 → E1 红），证明断言抓得住问题而非给实现背书。"
+    },
+    {
+      "id": "INTENT-SCOPE",
+      "area": "AI 说明",
+      "title": "「本次改动背景」草稿按 (仓库+基准分支+目标分支) 隔离：切分支不串、切回来还在",
+      "type": "修复",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u17-intent-scope.js"
+      ],
+      "note": "用户实测（截图）：切了分支，成本确认窗里的「本次改动背景」还是上一个分支填的内容 → 把错误背景送进模型上下文，拿 A 分支的目标去评 B 分支的改动，必然出「偏离需求」类误报。根因：浏览器端草稿记忆只按仓库存（localStorage 键 crv_intent:<repo>），切分支照样命中。修法：键扩成 crv_intent:<repo>::<base>::<target>，读写 5 处调用点全部带分支（生成窗 / 检查窗 / currentIntent 兜底 / 两处写入）；旧键不再读取并顺手清掉（分不清所属分支，宁可空着让用户重填）。服务端 meta.intent 本来按 key(repo,base,target) 隔离，不受影响。u17 按 tests/acceptance/intent-scope.md 写（10 通过 1 跳过）：A1 切分支为空、C1 不填直接生成时发给服务端的 intent 为空（并旁证系统确实提醒过「没填背景」）、A2 切回恢复、D1 同分支不清空、B1/B2 检查侧与生成侧一致且共用一份。修复前 A1/C1/B1 三条红，即为反向验证。A3（只换 base）因测试仓库只有一个 base 无法构造，已在用例里显式 skip 并注明由键含 base 字段保证。"
     }
   ]
 }

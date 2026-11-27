@@ -3842,7 +3842,8 @@
     $('txtSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
     $('skipNote').textContent = '';
     // v2.10.0：预填上次填过的「本次改动背景」（本评审产物里的优先，其次按仓库记的草稿）
-    $('genIntent').value = String((state.store && state.store.meta && state.store.meta.intent) || readIntentMem(state.repo) || '');
+    $('genIntent').value = String((state.store && state.store.meta && state.store.meta.intent)
+      || readIntentMem(state.repo, state.base, state.target) || '');
     syncIntentCount('genIntent', 'genIntentCount');
     if (!fixedOnly) {
       document.querySelector('input[name="genScope"][value="' + (scopeAll ? 'all' : 'missing') + '"]').checked = true;
@@ -4099,7 +4100,7 @@
       const skip = costSkipParams(); // v2.9.0：本次过滤（只影响本次，不回写设置）
       // v2.10.0：关窗前取走「本次改动背景」（关了就取不到了）
       const intent = ($('genIntent').value || '').trim();
-      writeIntentMem(state.repo, intent);
+      writeIntentMem(state.repo, state.base, state.target, intent);
       // v2.15.40：记住这个项目的选择（写失败只 toast，不阻断生成）
       if ($('chkGenRemember').checked && state.genPicks.length) saveProjectDefaults('explain', state.genPicks);
       closeModal($('costMask'));
@@ -4959,14 +4960,27 @@
       else localStorage.removeItem(skipMemKey(repo));
     } catch (e) { /* 隐私模式忽略 */ }
   }
-  // v2.10.0：本次改动背景（意图）——按仓库记住草稿；生成后还会存进产物 meta 长期保留
-  function readIntentMem(repo) {
-    try { return localStorage.getItem('crv_intent:' + String(repo || '')) || ''; } catch (e) { return ''; }
+  // v2.10.0：本次改动背景（意图）——记住草稿；生成后还会存进产物 meta 长期保留
+  //
+  // v2.15.51（用户实测）：草稿原来只按**仓库**存（crv_intent:<repo>），切了分支照样读出来 →
+  // 把上一个分支的「本次改动背景」带进模型上下文，拿 A 分支的目标去评 B 分支的改动，必然误报。
+  // 现在按 (repo, base, target) 隔离：换了比较就等于换了题目，草稿必须分开。
+  // 老 key 不再读取 —— 它分不清属于哪个分支，宁可空着让用户重填（留一份脏数据比重填更贵）。
+  function intentMemKey(repo, base, target) {
+    const r = String(repo || '');
+    const b = String(base || (state && state.base) || '').trim();
+    const t = String(target || (state && state.target) || '').trim();
+    return 'crv_intent:' + r + '::' + b + '::' + t;
   }
-  function writeIntentMem(repo, text) {
+  function readIntentMem(repo, base, target) {
+    try { return localStorage.getItem(intentMemKey(repo, base, target)) || ''; } catch (e) { return ''; }
+  }
+  function writeIntentMem(repo, base, target, text) {
     try {
-      if (text) localStorage.setItem('crv_intent:' + String(repo || ''), text);
-      else localStorage.removeItem('crv_intent:' + String(repo || ''));
+      const k = intentMemKey(repo, base, target);
+      if (text) localStorage.setItem(k, text); else localStorage.removeItem(k);
+      // 顺手清掉旧版「只按仓库」的老键（分不清所属分支，留着只会在下次被误读）
+      if (repo) localStorage.removeItem('crv_intent:' + String(repo));
     } catch (e) { /* 隐私模式忽略 */ }
   }
   // v2.11.0：字数提示 —— 超过 2000 会由服务端提炼成要点（原文落盘，不会丢）
@@ -4987,7 +5001,8 @@
   function currentIntent() {
     const el = $('genIntent');
     if (el && !$('costMask').classList.contains('hidden')) return el.value.trim();
-    return String((state.store && state.store.meta && state.store.meta.intent) || readIntentMem(state.repo) || '').trim();
+    return String((state.store && state.store.meta && state.store.meta.intent)
+      || readIntentMem(state.repo, state.base, state.target) || '').trim();
   }
   // 本次变更文件 → 它们所在的目录（含各级父目录）
   function dirsOfFiles(files) {
@@ -6478,7 +6493,7 @@
     // v2.12.1：同样先确认「没填背景」；取消可回到本确认窗继续填
     confirmIntentOrRun('fnd', async () => {
       const intent = ($('fndIntent').value || '').trim();   // v2.10.0：关窗前取走
-      writeIntentMem(state.repo, intent);
+      writeIntentMem(state.repo, state.base, state.target, intent);
       const mode = currentFindingsMode();
       // v2.15.40：记住这个项目的选择（写失败只 toast，不阻断检查）
       if ($('chkFndRemember').checked && state.fndPicks.length) saveProjectDefaults('check', state.fndPicks);
@@ -6494,7 +6509,8 @@
     // v2.9.7：记住这个仓库上次的排除目录
     $('txtFndSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
     // v2.10.0：预填上次填过的「本次改动背景」
-    $('fndIntent').value = String((state.store && state.store.meta && state.store.meta.intent) || readIntentMem(state.repo) || '');
+    $('fndIntent').value = String((state.store && state.store.meta && state.store.meta.intent)
+      || readIntentMem(state.repo, state.base, state.target) || '');
     syncIntentCount('fndIntent', 'fndIntentCount');
     $('fndSkipNote').textContent = '';
     $('fndGoBody').innerHTML = '<div>估算中…</div>';
