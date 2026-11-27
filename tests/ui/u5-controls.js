@@ -291,6 +291,22 @@ function signalsOf(a, b, ev) {
   return out;
 }
 
+// 抗跳转的 evaluate：导出/报告这类控件走 window.location 直跳（u5 已用 204 拦下，
+// 但拦截生效前那一刻上下文可能被销毁）。resetUi 紧跟在点击之后，撞上就会抛
+// 「Execution context was destroyed」→ 整组用例中断（表现为跑到一半就停了，不是断言失败）。
+// 只对这一类环境错误等一拍重试；其它异常照抛，不吞真失败。
+async function safeEval(pg, fn, arg) {
+  try {
+    return await pg.evaluate(fn, arg);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (!/Execution context was destroyed|Target closed|navigat/i.test(msg)) throw e;
+    try { await pg.waitForLoadState('domcontentloaded'); } catch (_) { /* 忽略 */ }
+    await pg.waitForTimeout(250);
+    return await pg.evaluate(fn, arg);
+  }
+}
+
 // 收尾复位：关掉所有弹窗/浮卡、清 toast、回到顶部（不动 localStorage 与业务状态）
 async function resetUi(pg) {
   // v2.15.23：**先按 Esc 让应用自己把弹窗关掉**，再兜底隐藏剩下的。
@@ -300,7 +316,7 @@ async function resetUi(pg) {
   // 于是出现「treeMask 打开后中心命中的是 settingsMask 的 row」这种随机假红。
   // 按 Esc 走的是真实关闭路径（一次关一层），栈始终一致。
   for (let i = 0; i < 6; i++) {
-    const open = await pg.evaluate(() => [...document.querySelectorAll('.mask')]
+    const open = await safeEval(pg, () => [...document.querySelectorAll('.mask')]
       .filter(m => !m.classList.contains('hidden') && getComputedStyle(m).display !== 'none').length);
     if (!open) break;
     await pg.keyboard.press('Escape');
@@ -309,14 +325,14 @@ async function resetUi(pg) {
   // 旅程抽屉不是 .mask（非模态），resetUi 原来只把它 classList.add('hidden')，
   // 应用里的 jr.open 仍是 true —— 下一次点 #jrTab 走的是「关闭」分支，而抽屉早就被藏起来了，
   // 于是「点了没反馈」。这里改成先点它自己的「收起」，让状态和 DOM 一致。
-  await pg.evaluate(() => {
+  await safeEval(pg, () => {
     const d = document.getElementById('jrDrawer');
     if (d && !d.classList.contains('hidden')) {
       const b = document.getElementById('jrClose');
       if (b) b.click(); else d.classList.add('hidden');
     }
   });
-  await pg.evaluate(() => {
+  await safeEval(pg, () => {
     document.querySelectorAll('.mask').forEach(m => {
       m.classList.add('hidden');
       // forceOpen() 会把 z-index 提到 2400 让「本该由前置数据打开」的遮罩可见。
