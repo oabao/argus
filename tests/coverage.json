@@ -2863,7 +2863,7 @@
       "cases": [
         "app/test/agent_bridge_test.js"
       ],
-      "note": "线上问题：桥接脚本放在另一个项目目录时，原探测只认 config.yaml + 两个写死相对路径 → 必然落空 → 每次解读静默退回模型直连，界面只闪一条「没找到本地 agent 桥接脚本」。修法：新增设置项「桥接脚本路径」（settings.agentScript）+ 环境变量 GDE_BRIDGE_SCRIPT，候选列表按「设置 → 环境变量 → config.yaml → 包内 local-agent → 同级 gitlab-diff-explainer → cwd」解析，且每次调用重新读设置（改完立即生效）；找不到时错误文案给出「去哪填」+「已尝试哪些路径」，/api/agent/status 额外回传 script 便于排障。agent_bridge_test 5 条：设置生效并自动拉起（autoStarted=true、/status 读到 agents）、已在跑不重复 spawn、设置路径失效回退 config、全找不到时报错含设置指引与已尝试路径、环境变量可用。"
+      "note": "线上问题：桥接脚本放在另一个项目目录时，原探测只认 config.yaml + 两个写死相对路径 → 必然落空 → 每次解读静默退回模型直连，界面只闪一条「没找到本地 agent 桥接脚本」。修法：新增设置项「桥接脚本路径」（settings.agentScript）+ 环境变量 GDE_BRIDGE_SCRIPT，候选列表按「设置 → 环境变量 → config.yaml → 包内 local-agent → 同级 gitlab-diff-explainer → cwd」解析，且每次调用重新读设置（改完立即生效）；找不到时错误文案给出「去哪填」+「已尝试哪些路径」，/api/agent/status 额外回传 script 便于排障。agent_bridge_test 7 条：设置生效并自动拉起（autoStarted=true、/status 读到 agents）、已在跑不重复 spawn、设置路径失效回退 config、全找不到时报错含设置指引与已尝试路径、环境变量可用、（v2.15.46 桥接并入仓库后新增）默认自动探测命中仓库自带 local-agent/server.js、GDE_BRIDGE_AUTODETECT=0 时显式路径照常生效且候选不再含猜测项。用例端口改为运行时取空闲端口（固定端口会被上一轮泄漏的桥接进程占住，让「应该失败」的用例假装成功）。"
     },
     {
       "id": "LOG-01",

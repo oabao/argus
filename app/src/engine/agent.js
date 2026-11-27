@@ -17,15 +17,25 @@ function createAgent(deps) {
   // 自动探测必然落空 → 每次解读都退回模型直连，只在界面上闪一条「没找到桥接脚本」。
   // 现在改成「先看设置界面填的路径，再看环境变量，再看 config.yaml，最后才猜相对位置」，
   // 并且每次调用都重新读设置（用户在设置里改完立刻生效，不用重启）。
-  function bridgeCandidates() {
+  // v2.15.46：桥接脚本已随包分发（local-agent/ 就在仓库里），四个「猜」的候选通常必然存在。
+  // 副作用是「显式指定的路径不生效」会变得很难察觉——猜到的脚本总是能顶上，用户以为用的是自己那份。
+  // 想锁死来源时设 GDE_BRIDGE_AUTODETECT=0：只认设置/环境变量/config，不再猜。
+  function autoDetectOn() {
+    const v = String(process.env.GDE_BRIDGE_AUTODETECT || '').trim().toLowerCase();
+    return !['0', 'false', 'off', 'no'].includes(v);
+  }
+  // 拆分：explicit（用户显式给的，永远参与）与 guessed（相对位置猜的，可被关掉）
+  function bridgeSources() {
     let fromSettings = '';
     // 设置文件读坏了就当「没填」，继续走后面的探测；这里不该把整个桥接启动搞挂。
     try { fromSettings = String((llm.loadSettings() || {}).agentScript || '').trim(); }
     catch (e) { fromSettings = ''; /* silent-ok: 设置读取失败按未配置处理，后续候选路径仍可命中 */ }
-    const list = [
+    const explicit = [
       fromSettings,
       String(process.env.GDE_BRIDGE_SCRIPT || '').trim(),
-      config && config.agent && config.agent.bridgeScript,
+      config && config.agent && config.agent.bridgeScript
+    ];
+    const guessed = [
       // 包内布局：<包根>/app/src/engine → <包根>/local-agent/server.js
       path.join(__dirname, '..', '..', '..', 'local-agent', 'server.js'),
       // 源码布局：diff-review-v2/app/src/engine → 同级 gitlab-diff-explainer/local-agent/server.js
@@ -34,14 +44,21 @@ function createAgent(deps) {
       path.join(process.cwd(), 'local-agent', 'server.js'),
       path.join(process.cwd(), '..', 'gitlab-diff-explainer', 'local-agent', 'server.js')
     ];
-    const seen = new Set();
-    return list.filter(p => {
-      if (!p) return false;
-      const s = String(p);
-      if (seen.has(s)) return false;
-      seen.add(s);
-      return true;
-    });
+    const dedupe = (arr) => {
+      const seen = new Set();
+      return arr.filter(p => {
+        if (!p) return false;
+        const s = String(p);
+        if (seen.has(s)) return false;
+        seen.add(s);
+        return true;
+      });
+    };
+    return { explicit: dedupe(explicit), guessed: dedupe(guessed) };
+  }
+  function bridgeCandidates() {
+    const { explicit, guessed } = bridgeSources();
+    return autoDetectOn() ? explicit.concat(guessed) : explicit;
   }
   function bridgeScript() {
     return bridgeCandidates().find(p => {
@@ -100,11 +117,16 @@ function createAgent(deps) {
     const script = bridgeScript();
     if (!script) {
       // 报错要能自解释：把「去哪里填」和「试过哪些路径」一起给出来，否则用户只能猜。
+      // 自动探测被关掉时，把被跳过的位置也列出来——否则用户会以为「我明明有 local-agent/ 啊」。
+      const { guessed } = bridgeSources();
+      const skipped = autoDetectOn() ? '' : '（GDE_BRIDGE_AUTODETECT=0 已关闭自动探测，以下位置未尝试：' + guessed.join(' | ') + '）';
+      const tried = bridgeCandidates();
+      const triedText = tried.length ? tried.join(' | ') : '（未配置任何脚本路径）';
       return {
         ok: false,
         error: '没找到本地 agent 桥接脚本：请在「设置 → 用本地 code agent 解读 → 桥接脚本路径」填绝对路径' +
           '（也可用环境变量 GDE_BRIDGE_SCRIPT 或 config.yaml 的 agent.bridgeScript）。已尝试：' +
-          bridgeCandidates().join(' | ')
+          triedText + skipped
       };
     }
     if (bridgeStarting) return bridgeStarting;
@@ -382,6 +404,8 @@ function createAgent(deps) {
   return {
     agentConfig, agentStatus, agentExplain, agentExplainWith, agentRunnerOf, reviewAgentsInUse,
     mainRunner, agentToolEntries, aiAnswer, stopBridgeChild, setRoot, resolveAgentTimeoutMs,
+    // v2.15.46：解析结果是可诊断的（「我到底会用哪份脚本」），测试也靠它免去真去 spawn
+    bridgeScript, bridgeCandidates,
     // v2.12.0：会话复用（便于测试/运维排查）
     pickSession, recordSession, dropSession, SESSION_TTL_MS, SESSION_MAX_USES
   };

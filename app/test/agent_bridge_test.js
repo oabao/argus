@@ -36,6 +36,19 @@ http.createServer((req, res) => {
 function makeSettingsFile(dir, obj) {
   fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(obj, null, 2), 'utf8');
 }
+// 端口不能写死：上一轮跑挂掉留下的桥接进程会占着固定端口，让「应该失败」的用例假装成功。
+// 每次现取一个当前空闲的端口，跑完由 stopBridgeChild 收尾。
+const net = require('net');
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
 function mkAgent(dir, config) {
   const cache = { s: JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')) };
   const llm = {
@@ -64,14 +77,15 @@ function mkAgent(dir, config) {
     const dir1 = path.join(root, 'd1'); fs.mkdirSync(dir1);
     makeSettingsFile(dir1, Object.assign({}, base, { agentScript: fakeScript }));
     const { agent } = mkAgent(dir1);
-    const r = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:18871' });
+    const port1 = await freePort();
+    const r = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:' + port1 });
     await ok('1 设置里的 agentScript 生效并被自动拉起（autoStarted=true，script 指向它）', () => {
       assert.strictEqual(r.ok, true, 'agentStatus 应成功：' + JSON.stringify(r));
       assert.strictEqual(r.autoStarted, true, '首次应是自己拉起的');
       assert.strictEqual(r.script, fakeScript, 'script 应指向设置里的路径');
       assert.deepStrictEqual(r.agents, ['fake-agent'], '应读到假桥接的 /status 内容');
     });
-    const r2 = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:18871' });
+    const r2 = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:' + port1 });
     await ok('2 桥接已在跑时不再重复拉起（autoStarted=false）', () => {
       assert.strictEqual(r2.ok, true);
       assert.strictEqual(r2.autoStarted, false, '第二次不应再 spawn');
@@ -85,7 +99,8 @@ function mkAgent(dir, config) {
     const dir2 = path.join(root, 'd2'); fs.mkdirSync(dir2);
     makeSettingsFile(dir2, Object.assign({}, base, { agentScript: path.join(root, 'nope', 'server.js') }));
     const { agent } = mkAgent(dir2, { agent: { bridgeScript: fakeScript } });
-    const r = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:18872' });
+    const port2 = await freePort();
+    const r = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:' + port2 });
     await ok('3 设置里的路径失效时回退到 config.agent.bridgeScript', () => {
       assert.strictEqual(r.ok, true, '应回退成功：' + JSON.stringify(r));
       assert.strictEqual(r.script, fakeScript, 'script 应回退到 config 里的路径');
@@ -95,20 +110,27 @@ function mkAgent(dir, config) {
   }
 
   // 3) 哪儿都找不到 → 报错必须能自解释（说明去哪填 + 试过哪些路径）
+  //    注意：桥接脚本已随包分发到 <仓库>/local-agent/，相对位置探测通常必然命中，
+  //    所以这里必须显式关掉自动探测，才是真的「哪儿都没有」。
   {
     const dir3 = path.join(root, 'd3'); fs.mkdirSync(dir3);
     makeSettingsFile(dir3, Object.assign({}, base, { agentScript: '' }));
     const prevEnv = process.env.GDE_BRIDGE_SCRIPT;
+    const prevAuto = process.env.GDE_BRIDGE_AUTODETECT;
     delete process.env.GDE_BRIDGE_SCRIPT;
+    process.env.GDE_BRIDGE_AUTODETECT = '0';
     const { agent } = mkAgent(dir3, {});
-    const r = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:18873' });
+    const port3 = await freePort();
+    const r = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:' + port3 });
     await ok('4 找不到桥接脚本时报错指明「设置 → 桥接脚本路径」并列出已尝试的路径', () => {
       assert.strictEqual(r.ok, false);
       assert.ok(/没找到本地 agent 桥接脚本/.test(r.error), '错误文案应包含「没找到本地 agent 桥接脚本」');
       assert.ok(/桥接脚本路径/.test(r.error), '应指引到设置界面的「桥接脚本路径」');
       assert.ok(/已尝试/.test(r.error), '应列出尝试过的路径');
       assert.ok(/local-agent[\\/]server\.js/.test(r.error), '列出的路径里应有 local-agent/server.js');
+      assert.ok(/GDE_BRIDGE_AUTODETECT=0/.test(r.error), '应说明自动探测被关掉、哪些位置没试');
     });
+    if (prevAuto === undefined) delete process.env.GDE_BRIDGE_AUTODETECT; else process.env.GDE_BRIDGE_AUTODETECT = prevAuto;
     if (prevEnv !== undefined) process.env.GDE_BRIDGE_SCRIPT = prevEnv;
   }
 
@@ -119,7 +141,8 @@ function mkAgent(dir, config) {
     const prevEnv = process.env.GDE_BRIDGE_SCRIPT;
     process.env.GDE_BRIDGE_SCRIPT = fakeScript;
     const { agent } = mkAgent(dir4, {});
-    const r = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:18874' });
+    const port4 = await freePort();
+    const r = await agent.agentStatus('', { bridgeUrl: 'http://127.0.0.1:' + port4 });
     await ok('5 环境变量 GDE_BRIDGE_SCRIPT 可作为脚本来源', () => {
       assert.strictEqual(r.ok, true, JSON.stringify(r));
       assert.strictEqual(r.script, fakeScript);
@@ -127,6 +150,41 @@ function mkAgent(dir, config) {
     agent.stopBridgeChild();
     if (prevEnv === undefined) delete process.env.GDE_BRIDGE_SCRIPT; else process.env.GDE_BRIDGE_SCRIPT = prevEnv;
     await new Promise(r => setTimeout(r, 300));
+  }
+
+  // 6) 桥接已随包分发 → 默认自动探测就能命中仓库内的 local-agent/server.js，不用手填
+  {
+    const dir6 = path.join(root, 'd6'); fs.mkdirSync(dir6);
+    makeSettingsFile(dir6, Object.assign({}, base, { agentScript: '' }));
+    const prevEnv = process.env.GDE_BRIDGE_SCRIPT;
+    const prevAuto = process.env.GDE_BRIDGE_AUTODETECT;
+    delete process.env.GDE_BRIDGE_SCRIPT;
+    delete process.env.GDE_BRIDGE_AUTODETECT;
+    const { agent } = mkAgent(dir6, {});
+    await ok('6 默认自动探测命中仓库自带的 local-agent/server.js（随包分发后无需手填）', () => {
+      const s = agent.bridgeScript();
+      assert.ok(s, '应解析到脚本，实际 null；候选：' + agent.bridgeCandidates().join(' | '));
+      assert.ok(/[\\/]local-agent[\\/]server\.js$/.test(s), '应解析到 local-agent/server.js，实际 ' + s);
+      assert.ok(fs.existsSync(s), '解析到的路径必须真实存在：' + s);
+    });
+    if (prevAuto !== undefined) process.env.GDE_BRIDGE_AUTODETECT = prevAuto;
+    if (prevEnv !== undefined) process.env.GDE_BRIDGE_SCRIPT = prevEnv;
+  }
+
+  // 7) 关掉自动探测 ≠ 关掉桥接：显式路径照常生效（只是不再猜）
+  {
+    const dir7 = path.join(root, 'd7'); fs.mkdirSync(dir7);
+    makeSettingsFile(dir7, Object.assign({}, base, { agentScript: fakeScript }));
+    const prevAuto = process.env.GDE_BRIDGE_AUTODETECT;
+    process.env.GDE_BRIDGE_AUTODETECT = '0';
+    const { agent } = mkAgent(dir7, {});
+    await ok('7 GDE_BRIDGE_AUTODETECT=0 时显式路径照常生效，候选里不再含猜测项', () => {
+      assert.strictEqual(agent.bridgeScript(), fakeScript, '显式路径应优先命中');
+      const cands = agent.bridgeCandidates();
+      assert.ok(cands.indexOf(fakeScript) >= 0, '候选应包含显式路径');
+      assert.ok(!cands.some(p => /[\\/]local-agent[\\/]server\.js$/.test(p)), '候选不应再包含猜出来的 local-agent/server.js');
+    });
+    if (prevAuto === undefined) delete process.env.GDE_BRIDGE_AUTODETECT; else process.env.GDE_BRIDGE_AUTODETECT = prevAuto;
   }
 
   try { fs.rmSync(root, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
