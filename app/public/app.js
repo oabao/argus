@@ -897,12 +897,14 @@
         : '<span class="src-badge local">本地</span>';
       // git 来源即使目录被删了也能按原地址重新克隆，所以不算 disabled；本地来源则必须路径还在
       const canRestore = !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
-      return '<div class="hist-item' + (canRestore ? '' : ' disabled') + '" data-idx="' + i + '">' +
+      // v2.15.52：data-key 供删除定位；行尾给一个「删除」入口（用户实测：历史只能增不能删）
+      return '<div class="hist-item' + (canRestore ? '' : ' disabled') + '" data-idx="' + i + '" data-key="' + esc(it.key || '') + '">' +
         '<div class="hist-top">' +
           srcBadge +
           `<span class="hist-repo" title="${esc(it.repo)}">${esc(name)}</span>` +
           `<span class="hist-branch">${esc(it.base)} → ${esc(it.target)}</span>` +
           `<span class="hist-time">${esc(fmtTime(it.openedAt) || '')}</span>` +
+          '<button class="mini hist-del" type="button" title="删除这条历史（含说明、检查发现、评论与流程图），不影响其它历史">删除</button>' +
         '</div>' +
         '<div class="hist-sub">' +
           `<span class="hist-badge ${badge}">${esc(cover)}</span>` +
@@ -913,6 +915,31 @@
             : '<span class="hist-badge warn">仓库路径不存在</span>')) +
         '</div></div>';
     }).join('');
+    // v2.15.52：删除一条历史 —— 先问一句（说清删什么），再调既有 /api/store/clear
+    list.querySelectorAll('.hist-del').forEach(btn => {
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();                     // 不要顺带触发整行的「恢复」
+        const item = btn.closest('.hist-item');
+        const it = item ? r.items[Number(item.getAttribute('data-idx'))] : null;
+        if (!it) return;
+        const name = it.repo ? it.repo.split(/[/\\]/).filter(Boolean).pop() : '(未知仓库)';
+        const okDel = confirm('删除这条历史？\n\n' + name + '：' + (it.base || '?') + ' → ' + (it.target || '?') +
+          '\n\n会删除这条记录里的 AI 说明、检查发现、评论与流程图，无法恢复。其它历史不受影响。');
+        if (!okDel) return;
+        btn.disabled = true;
+        try {
+          await api('/api/store/clear', { key: it.key });
+          item.remove();
+          toast('已删除这条历史');
+          if (!list.querySelector('.hist-item')) {
+            list.innerHTML = '<div class="empty">还没有历史记录。加载仓库并查看差异后，这里会自动出现。</div>';
+          }
+        } catch (e) {
+          btn.disabled = false;
+          toast('删除失败：' + (e.message || e));
+        }
+      });
+    });
     list.querySelectorAll('.hist-item').forEach(el => {
       el.addEventListener('click', () => {
         const it = r.items[+el.dataset.idx];
