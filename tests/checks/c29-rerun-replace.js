@@ -44,7 +44,9 @@ function memArtifacts(initial) {
 }
 
 // 一个模型评审器 + 可注入的 chat 行为（抛错 = 该文件检查失败）
-function mkDetector(art, chat) {
+// opts.withAgent：再加一个本地 agent 评审器（parallel 模式）——用来验「部分评审器失败」的语义
+function mkDetector(art, chat, opts) {
+  const o = opts || {};
   let handler = null;
   createDetector({
     artifacts: art,
@@ -57,15 +59,22 @@ function mkDetector(art, chat) {
     kb: { buildBlock: async () => ({ block: '', used: 0 }) },
     queue: { on: (t, h) => { if (t === 'findings') handler = h; } },
     rules: null,
-    agent: { reviewAgentsInUse: () => [], mainRunner: () => null, agentExplainWith: async () => ({ answer: '{}' }) }
+    agent: {
+      reviewAgentsInUse: () => [],
+      mainRunner: () => (o.withAgent ? { label: '本地 agent（主）', cfg: { bridgeUrl: 'http://127.0.0.1:9', options: {} } } : null),
+      agentExplainWith: async () => {
+        if (o.agentChat) return { answer: await o.agentChat() };
+        throw new Error('没配 agent');
+      }
+    }
   });
   return handler;
 }
 
-const jobOf = () => ({ payload: { repo: null, base: 'b', target: 't', key: 'k1', useKb: false, mode: 'single', diffText: DIFF1 } });
-async function runJob(h) {
+const jobOf = (mode) => ({ payload: { repo: null, base: 'b', target: 't', key: 'k1', useKb: false, mode: mode || 'single', diffText: DIFF1 } });
+async function runJob(h, mode) {
   const logs = [];
-  await h(jobOf(), { report: l => logs.push(String(l)), touch: () => {}, isCanceled: () => false });
+  await h(jobOf(mode), { report: l => logs.push(String(l)), touch: () => {}, isCanceled: () => false });
   return logs;
 }
 const countOf = (s) => Object.keys(s.findings || {}).reduce((n, id) => n + ((s.findings[id] || []).length), 0);
@@ -155,6 +164,26 @@ const dirty = (hid) => ([
       countOf(s) === 0, '剩余 ' + countOf(s) + ' 条');
     R.check('RERUN-01 但采纳时落的评审评论仍在（人写下的结论不因重跑丢失）',
       ((s.comments || {})[realId] || []).length === 1, JSON.stringify(s.comments));
+  }
+
+  // ---------- 6. 部分评审器失败（模型说 0 条、agent 挂了）→ 旧发现会不会被删 ----------
+  // 这是最容易误解的边界：fileFailed 只在「全部评审器失败」时为真，
+  // 所以「一个成功 + 一个失败」仍按成功侧结果**整体替换**（旧发现被清）。
+  // 本用例把当前语义钉死，改行为时必须同步改这里 + 文档，别悄悄变。
+  {
+    const art = memArtifacts(storeWith(realId, dirty(realId)));
+    const h = mkDetector(art, () => '{"findings":[]}', {
+      withAgent: true,
+      agentChat: () => { throw new Error('LLM 请求超时（240s）'); }
+    });
+    const logs = await runJob(h, 'parallel');
+    const s = art.current();
+    R.check('RERUN-01 部分评审器失败（1 成功说没问题 + 1 失败）时，按成功侧结果替换：旧发现被清',
+      countOf(s) === 0, '剩余 ' + countOf(s) + ' 条');
+    R.check('RERUN-01 但必须明示「部分评审器失败」，不能让人以为这次检查是完整的',
+      logs.some(l => /部分评审器失败/.test(l)), JSON.stringify(logs.filter(l => /评审器失败/.test(l))));
+    R.check('RERUN-01 部分失败不算文件失败（不写「未检查成功」），但也不能算「✓ 未发现问题」以外的成功播报',
+      !logs.some(l => /未检查成功/.test(l)), JSON.stringify(logs));
   }
 
   // ---------- 5. 锚点已消失的 hunk：其发现被清掉 ----------
