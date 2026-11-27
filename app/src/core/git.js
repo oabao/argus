@@ -91,6 +91,40 @@ function listBranches(repo) {
   return { current: cur, branches: ordered, detail };
 }
 
+// v2.15.53：探测「这个仓库的主分支」—— 前端 base 默认要用它。
+// 顺序（越靠前越可信）：
+//   ① git 自己记录的 origin/HEAD（正常 clone 下来就有，指向远端主分支）；
+//   ② 其它 remote 的 HEAD（多 remote 时取第一个命中的）；
+//   ③ 常见命名 main → master；
+//   ④ 兜底当前分支（本地 git init、或主分支被改名成主干名之外的情况）。
+// 不做任何写操作（不 fetch、不改 symbolic-ref）。
+function detectDefaultBranch(repo, current, names) {
+  const list = names || [];
+  const pick = (short) => {
+    if (!short) return '';
+    if (list.includes(short)) return short;
+    const local = short.replace(/^origin\//, '');
+    if (list.includes(local)) return local;
+    return '';
+  };
+  try {
+    const ref = runGit(repo, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']).trim();
+    const hit = pick(ref.replace(/^refs\/remotes\//, ''));
+    if (hit) return hit;
+  } catch (e) { /* silent-ok: 没设 origin/HEAD 是常态（本地 init / 非 clone），继续走后面的推断 */ }
+  try {
+    const heads = runGit(repo, ['for-each-ref', '--format=%(refname)', 'refs/remotes/'])
+      .split('\n').filter(r => /\/HEAD$/.test(r));
+    for (const r of heads) {
+      const hit = pick(r.replace(/^refs\/remotes\//, ''));
+      if (hit) return hit;
+    }
+  } catch (e) { /* silent-ok: for-each-ref 失败说明没有远端引用，按命名兜底即可，不影响主分支判定 */ }
+  for (const c of ['main', 'master']) if (list.includes(c)) return c;
+  if (current && list.includes(current)) return current;
+  return list[0] || '';
+}
+
 function verifyRef(repo, ref) {
   try { runGit(repo, ['rev-parse', '--verify', ref + '^{commit}']); return true; } catch (e) { return false; }
 }
@@ -119,4 +153,4 @@ function fileLines(repo, ref, p, opts) {
   return lines;
 }
 
-module.exports = { runGit, validateRepo, listBranches, verifyRef, isSafeRef, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };
+module.exports = { runGit, validateRepo, listBranches, detectDefaultBranch, verifyRef, isSafeRef, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };

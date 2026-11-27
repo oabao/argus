@@ -3216,6 +3216,18 @@
         "tests/ui/u18-history-delete.js"
       ],
       "note": "用户实测：历史里堆了很多试过的分支组合，没有任何删除入口。后端本来就有 /api/store/clear（deleteReview + deleteFlowcharts，权限 reviewer），缺的是前端入口与参数校验。做法：①每条历史加「删除」按钮（含仓库路径失效的条目），点击先 confirm 并写清会删掉说明/发现/评论/流程图且无法恢复；②ev.stopPropagation 防止顺带触发整行的「恢复」；③删成功后从列表移除并 toast，删空显示空态；④后端 /api/store/clear 补两道闸：key 必须是 16 位 hex（否则 400，避免 storage 层 contained 抛错变 500）、loadStore 取不到就 404（此前静默 200 会让人以为删掉了）。u18 按 tests/acceptance/history-delete.md 写，19 条 0 跳过：A1 每行有入口、A2 确认文案说清删什么、A3 消失且服务端文件真删/重开不再出现、A4 取消不删、B1 产物文件删除、B2 流程图目录连带清理且不误删别的、B3 另一条不受影响、C1 点删除不触发恢复、C2 删后同一对分支是全新产物、C3 非法 key 400 与不存在 404。修复前 7 条红（无入口 + 静默 200），去掉 stopPropagation 的反向验证让 C1 与另外 3 条转红。"
+    },
+    {
+      "id": "BASE-DEFAULT",
+      "area": "仓库接入",
+      "title": "base 默认选仓库主分支（origin/HEAD → main/master → 当前分支），target 仍是当前分支",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u19-base-default.js"
+      ],
+      "note": "用户要求：仓库分支的 base 默认选择仓库的主分支。原实现把默认值写死成 'main'（applyRepo → fillBranches(...,'main')）：主分支叫 master/develop 时取不到 main → 退化成 sorted[0] = 当前分支（listBranches 把 current 置顶），而当前分支往往正是要评的 feature → base 与 target 撞车却不自知。修法：core/git.js 新增 detectDefaultBranch(repo,current,names)，按 ①git 记录的 refs/remotes/origin/HEAD（正常 clone 就有）→ ②其它 remote 的 HEAD → ③ 常见命名 main/master → ④ 当前分支 的顺序推断，只读不写；/api/repo 返回 defaultBranch；前端 applyRepo 用它做 base 默认值（回落 'main' 兼容旧服务端）。target 逻辑不动。u19 按 tests/acceptance/base-default-branch.md 写，8 条全绿：A1 main、A2 master（feature 提交更新也不能选它）、A3 origin/HEAD→develop、C1 无 remote 且无 main/master→当前分支、C2 target 不受影响、C3 单分支、B1/B2 刷新后仍是上次看的那一对（不被默认值覆盖）。注意用例刻意让仓库停在 feature 分支：若切回主分支，「当前分支」恰好等于主分支，未修的实现也会绿（假通过）。"
     }
   ]
 }

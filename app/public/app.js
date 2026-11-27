@@ -809,7 +809,9 @@
 
   function applyRepo(r) {
     state.repo = r.repo; state.branches = r.branches;
-    fillBranches($('baseBranch'), $('baseBranchOpts'), r, 'main');
+    // v2.15.53：base 默认 = 这个仓库的主分支（由服务端按 origin/HEAD → main/master → 当前分支推断），
+    // 不再写死 'main'：主分支叫 master/develop 时会退化成「最近活跃分支」，而那通常正是要评的 feature。
+    fillBranches($('baseBranch'), $('baseBranchOpts'), r, r.defaultBranch || 'main');
     fillBranches($('targetBranch'), $('targetBranchOpts'), r, null, r.current);
     $('baseBranch').disabled = $('targetBranch').disabled = false;
     $('btnDiff').disabled = false;

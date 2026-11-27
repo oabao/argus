@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { runGit, validateRepo, listBranches, isSafeRef, fileLines } = require('../core/git');
+const { runGit, validateRepo, listBranches, detectDefaultBranch, isSafeRef, fileLines } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { asBool, rank } = require('../core/auth');
@@ -1372,8 +1372,11 @@ function createApi(deps) {
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       const { current, branches, detail } = listBranches(repo);
+      // v2.15.53：一并给出「这个仓库的主分支」，前端 base 默认用它（原来写死 main，
+      // 仓库主分支是 master/develop 时会退化成最近活跃分支 —— 而那往往就是要评的 feature）。
+      const defaultBranch = detectDefaultBranch(repo, current, branches);
       // v2.9.5：detail 带每个分支的最后提交时间（前端按最近活跃排序展示、可输入筛选）
-      return json(res, 200, { repo, current, branches, branchDetail: detail || [] });
+      return json(res, 200, { repo, current, branches, branchDetail: detail || [], defaultBranch });
     }
     // v2.9.5：仓库目录树（只列目录，git 不跟踪空目录）—— 供「排除目录」勾选，免得手输路径
     if (req.method === 'GET' && pathname === '/api/tree') {
