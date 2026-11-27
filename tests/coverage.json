@@ -3168,6 +3168,18 @@
         "tests/checks/c28-agent-env-specs.js"
       ],
       "note": "问题：不同 CLI 认的凭证完全不同，而界面只有一个把 ANTHROPIC_* 写死在占位符里的空文本框 —— 选 dsh 的人照着填必然 MISSING_CREDENTIAL，「填了却没用」最难自查。做法：规格放 app/public/agent-env-specs.json（唯一真源，界面 fetch 它渲染、桥接读它并在 /status 的 envSpecs 透出，不写第二份）；按 agent 渲染字段（必填标 *、Key 用密码框、placeholder 给真实示例、dsh 的模型名提示原生名而非 [1m]）；三个位模型留空可「按主模型补齐」；切换 agent 时把上一个 agent 用不到但仍留在文本框里的变量提示出来但不删。关键设计：textarea 仍是唯一真源，字段只是它的结构化编辑器，改字段即时写回对应 KEY=VALUE 行 —— 不引入第二套状态，保存/回显/校验全走原逻辑。u15 15 条（dsh 只出 DEEPSEEK_* / claude 出全套 / 即时写回 / 不删已填 / 补齐 / 副 Agent 同套），c28 16 条（规格结构、followKey 合法、字段名不被 sanitizeEnv 拒、/status 与文件一致、前端无硬编码）。"
+    },
+    {
+      "id": "RERUN-01",
+      "area": "AI 评审发现",
+      "title": "重跑检查时旧发现的去留：成功文件整体替换（不残留）、失败文件保留并明说、消失锚点清掉",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c29-rerun-replace.js"
+      ],
+      "note": "用户提问：「重新运行 AI 检查时会删掉之前的重新触发吗，老的会不会残留？因为之前的可能有问题」。语义（c29 12 条钉住）：①该文件检查成功 → 先 delete 该文件所有 hunk 的旧发现，再写本轮结果（重查=替换，不叠加），新结果 0 条时旧的全清；②检查失败（超时/连不上/鉴权）→ 旧发现原样保留，进度明说「这些文件的旧发现未被改动，可重试」——不允许「检查失败=问题清空」；③本轮 diff 里已消失的 hunk → 发现清掉；④已采纳/驳回的发现同样被替换（重查不按处置状态豁免），但采纳时落的评审评论存于 store.comments，不随发现消失；⑤suppressed（自动复核过滤）属于发现对象，替换时不留残影。替换粒度是**文件**，所以「重跑后还有旧发现」只会发生在检查没成功的文件上。用例里 hunkId 用 anchor.computeHunkId 算，并额外断言「算出的 id 与引擎落库的 id 一致」——否则替换分支命中不了，用例会假通过。"
     }
   ]
 }
