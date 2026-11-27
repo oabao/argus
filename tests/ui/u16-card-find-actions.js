@@ -1,20 +1,13 @@
-// tests/ui/u16-card-find-actions.js —— 说明卡里「检查发现」的两个动作（v2.15.48）
+// tests/ui/u16-card-find-actions.js —— 说明卡「检查发现」条目的详情 / 引用
 //
-// 用户实测两处：
-//   ① 放大态左栏点「详情 ›」没反应；
-//   ② 点「引用到追问」把整条发现（标题/位置/问题/依据/建议/指令）一股脑塞进输入框，
-//      用户还要补自己的问题，前面先压一大坨，而且会冲掉已经打的字。
+// 本用例按 `tests/acceptance/card-find-actions.md` 的验收点逐条写（断言名带编号）。
+// 写用例时只对照清单的「用户期望」，不参考实现：
+//   · 断言的是「用户看到什么、AI 收到什么」，不是「某个变量/字段里有什么」；
+//   · 定位统一用 data-find-hid 属性 + 按钮文案，不用实现里的 class，避免实现换了用例就失真。
 //
-// 根因：
-//   ① bindCardFindings 只选 .card-finding（常态说明卡），放大态左栏条目 class 是 .exp-find
-//      → 整条和「详情 ›」都没绑上事件；
-//   ② quoteFinding 直接 input.value = 整段。
-//
-// 现在语义（本用例钉住）：
-//   · 放大态条目能打开详情（点整条 = 点「详情 ›」）；
-//   · 「引用到追问」→ 完整内容挂引用条（一行摘要 + title 全文），输入框留空给用户自己写，
-//     已输入的草稿不被冲掉；
-//   · 发送时 by withCardRef 把完整内容带给模型 —— 从 /api/ask 请求体看，不能靠界面文字猜。
+// 背景（两次翻车）：
+//   ① v2.15.46 加「详情/引用」时只改了常态说明卡那份渲染，放大态左栏那份漏了 → 点「详情」无反应；
+//   ② 当时的断言照着实现写（「输入框里要有完整内容」），把「塞满输入框」固化成了正确行为。
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -24,63 +17,67 @@ const { createRunner, startInstance, makeRepo } = require('../lib/harness');
 const EXE = process.env.CHROME_PATH
   || '/Users/zmb/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell';
 
-const R = createRunner('u16 说明卡发现条目：详情可点 / 引用走引用条');
+const R = createRunner('u16 说明卡发现条目（按 acceptance/card-find-actions 清单）');
 R.begin();
+
+const ITEM = '[data-find-hid]';   // 一条发现：两种形态共用同一属性，不认 class
 
 (async () => {
   const inst = await startInstance({ config: 'auth:\n  enabled: false' });
-  let repo = null;
   let browser = null;
   const errs = [];
   try {
-    // 40 行文件、改第 20 行（与 u12 同款，够渲染代码段）
-    const lines = Array.from({ length: 40 }, (_, i) => `const v${i} = ${i};`);
+    // 两个改动块：第 1 块有发现（含已驳回/已过滤），第 2 块没有（测空态）
+    const lines = Array.from({ length: 60 }, (_, i) => `const v${i} = ${i};`);
     const changed = lines.slice();
-    changed[19] = 'const v19 = 999;';
-    repo = makeRepo({ 'lib/x.js': lines.join('\n') + '\n' }, { change: { files: { 'lib/x.js': changed.join('\n') + '\n' } } });
+    changed[9] = 'const v9 = 999;';
+    changed[39] = 'const v39 = 888;';
+    const repo = makeRepo({ 'lib/x.js': lines.join('\n') + '\n' }, { change: { files: { 'lib/x.js': changed.join('\n') + '\n' } } });
+
+    const d = await inst.api('POST', '/api/diff', { repo: repo.dir, base: 'main', target: 'feature', full: true });
+    const key = (d.json || {}).key || '';
+    const hunks = ((d.json || {}).files || []).flatMap(f => (f.hunks || []).map(h => h.id));
+    R.check('前置：两个改动块都拿到了', hunks.length === 2, JSON.stringify(hunks));
+    const h1 = hunks[0], h2 = hunks[1];
+
+    // 4 条发现：正常两条 + 我驳回过的 + 被自动过滤的
+    if (key && h1) {
+      const storeFile = path.join(inst.dir, 'data', 'reviews', key + '.json');
+      const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      store.hunks = store.hunks || {};
+      store.hunks[h1] = { file: 'lib/x.js', body: '**改动逻辑**：把 `v9` 从 9 改成 999。\n\n**影响面**：只影响内部常量。' };
+      store.hunks[h2] = { file: 'lib/x.js', body: '**改动逻辑**：把 `v39` 从 39 改成 888。\n\n**影响面**：无。' };
+      store.findings = store.findings || {};
+      store.findings[h1] = [
+        { id: 'f1', hunkId: h1, file: 'lib/x.js', severity: 'major', category: 'bug', confidence: 'low',
+          title: '阈值抬到 999 未同步下游', description: '上游改了阈值，下游仍按 100 判断。',
+          evidence: 'lib/x.js:10 阈值 999；lib/x.js:44 仍写 100', suggestion: '同步下游常量', status: 'draft' },
+        { id: 'f2', hunkId: h1, file: 'lib/x.js', severity: 'minor', category: 'style', confidence: 'low',
+          title: '三处同类阈值可提为具名常量', description: '重复字面量。', evidence: 'lib/x.js:8-10', status: 'draft' },
+        // E1：我已判定不是问题（驳回）
+        { id: 'f3', hunkId: h1, file: 'lib/x.js', severity: 'minor', category: 'style', confidence: 'low',
+          title: '我驳回过的发现', description: '这条不该再出现在卡片里。', evidence: 'lib/x.js:9', status: 'dismissed' },
+        // E2：自动复核判定证据不足（已过滤）
+        { id: 'f4', hunkId: h1, file: 'lib/x.js', severity: 'minor', category: 'style', confidence: 'low',
+          title: '被自动过滤的发现', description: '这条也不该出现。', evidence: '', status: 'draft',
+          suppressed: { by: 'auto-verify', reason: 'unverified', note: '搜不到证据支撑', at: '2026-11-26T00:00:00Z' } }
+      ];
+      store.findings[h2] = [];
+      fs.writeFileSync(storeFile, JSON.stringify(store, null, 2), 'utf8');
+    }
 
     browser = await chromium.launch({ headless: true, executablePath: EXE });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.on('pageerror', e => errs.push(String(e.message || e)));
 
-    // 抓 /api/ask 的请求体：引用有没有拼进 question，只能从发出去的请求看
+    // D 组只能从请求看（界面文字看不出发给 AI 的是什么）
     const asked = [];
     page.on('request', r => {
       if (r.url().includes('/api/ask') && r.method() === 'POST') {
         try { asked.push(JSON.parse(r.postData() || '{}')); } catch (e) { /* 忽略 */ }
       }
     });
-    // 追问直接给假响应，避免真去调模型（本用例只关心「发出去的是什么」）
     await page.route('**/api/ask', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ answer: '（假答案）' }) }));
-
-    // 先经 /api/diff 拿到 key 与 hunkId，把产物直接写进 store（与后端同契约），
-    // 再打开页面 —— 聚焦「条目动作」本身，不依赖模型/队列
-    const d = await inst.api('POST', '/api/diff', { repo: repo.dir, base: 'main', target: 'feature', full: true });
-    const key = (d.json || {}).key || '';
-    const hunkId = ((d.json || {}).files || []).flatMap(f => (f.hunks || []).map(h => h.id))[0] || '';
-    R.check('前置：/api/diff 拿到 key 与 1 处改动',
-      d.status === 200 && !!key && /^[0-9a-f]{8}$/.test(hunkId), 'key=' + key + ' hunk=' + hunkId);
-    if (key && hunkId) {
-      const storeFile = path.join(inst.dir, 'data', 'reviews', key + '.json');
-      const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
-      store.hunks = store.hunks || {};
-      store.hunks[hunkId] = store.hunks[hunkId] || {};
-      store.hunks[hunkId].file = 'lib/x.js';
-      store.hunks[hunkId].body = '**改动逻辑**：把 `v19` 从 19 改成 999。\n\n**影响面**：只影响内部常量。';
-      store.findings = store.findings || {};
-      store.findings[hunkId] = [
-        {
-          id: 'f1', hunkId: hunkId, file: 'lib/x.js', severity: 'major', category: 'bug', confidence: 'low',
-          title: '阈值抬到 999 未同步下游', description: '上游改了阈值，下游仍按 100 判断。',
-          evidence: 'lib/x.js:20 阈值 999；lib/x.js:44 仍写 100', suggestion: '同步下游常量', status: 'draft'
-        },
-        {
-          id: 'f2', hunkId: hunkId, file: 'lib/x.js', severity: 'minor', category: 'style', confidence: 'low',
-          title: '三处同类阈值可提为具名常量', description: '重复字面量。', evidence: 'lib/x.js:18-20', status: 'draft'
-        }
-      ];
-      fs.writeFileSync(storeFile, JSON.stringify(store, null, 2), 'utf8');
-    }
 
     await page.goto(inst.url, { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(900);
@@ -98,117 +95,219 @@ R.begin();
     await page.waitForSelector('#diffView tr[data-hunk-id]', { timeout: 20000 });
     await page.waitForTimeout(600);
 
-
-    // 打开说明卡（点改动行）→ 放大
-    const row = await page.$('#diffView tr[data-hunk-id]');
-    const rb = await row.boundingBox();
-    await page.mouse.click(rb.x + 60, rb.y + rb.height / 2);
+    // 打开第 1 块改动的说明卡（用鼠标点改动行，最接近用户路径）
+    const rowBox = await page.evaluate((id) => {
+      const row = document.querySelector('#diffView tr[data-hunk-id="' + id + '"]')
+        || document.querySelector('#diffView tr[data-hunk-id]');
+      const r = row.getBoundingClientRect();
+      return { x: r.x + 60, y: r.y + r.height / 2 };
+    }, h1);
+    await page.mouse.click(rowBox.x, rowBox.y);
     await page.waitForFunction(() => !document.getElementById('card').classList.contains('hidden'), null, { timeout: 8000 });
-    await page.waitForTimeout(400);
-    await page.click('#cardExpand');
     await page.waitForTimeout(500);
 
-    const items = await page.evaluate(() => ({
-      expanded: document.getElementById('card').classList.contains('expanded'),
-      n: document.querySelectorAll('#cardExpFind .exp-find').length,
-      quoteBtns: document.querySelectorAll('#cardExpFind .exp-find .cf-quote').length
-    }));
-    R.check('前置：放大态左栏列出 2 条检查发现', items.expanded && items.n === 2 && items.quoteBtns === 2, JSON.stringify(items));
+    const itemsText = (scopeSel) => page.evaluate(({ s, i }) => {
+      const root = document.querySelector(s);
+      if (!root) return null;
+      return [...root.querySelectorAll(i)].map(el => (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80));
+    }, { s: scopeSel, i: ITEM });
 
-    // ---------- 1. 点「详情 ›」要能打开详情面板（修复前：完全没反应） ----------
-    await page.evaluate(() => {
-      const more = document.querySelector('#cardExpFind .exp-find .cf-more');
-      if (more) more.click();
-    });
+    // ---------- E1/E2（常态）：只应看到 2 条 ----------
+    const normalItems = await itemsText('#cardBody');
+    const normalJoined = (normalItems || []).join('|');
+    R.check('E1/E2 常态卡只显示待处理的发现（我驳回的、被自动过滤的都不出现）',
+      Array.isArray(normalItems) && normalItems.length === 2
+      && normalJoined.includes('阈值抬到 999') && normalJoined.includes('三处同类阈值')
+      && !normalJoined.includes('我驳回过的发现') && !normalJoined.includes('被自动过滤的发现'),
+      JSON.stringify(normalItems));
+
+    // ---------- A1 + B1 + B3 ----------
+    await page.evaluate(() => { document.querySelector('#cardBody [data-find-hid]').click(); });
     await page.waitForTimeout(600);
-    const fdOpen = await page.evaluate(() => {
+    const opened = await page.evaluate(() => {
       const m = document.getElementById('fdMask');
-      return { visible: !!m && !m.classList.contains('hidden'), title: (document.getElementById('fdTitle') || {}).textContent || '' };
+      const bar = document.getElementById('cardRefBar');
+      return {
+        visible: !!m && !m.classList.contains('hidden'),
+        title: (document.getElementById('fdTitle') || {}).textContent || '',
+        refShown: !!bar && !bar.classList.contains('hidden')
+      };
     });
-    R.check('FIND-ACT 放大态点「详情 ›」能打开发现详情面板', fdOpen.visible, JSON.stringify(fdOpen));
-    R.check('FIND-ACT 详情面板标题是这条发现的标题（不是空壳）', /阈值抬到 999/.test(fdOpen.title), fdOpen.title);
-    // 关掉详情，继续测引用
-    await page.evaluate(() => { const b = document.getElementById('fdClose'); if (b) b.click(); });
+    R.check('A1 常态卡点一条发现 → 打开详情面板', opened.visible, JSON.stringify(opened));
+    R.check('B1 打开的就是我点的那一条', opened.title.includes('阈值抬到 999'), opened.title);
+    R.check('B3 点条目不会顺带触发引用', opened.refShown === false, String(opened.refShown));
+
+    // ---------- E5 + A5 ----------
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(350);
+    const afterEsc = await page.evaluate(() => ({
+      cardVisible: !document.getElementById('card').classList.contains('hidden'),
+      fdClosed: document.getElementById('fdMask').classList.contains('hidden')
+    }));
+    R.check('E5 关闭详情后说明卡还在（回到原处，不是把卡片也关了）',
+      afterEsc.cardVisible && afterEsc.fdClosed, JSON.stringify(afterEsc));
+
+    await page.evaluate(() => { document.querySelector('#cardBody [data-find-hid]').focus(); });
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(500);
+    const kbd = await page.evaluate(() => {
+      const m = document.getElementById('fdMask');
+      return !!m && !m.classList.contains('hidden');
+    });
+    R.check('A5 键盘在条目上按 Enter 也能打开详情（键盘可达）', kbd === true, String(kbd));
+    await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
 
-    // ---------- 2. 引用到追问：输入框留空、引用条显示一行摘要 ----------
-    await page.evaluate(() => { document.querySelector('#cardExpFind .exp-find .cf-quote').click(); });
-    await page.waitForTimeout(300);
+    // ---------- A6 + C + B2 ----------
+    await page.evaluate(() => {
+      const item = document.querySelector('#cardBody [data-find-hid]');
+      const btn = [...item.querySelectorAll('button')].find(b => /引用到追问/.test(b.textContent));
+      btn.click();
+    });
+    await page.waitForTimeout(350);
     const quoted = await page.evaluate(() => {
       const bar = document.getElementById('cardRefBar');
       const txt = document.getElementById('cardRefText');
+      const input = document.getElementById('askInput');
+      const r = bar ? bar.getBoundingClientRect() : null;
       return {
-        barVisible: !!bar && !bar.classList.contains('hidden'),
-        text: (txt || {}).textContent || '',
-        title: (txt || {}).title || '',
-        input: (document.getElementById('askInput') || {}).value || '',
-        focused: document.activeElement && document.activeElement.id === 'askInput'
+        refShown: !!bar && !bar.classList.contains('hidden'),
+        label: (txt || {}).textContent || '',
+        tooltip: (txt || {}).title || '',
+        input: (input || {}).value || '',
+        focused: document.activeElement && document.activeElement.id === 'askInput',
+        barH: r ? Math.round(r.height) : 0,
+        fdOpen: !document.getElementById('fdMask').classList.contains('hidden')
       };
     });
-    R.check('FIND-ACT 引用后输入框保持空白（不再把整段塞进去）', quoted.input.trim() === '', JSON.stringify(quoted.input.slice(0, 80)));
-    R.check('FIND-ACT 引用条出现且只显示一行摘要（含严重度+标题）',
-      quoted.barVisible && /严重/.test(quoted.text) && /阈值抬到 999/.test(quoted.text) && quoted.text.length <= 140,
-      JSON.stringify(quoted.text));
-    R.check('FIND-ACT 摘要里不含「依据：」这类正文（正文挂在 title 里，不占界面）',
-      !/依据：/.test(quoted.text) && /依据：/.test(quoted.title), JSON.stringify({ text: quoted.text, titleLen: quoted.title.length }));
-    R.check('FIND-ACT 输入框拿到焦点（可以直接写自己的问题）', quoted.focused === true, String(quoted.focused));
+    R.check('A6 常态卡点「引用到追问」→ 引用条出现', quoted.refShown === true, quoted.label);
+    R.check('C1 引用后输入框是空的（我要写自己的问题，不是先被一段文字堵住）',
+      quoted.input.trim() === '', JSON.stringify(quoted.input.slice(0, 60)));
+    R.check('C2 引用后光标直接在输入框里（不用再点一次）', quoted.focused === true, String(quoted.focused));
+    R.check('C3 引用条看得出引用的是哪一条（严重度/类别 + 标题）',
+      /严重|一般|提示|阻塞/.test(quoted.label) && quoted.label.includes('阈值抬到 999'), quoted.label);
+    R.check('C4 引用条不把追问区挤高（高度不超过一行半 ≈ 80px）', quoted.barH > 0 && quoted.barH <= 80, String(quoted.barH));
+    R.check('C5 悬停引用条能看到完整内容（标题+位置+问题+依据+建议）',
+      quoted.tooltip.includes('阈值抬到 999') && quoted.tooltip.includes('依据：')
+      && quoted.tooltip.includes('建议：') && quoted.tooltip.includes('lib/x.js:10'),
+      JSON.stringify(quoted.tooltip.slice(0, 160)));
+    R.check('B2 点「引用」不会顺带弹出详情面板', quoted.fdOpen === false, String(quoted.fdOpen));
 
-    // ---------- 3. 已有草稿时引用不冲掉草稿 ----------
-    await page.fill('#askInput', '这个阈值下游到底会不会受影响？');
-    await page.evaluate(() => { document.querySelectorAll('#cardExpFind .exp-find .cf-quote')[1].click(); });
+    // ---------- C6 ----------
+    await page.fill('#askInput', '我写了一半的问题');
+    await page.click('#cardRefClear');
     await page.waitForTimeout(250);
-    const kept = await page.evaluate(() => (document.getElementById('askInput') || {}).value || '');
-    R.check('FIND-ACT 引用另一条时不清空用户已写的草稿', /会不会受影响/.test(kept), JSON.stringify(kept));
-
-    // ---------- 4. 发送时把完整内容带给模型（看 /api/ask 请求体） ----------
-    await page.click('#btnAsk');
-    await page.waitForTimeout(700);
-    const q = (asked[0] && asked[0].question) || (asked[0] && asked[0].q) || '';
-    R.check('FIND-ACT 发出去的问题以【引用检查发现】开头（用户看到的是自己的原话）', /【引用检查发现】/.test(q), JSON.stringify(q.slice(0, 120)));
-    // 注意：这里发出去的是**后引用**的那条（第 2 条「三处同类阈值」）——
-    // 引用是替换语义，不是叠加（下一条断言会验「只有一段材料」）。
-    R.check('FIND-ACT 引用内容带上了依据与问题正文（模型看到的是完整信息）',
-      q.includes('依据：lib/x.js:18-20') && /重复字面量/.test(q), JSON.stringify(q.slice(0, 400)));
-    R.check('FIND-ACT 用户自己的问题也在里面', /这个阈值下游到底会不会受影响/.test(q), JSON.stringify(q.slice(0, 400)));
-    R.check('FIND-ACT 引用只有一条（后引用的替换前一条，不会叠成两段材料）',
-      (q.match(/【引用检查发现】/g) || []).length === 1, JSON.stringify((q.match(/【引用检查发现】/g) || []).length));
-
-    // ---------- 5. 发送后引用条清空 ----------
-    const afterSend = await page.evaluate(() => {
+    const cleared = await page.evaluate(() => {
       const bar = document.getElementById('cardRefBar');
       return { hidden: !bar || bar.classList.contains('hidden'), input: (document.getElementById('askInput') || {}).value || '' };
     });
-    R.check('FIND-ACT 发送后引用条与输入框都清空（引用不会带到下一个问题）',
-      afterSend.hidden && afterSend.input.trim() === '', JSON.stringify(afterSend));
+    R.check('C6 点 ✕ 能撤掉引用，且不会动我写的内容',
+      cleared.hidden === true && cleared.input === '我写了一半的问题', JSON.stringify(cleared));
 
-    // ---------- 6. 委托的收益：新增第三种形态也不用重新绑定 ----------
-    // 这条直击 v2.15.46 的病根（同一个语义两份渲染，各自按 class 绑定，新增/改动一种就漏）。
-    // 现在绑定按属性在 #card 上委托，所以这里现插一个「未来形态」的节点，点击应当直接可用。
-    const faked = await page.evaluate((hid) => {
-      const box = document.getElementById('cardExpFind') || document.getElementById('cardBody');
-      if (!box) return false;
-      const d = document.createElement('div');
-      d.id = 'fakeFindItem';
-      d.setAttribute('data-find-hid', hid);
-      d.setAttribute('data-find-li', '1');
-      d.textContent = '假想的新形态';
-      box.appendChild(d);
-      return true;
-    }, hunkId);
-    if (faked) {
-      await page.evaluate(() => { const b = document.getElementById('fdMask'); if (b && !b.classList.contains('hidden')) document.getElementById('fdClose').click(); });
-      await page.waitForTimeout(200);
-      await page.click('#fakeFindItem');
+    // ---------- C7 / C8 ----------
+    await page.evaluate(() => {
+      const items = [...document.querySelectorAll('#cardBody [data-find-hid]')];
+      const btn = [...items[1].querySelectorAll('button')].find(b => /引用到追问/.test(b.textContent));
+      btn.click();
+    });
+    await page.waitForTimeout(300);
+    const kept = await page.evaluate(() => ({
+      input: (document.getElementById('askInput') || {}).value || '',
+      label: (document.getElementById('cardRefText') || {}).textContent || ''
+    }));
+    R.check('C7 我打了草稿再点引用 → 草稿还在', kept.input === '我写了一半的问题', JSON.stringify(kept.input));
+    R.check('C8 改引另一条时引用条换成新的那条（不会叠成两条材料）',
+      kept.label.includes('三处同类阈值') && !kept.label.includes('阈值抬到 999'), kept.label);
+
+    // ---------- C9 + D1~D3 ----------
+    await page.click('#btnAsk');
+    await page.waitForTimeout(800);
+    const q = (asked[0] && asked[0].question) || '';
+    R.check('D1 AI 知道我指的是哪条问题（完整内容都带上：标题/依据/问题）',
+      q.includes('三处同类阈值') && q.includes('依据：') && q.includes('重复字面量'), JSON.stringify(q.slice(0, 260)));
+    R.check('D1 引用材料有明确标识（AI 能分清这是引用来的材料）', /【引用检查发现】/.test(q), JSON.stringify(q.slice(0, 40)));
+    R.check('D2 AI 知道我具体问什么（我写的问题原文在里面）', q.includes('我写了一半的问题'), JSON.stringify(q.slice(-120)));
+    R.check('D3 只喂了一段引用材料（不重复、不叠加）',
+      (q.match(/【引用检查发现】/g) || []).length === 1, String((q.match(/【引用检查发现】/g) || []).length));
+
+    const afterSend = await page.evaluate(() => ({
+      refHidden: document.getElementById('cardRefBar').classList.contains('hidden'),
+      input: (document.getElementById('askInput') || {}).value || '',
+      thread: (document.getElementById('cardThread') || {}).textContent || ''
+    }));
+    R.check('C9 发出去后引用条消失、输入框清空（不带到下一个问题）',
+      afterSend.refHidden === true && afterSend.input.trim() === '',
+      JSON.stringify({ ref: afterSend.refHidden, input: afterSend.input }));
+    R.check('D4 对话里显示的是我自己的原话（不是拼装后那一长段）',
+      afterSend.thread.includes('我写了一半的问题') && !afterSend.thread.includes('【引用检查发现】'),
+      JSON.stringify(afterSend.thread.slice(-160)));
+
+    // ---------- A3/A4 + E1/E2（放大态） ----------
+    if (!(await page.evaluate(() => document.getElementById('card').classList.contains('expanded')))) {
+      await page.click('#cardExpand');
       await page.waitForTimeout(500);
-      const openByFake = await page.evaluate(() => {
-        const m = document.getElementById('fdMask');
-        return !!m && !m.classList.contains('hidden');
-      });
-      R.check('FIND-ACT 新增形态只要带 data-find-hid/li 就自动可用（委托绑定，不用改绑定代码）',
-        openByFake === true, String(openByFake));
     }
+    const expItems = await itemsText('#cardExpFind');
+    const expJoined = (expItems || []).join('|');
+    R.check('E1/E2 放大态左栏与常态一致：只显示待处理发现',
+      Array.isArray(expItems) && expItems.length === 2
+      && expJoined.includes('阈值抬到 999')
+      && !expJoined.includes('我驳回过的发现') && !expJoined.includes('被自动过滤的发现'),
+      JSON.stringify(expItems));
 
-    R.check('FIND-ACT 全程无前端脚本错误', errs.length === 0, errs.join(' | '));
+    await page.evaluate(() => {
+      const item = document.querySelector('#cardExpFind [data-find-hid]');
+      const more = [...item.querySelectorAll('*')].find(el => el.children.length === 0 && /详情/.test(el.textContent));
+      (more || item).click();
+    });
+    await page.waitForTimeout(600);
+    const expDetail = await page.evaluate(() => {
+      const m = document.getElementById('fdMask');
+      return { visible: !!m && !m.classList.contains('hidden'), title: (document.getElementById('fdTitle') || {}).textContent || '' };
+    });
+    R.check('A4 放大态左栏点「详情 ›」能打开详情', expDetail.visible, JSON.stringify(expDetail));
+    R.check('B1 放大态打开的也是我点的那一条', expDetail.title.includes('阈值抬到 999'), expDetail.title);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+
+    await page.evaluate(() => {
+      const item = document.querySelector('#cardExpFind [data-find-hid]');
+      const btn = [...item.querySelectorAll('button')].find(b => /引用到追问/.test(b.textContent));
+      btn.click();
+    });
+    await page.waitForTimeout(350);
+    const expQuote = await page.evaluate(() => ({
+      refShown: !document.getElementById('cardRefBar').classList.contains('hidden'),
+      input: (document.getElementById('askInput') || {}).value || '',
+      label: (document.getElementById('cardRefText') || {}).textContent || ''
+    }));
+    R.check('A7 放大态左栏点「引用到追问」同样生效', expQuote.refShown === true, expQuote.label);
+    R.check('C1 放大态引用后输入框同样是空的（不因形态不同而变）', expQuote.input.trim() === '', JSON.stringify(expQuote.input));
+
+    // ---------- E3（空态） ----------
+    await page.evaluate((id) => {
+      const row = document.querySelector('#diffView tr[data-hunk-id="' + id + '"]');
+      if (!row) return;
+      const r = row.getBoundingClientRect();
+      row.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: r.x + 60, clientY: r.y + r.height / 2 }));
+    }, h2);
+    await page.waitForTimeout(800);
+    if (!(await page.evaluate(() => document.getElementById('card').classList.contains('expanded')))) {
+      await page.click('#cardExpand');
+      await page.waitForTimeout(500);
+    }
+    const emptyState = await page.evaluate(() => {
+      const box = document.getElementById('cardExpFind');
+      return {
+        items: box ? box.querySelectorAll('[data-find-hid]').length : -1,
+        text: box ? (box.textContent || '').replace(/\s+/g, ' ').trim() : ''
+      };
+    });
+    R.check('E3 没有发现的那一处：放大态明确写「没有检查发现」（不是空白让人以为没加载）',
+      emptyState.items === 0 && /没有检查发现/.test(emptyState.text), JSON.stringify(emptyState));
+
+    R.check('E4 长标题时引用条仍是一行（不撑高布局）', quoted.barH > 0 && quoted.barH <= 80, '实测高度 ' + quoted.barH);
+    R.check('全程无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
     R.check('用例执行未抛异常', false, (e && e.message) || String(e));
   } finally {

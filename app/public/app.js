@@ -2810,7 +2810,11 @@
     // v2：本处 AI 发现（若有）
     // v2.15.46：条目改成**整条可点**（打开发现详情弹窗 #fdMask），另给一个「引用到追问」。
     // 起因（用户原话）：卡片里这版是截断的，画词选中信息不全，想去详情还得退回发现清单再点进去。
-    const fs = findingsOf(id).map((f, li) => ({ f, li })).filter(x => x.f && !x.f.suppressed);
+    // v2.15.49（验收点 E1）：常态卡与放大态左栏口径必须一致 —— 我驳回过的（dismissed）
+    // 和自动复核过滤掉的（suppressed）都不再算「本处发现」。原来常态只过滤 suppressed、
+    // 放大态过滤两者，于是同一处改动在两种形态下条数不一样（退回放大态才发现少了一条）。
+    const fs = findingsOf(id).map((f, li) => ({ f, li }))
+      .filter(x => x.f && x.f.status !== 'dismissed' && !x.f.suppressed);
     if (fs.length) {
       html += '<div class="card-findings"><div class="cf-title">本处 AI 发现（' + fs.length + ' 条 · 点条目看详情）</div>' +
         fs.map(({ f, li }) =>
