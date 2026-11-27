@@ -1,0 +1,56 @@
+{
+  "_说明": "复制到 ~/.gde-agent/config.json 后按需修改；也可用 GDE_CONFIG 环境变量指向别处",
+  "_agent可选值": "auto | claude | costrict | opencode | codex | custom（auto 按 claude→costrict→opencode→codex 找第一个装了的）",
+  "agent": "auto",
+
+  "reposRoot": "/Users/zmb/WorkBuddy",
+  "projects": {
+    "group/order-service": "/Users/zmb/work/order-service"
+  },
+  "defaultRepo": "",
+
+  "env": {},
+  "_env说明": "全局环境变量，对所有 agent 生效（比如 HTTPS_PROXY）",
+
+  "agents": {
+    "claude": {
+      "binPath": "",
+      "model": "",
+      "provider": "deepseek-anthropic",
+      "env": {
+        "ANTHROPIC_AUTH_TOKEN": "sk-你的-deepseek-key"
+      }
+    },
+    "costrict": {
+      "binPath": "",
+      "model": "",
+      "provider": "deepseek-anthropic",
+      "env": {
+        "ANTHROPIC_AUTH_TOKEN": "sk-你的-deepseek-key"
+      },
+      "bare": false
+    },
+    "opencode": {
+      "binPath": "",
+      "model": "deepseek/deepseek-chat",
+      "provider": "none",
+      "env": {
+        "DEEPSEEK_API_KEY": "sk-你的-deepseek-key"
+      },
+      "variant": ""
+    },
+    "codex": {
+      "binPath": "",
+      "model": "",
+      "provider": "none",
+      "env": {},
+      "sandbox": "workspace-write",
+      "reasoningEffort": "low"
+    }
+  },
+
+  "maxBudgetUsd": 0.35,
+  "timeoutMs": 180000,
+  "customCmd": "",
+  "token": ""
+}

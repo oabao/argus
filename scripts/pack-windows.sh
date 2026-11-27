@@ -38,7 +38,9 @@ copy_tree "$APP/test" "$STAGE/app/test"
 mkdir -p "$STAGE/app/data"                    # 空数据目录，首次启动自行初始化
 
 # ---- 本地 agent 桥接（可选能力）----
-BRIDGE_DIR="${BRIDGE_DIR:-/Users/zmb/WorkBuddy/Claw/gitlab-diff-explainer/local-agent}"
+# v2.15.47：桥接源码已并入本仓库（local-agent/）—— 原来这里写死了作者机器上的绝对路径，
+# 换台机器或别人 clone 后打包会直接失败（cp 在 set -e 下就是硬失败），而且那份代码没有任何版本控制。
+BRIDGE_DIR="${BRIDGE_DIR:-$ROOT/local-agent}"
 if [ -f "$BRIDGE_DIR/server.js" ]; then
   mkdir -p "$STAGE/local-agent"
   cp "$BRIDGE_DIR/server.js" "$STAGE/local-agent/"

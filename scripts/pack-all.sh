@@ -78,6 +78,25 @@ if [ -n "$MGR_BAD" ]; then
 fi
 echo "  ✓ 四件（manager.js / ui.html / login.html / README.md）三方一致"
 
+# ---- 本地 agent 桥接也要比（v2.15.47）----
+# 起因（用户质问「智鉴是一个项目，为什么桥接不在一个仓库」）：桥接原来在另一个**没有 git** 的目录里，
+# 打包时从写死的绝对路径拷进来 —— 既无法复现构建，改坏了也回不去。现在它并入本仓库 local-agent/，
+# 这里加一条三方比对，确保「包里带的桥接」就是「工作区里那份」。
+echo
+echo "== 校验：包内 local-agent/ 必须与工作区逐字节一致 =="
+LA_BAD=""
+for f in server.js config.example.json; do
+  S="$(shasum -a256 "local-agent/$f" 2>/dev/null | awk '{print $1}')"
+  L="$(tar xzOf "$TGZ" "argus-v${VERSION}-linux/local-agent/$f" 2>/dev/null | shasum -a256 | awk '{print $1}')"
+  W="$(unzip -p "$ZIP" "argus-v${VERSION}-windows/local-agent/$f" 2>/dev/null | shasum -a256 | awk '{print $1}')"
+  if [ -z "$S" ] || [ "$S" != "$L" ] || [ "$S" != "$W" ]; then LA_BAD="${LA_BAD} local-agent/$f"; fi
+done
+if [ -n "$LA_BAD" ]; then
+  echo "[中止] 包内 local-agent/ 与工作区不一致：${LA_BAD} —— 桥接改了要重新打包"
+  exit 1
+fi
+echo "  ✓ 两件（server.js / config.example.json）三方一致"
+
 echo
 echo "== 产物 =="
 ls -lh "$TGZ" "$ZIP" | awk '{print "  " $5, $9}'

@@ -1,0 +1,1099 @@
+#!/usr/bin/env node
+// server.js —— 本地 Code Agent 桥接服务（零依赖，仅监听 127.0.0.1）
+//
+// 作用：GitLab 页面里的扩展把「文件 + hunk + MR 标题」发过来，
+// 本服务在**本地仓库目录**里启动 code agent（claude / costrict / codex / opencode / 自定义），
+// agent 自己 ripgrep 找调用方、读函数定义、看 git log，再产出业务级说明，流式回传。
+//
+// 启动：node server.js            （默认 127.0.0.1:8790）
+// 配置：~/.gde-agent/config.json  （见 config.example.json）
+//
+// 一个 agent 要用第三方模型（比如 claude 接 DeepSeek），就是给它配一组环境变量：
+//   ~/.gde-agent/config.json → agents.claude.env = { ANTHROPIC_BASE_URL: "...", ... }
+// 或者在扩展设置页选「服务商预设 + API Key」，由请求体带过来。
+
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawn } = require('child_process');
+
+const PORT = Number(process.env.GDE_PORT || 8790);
+const HOST = '127.0.0.1';
+const CONFIG_PATH = process.env.GDE_CONFIG || path.join(os.homedir(), '.gde-agent', 'config.json');
+const VERSION = '0.4.1';
+
+// 保证 node 子进程能找到 homebrew / 系统里的 CLI
+process.env.PATH = [
+  '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
+  process.env.PATH || ''
+].join(':');
+
+// ---------- 只读工具白名单（claude / costrict 共用） ----------
+// 用**逗号**拼成单值，配合 `--allowedTools=<值>` 等号形式传（v0.3.7）：
+//   · claude / csc 的 `--allowedTools` 在部分 build 里是**可变长（variadic）选项**，
+//     会把紧跟其后的 token 全部吃掉 —— 提示词排在它后面就会被当成又一个工具名，
+//     CLI 于是认为没收到 prompt：Input must be provided either through stdin or ...
+//   · 等号形式是单值绑定，不会向后吞参数；实测 `--allowedTools=Read,Grep "say hi"` 正常。
+//   · 单值里不能再含空格（空格是 variadic 的分隔符），所以这里全部用逗号连接。
+const READONLY_TOOLS = [
+  'Read', 'Grep', 'Glob',
+  'Bash(rg:*)', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)',
+  'Bash(git status:*)', 'Bash(ls:*)', 'Bash(cat:*)', 'Bash(wc:*)',
+  'Bash(head:*)', 'Bash(fd:*)'
+].join(',');
+// 统一走等号形式，避免可变长选项吞掉后面的位置参数
+const allowedToolsFlag = () => `--allowedTools=${READONLY_TOOLS}`;
+
+// ---------- 服务商预设：把「哪家模型 + 用哪个 key + 走哪个端点」打包成一组 env ----------
+// 只写 env，不碰业务逻辑。apiKey 为空时用占位符，CLI 会自行报未授权（提示词里也说了）。
+const PRESETS = {
+  'deepseek-anthropic': {
+    label: 'DeepSeek（Anthropic 兼容端点）',
+    forAgents: ['claude', 'costrict'],
+    model: 'deepseek-flash[1m]',
+    env(apiKey, model) {
+      const m = model || this.model;
+      return {
+        ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic',
+        ANTHROPIC_AUTH_TOKEN: apiKey || '',
+        ANTHROPIC_MODEL: m,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: m,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: m,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: m.replace(/\[[^\]]*\]$/, ''),
+        CLAUDE_CODE_SUBAGENT_MODEL: m.replace(/\[[^\]]*\]$/, ''),
+        CLAUDE_CODE_EFFORT_LEVEL: 'max',
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: '786432'
+      };
+    }
+  },
+  // CoStrict（cs，opencode 内核）走 opencode 原生 deepseek provider：只需 DEEPSEEK_API_KEY
+  deepseek: {
+    label: 'DeepSeek（cs / opencode 原生 provider）',
+    forAgents: ['costrict', 'opencode'],
+    model: 'deepseek/deepseek-chat',
+    env(apiKey) {
+      const e = {};
+      if (apiKey) e.DEEPSEEK_API_KEY = apiKey;
+      return e;
+    }
+  },
+  anthropic: {
+    label: 'Anthropic 官方',
+    forAgents: ['claude', 'costrict'],
+    model: '',
+    env(apiKey) {
+      const e = {};
+      if (apiKey) e.ANTHROPIC_API_KEY = apiKey;
+      e.ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
+      return e;
+    }
+  },
+  'glm-anthropic': {
+    label: '智谱 GLM（Anthropic 兼容端点）',
+    forAgents: ['claude', 'costrict'],
+    model: 'glm-4.6',
+    env(apiKey, model) {
+      const m = model || this.model;
+      return {
+        ANTHROPIC_BASE_URL: 'https://open.bigmodel.cn/api/anthropic',
+        ANTHROPIC_AUTH_TOKEN: apiKey || '',
+        ANTHROPIC_MODEL: m,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: m,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: m,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: m
+      };
+    }
+  },
+  'kimi-anthropic': {
+    label: '月之暗面 Kimi（Anthropic 兼容端点）',
+    forAgents: ['claude', 'costrict'],
+    model: 'kimi-k2-turbo-preview',
+    env(apiKey, model) {
+      const m = model || this.model;
+      return {
+        ANTHROPIC_BASE_URL: 'https://api.moonshot.cn/anthropic',
+        ANTHROPIC_AUTH_TOKEN: apiKey || '',
+        ANTHROPIC_MODEL: m,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: m,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: m,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: m
+      };
+    }
+  },
+  'openai-compatible': {
+    label: 'OpenAI 兼容端点（codex / opencode）',
+    forAgents: ['codex', 'opencode'],
+    model: '',
+    env(apiKey) {
+      const e = {};
+      if (apiKey) e.OPENAI_API_KEY = apiKey;
+      return e;
+    }
+  },
+  none: { label: '不套预设（用 CLI 自己的登录态/配置）', forAgents: [], env: () => ({}) }
+};
+
+function presetEnv(name, apiKey, model) {
+  const p = PRESETS[name];
+  if (!p || typeof p.env !== 'function') return {};
+  const env = p.env(apiKey || '', model || '');
+  return Object.fromEntries(Object.entries(env).filter(([, v]) => v !== '' && v != null));
+}
+
+// ---------- agent 定义 ----------
+// v0.4.0：会话复用参数 —— 只有调用方给了 sessionId 才加；各 CLI 形态不同。
+// claude / csc（Claude Code 同源）用 --resume；cs / opencode（opencode 内核）用 --session。
+// codex 的 exec --ephemeral 天生不保留会话，custom 无法通用 —— 这两者不加（退化为无状态）。
+function sessionArgs(agentName, cfg) {
+  const id = cfg.sessionId;
+  if (!id) return [];
+  if (agentName === 'claude') return ['--resume', id];
+  if (agentName === 'costrict') return isCscStyle(cfg) ? ['--resume', id] : ['--session', id];
+  if (agentName === 'opencode') return ['--session', id];
+  return [];
+}
+
+const AGENTS = {
+  claude: {
+    label: 'Claude Code',
+    bins: ['claude'],
+    install: 'npm i -g @anthropic-ai/claude-code',
+    build(prompt, repo, cfg) {
+      const a = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+      // --tools / --allowedTools 都用等号形式：它们是单值绑定，不会把后面的提示词吞掉
+      a.push('--tools=Read,Grep,Glob,Bash', allowedToolsFlag());
+      if (cfg.maxBudgetUsd) a.push('--max-budget-usd', String(cfg.maxBudgetUsd));
+      if (cfg.model) a.push('--model', cfg.model);
+      a.push(...sessionArgs('claude', cfg));
+      a.push(prompt);
+      return a;
+    },
+    // 不同版本/分支支持的 flag 不一致时逐级降级
+    buildLadder(prompt, repo, cfg) {
+      const full = this.build(prompt, repo, cfg);
+      const mid = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+        allowedToolsFlag(), prompt];
+      if (cfg.model) mid.splice(4, 0, '--model', cfg.model);
+      return [full, mid, ['-p', prompt]];
+    }
+  },
+
+  costrict: {
+    label: 'CoStrict CLI（cs / csc）',
+    bins: ['cs', 'csc', 'costrict', 'costrict-cli'],
+    install: 'cs：curl -fsSL https://costrict.ai/install.sh | bash；csc（CSC）：见 docs.costrict.ai/csc/quickstart',
+    build(prompt, repo, cfg) {
+      if (isCscStyle(cfg)) {
+        // CSC（Claude Code 兼容）：-p 非交互 + stream-json 事件流，只放行只读工具。
+        // --allowedTools 在 csc 4.2.50 上是**隐藏的可变长选项**（--help 里都没有），空格形式会把
+        // 紧跟其后的提示词当成又一个工具名 → CLI 报 "Input must be provided either through
+        // stdin or as a prompt argument"。改用等号形式（单值绑定）后提示词可以安全地放最后。
+        const a = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+          allowedToolsFlag()];
+        if (cfg.model) a.push('--model', cfg.model);
+        a.push(...sessionArgs('costrict', cfg));
+        a.push(prompt);
+        return a;
+      }
+      // cs（opencode 内核）：run --format json，输出 {type:'text',part:{text}} 事件流
+      const a = ['run', '--dir', repo, '--format', 'json'];
+      if (cfg.model) a.push('--model', cfg.model);
+      a.push(...sessionArgs('costrict', cfg));
+      a.push(prompt);
+      return a;
+    },
+    buildLadder(prompt, repo, cfg) {
+      if (isCscStyle(cfg)) {
+        const full = this.build(prompt, repo, cfg);
+        // 第 2 级：换更简单的输出格式，提示词仍用等号绑定的 --allowedTools + 位置参数
+        const mid = ['-p', '--output-format', 'json', allowedToolsFlag(),
+          ...(cfg.model ? ['--model', cfg.model] : []), prompt];
+        // 第 3 级：不带任何工具白名单，提示词用 `--` 收尾（最保守的 argv 形态）
+        const bare = ['-p', ...(cfg.model ? ['--model', cfg.model] : []), '--', prompt];
+        // 第 4 级：连位置参数都不要，提示词改走 stdin（CLI 报错原文里给的另一条路）
+        const viaStdin = ['-p', ...(cfg.model ? ['--model', cfg.model] : [])];
+        // bare 开关（配置项 bare / 界面 agentOptions.bare）：跳过前几级试探，直接用最保守的形态。
+        // 之前 effectiveConfig 里算了 costrictBare 却没人读，是个死开关（v0.3.7 接上）。
+        return cfg.costrictBare ? [bare, viaStdin] : [full, mid, bare, viaStdin];
+      }
+      const full = this.build(prompt, repo, cfg);
+      const mid = ['run', '--dir', repo, ...(cfg.model ? ['--model', cfg.model] : []), prompt];
+      // 旧版/定制版 cs 不认 --dir：spawn 的 cwd 已是仓库目录，直接省略 --dir 也能跑
+      const bare = ['run', ...(cfg.model ? ['--model', cfg.model] : []), prompt];
+      return cfg.costrictBare ? [bare] : [full, mid, bare];
+    }
+  },
+
+  opencode: {
+    label: 'OpenCode',
+    bins: ['opencode'],
+    install: 'npm i -g opencode-ai  （或 brew install sst/tap/opencode）',
+    build(prompt, repo, cfg) {
+      const a = ['run', '--dir', repo, '--format', 'json'];
+      if (cfg.model) a.push('--model', cfg.model); // 形如 deepseek/deepseek-chat
+      if (cfg.opencodeVariant) a.push('--variant', cfg.opencodeVariant);
+      a.push(...sessionArgs('opencode', cfg));
+      a.push(prompt);
+      return a;
+    },
+    buildLadder(prompt, repo, cfg) {
+      const full = this.build(prompt, repo, cfg);
+      const mid = ['run', '--dir', repo, ...(cfg.model ? ['--model', cfg.model] : []), prompt];
+      // 同理：不认 --dir 的 opencode 版本靠 cwd 定位仓库
+      const bare = ['run', ...(cfg.model ? ['--model', cfg.model] : []), prompt];
+      return [full, mid, bare];
+    }
+  },
+
+  codex: {
+    label: 'Codex CLI',
+    bins: ['codex'],
+    install: 'npm i -g @openai/codex',
+    build(prompt, repo, cfg) {
+      const a = [
+        'exec', '-C', repo,
+        '-s', cfg.codexSandbox || 'workspace-write',
+        '--skip-git-repo-check', '--ephemeral', '--json',
+        '-c', `model_reasoning_effort="${cfg.codexReasoningEffort || 'low'}"`
+      ];
+      if (cfg.model) a.push('-m', cfg.model);
+      a.push(prompt);
+      return a;
+    },
+    buildLadder(prompt, repo, cfg) {
+      const full = this.build(prompt, repo, cfg);
+      const min = ['exec', '-C', repo, '--skip-git-repo-check', prompt];
+      return [full, min];
+    }
+  },
+
+  custom: {
+    label: '自定义命令（stdout 原样回传）',
+    bins: [],
+    install: '在 config.json 里写 customCmd，支持 {{prompt}} {{repo}}',
+    build(prompt, repo, cfg) {
+      const cmd = (cfg.customCmd || '')
+        .replace(/\{\{repo\}\}/g, repo)
+        .replace(/\{\{prompt\}\}/g, prompt.replace(/"/g, '\\"'));
+      return ['-lc', cmd];
+    },
+    buildLadder(prompt, repo, cfg) { return [this.build(prompt, repo, cfg)]; },
+    shell: true
+  }
+};
+
+const AGENT_ORDER = ['claude', 'costrict', 'opencode', 'codex'];
+
+// CoStrict 有两个形态完全不同的 CLI，靠可执行文件名区分（v0.3.3）：
+//   cs  —— opencode 内核：cs run [message..] --format json，输出 {type:'text',part:{text}}
+//   csc —— CoStrict CSC，Claude Code 兼容：csc -p "prompt" --output-format stream-json
+//          （文档：docs.costrict.ai/en/csc/reference/cli-reference；它没有 run 子命令，
+//            把 run 当子命令传会报 "too many arguments. Expected 1 argument but got 2."）
+const CSC_STYLE = /(^|\/)(csc|costrict|costrict-cli)(\.\w+)?$/;
+const isCscStyle = (cfg) => CSC_STYLE.test(String((cfg && cfg.bin) || ''));
+
+// 内网环境默认值：Claude Code 系 CLI（claude / csc）启动时会做联网预检
+//（WebFetch 域名安全校验、遥测上报、自动更新检查）。机器没有外网时会在 stderr 打
+// "WebFetch has been disabled because the network connectivity check failed"，
+// 并可能直接退出 → 表现为「agent 退出码 1」且一个字都没输出。
+// 这里默认关掉这些非必要联网；用户显式配置的同名变量（cfg.env）优先级更高。
+// 内网把 claude.ai 拦掉时，Claude Code 系的「WebFetch 域名安全预检」会失败，
+// 某些版本（csc 尤甚）直接退出码 1 且零输出。官方开关是用户级 settings 文件里的
+// skipWebFetchPreflight: true —— 注意命令行 --settings 优先级最低、会被文件覆盖，
+// 所以只能改文件。这里做「合并写入 + 备份」，不动其它键，只加一个 true。
+const SETTINGS_DIRS = {
+  csc: path.join(os.homedir(), '.costrict'),
+  claude: path.join(os.homedir(), '.claude')
+};
+function ensureSkipPreflight(kind) {
+  const dir = SETTINGS_DIRS[kind] || SETTINGS_DIRS.claude;
+  const file = path.join(dir, 'settings.json');
+  let obj = {};
+  try { obj = JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch (_) { obj = {}; }
+  if (obj.skipWebFetchPreflight === true) return { changed: false, file };
+  try { if (fs.existsSync(file)) fs.copyFileSync(file, file + '.bak-' + Date.now()); } catch (_) {}
+  obj.skipWebFetchPreflight = true;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+    return { changed: true, file };
+  } catch (e) {
+    return { changed: false, file, error: e.message };
+  }
+}
+
+function agentEnvDefaults(agentName, cfg) {
+  const isClaudeFamily = agentName === 'claude' || (agentName === 'costrict' && isCscStyle(cfg));
+  if (!isClaudeFamily) return {};
+  return {
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    CLAUDE_CODE_DISABLE_WEB_FETCH: '1',   // 本场景用不到 WebFetch，直接关掉省掉预检
+    DISABLE_TELEMETRY: '1',
+    DISABLE_ERROR_REPORTING: '1',
+    DISABLE_AUTOUPDATER: '1'              // 内网升级必然失败，别让它卡住启动
+  };
+}
+
+// ---------- 配置 ----------
+const DEFAULT_CONFIG = {
+  // 本地仓库根目录：会在这里寻找与 GitLab 项目同名的目录
+  reposRoot: path.join(os.homedir(), 'WorkBuddy'),
+  // 精确映射（优先于 reposRoot 搜索）：{"group/project": "/abs/path/to/repo"}
+  projects: {},
+  // 兜底仓库（找不到映射时使用；留空则不兜底）
+  defaultRepo: '',
+  // 用哪个 agent：auto（按 AGENT_ORDER 找第一个装了的）| claude | costrict | opencode | codex | custom
+  agent: 'auto',
+  // 全局 env：对所有 agent 生效（代理等）
+  env: {},
+  // 每个 agent 的独立配置：binPath / model / env / provider 预设名
+  agents: {
+    claude: { binPath: '', model: '', provider: 'none', env: {} },
+    costrict: { binPath: '', model: '', provider: 'none', env: {}, bare: false },
+    opencode: { binPath: '', model: '', provider: 'none', env: {}, variant: '' },
+    codex: { binPath: '', model: '', provider: 'none', env: {} }
+  },
+  // claude 单次解读预算上限（美元）
+  maxBudgetUsd: 0.35,
+  // 超时（毫秒）
+  timeoutMs: 180000,
+  // custom agent 的命令模板
+  customCmd: '',
+  // codex 专用
+  codexSandbox: 'workspace-write',
+  codexReasoningEffort: 'low',
+  // 可选：接口鉴权 token
+  token: ''
+};
+
+const deepMerge = (a, b) => {
+  const out = { ...a };
+  Object.keys(b || {}).forEach((k) => {
+    const v = b[k];
+    if (v && typeof v === 'object' && !Array.isArray(v) && a[k] && typeof a[k] === 'object') out[k] = { ...a[k], ...v };
+    else out[k] = v;
+  });
+  return out;
+};
+
+function loadConfig() {
+  let raw = {};
+  try { raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch (_) {}
+  const cfg = deepMerge(DEFAULT_CONFIG, raw);
+  cfg.projects = raw.projects || {};
+  cfg.agents = deepMerge(DEFAULT_CONFIG.agents, raw.agents || {});
+  Object.keys(cfg.agents).forEach((k) => { if (!cfg.agents[k].env) cfg.agents[k].env = {}; });
+
+  // 兼容 v0.2 的顶层写法：model / binPath / env 直接落到当前 agent 上
+  const legacyAgent = raw.agent && raw.agent !== 'auto' ? raw.agent : 'claude';
+  if (raw.model && !cfg.agents[legacyAgent].model) cfg.agents[legacyAgent].model = raw.model;
+  if (raw.binPath && !cfg.agents[legacyAgent].binPath) cfg.agents[legacyAgent].binPath = raw.binPath;
+  if (raw.binPath && raw.agent === 'custom') cfg.customBin = raw.binPath;
+  if (raw.env && typeof raw.env === 'object') cfg.env = { ...raw.env, ...(cfg.env || {}) };
+  return cfg;
+}
+
+const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch (_) { return false; } };
+const safeReaddir = (p) => { try { return fs.readdirSync(p); } catch (_) { return []; } };
+
+function hasBin(bin) {
+  if (!bin) return false;
+  if (bin.includes('/')) { try { fs.accessSync(bin, fs.constants.X_OK); return true; } catch (_) { return false; } }
+  return (process.env.PATH || '').split(':').some((dir) => {
+    try { fs.accessSync(path.join(dir, bin), fs.constants.X_OK); return true; } catch (_) { return false; }
+  });
+}
+
+// 找到 agent 实际可执行的命令（binPath 优先，其次按候选名在 PATH 里找）
+function resolveBin(name, agentCfg) {
+  if (agentCfg && agentCfg.binPath) return hasBin(agentCfg.binPath) ? agentCfg.binPath : null;
+  const def = AGENTS[name];
+  if (!def) return null;
+  for (const b of def.bins) if (hasBin(b)) return b;
+  return null;
+}
+
+function agentAvailable(name, cfg) {
+  if (name === 'custom') return !!cfg.customCmd;
+  return !!resolveBin(name, (cfg.agents || {})[name]);
+}
+
+// 在 root 下有限深度地找同名目录（跳过隐藏目录/.git/node_modules）
+function findRepoDir(root, base, maxDepth = 3, budget = { n: 4000 }) {
+  const queue = [{ dir: root, depth: 0 }];
+  const skip = new Set(['node_modules', '.git', 'Library', 'Applications', 'System', '.Trash', 'Pictures', 'Movies', 'Music']);
+  while (queue.length && budget.n > 0) {
+    const { dir, depth } = queue.shift();
+    for (const name of safeReaddir(dir)) {
+      if (budget.n-- <= 0) break;
+      if (name.startsWith('.') || skip.has(name)) continue;
+      const full = path.join(dir, name);
+      if (name === base && isDir(full)) return full;
+      if (depth + 1 < maxDepth && isDir(full)) queue.push({ dir: full, depth: depth + 1 });
+    }
+  }
+  return null;
+}
+
+// 把 GitLab 项目路径解析成本地目录
+function resolveRepo(projectPath, cfg) {
+  const raw = String(projectPath || '').trim();
+  // 其它调用方（如本地走读网站）可以直接给绝对路径，省掉名称搜索
+  if (raw && path.isAbsolute(raw) && isDir(raw)) return { repo: raw, how: '绝对路径' };
+  if (projectPath && cfg.projects[projectPath] && isDir(cfg.projects[projectPath])) {
+    return { repo: cfg.projects[projectPath], how: 'projects 精确映射' };
+  }
+  const base = (projectPath || '').split('/').filter(Boolean).pop();
+  const roots = [cfg.reposRoot, process.cwd()].filter((p) => p && isDir(p));
+  if (base) {
+    for (const root of roots) {
+      const found = findRepoDir(root, base);
+      if (found) return { repo: found, how: `${root} 下搜索 ${base}` };
+    }
+  }
+  if (cfg.defaultRepo && isDir(cfg.defaultRepo)) return { repo: cfg.defaultRepo, how: 'defaultRepo 兜底' };
+  return { repo: null, how: '未找到本地仓库' };
+}
+
+// ---------- env 安全校验 ----------
+const ENV_KEY_OK = /^[A-Z][A-Z0-9_]{0,63}$/;
+const ENV_KEY_DENY = /^(PATH|NODE_OPTIONS|NODE_PATH|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|BASH_ENV|ENV|SHELLOPTS|PS4|IFS|PYTHONPATH|PYTHONSTARTUP|GIT_EXTERNAL_DIFF|GIT_SSH_COMMAND)$/;
+
+function parseEnvText(text) {
+  const out = {};
+  String(text || '').split(/[\n;]+/).forEach((line) => {
+    const s = line.trim();
+    if (!s || s.startsWith('#')) return;
+    const m = s.replace(/^export\s+/, '').match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) return;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[m[1]] = v;
+  });
+  return out;
+}
+
+function sanitizeEnv(obj) {
+  const out = {};
+  const rejected = [];
+  Object.entries(obj || {}).forEach(([k, v]) => {
+    if (!ENV_KEY_OK.test(k) || ENV_KEY_DENY.test(k)) { rejected.push(k); return; }
+    if (v == null) return;
+    out[k] = String(v);
+  });
+  return { env: out, rejected };
+}
+
+const mask = (v) => {
+  const s = String(v || '');
+  if (!s) return '';
+  if (s.length <= 8) return '***';
+  return s.slice(0, 4) + '***' + s.slice(-4);
+};
+
+// 合并最终生效的配置（配置文件的 agent 配置 + 扩展界面覆盖）
+function effectiveConfig(cfg, override) {
+  const o = override && typeof override === 'object' ? override : {};
+
+  let agentName = o.agent || cfg.agent;
+  if (agentName === 'auto' || !AGENTS[agentName]) {
+    agentName = AGENT_ORDER.find((n) => agentAvailable(n, cfg)) || 'claude';
+  }
+
+  const aCfg = Object.assign({}, (cfg.agents || {})[agentName] || {});
+  if (o.model) aCfg.model = o.model;
+  if (o.binPath) aCfg.binPath = o.binPath;
+
+  // 预设：界面显式指定的优先，否则用配置文件里该 agent 的 provider
+  const presetExplicit = !!(o.preset && PRESETS[o.preset]);
+  const preset = presetExplicit ? o.preset : (aCfg.provider && aCfg.provider !== 'none' ? aCfg.provider : 'none');
+  const fromPreset = preset !== 'none' ? presetEnv(preset, o.apiKey, o.model || aCfg.model) : {};
+
+  const overrideEnv = sanitizeEnv(Object.assign(
+    {},
+    o.env && typeof o.env === 'object' ? o.env : parseEnvText(o.envText)
+  ));
+
+  // 界面显式选了预设 → 以界面为准，配置文件里该 agent 的 env 不再叠加（避免两家的 key/端点混在一起）
+  const fileAgentEnv = presetExplicit ? {} : (aCfg.env || {});
+  const env = {
+    ...fromPreset,
+    ...(cfg.env || {}),
+    ...fileAgentEnv,
+    ...overrideEnv.env
+  };
+  // Anthropic 兼容端点用 AUTH_TOKEN 时，清掉可能从 shell 继承来的 API_KEY，避免 SDK 取错凭据
+  if (env.ANTHROPIC_AUTH_TOKEN && !fromPreset.ANTHROPIC_API_KEY) delete env.ANTHROPIC_API_KEY;
+
+  const eff = {
+    ...cfg,
+    agent: agentName,
+    requestedAgent: o.agent || cfg.agent,
+    preset,
+    presetFrom: presetExplicit ? 'ui' : (preset === 'none' ? 'none' : 'config'),
+    model: aCfg.model || '',
+    binPath: aCfg.binPath || '',
+    env,
+    rejectedEnvKeys: overrideEnv.rejected,
+    customCmd: o.customCmd || cfg.customCmd,
+    timeoutMs: Number(o.timeoutMs || cfg.timeoutMs || 180000),
+    maxBudgetUsd: o.maxBudgetUsd != null && o.maxBudgetUsd !== '' ? Number(o.maxBudgetUsd) : cfg.maxBudgetUsd,
+    costrictBare: o.bare != null ? !!o.bare : !!(aCfg.bare || cfg.costrictBare),
+    opencodeVariant: o.variant || aCfg.variant || cfg.opencodeVariant || '',
+    codexSandbox: aCfg.sandbox || cfg.codexSandbox || 'workspace-write',
+    codexReasoningEffort: aCfg.reasoningEffort || cfg.codexReasoningEffort || 'low',
+    // v0.4.0：会话复用（调用方传上次的 sessionId；空 = 新会话）
+    sessionId: String(o.sessionId || '').trim().slice(0, 200)
+  };
+  eff.bin = resolveBin(agentName, eff);
+  return eff;
+}
+
+// ---------- 提示词：逼出业务逻辑，而不是复述 diff ----------
+function buildPrompt(p) {
+  const diff = String(p.diffText || '').slice(0, p.multi ? 24000 : 6000);
+  const picked = String(p.selectionText || '').slice(0, 1500);
+  const isSel = p.kind === 'selection';
+
+  const head = isSel
+    ? `你是这个仓库的资深维护者。用户在 GitLab MR 的 diff 里**选中了一段代码**，想搞清楚它到底是什么、为什么长这样。
+【仓库】${p.repoPath}
+【MR 标题】${p.mrTitle || '（未获取）'}
+【文件】${p.filePath || 'unknown'}
+【行号】${p.header || '（未取到行号）'}
+
+【选中的代码（+ 新增行 / - 删除行 / 空格 上下文）】
+${diff}${picked && picked !== diff ? `\n\n【逐字选区（可能只是其中一部分）】\n${picked}` : ''}`
+    : `你是这个仓库的资深维护者，现在要为一个 GitLab MR 的一处改动写业务说明。
+【仓库】${p.repoPath}
+【MR 标题】${p.mrTitle || '（未获取）'}
+【文件】${p.filePath || 'unknown'}
+【位置】${p.header || '（未识别 hunk 头）'}
+
+【本次改动（只含改动行）】
+${diff}`;
+
+  const howto = isSel
+    ? `工作方式（重要）：
+1. 先用只读工具自己查仓库，最多 8 次工具调用、总时长控制在 60 秒内。至少做三件事：
+   - 打开该文件，定位到这些行，看清它处在哪个函数/类/流程里；
+   - 用 rg 搜这段代码里的关键符号（函数名、变量名、常量、表名），找出谁调用它、它又调用了谁；
+   - 需要时用 git log -5 -- 该文件 看最近的提交，判断这段代码为什么是现在这样。
+2. 讲清楚：这段代码在业务上解决什么问题、输入是什么、产出什么、在整条链路里的位置、边界条件与失败表现。
+3. 禁止逐行翻译语法（不要「定义了一个变量」「做了个 if 判断」这类话，除非它直接解释业务后果）。
+4. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`
+    : `工作方式（重要）：
+1. 先用只读工具自己查仓库，最多 8 次工具调用、总时长控制在 60 秒内。至少做三件事：
+   - 打开该文件，看清改动所处的完整函数/类与上下文；
+   - 用 rg 搜这个函数/类/配置项的调用方与被调用方，理清链路；
+   - 用 git log -5 -- 该文件 看最近的提交信息，判断这次改动的需求背景。
+2. 结论必须落在业务语义上：这个改动让**谁的什么业务动作**变了、数据流向哪里、哪些边界条件被守住、失败会怎样。
+3. 禁止逐行复述 diff 语法（不要出现「把 A 改成 B」「新增了 if 判断」这类话，除非它直接解释业务后果）。
+4. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`;
+
+  // 追问不套四段模板：用户要的是答案，不是又一份说明书
+  const multi = !!p.multi;   // 一次深读同一个文件的多个 hunk（走读网站的批量生成用）
+  const tail = p.question
+    ? `用户在读过上面的内容后追问：${p.question}
+请结合仓库里的真实代码直接回答，2-5 句，不要套固定段落，必要时指到 文件:行。`
+    : isSel
+      ? `请解释用户选中的这段代码。
+
+输出格式（严格四行起头，不要加 Markdown 标题、不要加代码块围栏，每段 2-4 句）：
+**这段在做什么**：业务语义，不是语法复述
+**在链路中的位置**：谁调用它、它影响谁，写到 文件:行
+**边界与异常**：空值/超限/并发/失败时会怎样
+**需要留意**：读这段代码容易踩的坑或潜在缺陷`
+      : multi
+        ? `上面的改动里包含多处变更，每处用 [HUNK_ID] 标出。请先用只读工具把该文件及关联调用方看明白，再为**每一处**产出业务说明。
+
+输出格式（严格遵循，不要 Markdown 标题、不要代码块围栏）：
+### [HUNK_ID] 文件路径 @@ 位置（HUNK_ID 原样保留我给的值）
+**改动逻辑**：这处改动在业务上做了什么
+**为什么这样改**：需求/缺陷背景（结合 git log 与调用方判断）
+**影响面**：调用链与上下游影响，写到 文件:行
+**风险点**：空值/并发/兼容/权限/时区/回滚，给可执行的验证建议
+
+每一处都不能漏，HUNK_ID 必须与输入一一对应，不要输出其它小节。`
+        : `请产出这处改动的**业务说明**（不是代码复述）。
+
+输出格式（严格四行起头，不要加 Markdown 标题、不要加代码块围栏，每段 2-4 句）：
+**改动逻辑**：这处改动在业务上做了什么
+**为什么这样改**：需求/缺陷背景（结合 git log 与调用方判断）
+**影响面**：调用链与上下游影响，写到 文件:行
+**风险点**：空值/并发/兼容/权限/时区/回滚，给可执行的验证建议`;
+
+  return `${head}
+${p.explanation ? `\n【已有的浅层说明（可直接纠错补充）】\n${p.explanation}\n` : ''}
+${howto}
+
+${tail}`;
+}
+
+// ---------- 流式输出解析（各 CLI 的 JSON 形态不同，用一套宽松解析兜住） ----------
+function describeTool(b) {
+  const input = b.input || b.parameters || {};
+  const name = b.name || b.tool || b.toolName || 'tool';
+  const detail = input.pattern || input.query || input.file_path || input.filePath || input.path || input.command || '';
+  return detail ? `${name}：${String(detail).slice(0, 80)}` : name;
+}
+
+// v0.4.1：把 CLI 的原始报错翻成「能照着做」的话。
+// 背景：cs 未登录时只回 {"type":"error","error":{"data":{"message":"CoStrict credentials not found",
+// "statusCode":401}}}，以前被吞成「agent 退出码 1：agent 返回错误」，用户完全无从下手。
+function humanizeAgentError(msg) {
+  const m = String(msg == null ? '' : msg).trim() || 'agent 报错';
+  if (/credential|unauthor|401|not logged|login required|api key/i.test(m)) {
+    return m + ' —— 本地 agent 未登录或凭证失效：在终端执行 `cs providers login` 重新登录（或改用 claude / codex），然后重试';
+  }
+  if (/timed? ?out|ETIMEDOUT|timeout/i.test(m)) {
+    return m + ' —— 可能模型或网络超时：可在设置里调大 agent 超时，或先用较小的文件范围重试';
+  }
+  if (/ENOENT|command not found|不是内部或外部命令/i.test(m)) {
+    return m + ' —— 没找到 CLI：确认它已安装且在 PATH 里（agent 页面有安装命令），或改用别的 agent';
+  }
+  if (/rate limit|429|quota/i.test(m)) {
+    return m + ' —— 触发限流或额度用尽：稍后重试或换模型';
+  }
+  return m;
+}
+
+function parseLine(line, ctx) {
+  if (!line) return;
+  if (!line.startsWith('{')) {
+    // 非 JSON 行：当作纯文本增量（custom / opencode default 格式 / CLI 日志）
+    if (!/^\s*(\[|WARN|WARNI|INFO|DEBUG)/.test(line)) ctx.delta(line + '\n');
+    return;
+  }
+  let o;
+  try { o = JSON.parse(line); } catch (_) { return; }
+
+  // v0.4.0：抓会话 ID（claude 的 system/init、opencode 的 session 事件等都会带）——
+  // 抓到就缓存，请求结束时回传给调用方，下次可用 --resume 复用上下文。
+  if (!ctx.sessionId) {
+    const sid = o.session_id || o.sessionId || (o.session && o.session.id) || (o.message && o.message.session_id);
+    if (sid) { ctx.sessionId = String(sid); if (ctx.onSession) ctx.onSession(ctx.sessionId); }
+  }
+
+  // 1) claude / costrict（Claude Code 系）：stream_event + content_block_delta
+  if (o.type === 'stream_event' && o.event) {
+    const ev = o.event;
+    if (ev.type === 'content_block_delta' && ev.delta) {
+      if (ev.delta.type === 'text_delta' && ev.delta.text) { ctx.streamed = true; ctx.delta(ev.delta.text); }
+      else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking && ctx.thinking) ctx.thinking(ev.delta.thinking);
+    } else if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'tool_use') {
+      ctx.step(describeTool(ev.content_block));
+    }
+    return;
+  }
+  if (o.type === 'assistant' && o.message) {
+    (o.message.content || []).forEach((b) => {
+      if (b.type === 'tool_use') ctx.step(describeTool(b));
+      else if (b.type === 'text' && b.text && !ctx.streamed) ctx.delta(b.text);
+    });
+    return;
+  }
+  if (o.type === 'result') {
+    if (o.is_error) ctx.fail(o.result || 'agent 返回错误');
+    else if (o.result && !ctx.streamed) ctx.delta(o.result);
+    return;
+  }
+  if (o.type === 'system' && o.subtype === 'api_retry') { ctx.step('接口重试中…'); return; }
+
+  // 2) codex：item.started / item.completed
+  if (o.item && (o.type === 'item.started' || o.type === 'item.completed' || o.type === 'item.updated')) {
+    const it = o.item;
+    if (it.type === 'command_execution') {
+      if (o.type === 'item.started') ctx.step('执行：' + String(it.command || '').slice(0, 80));
+      return;
+    }
+    if (it.type === 'reasoning' && o.type === 'item.completed') return;
+    if (it.type === 'error' && it.message) { ctx.fail(it.message); return; }
+    if (it.type === 'agent_message' && o.type === 'item.completed') {
+      const t = it.text || (Array.isArray(it.content) ? it.content.map((c) => c.text || '').join('') : '');
+      if (t) ctx.delta(t);
+    }
+    return;
+  }
+  if (o.type === 'error' && o.message) { ctx.fail(humanizeAgentError(o.message)); return; }
+
+  // 2.5) cs（opencode 内核）：{type:'error', error:{name, data:{message, statusCode}}}
+  //      这里原先只认顶层 message，而 cs 的错误是嵌在 error.data.message 里的 ——
+  //      于是 401「CoStrict credentials not found」被丢掉，调用方只看到
+  //      「agent 退出码 1：agent 返回错误」，用户无法判断是没登录还是别的。
+  if (o.type === 'error' && o.error && typeof o.error === 'object') {
+    const d = o.error.data || {};
+    const msg = d.message || o.error.message || o.error.name || 'agent 报错';
+    const code = d.statusCode ? `（HTTP ${d.statusCode}）` : '';
+    ctx.fail(humanizeAgentError(String(msg) + code));
+    return;
+  }
+
+  // 3) opencode：{type:'text'|'tool_use', part:{...}}
+  if (o.part && typeof o.part === 'object') {
+    const p = o.part;
+    if ((o.type === 'text' || p.type === 'text') && p.text) { ctx.streamed = true; ctx.delta(p.text); return; }
+    if (o.type === 'tool_use' || p.type === 'tool' || p.type === 'tool_use') {
+      const st = p.state || {};
+      const nm = p.tool || p.toolName || p.name || 'tool';
+      const det = (st.input && (st.input.pattern || st.input.filePath || st.input.path || st.input.command)) || '';
+      ctx.step(det ? `${nm}：${String(det).slice(0, 80)}` : String(nm));
+      return;
+    }
+    if (o.type === 'step_start') { ctx.step('思考中…'); return; }
+    if (o.type === 'error' || p.type === 'error') { ctx.fail(p.message || p.text || 'agent 报错'); return; }
+  }
+
+  // 4) gemini / costrict-cli 系：{type:'message', role:'assistant', content, delta?}
+  if (o.type === 'message' && (o.role === 'assistant' || o.role === 'model')) {
+    const t = typeof o.content === 'string' ? o.content : (Array.isArray(o.content) ? o.content.map((c) => c.text || '').join('') : '');
+    if (!t) return;
+    if (o.delta) { ctx.streamed = true; ctx.delta(t); }
+    else if (!ctx.streamed) { ctx.streamed = true; ctx.delta(t); }
+    return;
+  }
+  if (o.type === 'tool_call' || (o.type === 'tool_use' && o.name)) { ctx.step(describeTool(o)); return; }
+
+  // 5) 兜底：有些 CLI 直接给 {text: "..."}
+  if (typeof o.text === 'string' && o.text && o.type !== 'delta') { ctx.delta(o.text); return; }
+  if (o.type === 'delta' && typeof o.text === 'string') { ctx.streamed = true; ctx.delta(o.text); }
+}
+
+// ---------- 启动 agent ----------
+function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
+  const def = AGENTS[agentName] || AGENTS.claude;
+  let child = null;
+  let timedOut = false;
+  let finished = false;
+  let stderrTail = '';
+  let fatal = '';   // 收到 CLI 的 error 事件（如 cs 未登录 401）→ 明确失败，别当成功
+  let textLen = 0;
+  let accText = '';
+  let attempt = 0;
+  let preflightFixed = false;
+  const ladder = (def.buildLadder || ((p) => [def.build(p, repo, cfg)])).call(def, prompt, repo, cfg);
+  let sessionId = '';
+  // v0.4.0：带 sessionId 时补一级「全新会话」兜底 —— resume 失败（会话过期/被占用）也不会拖死请求
+  if (cfg.sessionId) {
+    try {
+      const fresh = def.build(prompt, repo, Object.assign({}, cfg, { sessionId: '' }));
+      const same = ladder.some(a => Array.isArray(a) && Array.isArray(fresh) &&
+        a.length === fresh.length && a.every((x, i) => x === fresh[i]));
+      if (!same) ladder.push(fresh);
+    } catch (_) { /* 忽略 */ }
+  }
+
+  const finish = (err) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    onDone({ error: err || null, textLen, timedOut, attempt, sessionId });
+  };
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { child && child.kill('SIGTERM'); } catch (_) {}
+    setTimeout(() => { try { child && child.kill('SIGKILL'); } catch (_) {} }, 3000);
+  }, cfg.timeoutMs || 180000);
+
+  const launch = () => {
+    const args = ladder[Math.min(attempt, ladder.length - 1)];
+    const env = { ...process.env, ...agentEnvDefaults(agentName, cfg), ...cfg.env };
+    const bin = cfg.bin || (agentName === 'custom' ? null : def.bins[0]);
+
+    // stdin 默认 ignore：pipe 会一直被父进程持有，cs/opencode 这类 CLI 会等 stdin EOF 而挂起。
+    // 例外：csc（Claude Code 兼容）的兜底级把提示词改走 stdin（argv 里不出现提示词时才算），
+    // 写完立刻 end()，不会让进程等 EOF。
+    const stdinPrompt = !def.shell && agentName === 'costrict' && isCscStyle(cfg)
+      && prompt && !args.includes(prompt);
+    child = def.shell
+      ? spawn('/bin/sh', args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawn(bin, args, { cwd: repo, env, stdio: [stdinPrompt ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    if (stdinPrompt) {
+      try {
+        child.stdin.on('error', () => { /* CLI 不读 stdin 时可能 EPIPE，忽略 */ });
+        child.stdin.write(prompt);
+        child.stdin.end();
+      } catch (_) { /* 忽略 */ }
+    }
+
+    const ctx = {
+      streamed: false,
+      delta: (t) => { textLen += t.length; accText = (accText + t).slice(-4000); onEvent({ kind: 'delta', text: t }); },
+      step: (t) => onEvent({ kind: 'step', text: t }),
+      thinking: () => {},
+      // 收到 error 事件就记成致命错误：cs 这类 CLI 即使 401 也用 **exit 0** 退出，
+      // 只看退出码会把「未登录」当成「没产出」，最终变成 chars:0 的假成功。
+      fail: (m) => { const t = String(m || 'agent 报错'); if (!fatal) fatal = t; stderrTail += t + '\n'; },
+      // 会话 ID 一抓到就向上报（调用方据此存档，下次复用）
+      onSession: (id) => { sessionId = id; onEvent({ kind: 'session', id }); }
+    };
+
+    let buf = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) parseLine(line, ctx);
+      }
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (d) => { stderrTail = (stderrTail + d).slice(-3000); });
+
+    child.on('error', (e) => finish('无法启动 ' + (bin || 'custom') + '：' + e.message + (e.code === 'ENOENT' ? '（' + def.install + '）' : '')));
+
+    child.on('close', (code) => {
+      if (buf.trim()) parseLine(buf.trim(), ctx);
+      if (timedOut) return finish('agent 超时（' + Math.round((cfg.timeoutMs || 180000) / 1000) + 's）');
+      // CLI 吐了 error 事件且没有任何正文 → 直接失败（不进入参数兼容重试：换参数也救不了未登录）
+      if (fatal && textLen === 0) return finish(fatal);
+
+      // flag 不兼容（不同版本/分支）→ 换更保守的参数重试一次
+      // 注意要覆盖「参数个数」类报错：某些 CLI 的 --format 是布尔开关，
+      // 传 --format json 会让 json 掉进位置参数，commander 报
+      // "too many arguments. Expected 1 argument but got 2."——这类同样属于参数不兼容
+      const flagIssue = /unknown option|unrecognized|invalid option|unexpected argument|no such option|unknown flag|too many arguments|expected \d+ argument|invalid argument|argument(s)? (missing|required)|input must be provided|must be provided either|no prompt/i.test(stderrTail);
+      if (code !== 0 && textLen === 0 && flagIssue && attempt < ladder.length - 1) {
+        attempt += 1;
+        stderrTail = '';
+        onEvent({ kind: 'step', text: `参数不被该 CLI 支持，按兼容模式重试（第 ${attempt + 1}/${ladder.length} 级）` });
+        return launch();
+      }
+      // auto 模式下当前 agent 明显不可用（未登录 / 模型不可用）→ 换下一个装了且没试过的 agent
+      if (agentName && code !== 0 && textLen === 0 && cfg.requestedAgent === 'auto') {
+        return finish('__next__');
+      }
+      // 内网无外网：Claude Code 系的联网预检失败 → 合并写入 settings 里的跳检开关后重试一次
+      if (code !== 0 && textLen === 0 && !preflightFixed &&
+          /WebFetch|network connectivity|connectivity check/i.test(stderrTail)) {
+        preflightFixed = true;
+        const kind = agentName === 'claude' ? 'claude' : (isCscStyle(cfg) ? 'csc' : null);
+        if (kind) {
+          const fx = ensureSkipPreflight(kind);
+          if (fx.changed) {
+            stderrTail = '';
+            onEvent({ kind: 'step', text: `内网预检失败，已写入 ${fx.file}（skipWebFetchPreflight=true）并重试` });
+            return launch();
+          }
+          onEvent({ kind: 'step', text: `${fx.file} 已有 skipWebFetchPreflight=true${fx.error ? '（写入失败：' + fx.error + '）' : ''}，仍失败 → 检查模型端点连通性/代理` });
+        }
+      }
+      if (code !== 0 && textLen === 0) {
+        let msg = 'agent 退出码 ' + code + (stderrTail ? '：' + stderrTail.trim().slice(-500) : '');
+        // 梯子爬到头仍是参数不识别 → 该 CLI 版本与桥接预期差距太大，提示升级
+        if (flagIssue) msg += `（已尝试 ${ladder.length} 级参数兼容仍不被识别，请升级 ${bin || agentName} 到最新版本后再试）`;
+        // 内网无外网：Claude Code 系 CLI 的联网预检失败
+        if (/WebFetch|network connectivity|connectivity check/i.test(stderrTail)) {
+          msg += '（内网无外网：桥接已自动关闭 WebFetch/遥测/自动更新；若仍失败，请在 ~/.claude/settings.json 或 ~/.costrict/settings.json 里加 {"skipWebFetchPreflight": true}，并确认模型端点可直连）';
+        }
+        return finish(msg);
+      }
+      // 没有任何正文也没有报错：多半是未登录/模型不可用/被安全策略拦下，不能算成功
+      if (textLen === 0) return finish('agent 没有产出任何内容（可能未登录或模型不可用），请先在 agent 页面点『测试』确认可用后重试');
+      finish(null);
+    });
+  };
+
+  launch();
+}
+
+// 依次尝试：auto 模式下按顺序找能跑通的 agent
+function runWithFallback({ cfg, prompt, repo, onEvent, onDone }) {
+  const tried = [];
+  const order = cfg.requestedAgent === 'auto'
+    ? [...AGENT_ORDER.filter((n) => agentAvailable(n, cfg)), 'custom'].filter((n) => AGENTS[n] && agentAvailable(n, cfg))
+    : [cfg.agent];
+
+  const step = (i, lastErr) => {
+    if (i >= order.length) {
+      const hint = order.length
+        ? `试过 ${[...new Set(tried)].join(' / ')}，都失败了：${lastErr || '未知原因'}`
+        : `没有可用的 agent。请安装 claude / csc / opencode / codex，或在 config.json 里配置 customCmd`;
+      return onDone({ error: hint });
+    }
+    const name = order[i];
+    tried.push(name);
+    const c = { ...cfg, agent: name, bin: resolveBin(name, cfg.agents && cfg.agents[name]) };
+    if (i > 0) onEvent({ kind: 'step', text: `改用 ${AGENTS[name].label}` });
+    runAgent({
+      agentName: name,
+      prompt,
+      repo,
+      cfg: c,
+      onEvent: (e) => { if (e.kind === 'step') e.text = `[${AGENTS[name].label}] ${e.text}`; onEvent(e); },
+      onDone: (r) => {
+        if (r.error === '__next__') return step(i + 1, null);
+        if (r.error) return step(i + 1, r.error);
+        onDone({ ...r, agent: name });
+      }
+    });
+  };
+  step(0, null);
+}
+
+// ---------- HTTP ----------
+function json(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => { data += c; if (data.length > 4e6) reject(new Error('请求体过大')); });
+    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { reject(new Error('请求体不是合法 JSON')); } });
+    req.on('error', reject);
+  });
+}
+
+function statusPayload(cfg, override) {
+  const eff = effectiveConfig(cfg, override);
+  const agents = {};
+  Object.keys(AGENTS).forEach((n) => {
+    const bin = n === 'custom' ? (cfg.customCmd ? 'customCmd' : null) : resolveBin(n, (cfg.agents || {})[n]);
+    agents[n] = { label: AGENTS[n].label, bin, available: !!bin, install: AGENTS[n].install };
+  });
+  return {
+    ok: true,
+    version: VERSION,
+    agent: eff.agent,
+    requestedAgent: eff.requestedAgent,
+    configuredAgent: cfg.agent,
+    overridden: !!(override && Object.keys(override).length),
+    model: eff.model,
+    preset: eff.preset,
+    presetFrom: eff.presetFrom,
+    envKeys: Object.keys(eff.env || {}).sort(),          // 只回键名，不回明文
+    envPreview: Object.fromEntries(Object.entries(eff.env || {}).map(([k, v]) => [k, k.includes('KEY') || k.includes('TOKEN') ? mask(v) : v])),
+    rejectedEnvKeys: eff.rejectedEnvKeys || [],
+    agents,
+    reposRoot: cfg.reposRoot,
+    configPath: CONFIG_PATH,
+    customCmd: cfg.customCmd ? '已配置' : '未配置',
+    timeoutMs: eff.timeoutMs,
+    presets: Object.entries(PRESETS).map(([k, v]) => ({ name: k, label: v.label, forAgents: v.forAgents, model: v.model || '' }))
+  };
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type,x-gde-token'
+    });
+    return res.end();
+  }
+
+  const url = new URL(req.url, `http://${HOST}:${PORT}`);
+  const cfg = loadConfig();
+
+  // 状态 / 连通性：GET 只看配置文件；POST 可带界面覆盖项做「预检」
+  if (url.pathname === '/' || url.pathname === '/status') {
+    if (req.method === 'POST') {
+      let body = {};
+      try { body = await readBody(req); } catch (_) {}
+      if (cfg.token && req.headers['x-gde-token'] !== cfg.token) return json(res, 401, { ok: false, error: 'token 不匹配' });
+      const { repo, how } = resolveRepo(body.project || url.searchParams.get('project') || '', cfg);
+      return json(res, 200, { ...statusPayload(cfg, body.agentOptions), resolved: { repo, how } });
+    }
+    const { repo, how } = resolveRepo(url.searchParams.get('project') || '', cfg);
+    return json(res, 200, { ...statusPayload(cfg, null), resolved: { repo, how } });
+  }
+
+  if (req.method === 'POST' && url.pathname === '/explain') {
+    let body;
+    try { body = await readBody(req); } catch (e) { return json(res, 400, { ok: false, error: e.message }); }
+
+    if (cfg.token && req.headers['x-gde-token'] !== cfg.token) return json(res, 401, { ok: false, error: 'token 不匹配' });
+
+    const eff = effectiveConfig(cfg, body.agentOptions);
+    // 每次都重新加载配置，界面改了立刻生效（不用重启桥接）
+    const { repo, how } = resolveRepo(body.projectPath, cfg);
+    if (!repo) {
+      return json(res, 400, {
+        ok: false,
+        error: `找不到本地仓库：项目「${body.projectPath || '未知'}」。请在 ${CONFIG_PATH} 里配置 projects 或 reposRoot。`
+      });
+    }
+    if (!body.diffText) return json(res, 400, { ok: false, error: '缺少 diffText' });
+
+    if (eff.agent !== 'custom' && !eff.bin) {
+      const def = AGENTS[eff.agent];
+      return json(res, 400, {
+        ok: false,
+        error: `本机找不到 ${def.bins.join(' / ')}，请先安装（${def.install}），或在设置里指定可执行文件路径`
+      });
+    }
+
+    const prompt = buildPrompt({ ...body, repoPath: repo });
+    const started = Date.now();
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+      'X-Accel-Buffering': 'no'
+    });
+    const send = (event, data) => {
+      try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch (_) {}
+    };
+    send('meta', {
+      ok: true, repo, how, agent: eff.agent, model: eff.model, preset: eff.preset,
+      bin: eff.bin, envKeys: Object.keys(eff.env || {})
+    });
+
+    const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) {} }, 15000);
+    let closed = false;
+    req.on('close', () => { closed = true; });
+
+    runWithFallback({
+      cfg: eff,
+      prompt,
+      repo,
+      onEvent: (e) => {
+        if (closed) return;
+        if (e.kind === 'delta') send('delta', { text: e.text });
+        else if (e.kind === 'step') send('step', { text: e.text });
+        // v0.4.0：会话 ID —— 调用方存档后可在下次请求里用 sessionId 复用上下文
+        else if (e.kind === 'session') send('session', { sessionId: e.id });
+      },
+      onDone: ({ error, textLen, agent, sessionId }) => {
+        clearInterval(heartbeat);
+        if (closed) return;
+        if (error) send('error', { message: error });
+        else send('done', { ms: Date.now() - started, chars: textLen, agent: agent || eff.agent, sessionId: sessionId || '' });
+        try { res.end(); } catch (_) {}
+      }
+    });
+    return;
+  }
+
+  json(res, 404, { ok: false, error: 'not found' });
+});
+
+server.listen(PORT, HOST, () => {
+  const cfg = loadConfig();
+  const eff = effectiveConfig(cfg, null);
+  const avail = Object.keys(AGENTS)
+    .map((n) => `${n}:${agentAvailable(n, cfg) ? 'yes' : 'no'}`)
+    .join(' ');
+  console.log(`GDE local agent bridge v${VERSION}  →  http://${HOST}:${PORT}`);
+  console.log(`config: ${CONFIG_PATH}`);
+  console.log(`agent : ${eff.agent}（配置 ${cfg.agent}，预设 ${eff.preset}）  [${avail}]`);
+  console.log(`repos : ${cfg.reposRoot}`);
+  if (Object.keys(eff.env).length) console.log(`env   : ${Object.keys(eff.env).sort().join(', ')}`);
+  console.log('提示：本服务只监听本机回环地址，只放行只读工具（Read/Grep/Glob/git log 等）。');
+});
