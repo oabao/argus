@@ -181,6 +181,33 @@ R.begin();
     R.check('FIND-ACT 发送后引用条与输入框都清空（引用不会带到下一个问题）',
       afterSend.hidden && afterSend.input.trim() === '', JSON.stringify(afterSend));
 
+    // ---------- 6. 委托的收益：新增第三种形态也不用重新绑定 ----------
+    // 这条直击 v2.15.46 的病根（同一个语义两份渲染，各自按 class 绑定，新增/改动一种就漏）。
+    // 现在绑定按属性在 #card 上委托，所以这里现插一个「未来形态」的节点，点击应当直接可用。
+    const faked = await page.evaluate((hid) => {
+      const box = document.getElementById('cardExpFind') || document.getElementById('cardBody');
+      if (!box) return false;
+      const d = document.createElement('div');
+      d.id = 'fakeFindItem';
+      d.setAttribute('data-find-hid', hid);
+      d.setAttribute('data-find-li', '1');
+      d.textContent = '假想的新形态';
+      box.appendChild(d);
+      return true;
+    }, hunkId);
+    if (faked) {
+      await page.evaluate(() => { const b = document.getElementById('fdMask'); if (b && !b.classList.contains('hidden')) document.getElementById('fdClose').click(); });
+      await page.waitForTimeout(200);
+      await page.click('#fakeFindItem');
+      await page.waitForTimeout(500);
+      const openByFake = await page.evaluate(() => {
+        const m = document.getElementById('fdMask');
+        return !!m && !m.classList.contains('hidden');
+      });
+      R.check('FIND-ACT 新增形态只要带 data-find-hid/li 就自动可用（委托绑定，不用改绑定代码）',
+        openByFake === true, String(openByFake));
+    }
+
     R.check('FIND-ACT 全程无前端脚本错误', errs.length === 0, errs.join(' | '));
   } catch (e) {
     R.check('用例执行未抛异常', false, (e && e.message) || String(e));

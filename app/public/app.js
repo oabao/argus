@@ -2381,7 +2381,7 @@
         '" title="把这条问题的完整内容带进追问框">引用到追问</button><span class="cf-more">详情 ›</span></div>' +
         '</div>';
     }).join('');
-    bindCardFindings(box, id);
+    wireCardFindingDelegation();   // v2.15.49：委托绑定（幂等）
   }
 
   // v2.15.24：左右分栏可拖拽 —— 「追问想宽一点」是高频诉求，固定 46% 不可能每次都合适。
@@ -2824,7 +2824,7 @@
         ).join('') + '</div>';
     }
     body.innerHTML = html;
-    bindCardFindings(body, id);
+    wireCardFindingDelegation();   // v2.15.49：委托绑定（幂等）
   }
 
   // v2.6.30：答案区三种态 —— pending（思考中）/ failed（超时或断网，给「点击重试」重发同一请求）/ 正常
@@ -6866,26 +6866,39 @@
     toast('已引用这条发现（写在引用条上；你只需写自己的问题）');
   }
 
-  // 说明卡里的发现条目：整条点击开详情、Enter/Space 同样（键盘可达）；「引用」按钮单独处理
-  // v2.15.48（用户实测「点详情没反应」）：放大态左栏的条目 class 是 .exp-find，
-  // 这里原来只选 .card-finding —— 于是放大态里整条和「详情 ›」都没绑上事件。
-  // 两种形态的 data-find-hid / data-find-li 一致，统一绑即可。
-  function bindCardFindings(box, hid) {
-    box.querySelectorAll('.card-finding, .exp-find').forEach(el => {
-      const open = () => openFindingAt(el.dataset.findHid || hid, el.dataset.findLi);
-      el.addEventListener('click', ev => {
-        if (ev.target && ev.target.closest && ev.target.closest('.cf-quote')) return;
-        open();
-      });
-      el.addEventListener('keydown', ev => {
-        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
-      });
+  // 说明卡里的发现条目：整条点击开详情、Enter/Space 同样（键盘可达）；「引用」按钮单独处理。
+  //
+  // v2.15.49（复盘 v2.15.48 的两个线上问题）：改成**事件委托**，在 #card 上只绑一次。
+  // 病根：同一语义有两份渲染 —— 常态卡片的 .card-finding 与放大态左栏的 .exp-find，
+  // 原来每个 render 函数末尾各自「按自己的 class 重新绑定」：
+  //   · v2.15.46 加「详情 + 引用」时只改了常态那份，放大态漏绑 → 点「详情 ›」静默无反应；
+  //   · 而 u8 只覆盖常态卡片那条路径，于是测试也拦不住。
+  // 现在按**属性**（data-find-hid + data-find-li）找条目、在 #card 上委托一次：
+  // 任何新增形态只要带这两个属性、且在卡片内就自动可用，不再依赖「某个 render 记得调用绑定」。
+  // 幂等：重复调用不会重复绑定。
+  function wireCardFindingDelegation() {
+    const root = $('card');
+    if (!root || root.dataset.findWired) return;
+    root.dataset.findWired = '1';
+    const itemOf = (t) => (t && t.closest ? t.closest('[data-find-hid][data-find-li]') : null);
+    const openOf = (el) => openFindingAt(el.getAttribute('data-find-hid'), el.getAttribute('data-find-li'));
+    root.addEventListener('click', (ev) => {
+      const quote = ev.target && ev.target.closest ? ev.target.closest('.cf-quote') : null;
+      if (quote && root.contains(quote)) {
+        ev.stopPropagation();                    // 别顺带把详情弹窗也打开
+        const it = itemOf(quote);
+        if (it) quoteFinding(it.getAttribute('data-find-hid'), it.getAttribute('data-find-li'));
+        return;
+      }
+      const it = itemOf(ev.target);
+      if (it) openOf(it);
     });
-    box.querySelectorAll('.cf-quote').forEach(btn => {
-      btn.addEventListener('click', ev => {
-        ev.stopPropagation();                     // 别顺带把详情弹窗也打开
-        quoteFinding(hid, btn.dataset.quoteLi);
-      });
+    root.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      const it = itemOf(ev.target);
+      if (!it) return;
+      ev.preventDefault();
+      openOf(it);
     });
   }
 

@@ -3191,7 +3191,7 @@
       "cases": [
         "tests/ui/u16-card-find-actions.js"
       ],
-      "note": "用户实测两处：①放大态左栏点「详情 ›」没反应；②点「引用到追问」把整条发现（标题/位置/问题/依据/建议/指令）一股脑塞进输入框，用户还要补自己的问题，前面压一大坨，还会冲掉已打的字。根因：①bindCardFindings 只选 .card-finding（常态说明卡），放大态左栏条目 class 是 .exp-find → 整条与「详情 ›」都没绑事件；②quoteFinding 直接 input.value = 整段。做法：绑定扩到 .card-finding,.exp-find（两种形态 data-find-hid/li 一致）；引用改为 setCardRef({kind:'finding', text:完整内容, label:'【严重度·类别】标题 · 文件'})，引用条只显示一行摘要、全文挂 title，输入框留空或保留用户草稿；发送时按类型拼装（新增 buildAskQuestion）。顺带修掉两个既有问题：原来「AI 说明」也被套 ``` 代码围栏发给模型；withCardRef 是从未被调用的死代码，与 doAsk 内联拼装是两份口径，现已收敛成 buildAskQuestion 一份。u16 15 条（详情可开、输入框留空、摘要一行、title 有全文、草稿不被冲、/api/ask 请求体含完整内容且只有一段材料、发送后清空）。"
+      "note": "用户实测两处：①放大态左栏点「详情 ›」没反应；②点「引用到追问」把整条发现（标题/位置/问题/依据/建议/指令）一股脑塞进输入框，用户还要补自己的问题，前面压一大坨，还会冲掉已打的字。根因：①bindCardFindings 只选 .card-finding（常态说明卡），放大态左栏条目 class 是 .exp-find → 整条与「详情 ›」都没绑事件；②quoteFinding 直接 input.value = 整段。做法：绑定扩到 .card-finding,.exp-find（两种形态 data-find-hid/li 一致）；引用改为 setCardRef({kind:'finding', text:完整内容, label:'【严重度·类别】标题 · 文件'})，引用条只显示一行摘要、全文挂 title，输入框留空或保留用户草稿；发送时按类型拼装（新增 buildAskQuestion）。顺带修掉两个既有问题：原来「AI 说明」也被套 ``` 代码围栏发给模型；withCardRef 是从未被调用的死代码，与 doAsk 内联拼装是两份口径，现已收敛成 buildAskQuestion 一份。u16 15 条（详情可开、输入框留空、摘要一行、title 有全文、草稿不被冲、/api/ask 请求体含完整内容且只有一段材料、发送后清空）。 v2.15.49 复盘后改成**事件委托**（治本）：病根是「同一语义两份渲染，各自按自己的 class 重新绑定」——v2.15.46 只改了常态 .card-finding，放大态 .exp-find 漏绑；而 u8 只覆盖常态，测试也拦不住。现在在 #card 上委托一次、按属性（data-find-hid + data-find-li）找条目，任何新增形态只要带这两个属性就自动可用，不再依赖「某个 render 记得调用绑定」（幂等，重复调用不重复绑）。u16 新增一条断言直接验这个机制：现插一个「假想的新形态」节点，点击应能打开详情。"
     }
   ]
 }
