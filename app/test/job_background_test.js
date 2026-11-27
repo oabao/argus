@@ -145,7 +145,12 @@ async function waitUp(child, port) {
     // 从界面发起一次生成（勾选旅程默认关掉，避免多一个任务干扰时长判断）
     await page.click('#btnGenerate');
     await page.waitForTimeout(600);
-    await page.evaluate(() => { const c = document.getElementById('chkJourney'); if (c) c.checked = false; });
+    await page.evaluate(() => {
+      const c = document.getElementById('chkJourney'); if (c) c.checked = false;
+      // v2.15.46：自动审稿默认开启，而本用例的假模型只回纯文本（不支持审稿要的 JSON），
+      // 留着会让 critic 任务失败并占住队列，后面的「第二个任务入队」就全被带偏。
+      const a = document.getElementById('chkAutoCritic'); if (a) a.checked = false;
+    });
     await page.click('#btnCostGo');
     await page.waitForTimeout(400);
     if (await page.evaluate(() => !document.getElementById('intentWarnMask').classList.contains('hidden'))) await page.click('#btnIntentWarnGo');

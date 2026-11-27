@@ -3784,6 +3784,13 @@
     if (!state.key) return;
     const scopeAll = defaultScope === 'all';
     openModal($('costMask'));
+    // v2.15.46：自动审稿的勾选**记住上次选择**（用户关过一次就别每次都帮他勾回来）。
+    // 默认仍是开（用户要求「生成完就该是准的」），但选择权留在他手里。
+    try {
+      const prev = localStorage.getItem('argus_auto_critic');
+      const box = $('chkAutoCritic');
+      if (box && prev !== null) box.checked = prev !== '0';
+    } catch (e) { /* 隐私模式读不到 localStorage：用默认值 */ }
     $('costMask').dataset.fixedPaths = fixedPaths ? JSON.stringify(fixedPaths) : '';
     $('costMask').dataset.fixedHunks = fixedHunks && fixedHunks.length ? JSON.stringify(fixedHunks) : '';
     // 固定了文件/改动（「仅生成此文件」「重建这几处」）时范围没得选，只保留生成方式
@@ -4031,6 +4038,15 @@
     const el = $('intentWarnMask').dataset.source === 'fnd' ? $('fndIntent') : $('genIntent');
     if (el) { try { el.focus(); el.scrollIntoView({ block: 'center' }); } catch (e) { /* 忽略 */ } }
   });
+
+  // 记住「自动审稿」的选择（下次打开成本窗按它预填）
+  (function wireAutoCriticMemory() {
+    const box = $('chkAutoCritic');
+    if (!box) return;
+    box.addEventListener('change', () => {
+      try { localStorage.setItem('argus_auto_critic', box.checked ? '1' : '0'); } catch (e) { /* 忽略 */ }
+    });
+  })();
 
   $('btnCostGo').addEventListener('click', () => {
     // 先问背景；确认后再执行（原确认窗保持打开，取消可回来继续填）
