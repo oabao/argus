@@ -207,11 +207,27 @@ const PWD = 'qa-pass-123456';
 
     await page.evaluate(() => { const b = document.querySelector('#card .card-finding .cf-quote'); if (b) b.click(); });
     await page.waitForTimeout(400);
-    const quoted = await page.evaluate(() => (document.getElementById('askInput') || {}).value || '');
-    // 关键：带进追问的必须是库里的**完整**内容（标题 + 依据 + 建议），而不是卡片上截断的显示文本
-    await R.checkAsync('u8 「引用到追问」带的是完整内容（标题 + 依据 + 建议都在）',
-      quoted.indexOf('迁移缺列') >= 0 && quoted.indexOf('models.py:7613') >= 0 && quoted.indexOf('补一个迁移') >= 0,
-      quoted.slice(0, 200));
+    // v2.15.48：引用形态变了 —— 完整内容挂到**引用条**（title 全文 + 发送时拼进 question），
+    // 输入框留空给用户写自己的问题（原来是把它整段塞进输入框，用户还要补问题，前面压一大坨）。
+    // 所以这里改成验「引用条里有完整内容、界面上只显示一行摘要、输入框是空的」。
+    const quoted = await page.evaluate(() => {
+      const bar = document.getElementById('cardRefBar');
+      const txt = document.getElementById('cardRefText');
+      return {
+        barVisible: !!bar && !bar.classList.contains('hidden'),
+        label: (txt || {}).textContent || '',
+        full: (txt || {}).title || '',
+        input: (document.getElementById('askInput') || {}).value || ''
+      };
+    });
+    // 关键：带到模型那儿的必须是库里的**完整**内容（标题 + 依据 + 建议），而不是卡片上截断的显示文本
+    await R.checkAsync('u8 「引用到追问」带的是完整内容（引用条 title 有标题+依据+建议）',
+      quoted.barVisible && quoted.full.indexOf('迁移缺列') >= 0
+      && quoted.full.indexOf('models.py:7613') >= 0 && quoted.full.indexOf('补一个迁移') >= 0,
+      JSON.stringify({ label: quoted.label, len: quoted.full.length }));
+    await R.checkAsync('u8 引用条只显示一行摘要、输入框留空（不再把整段塞进输入框）',
+      quoted.label.length > 0 && quoted.label.length <= 140 && quoted.input === '',
+      JSON.stringify(quoted));
     await R.checkAsync('u8 「引用到追问」不会顺带把详情弹窗也打开（按钮事件不该冒泡）',
       !(await vis('#fdMask')), 'fdMask 被打开了');
 
