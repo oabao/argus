@@ -2296,6 +2296,12 @@ function createApi(deps) {
       });
     }
     if (req.method === 'POST' && pathname === '/api/store/clear') {
+      // v2.15.52：历史记录删除入口直接调这个接口，所以这里必须自己把关。
+      // ① key 只能是我们生成的 16 位 hex（storage 层另有 contained 兜底，但错误形态应当 400 而不是 500）；
+      // ② 不存在时明确 404 —— 静默 200 会让人以为「删掉了」，其实什么也没发生（刷新后又出现）。
+      const clearKey = String(body.key || '');
+      if (!/^[0-9a-f]{16}$/.test(clearKey)) return json(res, 400, { error: '历史标识不合法' });
+      if (!(await loadStore(clearKey))) return json(res, 404, { error: '这条历史不存在（可能已被删除）' });
       await artifacts.deleteReview(body.key);
       if (typeof artifacts.deleteFlowcharts === 'function') {
         try { await artifacts.deleteFlowcharts(body.key); } catch (e) { /* 忽略 */ }

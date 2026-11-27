@@ -207,8 +207,10 @@ const instances = [];
       body(meAfterPromo).slice(0, 200));
 
     const afterPromo = await httpJsonAs(port, 'POST', '/api/store/clear', CLEAR, CK.developer);
-    await R.checkAsync('AUTH-07 改角色：权限随之生效 —— 同一写接口从 403 变成 200（角色不是只写在用户表里）',
-      afterPromo.status === 200, body(afterPromo).slice(0, 200));
+    // v2.15.52：这里探的是「权限有没有放行」，不是业务结果。改用不存在的 key，
+    // 接口现在会明确回 404（此前静默 200），所以放行的表现是 200 或 404，只要不是 403。
+    await R.checkAsync('AUTH-07 改角色：权限随之生效 —— 同一写接口从 403 变成放行（200/404，都不是 403）',
+      [200, 404].includes(afterPromo.status), body(afterPromo).slice(0, 200));
 
     const admPromo = await httpJsonAs(port, 'POST', '/api/users/update', { id: devRow.id, role: 'developer' }, CK.admin);
     await R.checkAsync('AUTH-07 改角色：admin 能把 reviewer 降回 developer → 200（admin 可处置 reviewer 及以下）',
@@ -493,8 +495,9 @@ const instances = [];
       !DENIED(openSettings.status), '实测 ' + openSettings.status + ' ' + body(openSettings).slice(0, 160));
 
     const openClear = await httpJsonAs(op, 'POST', '/api/store/clear', { key: 'ffffffffffffffff' }, '');
-    await R.checkAsync('AUTH-09 免登录：reviewer 级写接口（POST /api/store/clear）不被 403 → 200',
-      openClear.status === 200, '实测 ' + openClear.status + ' ' + body(openClear).slice(0, 160));
+    // 同上：key 不存在时是 404，放行的判据是「不是 403」
+    await R.checkAsync('AUTH-09 免登录：reviewer 级写接口（POST /api/store/clear）不被 403 → 放行（200/404）',
+      [200, 404].includes(openClear.status), '实测 ' + openClear.status + ' ' + body(openClear).slice(0, 160));
 
     const openList = await httpJsonAs(op, 'GET', '/api/users/list', undefined, '');
     await R.checkAsync('AUTH-09 免登录：/api/users/list 明确回 enabled=false 且用户表为空（不冒充团队模式）',

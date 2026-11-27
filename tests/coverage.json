@@ -3204,6 +3204,18 @@
         "tests/ui/u17-intent-scope.js"
       ],
       "note": "用户实测（截图）：切了分支，成本确认窗里的「本次改动背景」还是上一个分支填的内容 → 把错误背景送进模型上下文，拿 A 分支的目标去评 B 分支的改动，必然出「偏离需求」类误报。根因：浏览器端草稿记忆只按仓库存（localStorage 键 crv_intent:<repo>），切分支照样命中。修法：键扩成 crv_intent:<repo>::<base>::<target>，读写 5 处调用点全部带分支（生成窗 / 检查窗 / currentIntent 兜底 / 两处写入）；旧键不再读取并顺手清掉（分不清所属分支，宁可空着让用户重填）。服务端 meta.intent 本来按 key(repo,base,target) 隔离，不受影响。u17 按 tests/acceptance/intent-scope.md 写（10 通过 1 跳过）：A1 切分支为空、C1 不填直接生成时发给服务端的 intent 为空（并旁证系统确实提醒过「没填背景」）、A2 切回恢复、D1 同分支不清空、B1/B2 检查侧与生成侧一致且共用一份。修复前 A1/C1/B1 三条红，即为反向验证。A3（只换 base）因测试仓库只有一个 base 无法构造，已在用例里显式 skip 并注明由键含 base 字段保证。"
+    },
+    {
+      "id": "HISTORY-DEL",
+      "area": "仓库接入",
+      "title": "历史记录支持单条删除：二次确认、真删产物与流程图、不影响其它历史",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u18-history-delete.js"
+      ],
+      "note": "用户实测：历史里堆了很多试过的分支组合，没有任何删除入口。后端本来就有 /api/store/clear（deleteReview + deleteFlowcharts，权限 reviewer），缺的是前端入口与参数校验。做法：①每条历史加「删除」按钮（含仓库路径失效的条目），点击先 confirm 并写清会删掉说明/发现/评论/流程图且无法恢复；②ev.stopPropagation 防止顺带触发整行的「恢复」；③删成功后从列表移除并 toast，删空显示空态；④后端 /api/store/clear 补两道闸：key 必须是 16 位 hex（否则 400，避免 storage 层 contained 抛错变 500）、loadStore 取不到就 404（此前静默 200 会让人以为删掉了）。u18 按 tests/acceptance/history-delete.md 写，19 条 0 跳过：A1 每行有入口、A2 确认文案说清删什么、A3 消失且服务端文件真删/重开不再出现、A4 取消不删、B1 产物文件删除、B2 流程图目录连带清理且不误删别的、B3 另一条不受影响、C1 点删除不触发恢复、C2 删后同一对分支是全新产物、C3 非法 key 400 与不存在 404。修复前 7 条红（无入口 + 静默 200），去掉 stopPropagation 的反向验证让 C1 与另外 3 条转红。"
     }
   ]
 }

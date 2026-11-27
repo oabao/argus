@@ -2053,3 +2053,12 @@ details.fnd-suppressed > summary:hover { color: var(--text); }
   border-radius: 4px; padding: 4px 6px; margin: 4px 0 2px; line-height: 1.5;
 }
 .agent-env-fields .aef-extra code { font-size: 11px; }
+
+/* v2.15.52：历史记录每行的「删除」入口（原来历史只能增不能删） */
+.hist-item .hist-del {
+  flex: none; margin-left: 8px; font-size: 11px; padding: 1px 6px;
+  color: var(--muted); border: 1px solid var(--border, #d9d9d9); border-radius: 4px;
+  background: transparent; cursor: pointer;
+}
+.hist-item .hist-del:hover { color: #d9534f; border-color: #d9534f; background: rgba(217, 83, 79, .06); }
+.hist-item.disabled .hist-del { color: var(--muted); }
