@@ -3154,7 +3154,20 @@
         "tests/checks/c27-dsh.js",
         "app/test/bridge_compat.js"
       ],
-      "note": "dsh = DeepSeek 官方开源 agent harness。桥接按 `dsh --profile headless --json --permission-mode read-only --approval-policy never <prompt>` 调用；会话复用走 --session-id。解析 NDJSON 七类事件（session/status/thinking/text/tool_call/tool_result/final），dsh 分支必须排在「{text} 当正文」的兜底之前，否则 thinking 会被当答案吐出去；opencode 的 {type:'text',part:{text}} 不能被同一条分支吞掉（要求顶层 o.text 是字符串）。两个坑：①失败也 exit 0，错因只在 reason.kind=error —— 靠 ctx.fail 判死，否则 chars:0 假成功；②final.text 就是最后一条 assistant 文本、已随 text 事件流过 —— 只在没流式过时兜底，避免正文重复。权限压到 read-only + never（非交互下 approval=ask 会卡住等人批）。模型不能由平台指定（headless 无 --model），cli 降级 4 级（完整 → 去权限 → 去 --json → headless 位置参数）。用例 4 条：正常解析（思考不进正文、正文只出现一次）、老版本不认权限参数降 1 级、只发 final 时靠 final.text 兜底、缺凭证（exit 0 + reason.error）必须报错。"
+      "note": "dsh = DeepSeek 官方开源 agent harness。桥接按 `dsh --profile headless --json --permission-mode read-only --approval-policy never <prompt>` 调用；会话复用走 --session-id。解析 NDJSON 七类事件（session/status/thinking/text/tool_call/tool_result/final），dsh 分支必须排在「{text} 当正文」的兜底之前，否则 thinking 会被当答案吐出去；opencode 的 {type:'text',part:{text}} 不能被同一条分支吞掉（要求顶层 o.text 是字符串）。两个坑：①失败也 exit 0，错因只在 reason.kind=error —— 靠 ctx.fail 判死，否则 chars:0 假成功；②final.text 就是最后一条 assistant 文本、已随 text 事件流过 —— 只在没流式过时兜底，避免正文重复。权限压到 read-only + never（非交互下 approval=ask 会卡住等人批）。模型不能由平台指定（headless 无 --model），cli 降级 4 级（完整 → 去权限 → 去 --json → headless 位置参数）。用例 4 条：正常解析（思考不进正文、正文只出现一次）、老版本不认权限参数降 1 级、只发 final 时靠 final.text 兜底、缺凭证（exit 0 + reason.error）必须报错。 v2.15.47 补充：dsh 的模型可指定 —— headless 没有 --model，桥接写一个 patch 文件覆盖 agent-default-model 再经 --patch 传入（实测生效：填错模型名会报 supported API model names）。两个坑：①--patch 是 launcher 参数，必须排在 --json 之前，否则被当成 headless 的未知选项（实测 unknown option '--patch'），模型静默回退；②YAML 标量一律加双引号，否则 [1m] 这类标记会被当流式序列。c27 加 3 条断言（--patch 出现 / 顺序 / patch 内容），假 dsh 夹具也要认识 --patch —— 夹具不认识新参数会让桥接一路降级到第 4 级，看着「成功」其实参数全丢了。"
+    },
+    {
+      "id": "AG-04",
+      "area": "本地 agent 桥接",
+      "title": "按选中的 agent 渲染环境变量字段（claude 要 ANTHROPIC_*、dsh 只认 DEEPSEEK_API_KEY），规格单一真源",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u15-agent-env-fields.js",
+        "tests/checks/c28-agent-env-specs.js"
+      ],
+      "note": "问题：不同 CLI 认的凭证完全不同，而界面只有一个把 ANTHROPIC_* 写死在占位符里的空文本框 —— 选 dsh 的人照着填必然 MISSING_CREDENTIAL，「填了却没用」最难自查。做法：规格放 app/public/agent-env-specs.json（唯一真源，界面 fetch 它渲染、桥接读它并在 /status 的 envSpecs 透出，不写第二份）；按 agent 渲染字段（必填标 *、Key 用密码框、placeholder 给真实示例、dsh 的模型名提示原生名而非 [1m]）；三个位模型留空可「按主模型补齐」；切换 agent 时把上一个 agent 用不到但仍留在文本框里的变量提示出来但不删。关键设计：textarea 仍是唯一真源，字段只是它的结构化编辑器，改字段即时写回对应 KEY=VALUE 行 —— 不引入第二套状态，保存/回显/校验全走原逻辑。u15 15 条（dsh 只出 DEEPSEEK_* / claude 出全套 / 即时写回 / 不删已填 / 补齐 / 副 Agent 同套），c28 16 条（规格结构、followKey 合法、字段名不被 sanitizeEnv 拒、/status 与文件一致、前端无硬编码）。"
     }
   ]
 }

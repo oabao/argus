@@ -139,7 +139,7 @@ printf '%s\\n' '{"type":"result","is_error":false,"result":"OK-CLAUDE"}'
 prompt=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --profile|--permission-mode|--approval-policy|--session-id|--add-dir)
+    --profile|--permission-mode|--approval-policy|--session-id|--add-dir|--patch)
       [ $# -ge 2 ] || { echo "error: option '$1' argument missing" >&2; exit 1; }
       shift 2 ;;
     --json|--help|-h) shift ;;
@@ -166,7 +166,7 @@ prompt=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --permission-mode|--approval-policy) echo "error: unknown option '$1'" >&2; exit 1 ;;
-    --profile|--session-id) shift 2 ;;
+    --profile|--session-id|--patch) shift 2 ;;
     --json) shift ;;
     -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
     *) prompt="$1"; shift ;;
@@ -183,7 +183,7 @@ printf '%s\\n' '{"type":"final","sessionId":"session-fake","reason":{"kind":"com
 prompt=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --profile|--permission-mode|--approval-policy|--session-id) shift 2 ;;
+    --profile|--permission-mode|--approval-policy|--session-id|--patch) shift 2 ;;
     --json) shift ;;
     -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
     *) prompt="$1"; shift ;;

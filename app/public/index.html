@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.15.46">
+<link rel="stylesheet" href="/styles.css?v=2.15.47">
 </head>
 <body>
 <header>
@@ -504,8 +504,11 @@
         </select>
         <label>模型名（可选，留空用预设默认值）</label>
         <input id="setAgentModel" type="text" placeholder="deepseek-flash / glm-4.6">
+        <!-- v2.15.47：按选中的 agent 渲染它真正需要的变量（规格来自 /agent-env-specs.json），
+             不再用一个把 ANTHROPIC_* 写死在占位符里的空框 —— 选 dsh 的人照那个填必然是 MISSING_CREDENTIAL -->
+        <div id="setAgentEnvFields" class="agent-env-fields"></div>
         <label>环境变量（每行 KEY=VALUE，直接传给 agent 进程）</label>
-        <textarea id="setAgentEnv" rows="5" placeholder="ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic&#10;ANTHROPIC_AUTH_TOKEN=sk-...&#10;ANTHROPIC_MODEL=deepseek-flash[1m]&#10;CLAUDE_CODE_EFFORT_LEVEL=max"></textarea>
+        <textarea id="setAgentEnv" rows="5" placeholder="上面的输入框会自动写到这里；也可以手填任意 KEY=VALUE"></textarea>
         <label>agent 单次执行超时（秒，30~3600，默认 240；深读大仓库可调大）</label>
         <input id="setAgentTimeout" type="number" min="30" max="3600" step="30" placeholder="240">
         <label class="agent-switch">
@@ -564,9 +567,10 @@
           <input id="toolAgentModel" type="text" placeholder="模型名（可选）">
           <input id="toolAgentTimeout" type="number" min="30" max="3600" step="30" placeholder="超时秒（默认 240）" title="这一行 agent 的单次执行超时，单位秒；留空用默认 240">
         </div>
+        <div id="toolAgentEnvFields" class="agent-env-fields hidden"></div>
         <details id="toolAgentEnvDetails" class="tool-env hidden" open>
           <summary class="hint">环境变量（可选，每行 KEY=VALUE）</summary>
-          <textarea id="toolAgentEnv" rows="3" placeholder="ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic&#10;ANTHROPIC_AUTH_TOKEN=sk-..."></textarea>
+          <textarea id="toolAgentEnv" rows="3" placeholder="上面的输入框会自动写到这里；也可以手填任意 KEY=VALUE"></textarea>
         </details>
         <!-- 切换「模型 / Agent」时这里会换成对应的填法说明（比只切输入框更好懂） -->
         <p id="toolAddHint" class="hint">模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址。</p>
@@ -1213,7 +1217,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.15.46"></script>
-<script src="/app.js?v=2.15.46"></script>
+<script src="/preview.js?v=2.15.47"></script>
+<script src="/app.js?v=2.15.47"></script>
 </body>
 </html>

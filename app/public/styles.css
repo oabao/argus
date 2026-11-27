@@ -2032,3 +2032,24 @@ details.fnd-suppressed > summary { cursor: pointer; font-size: 12px; color: var(
 details.fnd-suppressed > summary:hover { color: var(--text); }
 .fitem.suppressed { opacity: .72; border-left: 3px solid var(--border-2); }
 .fitem.suppressed .fi-title { text-decoration: line-through; text-decoration-color: var(--faint); }
+
+/* v2.15.47：按 agent 渲染的环境变量输入框（选 dsh / claude 时字段不同） */
+.agent-env-fields { margin: 6px 0 2px; }
+.agent-env-fields .aef-note {
+  font-size: 12px; color: var(--muted, #6b7280); line-height: 1.5; margin: 2px 0 6px;
+}
+.agent-env-fields .aef-row { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
+.agent-env-fields .aef-row > label {
+  flex: 0 0 132px; font-size: 12px; color: var(--muted, #6b7280);
+  text-align: right; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.agent-env-fields .aef-row > input {
+  flex: 1 1 auto; min-width: 0; font-size: 12px; padding: 4px 6px;
+}
+.agent-env-fields .aef-req { color: #d9534f; margin-left: 2px; }
+.agent-env-fields .aef-actions { display: flex; gap: 8px; align-items: center; margin: 4px 0 2px 140px; }
+.agent-env-fields .aef-extra {
+  font-size: 12px; color: #a15c00; background: rgba(255, 193, 7, .1);
+  border-radius: 4px; padding: 4px 6px; margin: 4px 0 2px; line-height: 1.5;
+}
+.agent-env-fields .aef-extra code { font-size: 11px; }

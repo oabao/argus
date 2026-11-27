@@ -5203,6 +5203,135 @@
     { name: 'none', label: '不带预设（只用自定义环境变量）' }
   ];
 
+  // ---------- 按 agent 渲染环境变量输入框（v2.15.47） ----------
+  // 背景：不同 CLI 的凭证形态完全不同 —— claude/csc 要 ANTHROPIC_* 整套，dsh 只认 DEEPSEEK_API_KEY。
+  // 以前只有一个空 textarea、占位符写死 ANTHROPIC_*：选 dsh 的人照着填，必然是 MISSING_CREDENTIAL，
+  // 「填了却没用」是最难查的一类错。现在按选中的 agent 渲染它真正需要的字段。
+  //
+  // 设计要点：**textarea 仍是唯一真源**。这些输入框只是它的结构化编辑器 ——
+  // 改动即时写回 textarea 里对应的 KEY=VALUE 行，提交/回显/校验全走原逻辑，
+  // 不会出现「两套状态不同步」。规格来自 /agent-env-specs.json（桥接读同一份，不写第二份）。
+  let AGENT_ENV_SPECS = null;      // null = 还没读过
+  let AGENT_ENV_SPECS_LOADING = null;
+
+  function loadAgentEnvSpecs() {
+    if (AGENT_ENV_SPECS) return Promise.resolve(AGENT_ENV_SPECS);
+    if (AGENT_ENV_SPECS_LOADING) return AGENT_ENV_SPECS_LOADING;
+    AGENT_ENV_SPECS_LOADING = fetch('/agent-env-specs.json', { cache: 'no-store' })
+      .then(r => (r && r.ok ? r.json() : {}))
+      .catch(() => ({}))
+      .then(o => { AGENT_ENV_SPECS = o || {}; AGENT_ENV_SPECS_LOADING = null; return AGENT_ENV_SPECS; });
+    return AGENT_ENV_SPECS_LOADING;
+  }
+
+  // KEY=VALUE 文本 ⇄ 对象（只认最朴素的一行一条，与桥接 parseEnvText 的宽松度对齐）
+  function envTextToMap(text) {
+    const out = {};
+    String(text || '').split(/[\n;]+/).forEach((line) => {
+      const t = line.trim().replace(/^export\s+/, '');
+      if (!t || t.startsWith('#')) return;
+      const i = t.indexOf('=');
+      if (i <= 0) return;
+      out[t.slice(0, i).trim()] = t.slice(i + 1).trim();
+    });
+    return out;
+  }
+  // 把一条 KEY=VALUE 写回文本（存在则原地替换，不存在则追加到末尾），其余行原样保留
+  function envTextSet(text, key, value) {
+    const lines = String(text || '').split('\n');
+    let hit = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim().replace(/^export\s+/, '');
+      const j = t.indexOf('=');
+      if (j > 0 && t.slice(0, j).trim() === key) { hit = i; break; }
+    }
+    const v = String(value == null ? '' : value).trim();
+    if (hit >= 0) {
+      if (v) lines[hit] = key + '=' + v;
+      else lines.splice(hit, 1);        // 清空 = 删除该行（而不是留一个空 KEY=）
+    } else if (v) {
+      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+      lines.push(key + '=' + v);
+    }
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  // 模型名输入框的提示按 agent 变：claude 侧是 Anthropic 兼容写法（可带 [1m]），
+  // dsh 走原生模型名（deepseek-flash / deepseek-v4-pro），照抄 [1m] 会被 API 拒。
+  function syncAgentModelHint(inputId, agentName) {
+    const inp = $(inputId);
+    if (!inp) return;
+    const spec = AGENT_ENV_SPECS && AGENT_ENV_SPECS[agentName];
+    const ph = (spec && spec.modelPlaceholder) || '留空用默认值';
+    inp.placeholder = /^auto$/.test(agentName) ? '留空用预设默认值' : ph;
+  }
+
+  // boxId：容器；taId：真源 textarea；agentName：当前选中的 agent
+  function renderAgentEnvFields(boxId, taId, agentName) {
+    const box = $(boxId), ta = $(taId);
+    if (!box || !ta) return;
+    const specs = AGENT_ENV_SPECS;
+    const spec = specs && specs[agentName];
+    const fields = (spec && spec.fields) || [];
+    if (!fields.length) {
+      box.innerHTML = '';
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    const cur = envTextToMap(ta.value);
+    const curKeys = new Set(fields.map(f => f.key));
+    // 当前 agent 用不到、但别的 agent 会用的变量：提示，但不删（用户可能来回切）
+    const allKnown = new Set();
+    Object.keys(specs).forEach(k => (specs[k].fields || []).forEach(f => allKnown.add(f.key)));
+    const extra = Object.keys(cur).filter(k => allKnown.has(k) && !curKeys.has(k));
+
+    const rows = fields.map((f) => {
+      const val = cur[f.key] || '';
+      const ph = f.placeholder || '';
+      const req = f.required ? '<span class="aef-req">*</span>' : '';
+      return `<div class="aef-row">
+        <label title="${esc(f.key)}">${esc(f.label || f.key)}${req}</label>
+        <input type="${f.secret ? 'password' : 'text'}" data-aef="${esc(f.key)}"
+          placeholder="${esc(ph)}" value="${esc(val)}" autocomplete="off" spellcheck="false">
+      </div>`;
+    }).join('');
+    const follows = fields.filter(f => f.followKey);
+    const fillBtn = follows.length
+      ? `<div class="aef-actions"><button type="button" class="mini" data-aef-fill="1">按主模型补齐留空项</button></div>`
+      : '';
+    const extraHtml = extra.length
+      ? `<div class="aef-extra">这些变量当前 agent 用不到（留着不影响，但不会生效）：<code>${esc(extra.join(', '))}</code></div>`
+      : '';
+    // 说明里的 `xxx` 渲染成 <code>（先 esc 再替换，反引号内容和变量名一样是可信文本）
+    const noteHtml = esc(spec.note || '').replace(/`([^`]+)`/g, '<code>$1</code>');
+    box.innerHTML = `<div class="aef-note">${noteHtml}</div>${rows}${fillBtn}${extraHtml}`;
+
+    // 输入 → 写回 textarea（textarea 才是真源；不动其它行）
+    box.querySelectorAll('input[data-aef]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        ta.value = envTextSet(ta.value, inp.getAttribute('data-aef'), inp.value);
+      });
+      // 失焦时若被清空，同步删掉对应行（input 事件里已处理，这里兜住粘贴/清空按钮）
+      inp.addEventListener('change', () => {
+        ta.value = envTextSet(ta.value, inp.getAttribute('data-aef'), inp.value);
+      });
+    });
+    const fill = box.querySelector('[data-aef-fill]');
+    if (fill) fill.addEventListener('click', () => {
+      fields.forEach((f) => {
+        if (!f.followKey) return;
+        const inp = box.querySelector(`input[data-aef="${f.key}"]`);
+        if (!inp || inp.value.trim()) return;          // 用户已填的不覆盖
+        const src = cur[f.followKey] || (box.querySelector(`input[data-aef="${f.followKey}"]`) || {}).value || '';
+        if (!src) return;
+        inp.value = src;
+        ta.value = envTextSet(ta.value, f.key, src);
+      });
+      renderAgentEnvFields(boxId, taId, agentName);     // 重画：把「用不到的变量」提示刷新掉
+    });
+  }
+
   function fillAgentPresets(presets) {
     const sel = $('setAgentPreset');
     const keep = sel.value;
@@ -5230,6 +5359,19 @@
     $('agentBox').classList.toggle('hidden', !$('setAgentOn').checked);
   }
   $('setAgentOn').addEventListener('change', syncAgentBox);
+
+  // v2.15.47：主 Agent 的环境变量按选中的 agent 渲染（auto 没有专属字段，退回手填框）
+  function refreshMainAgentEnvFields() {
+    const name = $('setAgentName').value;
+    renderAgentEnvFields('setAgentEnvFields', 'setAgentEnv', name);
+    syncAgentModelHint('setAgentModel', name);
+  }
+  $('setAgentName').addEventListener('change', refreshMainAgentEnvFields);
+  // 手动编辑 textarea（含粘贴整段 export）时，字段区跟着刷新 —— 两边始终一致
+  $('setAgentEnv').addEventListener('input', () => {
+    if (!document.activeElement || document.activeElement.id !== 'setAgentEnv') return;
+    refreshMainAgentEnvFields();
+  });
 
   function agentFormOptions() {
     return {
@@ -5308,6 +5450,12 @@
     $('setAgentName').value = s.agentName || 'auto';
     $('setAgentModel').value = s.agentModel || '';
     $('setAgentEnv').value = s.agentEnv || '';
+    // v2.15.47：规格是静态 JSON（不触发桥接），拿到后按当前 agent 渲染专属字段
+    loadAgentEnvSpecs().then(() => {
+      if (!document.body.contains($('setAgentEnvFields'))) return;
+      refreshMainAgentEnvFields();
+      refreshToolAgentEnvFields();
+    });
     fillAgentPresets(null);
     $('setAgentPreset').value = s.agentPreset || '';
     $('setFcDocs').checked = s.flowchartForDocs !== false; // v2.6.2：文档改动是否生成流程图（默认开）
@@ -5762,6 +5910,9 @@
     $('toolModelFields').classList.toggle('hidden', !isModel);
     $('toolAgentFields').classList.toggle('hidden', isModel);
     $('toolAgentEnvDetails').classList.toggle('hidden', isModel);
+    // v2.15.47：切到 Agent 时按选中的 agent 渲染专属字段（模型侧没有这个区）
+    if (isModel) $('toolAgentEnvFields').classList.add('hidden');
+    else refreshToolAgentEnvFields();
     // v2.15.41：切到 Agent 就把环境变量展开 —— 之前是折叠的，用户以为「没法填」
     if (!isModel) $('toolAgentEnvDetails').setAttribute('open', '');
     $('toolName').placeholder = isModel ? '标签（如 deepseek-v3）' : '标签（如 claude-深读）';
@@ -5770,6 +5921,17 @@
       ? '模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址。超时统一用上面的「模型请求超时」。'
       : 'Agent：选 CLI 与端点预设；模型名留空跟随预设；环境变量已展开，按需填 KEY=VALUE；超时按这一行单独设（留空用 240 秒）。';
   }
+  // v2.15.47：副 Agent 的环境变量同样按 agent 渲染
+  function refreshToolAgentEnvFields() {
+    const name = $('toolAgent').value;
+    renderAgentEnvFields('toolAgentEnvFields', 'toolAgentEnv', name);
+    syncAgentModelHint('toolAgentModel', name);
+  }
+  $('toolAgent').addEventListener('change', refreshToolAgentEnvFields);
+  $('toolAgentEnv').addEventListener('input', () => {
+    if (!document.activeElement || document.activeElement.id !== 'toolAgentEnv') return;
+    refreshToolAgentEnvFields();
+  });
   $('btnToolKindModel').addEventListener('click', () => setToolAddKind('model'));
   $('btnToolKindAgent').addEventListener('click', () => setToolAddKind('agent'));
 

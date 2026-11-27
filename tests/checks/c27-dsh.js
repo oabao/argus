@@ -26,10 +26,17 @@ const CFG = path.join(TMP, 'config.json');
 const FAKES = {
   // 正常一次：session / status / thinking / tool_call / tool_result / text / final
   'dsh/dsh': `#!/bin/sh
+# 记录完整 argv（必须在下面的 while 之前：解析会把位置参数 shift 掉）
+[ -n "$ARGV_LOG" ] && printf '%s ' "$@" > "$ARGV_LOG"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--patch" ] && [ -n "$PATCH_CAPTURE" ]; then cp "$a" "$PATCH_CAPTURE"; fi
+  prev="$a"
+done
 prompt=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --profile|--permission-mode|--approval-policy|--session-id|--add-dir)
+    --profile|--permission-mode|--approval-policy|--session-id|--add-dir|--patch)
       [ $# -ge 2 ] || { echo "error: option '$1' argument missing" >&2; exit 1; }
       shift 2 ;;
     --json) shift ;;
@@ -73,7 +80,7 @@ function freePort() {
   });
 }
 
-function writeCfg(binRel) {
+function writeCfg(binRel, model) {
   const cfg = {
     agent: 'dsh',
     reposRoot: TMP,
@@ -85,7 +92,7 @@ function writeCfg(binRel) {
       costrict: { binPath: '', model: '', provider: 'none', env: {} },
       opencode: { binPath: '', model: '', provider: 'none', env: {} },
       codex: { binPath: '', model: '', provider: 'none', env: {} },
-      dsh: { binPath: path.join(TMP, 'bin', binRel), model: '', provider: 'none', env: {}, permissionMode: 'read-only', approvalPolicy: 'never' }
+      dsh: { binPath: path.join(TMP, 'bin', binRel), model: model || '', provider: 'none', env: {}, permissionMode: 'read-only', approvalPolicy: 'never' }
     }
   };
   fs.writeFileSync(CFG, JSON.stringify(cfg, null, 2));
@@ -141,11 +148,16 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     fs.writeFileSync(p, body);
     fs.chmodSync(p, 0o755);
   }
-  writeCfg('dsh/dsh');
+  const ARGV_LOG = path.join(TMP, 'argv.log');
+  const PATCH_CAPTURE = path.join(TMP, 'captured-patch.yml');
+  writeCfg('dsh/dsh', 'deepseek-v4-pro');
   const port = await freePort();
   const child = spawn(process.execPath, [BRIDGE], {
     cwd: TMP,
-    env: Object.assign({}, process.env, { GDE_CONFIG: CFG, GDE_PORT: String(port) }),
+    env: Object.assign({}, process.env, {
+      GDE_CONFIG: CFG, GDE_PORT: String(port),
+      ARGV_LOG, PATCH_CAPTURE
+    }),
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let log = '';
@@ -172,6 +184,19 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     R.check('AG-03 tool_call 被翻成进度而不是正文（能看出在 Grep orderId）',
       a.steps.some((s) => /Grep/.test(s) && /orderId/.test(s)), JSON.stringify(a.steps));
     R.check('AG-03 正常一轮不应有 error 事件', a.errors.length === 0, JSON.stringify(a.errors));
+
+    // 1.5) 模型覆盖：--patch 真的传了，而且必须排在 --json 之前
+    //      （dsh 是 `dsh [launcher 参数] <profile> [app 参数...]`：一遇到第一个 app 参数就不再解析
+    //        launcher 选项，所以 --patch 放在 --json 后面会被当成 headless 的未知选项 ——
+    //        实测报 unknown option '--patch'，模型静默回退到 profile 默认值。）
+    const argv = (() => { try { return fs.readFileSync(ARGV_LOG, 'utf8').trim().split(/\s+/); } catch (_) { return []; } })();
+    R.check('AG-03 模型经 --patch 传给 dsh（不是只在界面里显示）', argv.includes('--patch'), JSON.stringify(argv));
+    R.check('AG-03 --patch 排在 --json 之前（否则 launcher 不认，模型静默失效）',
+      argv.indexOf('--patch') >= 0 && argv.indexOf('--json') >= 0 && argv.indexOf('--patch') < argv.indexOf('--json'),
+      JSON.stringify(argv));
+    const patchBody = (() => { try { return fs.readFileSync(PATCH_CAPTURE, 'utf8'); } catch (_) { return ''; } })();
+    R.check('AG-03 patch 覆盖 agent-default-model 且模型名加引号（[1m] 这类标记不能被 YAML 当序列）',
+      /agent-default-model/.test(patchBody) && /model:\s*"deepseek-v4-pro"/.test(patchBody), patchBody.slice(0, 200));
 
     // 2) 缺凭证：exit 0 + reason.kind=error 必须判失败
     writeCfg('dsh-nocred/dsh');

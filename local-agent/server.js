@@ -18,6 +18,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const PORT = Number(process.env.GDE_PORT || 8790);
@@ -171,6 +172,33 @@ function sessionArgs(agentName, cfg) {
   return [];
 }
 
+// ---------- dsh 的模型覆盖（--patch） ----------
+// dsh headless 没有 --model，模型来自 profile 的 agent-default-model。--patch 可叠加一层覆盖，
+// 实测生效（填错模型名时它会明确报「supported API model names are ...」）。
+// YAML 的标量**一律加双引号**：模型名常带 `[1m]` 这种标记，裸写会被 YAML 当成流式序列解析。
+function dshModelPatch(cfg) {
+  const model = String((cfg && cfg.model) || '').trim();
+  if (!model) return '';                       // 没填 → 用 profile 默认模型，不写文件
+  const provider = String((cfg && cfg.dshProvider) || 'deepseek-official').trim() || 'deepseek-official';
+  const q = (v) => '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+  const body = '# 由智鉴桥接生成：把 dsh profile 的默认模型覆盖为下面这个（改设置里的「模型名」即可）\n'
+    + '- id: agent-default-model\n'
+    + '  config:\n'
+    + '    provider: ' + q(provider) + '\n'
+    + '    model: ' + q(model) + '\n';
+  const safe = model.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 32) || 'model';
+  const tag = crypto.createHash('sha1').update(provider + '\n' + model).digest('hex').slice(0, 8);
+  const file = path.join(os.tmpdir(), 'argus-dsh-model-' + safe + '-' + tag + '.yml');
+  try {
+    let same = false;
+    try { same = fs.readFileSync(file, 'utf8') === body; } catch (_) { same = false; }
+    if (!same) fs.writeFileSync(file, body, 'utf8');
+    return file;
+  } catch (e) {
+    return '';   // 写不了就退化用 profile 默认模型，不让整次解读失败
+  }
+}
+
 const AGENTS = {
   claude: {
     label: 'Claude Code',
@@ -304,7 +332,15 @@ const AGENTS = {
     bins: ['dsh'],
     install: 'npm i -g @deepseek-ai/dsh（首次运行需 DEEPSEEK_API_KEY，或用 dsh web 登录一次）',
     build(prompt, repo, cfg) {
-      const a = ['--profile', 'headless', '--json'];
+      // 参数顺序有讲究：dsh 是 `dsh [launcher 参数] <profile> [app 参数...]`，
+      // launcher 一遇到第一个 app 参数就不再解析自己的选项 —— 实测把 --patch 放在 --json
+      // 后面会被当成 headless 的未知选项：unknown option '--patch'。
+      // 所以 --profile / --patch 必须全部排在 --json 之前。
+      const a = ['--profile', 'headless'];
+      // 模型：headless 没有 --model，用 --patch 覆盖 profile 的 agent-default-model
+      const patchFile = dshModelPatch(cfg);
+      if (patchFile) a.push('--patch', patchFile);
+      a.push('--json');
       a.push('--permission-mode', cfg.dshPermissionMode || 'read-only');
       a.push('--approval-policy', cfg.dshApprovalPolicy || 'never');
       a.push(...sessionArgs('dsh', cfg));
@@ -313,10 +349,16 @@ const AGENTS = {
     },
     buildLadder(prompt, repo, cfg) {
       const full = this.build(prompt, repo, cfg);
+      // 模型覆盖文件在每一级都带上：否则降级后模型悄悄变回 profile 默认值
+      const pf = dshModelPatch(cfg);
+      const withPatch = pf ? ['--patch', pf] : [];
       // 第 2 级：老版本不认权限参数 → 用 profile 自己的默认权限（可能 workspace-write + ask）
-      const mid = ['--profile', 'headless', '--json', ...sessionArgs('dsh', cfg), prompt];
+      // 注意 --patch 仍要在 --json 之前（launcher 参数不能被 app 参数夹在中间）
+      const mid = ['--profile', 'headless', ...withPatch, '--json', ...sessionArgs('dsh', cfg), prompt];
       // 第 3 级：连 --json 都不认（很早的版本）→ 纯文本 stdout，正文靠兜底解析接住
-      const bare = ['--profile', 'headless', ...sessionArgs('dsh', cfg), prompt];
+      const bare = ['--profile', 'headless', ...withPatch, ...sessionArgs('dsh', cfg), prompt];
+      // 第 4 级（positional）刻意不带 --patch：那种写法下 launcher 未必认 --patch，
+      // 宁可退回 profile 默认模型，也不要再撞一次 unknown option。
       // 第 4 级：不带 --profile，直接把 headless 当位置参数（`dsh headless "task"` 的写法）
       const positional = ['headless', ...(cfg.sessionId ? ['--session-id', cfg.sessionId] : []), prompt];
       return [full, mid, bare, positional];
@@ -339,6 +381,30 @@ const AGENTS = {
 };
 
 const AGENT_ORDER = ['claude', 'costrict', 'opencode', 'codex', 'dsh'];
+
+// ---------- 每个 agent 需要哪些环境变量（v0.5.0） ----------
+// 不同 CLI 的凭证形态差得很远：claude/csc 要 ANTHROPIC_* 整套，dsh 只认 DEEPSEEK_API_KEY。
+// 界面以前只给一个空 textarea（占位符写死 ANTHROPIC_*），选 dsh 的人照着填 ANTHROPIC_AUTH_TOKEN
+// → 必然是 MISSING_CREDENTIAL，「填了却没用」是最难查的一类错。
+// 规格只放一份：app/public/agent-env-specs.json。界面 fetch 它渲染输入框，桥接读它透出到 /status，
+// 两边不可能漂移。桥接被单独拷走读不到时返回 {}（只影响界面提示，不影响任何调用逻辑）。
+const ENV_SPECS_FILE = path.join(__dirname, '..', 'app', 'public', 'agent-env-specs.json');
+let envSpecsCache = null;
+function agentEnvSpecs() {
+  if (envSpecsCache) return envSpecsCache;
+  try {
+    const raw = JSON.parse(fs.readFileSync(ENV_SPECS_FILE, 'utf8')) || {};
+    const out = {};
+    Object.keys(raw).forEach((k) => {
+      // 跳过 _说明 / _字段定义 这类文档键
+      if (k.slice(0, 1) !== '_' && raw[k] && Array.isArray(raw[k].fields)) out[k] = raw[k];
+    });
+    envSpecsCache = out;
+  } catch (_) {
+    envSpecsCache = {};
+  }
+  return envSpecsCache;
+}
 
 // CoStrict 有两个形态完全不同的 CLI，靠可执行文件名区分（v0.3.3）：
 //   cs  —— opencode 内核：cs run [message..] --format json，输出 {type:'text',part:{text}}
@@ -604,6 +670,8 @@ function effectiveConfig(cfg, override) {
     // dsh：只读 + 不等批准是解读场景的默认；要让它改代码时在 config 里显式放开
     dshPermissionMode: aCfg.permissionMode || cfg.dshPermissionMode || 'read-only',
     dshApprovalPolicy: aCfg.approvalPolicy || cfg.dshApprovalPolicy || 'never',
+    // dsh 模型覆盖文件里写的 provider（默认 DeepSeek 官方路由）
+    dshProvider: aCfg.providerName || cfg.dshProvider || 'deepseek-official',
     // v0.4.0：会话复用（调用方传上次的 sessionId；空 = 新会话）
     sessionId: String(o.sessionId || '').trim().slice(0, 200)
   };
@@ -1085,7 +1153,11 @@ function statusPayload(cfg, override) {
     configPath: CONFIG_PATH,
     customCmd: cfg.customCmd ? '已配置' : '未配置',
     timeoutMs: eff.timeoutMs,
-    presets: Object.entries(PRESETS).map(([k, v]) => ({ name: k, label: v.label, forAgents: v.forAgents, model: v.model || '' }))
+    presets: Object.entries(PRESETS).map(([k, v]) => ({ name: k, label: v.label, forAgents: v.forAgents, model: v.model || '' })),
+    // v0.5.0：每个 agent 需要哪些环境变量（界面据此渲染不同输入框；别再在前端写第二份）
+    envSpecs: agentEnvSpecs(),
+    // 哪些 agent 的模型是经 --patch 传的（dsh），界面据此说明「模型名真的生效」
+    modelVia: Object.fromEntries(Object.entries(agentEnvSpecs()).map(([k, v]) => [k, v.modelVia || 'argv']))
   };
 }
 
