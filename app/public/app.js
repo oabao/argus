@@ -2560,10 +2560,18 @@
     cardRef = ref;
     const bar = $('cardRefBar');
     if (!bar) return;
-    if (!ref) { bar.classList.add('hidden'); $('cardRefText').textContent = ''; return; }
+    const txt = $('cardRefText');
+    if (!ref) { bar.classList.add('hidden'); txt.textContent = ''; txt.removeAttribute('title'); return; }
     bar.classList.remove('hidden');
+    // v2.15.48：ref.label 是「给人看的一行摘要」，ref.text 才是发给模型的完整内容。
+    // 引用一整条检查发现时摘要只留标题+位置，全文塞进 title（悬浮可看），
+    // 否则引用条会变成一个内部滚动的小框，比原来的输入框更难看。
     const head = ref.kind === 'code' ? '第 ' + ref.lines + ' 行' : (REF_LABEL[ref.kind] || '原文');
-    $('cardRefText').textContent = head + ' · ' + ref.text.split('\n').filter(Boolean).slice(0, 2).join(' / ').slice(0, 120);
+    txt.textContent = ref.label
+      ? String(ref.label).slice(0, 140)
+      : head + ' · ' + ref.text.split('\n').filter(Boolean).slice(0, 2).join(' / ').slice(0, 120);
+    if (ref.text && ref.label) txt.title = String(ref.text).slice(0, 2000);
+    else txt.removeAttribute('title');
   }
   function clearCardRef() { setCardRef(null); }
   // 从选区推出引用：代码段给「行段 + 纯代码」，说明/发现段给「来源 + 选中文字」
@@ -2607,12 +2615,20 @@
       }, 0);
     });
   }
-  // 把引用拼成真正发给模型的问题（用户看到的是原问题，模型看到的是带代码的完整问题）
-  function withCardRef(q) {
-    if (!cardRef) return q;
+  // 把「用户的问题 + 引用材料」拼成真正发给模型的问题。
+  // 唯一实现，由 doAsk 调用（重试时用同一份逻辑，保证一致）。
+  // v2.15.48：按类型分开拼 ——
+  //   · 原来这套逻辑被内联写在 doAsk 里，且不论引用的是代码还是「AI 说明 / 检查发现」
+  //     都套 ``` 围栏，说明与发现正文被当成代码块发给模型；
+  //   · 另有一个同名意图的 withCardRef 早已没人调用（死代码），两处口径容易再走偏，故收敛成这一份。
+  function buildAskQuestion(q, ref) {
+    if (!ref) return q;
+    // 检查发现：正文自带「位置 / 问题 / 依据 / 建议」，不必再补文件名与围栏
+    if (ref.kind === 'finding') return '【引用检查发现】\n' + ref.text + '\n\n' + q;
+    if (ref.kind === 'note') return '【引用 AI 说明】\n' + ref.text + '\n\n' + q;
     const file = state.currentFile || '（当前文件）';
-    return '【引用代码】' + file + ' 第 ' + (cardRef.lines || '?') + ' 行：\n' +
-      '```\n' + cardRef.text + '\n```\n\n' + q;
+    return '【引用代码】' + file + ' 第 ' + (ref.lines || '?') + ' 行：\n' +
+      '```\n' + ref.text + '\n```\n\n' + q;
   }
 
   // v2.15.23：视口变了（缩窗 / 转屏 / 移动端工具栏收放）要把已打开的说明卡收回视口内。
@@ -3063,14 +3079,8 @@
     // 引用只在「这一次提问」里有效，发完就清，避免下一问莫名其妙带着上一段的代码。
     const refSnap = arguments.length ? (presetRef || null)
       : (cardRef ? { kind: cardRef.kind, lines: cardRef.lines, text: cardRef.text } : null);
-    let question = q;
-    if (refSnap) {
-      const where = refSnap.kind === 'code'
-        ? '【引用代码】' + (state.currentFile || '（当前文件）') + ' 第 ' + (refSnap.lines || '?') + ' 行'
-        : '【引用' + (REF_LABEL[refSnap.kind] || '原文') + '】' + (state.currentFile || '（当前文件）');
-      const body = refSnap.kind === 'code' ? '```\n' + refSnap.text + '\n```' : refSnap.text;
-      question = where + '：\n' + body + '\n\n' + q;
-    }
+    // v2.15.48：拼装收敛到 buildAskQuestion（原来内联在这里，且把说明/发现正文套了代码围栏）
+    const question = buildAskQuestion(q, refSnap);
     const entry = { q, a: '', pending: true, ref: refSnap ? { kind: refSnap.kind, lines: refSnap.lines } : null };
     state.threads[id].push(entry);
     renderThread(id);
@@ -6840,17 +6850,28 @@
     if (f.suggestion) lines.push('建议：' + f.suggestion);
     if (f.status && f.status !== 'draft') lines.push('当前状态：' + (ST_LABEL[f.status] || f.status));
     lines.push('请判断这条发现是否成立；若不成立请说明依据（不要只凭印象，指出具体代码位置）。');
+    // v2.15.48（用户实测）：原来把上面这一整段直接 input.value = ... 塞进输入框，
+    // 用户还要自己补问题，前面先有一大坨，写着难受；而且会冲掉他已经打的字。
+    // 改成挂到引用条上（只显示「【严重度·类别】标题 · 文件」一行），输入框留给用户自己写，
+    // 发送时由 buildAskQuestion 把完整内容带给模型 —— 模型看到的一样全，人看到的却干净。
+    const sevTxt = (SEV_LABEL[f.severity] || f.severity);
+    const catTxt = (CAT_LABEL[f.category] || f.category);
+    setCardRef({
+      kind: 'finding', lines: '',
+      text: lines.join('\n'),
+      label: '【' + sevTxt + ' · ' + catTxt + '】' + (f.title || '') + (file ? ' · ' + file : '')
+    });
     const input = $('askInput');
-    if (!input) { toast('追问框不可用'); return; }
-    input.value = lines.join('\n');
-    input.focus();
-    try { input.setSelectionRange(input.value.length, input.value.length); } catch (e) { /* 忽略 */ }
-    toast('已把这条发现的完整内容带进追问框');
+    if (input && !input.value.trim()) { try { input.focus(); } catch (e) { /* 忽略 */ } }
+    toast('已引用这条发现（写在引用条上；你只需写自己的问题）');
   }
 
   // 说明卡里的发现条目：整条点击开详情、Enter/Space 同样（键盘可达）；「引用」按钮单独处理
+  // v2.15.48（用户实测「点详情没反应」）：放大态左栏的条目 class 是 .exp-find，
+  // 这里原来只选 .card-finding —— 于是放大态里整条和「详情 ›」都没绑上事件。
+  // 两种形态的 data-find-hid / data-find-li 一致，统一绑即可。
   function bindCardFindings(box, hid) {
-    box.querySelectorAll('.card-finding').forEach(el => {
+    box.querySelectorAll('.card-finding, .exp-find').forEach(el => {
       const open = () => openFindingAt(el.dataset.findHid || hid, el.dataset.findLi);
       el.addEventListener('click', ev => {
         if (ev.target && ev.target.closest && ev.target.closest('.cf-quote')) return;
