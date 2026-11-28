@@ -556,12 +556,29 @@ const covOf = (meta) => {
     // 「git 来源目录被删 → 按原地址重新克隆」那条分支。
     const storePathB = path.join(reviewsDir, B.key + '.json');
     const storeB = JSON.parse(fs.readFileSync(storePathB, 'utf8'));
-    storeB.source = {
+    const asGit = {
       src: 'git',
       gitUrl: 'file:///nonexistent-argus-u3/argus-u3-missing-repo.git',  // 本地文件协议，必然失败，但不会出网
       codeDir: '', repoPath: ''
     };
-    fs.writeFileSync(storePathB, JSON.stringify(storeB, null, 2), 'utf8');
+    // v2.15.53（全量偶发红）：上一节「恢复 B → 加载全部改动」会走 /api/diff 落盘，而它的收尾是
+    // 异步的 mergeSave 整份 store —— 可能与这里写 source 撞车，把 git 覆盖回 local。
+    // 覆盖后历史项就会被判成「本地来源 + 路径不存在」（全量慢的时候必然踩到，单独跑则侥幸不撞）。
+    // 所以写完要确认「接口返回的 source 真的是 git」，被覆盖就重写（最多 5 轮）。
+    let gitSourceOk = false;
+    for (let i = 0; i < 5 && !gitSourceOk; i++) {
+      const cur = JSON.parse(fs.readFileSync(storePathB, 'utf8'));
+      cur.source = asGit;
+      fs.writeFileSync(storePathB, JSON.stringify(cur, null, 2), 'utf8');
+      await sleep(300);                       // 给在途的 mergeSave 一个落盘窗口
+      const probed = JSON.parse(fs.readFileSync(storePathB, 'utf8'));
+      if (!(probed.source && probed.source.src === 'git')) continue;
+      const h = await inst.api('GET', '/api/history');
+      const hit = (((h.json || {}).items) || []).find(x => x.key === B.key);
+      gitSourceOk = !!(hit && hit.source && hit.source.src === 'git');
+    }
+    await R.checkAsync('准备：这条历史确实已被改成 git 来源（否则下一节的断言测的不是目标分支）',
+      gitSourceOk === true, String(gitSourceOk));
     repoB.rm();          // 目录没了
     await openHistory(page);
     const items3 = await histItems(page);
