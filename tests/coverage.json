@@ -3228,6 +3228,106 @@
         "tests/ui/u19-base-default.js"
       ],
       "note": "用户要求：仓库分支的 base 默认选择仓库的主分支。原实现把默认值写死成 'main'（applyRepo → fillBranches(...,'main')）：主分支叫 master/develop 时取不到 main → 退化成 sorted[0] = 当前分支（listBranches 把 current 置顶），而当前分支往往正是要评的 feature → base 与 target 撞车却不自知。修法：core/git.js 新增 detectDefaultBranch(repo,current,names)，按 ①git 记录的 refs/remotes/origin/HEAD（正常 clone 就有）→ ②其它 remote 的 HEAD → ③ 常见命名 main/master → ④ 当前分支 的顺序推断，只读不写；/api/repo 返回 defaultBranch；前端 applyRepo 用它做 base 默认值（回落 'main' 兼容旧服务端）。target 逻辑不动。u19 按 tests/acceptance/base-default-branch.md 写，8 条全绿：A1 main、A2 master（feature 提交更新也不能选它）、A3 origin/HEAD→develop、C1 无 remote 且无 main/master→当前分支、C2 target 不受影响、C3 单分支、B1/B2 刷新后仍是上次看的那一对（不被默认值覆盖）。注意用例刻意让仓库停在 feature 分支：若切回主分支，「当前分支」恰好等于主分支，未修的实现也会绿（假通过）。"
+    },
+    {
+      "id": "EXT-01",
+      "area": "API/MCP 外部触发",
+      "title": "触发说明：REST /api/generate + MCP review_trigger_explain，key 一律用服务端重算口径",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 A1~A14：入队、仓库/ref 校验、key 绑定、高成本二次确认、intent 文本、intentFile containment、idem 幂等去重。关键修正是「外部调用方不传 key 时也必须回 16 位 hex key 且任务可按 key 查到」"
+    },
+    {
+      "id": "EXT-02",
+      "area": "API/MCP 外部触发",
+      "title": "触发检查：REST /api/findings/generate + MCP review_trigger_check，mode/勾选/无评审器报错",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 B 组：触发检查与说明共用同一触发服务层；未配置任何可用模型/agent 时 400 明确提示。真模型/真 agent 执行留集成环境桩"
+    },
+    {
+      "id": "EXT-03",
+      "area": "API/MCP 外部触发",
+      "title": "MR 拉源码到本地：cloneRepo/fetchRepo/validateRepo，key=storeKey(本地repo,source,target)",
+      "type": "功能",
+      "priority": "P0",
+      "status": "partial",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 A15/B5/C1~C6：MR 模式先落本地 git 仓库再走本地仓库完整路径，不降级 flowchart/journey/critic/viaAgent；失败 502 + 人话化 git 错误。真 GitLab 远端 + 真克隆留集成环境桩（c30 内为 skipCase，未真跑，故 partial 而非 covered）"
+    },
+    {
+      "id": "EXT-04",
+      "area": "API/MCP 外部触发",
+      "title": "背景说明 intent 文本/文件二选一，intentFile 仅限 dataDir/codeDir 之内",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 A9~A12：文件优先于文本，越界 400 拒绝；快照只落 intent 元信息（has/bytes/file）不落原文"
+    },
+    {
+      "id": "EXT-05",
+      "area": "API/MCP 外部触发",
+      "title": "幂等 idem 键：externalSeen 命名空间（与 webhookSeen 隔离），同事件不重复执行",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 A13/A14：进程内 in-flight 互斥 + meta 落盘 running/done，命中回 deduplicated:true + jobId + key"
+    },
+    {
+      "id": "EXT-06",
+      "area": "API/MCP 外部触发",
+      "title": "查询任务状态：GET /api/external/status + MCP review_job_status（repo+base+target 或 key）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 D1~D3：返回 {key, jobs, latest}；无任务回空 jobs:[] + latest:null 不报错"
+    },
+    {
+      "id": "EXT-07",
+      "area": "API/MCP 外部触发",
+      "title": "查询检查结果：GET /api/external/findings + MCP review_findings（severity/status 过滤 + blockers + file 回填）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 E1~E6：summary total/bySeverity/open、blockers 便捷字段、按严重度及以上/处置状态过滤、每条发现带 file"
+    },
+    {
+      "id": "EXT-08",
+      "area": "API/MCP 外部触发",
+      "title": "查历史 + 配置快照：GET /api/external/history + MCP review_history（runConfig/runs/versions）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 F1~F6：runConfig 只含工具 id/label/kind（不含密钥），intent 只落元信息，runs cap 20，versions 列表"
+    },
+    {
+      "id": "EXT-09",
+      "area": "API/MCP 外部触发",
+      "title": "产物多版本：<key>.v<ts>.json + maxVersions FIFO + GET /api/external/review-version",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 G 组：重复触发归档上一版、reused 不归档、超上限 FIFO 滚动删除、取某版本归一化产物；不覆盖 <key>.json 最新读写口径"
+    },
+    {
+      "id": "EXT-10",
+      "area": "API/MCP 外部触发",
+      "title": "MCP 服务（JSON-RPC 2.0 over HTTP/SSE）：initialize/tools/list/tools/call/ping + queue.concurrency 可配",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js"],
+      "note": "验收点 I/J/K：initialize 返回 protocolVersion/serverInfo.name=argus，6+ tool 及 inputSchema，tools/call 与 REST 同结果，非法/不存在工具 isError 不崩溃；API/MCP 触发任务可见且带 via 标识；queue.concurrency 默认 2 可配"
     }
   ]
 }
