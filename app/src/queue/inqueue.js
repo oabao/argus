@@ -172,10 +172,12 @@ class InProcessQueue {
 function createQueue(cfg, metaRepo) {
   // cfg = config.queue 段本身：driver: inprocess|redis；redis 配置在 cfg.redis
   const kind = (cfg && (cfg.driver || cfg.queue)) || 'inprocess';
-  if (kind === 'inprocess') return new InProcessQueue(metaRepo, { concurrency: 2 });
+  // v2.16.0：任务级并发改为 config 可配（默认 2，兼容现状），不再写死。
+  const concurrency = Number(cfg && cfg.concurrency) >= 1 ? Math.floor(Number(cfg.concurrency)) : 2;
+  if (kind === 'inprocess') return new InProcessQueue(metaRepo, { concurrency });
   if (kind === 'redis' || kind === 'bullmq') {
     const { RedisQueue } = require('./redisqueue');
-    return new RedisQueue((cfg && cfg.redis) || {}, metaRepo, { concurrency: 2 });
+    return new RedisQueue((cfg && cfg.redis) || {}, metaRepo, { concurrency });
   }
   throw new Error('未知的队列类型：' + kind);
 }

@@ -28,6 +28,8 @@ const ROUTE_PERMS = {
   'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
   'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
   'POST /api/generate': 'developer', 'POST /api/estimate': 'developer',
+  // v2.16.0：API/MCP 外部触发的成本预评估 —— 与 /api/estimate 同级，收 repo 绝对路径并触发 git diff → developer
+  'POST /api/external/estimate': 'developer',
   // v2.17：按项目保存的默认工具（说明/检查各一份勾选结果）
   // 读是「这个仓库上次勾了什么」→ 与评审产物同口径，viewer 可读；写会改变后续生成的默认行为 → developer。
   'GET /api/project-defaults': 'viewer',

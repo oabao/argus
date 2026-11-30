@@ -77,6 +77,9 @@ function createGitlab(cfg) {
         projectId: String(mr.project_id), iid: mr.iid, title: mr.title,
         author: mr.author && mr.author.username, state: mr.state,
         sourceBranch: mr.source_branch, targetBranch: mr.target_branch,
+        // v2.16.0：分叉（fork）MR 的 source 分支在 source_project_id 仓库里，拉源码要用它定位克隆地址
+        sourceProjectId: String(mr.source_project_id || mr.project_id),
+        targetProjectId: String(mr.target_project_id || mr.project_id),
         webUrl: mr.web_url, lastCommit: mr.sha || (mr.diff_refs && mr.diff_refs.head_sha) || '',
         description: mr.description || ''
       },
@@ -89,6 +92,19 @@ function createGitlab(cfg) {
         if (c.renamed_file) head.push('rename from ' + oldPath, 'rename to ' + newPath);
         return head.join('\n') + '\n' + (c.diff || '');
       }).join('\n')
+    };
+  }
+
+  // v2.16.0：取 GitLab 项目对象（MR 拉源码到本地时用 http_url_to_repo / ssh_url_to_repo）。
+  // 返回归一化字段，供 trigger 层直接拼克隆地址与落点目录名。
+  async function getProject(projectId) {
+    const p = await call(`/api/v4/projects/${encodeURIComponent(projectId)}`);
+    return {
+      id: String(p.id || projectId),
+      httpUrlToRepo: p.http_url_to_repo || '',
+      sshUrlToRepo: p.ssh_url_to_repo || '',
+      defaultBranch: p.default_branch || 'main',
+      pathWithNamespace: p.path_with_namespace || ''
     };
   }
 
@@ -124,7 +140,7 @@ function createGitlab(cfg) {
   // 幂等键：同一 MR 的同一头提交只触发一次自动评审
   function idempotencyKey(ev) { return `mr-${ev.projectId}-${ev.iid}-${ev.lastCommit || 'na'}`; }
 
-  return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, postMRNote, verifyWebhook, idempotencyKey };
+  return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, getProject, postMRNote, verifyWebhook, idempotencyKey };
 }
 
 module.exports = { createGitlab, setGitlabTimeoutMs, getGitlabTimeoutMs };

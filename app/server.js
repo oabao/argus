@@ -64,6 +64,9 @@ const { createArchive } = require('./src/report/archive');
 const { buildReportHtml } = require('./src/report/report');
 const { createApi } = require('./src/http/api');
 const { Auth, routePerm, atLeast, ROLE_LABEL } = require('./src/core/auth');
+// v2.16.0：API/MCP 外部触发的触发服务层 + MCP JSON-RPC 服务
+const { createTriggerService } = require('./src/trigger/trigger');
+const { createMcpServer } = require('./src/mcp/server');
 
 const artifacts = createArtifactStore(config.storage, DATA_DIR);
 const meta = createMetadataRepo(config.storage, DATA_DIR);
@@ -143,7 +146,13 @@ const site = {
   }
 };
 
-const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic, runlog });
+const trigger = createTriggerService({ artifacts, queue, llm, kb, agent, config, auth, site, gitlab, runlog, meta });
+const mcp = createMcpServer({ trigger, appVersion: (() => {
+  try { return fs.readFileSync(path.join(ROOT, '..', 'VERSION'), 'utf8').trim(); }
+  catch (e) { return '2.15.53'; }
+})() });
+
+const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic, runlog, trigger });
 
 // ---------- 静态资源 ----------
 const MIME = {
@@ -194,6 +203,15 @@ function authGate(req, pathname) {
   return { ok: true, user };
 }
 
+// v2.16.0：MCP over HTTP 的鉴权入口 —— 复用 auth.userOf（认 Bearer 与 cookie）。
+// 工具级角色门禁（generate=developer / check=reviewer / 查询=viewer）在 mcp/server.js 里做。
+function mcpGate(req) {
+  if (!auth.enabled) return { ok: true, user: { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' } };
+  const user = auth.userOf(req);
+  if (!user) return { ok: false, code: 401, error: '未登录', needLogin: true };
+  return { ok: true, user };
+}
+
 // ---------- HTTP 服务 ----------
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
@@ -221,6 +239,16 @@ const server = http.createServer(async (req, res) => {
       if (!gate.ok) return api.json(res, gate.code, { error: gate.error, needLogin: !!gate.needLogin });
       const body = req.method === 'POST' ? await api.readBody(req) : {};
       return await api.handleApi(req, res, u.pathname, body, gate.user);
+    }
+    // v2.16.0：MCP over HTTP/SSE（复用 authGate 鉴权，工具级角色门禁在 mcp/server.js）
+    if (u.pathname === '/mcp') {
+      const gate = mcpGate(req);
+      if (!gate.ok) return api.json(res, gate.code, { error: gate.error, needLogin: !!gate.needLogin });
+      if (req.method !== 'POST') return api.json(res, 405, { error: 'MCP 仅支持 POST' });
+      const body = await api.readBody(req);
+      const result = await mcp.handle(body, { user: gate.user, allowRepo: repo => trigger.repoAllowed(repo, gate.user), via: 'mcp' });
+      if (result == null) { res.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8' }); return res.end('{}'); }
+      return api.json(res, 200, result);
     }
     return serveStatic(res, u.pathname);
   } catch (e) {

@@ -1,0 +1,909 @@
+// trigger/trigger.js —— 触发服务层（单一事实来源）
+//
+// REST 与 MCP 两个入口都只做「参数解析 + 鉴权上下文 + 响应格式化」，核心逻辑只在这里一份：
+//   triggerExplain  / triggerFindings   —— 把 /api/generate、/api/findings/generate 里的
+//      「校验 + 估算 + 幂等 + 快照 + 入队」提炼成可复用函数；
+//   jobStatus / findingsQuery / historyQuery / estimate —— 外部查询函数。
+//
+// 与现有 handler 的关系（重构原则）：把 api.js 里两个触发 handler 的函数体逐字平移进来，
+// 只把三处改成可注入（repo 白名单 → ctx.allowRepo、currentUser → ctx.user、json 直接返回 → TriggerResult），
+// 并顺手修掉既有 key 口径 bug（原先算了 expectKey 却仍用 body.key 入队/读写/响应）。
+//
+// 重要口径（v2.16.0）：
+//   - key = storeKey(repo, base, target) 一律用**服务端重算**的 expectKey，绝不用用户传入的 body.key；
+//   - intent 支持文本 / 文件两种（intentFile 必须落在站点 dataDir 或 codeDir 之内，containment 断言）；
+//   - idem 幂等键走独立命名空间 externalSeen（与 webhookSeen 隔离）；
+//   - MR 模式先把源码拉到本地 git 仓库，再走与本地仓库完全一致的路径（不降级 agent 深读）。
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+
+const { validateRepo, isSafeRef, cloneRepo, fetchRepo, repoNameFromUrl } = require('../core/git');
+const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
+const { estimateFromFiles, PRICE } = require('../engine/cost');
+const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
+const { createIntentPreparer } = require('../engine/intent');
+const { createKbSource, humanizeGitError } = require('../engine/kbsource');
+const { ensureStoreShape, findingsSummary, SEVERITIES, severityRank } = require('../core/contract');
+const { asBool, rank } = require('../core/auth');
+const { defaultDataDir } = require('../core/site');
+const { dirState } = require('../core/fs');
+const engineTools = require('../engine/tools');
+const explainpick = require('../engine/explainpick');
+const { createIdempotency } = require('./idem');
+
+// ---- v2.6.33（加固 4）同款：diff 结果缓存（同一 repo|baseSha|targetSha 只算一次，LRU 8 条）----
+const DIFF_CACHE_MAX = 8;
+const diffCache = new Map();
+
+function lruGet(map, k, max) {
+  if (!map.has(k)) return undefined;
+  const v = map.get(k);
+  map.delete(k); map.set(k, v);
+  return v;
+}
+function lruSet(map, k, v, max) {
+  if (map.has(k)) map.delete(k);
+  map.set(k, v);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+
+function revResolve(repo, ref) {
+  try {
+    const { runGit } = require('../core/git');
+    return runGit(repo, ['rev-parse', String(ref) + '^{commit}']).trim();
+  } catch (e) { return null; }
+}
+
+function diffFilesCached(repo, base, target) {
+  const { runGit } = require('../core/git');
+  const bs = revResolve(repo, base);
+  const ts = revResolve(repo, target);
+  const k = path.resolve(repo) + '|' + bs + '|' + ts;
+  if (bs && ts) {
+    const hit = lruGet(diffCache, k, DIFF_CACHE_MAX);
+    if (hit) return hit.files;
+  }
+  const files = decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`])));
+  if (bs && ts) lruSet(diffCache, k, { files }, DIFF_CACHE_MAX);
+  return files;
+}
+
+async function estimateCached(repo, base, target, opts) {
+  const o = opts || {};
+  let files = diffFilesCached(repo, base, target);
+  if (o.paths && o.paths.length) files = files.filter(f => o.paths.includes(f.path));
+  if (o.hunkIds && o.hunkIds.length) {
+    const want = new Set(o.hunkIds);
+    files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
+      .filter(f => f.hunks.length);
+  }
+  const est = estimateFromFiles(files, o.kind || 'explain');
+  if (!o.useKb || !o.kb) return est;
+  for (const pf of est.files) {
+    const f = files.find(x => x.path === pf.path);
+    if (!f || !(f.hunks || []).length) continue;
+    const refs = await o.kb.retrieve(repo, f.path + '\n' + f.hunks.map(h => h.diffText).join('\n'), 3, { branchMap: o.kbBranchMap });
+    const kbChars = refs.reduce((s, r) => s + r.chunk.length, 0) + 200;
+    pf.inputTokens += Math.ceil(kbChars / 3);
+    est.totalIn += Math.ceil(kbChars / 3);
+  }
+  est.estCost = +(est.totalIn / 1e6 * PRICE.inPerM + est.totalOut / 1e6 * PRICE.outPerM).toFixed(2);
+  est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
+  return est;
+}
+
+// 紧凑版本时间戳（产物多版本文件名 <key>.v<ts>.json 用）
+function versionStamp(d) {
+  const dt = d || new Date();
+  const p = n => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}${p(dt.getMonth() + 1)}${p(dt.getDate())}T` +
+    `${p(dt.getHours())}${p(dt.getMinutes())}${p(dt.getSeconds())}`;
+}
+
+// path containment（resolve 后必须落在 dir 之内；符号链接按真实路径比较，失败退回词法）
+function pathUnderDir(p, dir) {
+  const r = path.resolve(String(p || ''));
+  const c = path.resolve(String(dir || ''));
+  let rReal = null, cReal = null;
+  try { rReal = fs.realpathSync(r); } catch (e) { /* silent-ok: 路径不存在/不可解析时退回词法比较 */ }
+  try { cReal = fs.realpathSync(c); } catch (e) { /* silent-ok: 同上，退回词法比较 */ }
+  if (rReal && cReal) return rReal === cReal || rReal.startsWith(cReal + path.sep);
+  return r === c || r.startsWith(c + path.sep);
+}
+
+function createTriggerService(deps) {
+  const artifacts = deps.artifacts;
+  const queue = deps.queue;
+  const llm = deps.llm;
+  const kb = deps.kb;
+  const agent = deps.agent;
+  const config = deps.config || {};
+  const auth = deps.auth;
+  const site = deps.site;
+  const gitlab = deps.gitlab;
+  const meta = deps.meta || { get: () => null, put: () => {}, delete: () => {} };
+
+  const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
+  const loadStore = (key) => artifacts.loadReview(key);
+  const saveStore = (key, store) => artifacts.saveReview(key, store);
+  const idem = createIdempotency(meta);
+
+  const getDataDir = () =>
+    (site && typeof site.getDataDir === 'function' ? site.getDataDir() : os.tmpdir());
+
+  const intentPreparer = createIntentPreparer({ llm, getDataDir });
+
+  const kbsource = createKbSource({
+    artifacts,
+    dataDir: getDataDir,
+    onSaved: () => { try { if (kb && typeof kb.bust === 'function') kb.bust(); } catch (e) { /* silent-ok: 清检索缓存失败不影响生成 */ } }
+  });
+
+  // ---- v2.9.0：生成/检查的文件过滤（跳过目录 / 跳过非代码文档，与 api.js 同口径）----
+  function resolveSkip(body) {
+    const s = (llm && typeof llm.loadSettings === 'function') ? llm.loadSettings() : {};
+    const hasDirs = Object.prototype.hasOwnProperty.call(body || {}, 'skipDirs');
+    const hasNc = Object.prototype.hasOwnProperty.call(body || {}, 'skipNonCode');
+    const skipDirs = hasDirs ? parseSkipDirs(body.skipDirs) : parseSkipDirs(s.genSkipDirs || '');
+    const skipNonCode = hasNc ? !!body.skipNonCode : !!s.genSkipNonCode;
+    return { skipDirs, skipNonCode };
+  }
+  function skipActive(skip) { return !!(skip.skipNonCode || skip.skipDirs.length); }
+
+  // ---- v2.17：工具选择 ----
+  function toolSelectionOf(body, kind) {
+    const raw = (body && body.tools && typeof body.tools === 'object') ? body.tools[kind] : undefined;
+    return engineTools.normalizeToolIds(raw, kind);
+  }
+  function pickToolEntries(ids) {
+    const models = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
+    const agents = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : [];
+    return engineTools.pickByIds(models.concat(agents), ids || []);
+  }
+
+  // v2.9.3：AI 检查的本地 agent 评审器
+  function agentRunnersForFindings() {
+    if (!agent) return [];
+    let list = agent.reviewAgentsInUse ? agent.reviewAgentsInUse() : [];
+    if (typeof agent.mainRunner === 'function') {
+      const main = agent.mainRunner();
+      if (main && !list.some(r => r.label === main.label)) list = [main, ...list];
+    }
+    return list;
+  }
+
+  // 预检 + 实拉（git 知识库来源）：缺分支且用户没选 → 交回 needKbBranch
+  async function prepareKb({ repo, target, body }) {
+    const plan = (body && body.kbBranchPlan && typeof body.kbBranchPlan === 'object') ? body.kbBranchPlan : null;
+    let pc;
+    try { pc = await kbsource.precheck({ repo, target, plan }); }
+    catch (e) { return { branchMap: {}, warnings: [{ level: 'warn', text: '⚠ 知识库预检失败：' + e.message }] }; }
+    if (pc.missing.length && !plan) return { need: pc.missing };
+    return await kbsource.applySync({ repo, branchMap: pc.branchMap });
+  }
+
+  // 同一份评审同时只允许一个任务在跑
+  async function activeJobOf(key) {
+    if (!key || typeof queue.listByKey !== 'function') return null;
+    try {
+      const rows = await queue.listByKey(key, { activeOnly: true });
+      const j = (rows || [])[0];
+      if (!j) return null;
+      return {
+        id: j.id, type: j.type, label: j.label || '',
+        progress: (j.progress || []).slice(-3).map(x => String(x))
+      };
+    } catch (e) { return null; }
+  }
+  async function cancelAndWait(id, ms) {
+    try { await queue.cancel(id); } catch (e) { /* silent-ok: 取消失败不阻断替换流程 */ }
+    const deadline = Date.now() + (ms || 6000);
+    while (Date.now() < deadline) {
+      let j = null;
+      try { j = await queue.get(id); } catch (e) { /* silent-ok: 取任务失败按「未结束」处理继续等待 */ j = null; }
+      if (!j || j.done || ['canceled', 'failed', 'done'].includes(j.status)) return true;
+      await new Promise(r => setTimeout(r, 150));
+    }
+    return false;
+  }
+
+  // ---- 鉴权上下文里的仓库白名单（viewer 只能评审 codeDir 之内）----
+  function codeDirOf() {
+    const siteCfg = (site && site.get && site.get()) || null;
+    return (siteCfg && siteCfg.codeDir) ||
+      path.join(getDataDir(), 'repos');
+  }
+  function repoAllowed(repo, user) {
+    if (!(auth && auth.enabled)) return true;
+    const sec = (config && config.security) || {};
+    if (asBool(sec.allowOutsideCodeDir, false)) return true;
+    if (rank(user && user.role) >= rank('developer')) return true;
+    return pathUnderDir(repo, codeDirOf());
+  }
+
+  // 评论/处置署名（登录模式显示名优先；免登录 local）
+  function actorOf(who) {
+    if (!(auth && auth.enabled)) return 'local';
+    const name = (who && (who.displayName || who.username)) || '';
+    return name && name !== 'local' ? name : 'local';
+  }
+
+  // ---- intent 文本/文件二选一（文件必须落在 dataDir 或 codeDir 之内）----
+  function intentFileAllowed(p) {
+    const resolved = path.resolve(p);
+    return pathUnderDir(resolved, getDataDir()) || pathUnderDir(resolved, codeDirOf());
+  }
+  function resolveIntentInput(body) {
+    const intentFile = body && body.intentFile != null ? String(body.intentFile).trim() : '';
+    const intent = body && body.intent != null ? String(body.intent) : '';
+    if (intentFile) {
+      if (!intentFileAllowed(intentFile)) {
+        return { error: 'intentFile 路径越界（只允许站点数据目录或代码目录之内的文件）' };
+      }
+      try {
+        const raw = fs.readFileSync(path.resolve(intentFile), 'utf8');
+        return { raw, file: path.resolve(intentFile) };
+      } catch (e) {
+        return { error: '读取 intentFile 失败：' + e.message };
+      }
+    }
+    return { raw: intent, file: '' };
+  }
+
+  // ---- 配置快照（不含密钥；intent 只落元信息）----
+  function toolSnapshot(entries) {
+    return (entries || []).map(e => ({
+      id: String(e.id || ''),
+      label: String(e.label || e.name || e.id || ''),
+      kind: e.kind === 'agent' ? 'agent' : 'model'
+    }));
+  }
+  function buildRunConfigSnapshot(payload, opts) {
+    const o = opts || {};
+    const tools = {};
+    if (o.kind === 'explain' && o.pickedExplain) tools.explain = toolSnapshot(o.pickedExplain);
+    if (o.kind === 'findings') {
+      if (o.pickedCheck) {
+        tools.check = toolSnapshot(o.pickedCheck);
+      } else {
+        tools.check = toolSnapshot((o.models || []).map(m => ({ id: m.id, label: m.name, kind: 'model' })))
+          .concat(toolSnapshot((o.agentRunners || []).map(a => ({ id: a.id, label: a.label, kind: 'agent' }))));
+      }
+    }
+    return {
+      at: new Date().toISOString(),
+      kind: o.kind,
+      by: o.by || '',
+      via: o.via || 'ui',
+      repo: payload.repo || '',
+      base: payload.base || '',
+      target: payload.target || '',
+      baseSha: payload.baseSha || '',
+      targetSha: payload.targetSha || '',
+      useKb: !!payload.useKb,
+      kbBranchMap: o.kbBranchMap || {},
+      skipDirs: payload.skipDirs || [],
+      skipNonCode: !!payload.skipNonCode,
+      mode: payload.mode || null,
+      flowchart: !!payload.flowchart,
+      journey: !!payload.journey,
+      autoCritic: !!payload.autoCritic,
+      autoVerify: !!payload.autoVerify,
+      viaAgent: !!payload.viaAgent,
+      intent: {
+        has: !!(o.intentInput && o.intentInput.raw),
+        bytes: (o.intentInput && o.intentInput.raw ? o.intentInput.raw.length : 0),
+        file: (o.intentInput && o.intentInput.file) || ''
+      },
+      tools
+    };
+  }
+
+  // ---- 运行历史（meta.runs[]，cap 20）+ 本次快照落盘 ----
+  async function appendRun(key, run) {
+    let store = await loadStore(key) || { repo: '', base: '', target: '', hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
+    store.meta = Object.assign({}, store.meta || {}, { runConfig: run.runConfig });
+    store.meta.runs = (store.meta.runs || []).concat([
+      { jobId: run.jobId, at: run.runConfig.at, kind: run.runConfig.kind, runConfig: run.runConfig }
+    ]).slice(-20);
+    await saveStore(key, store);
+  }
+
+  // ---- 产物多版本：<key>.v<ts>.json（FIFO，config.storage.maxVersions 默认 10）----
+  function maxVersionsOf() {
+    const n = Number((config.storage && config.storage.maxVersions) || 10);
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 10;
+  }
+  async function archiveCurrentVersion(key) {
+    const store = await loadStore(key);
+    if (!store) return;
+    const ts = versionStamp();
+    if (typeof artifacts.saveVersion === 'function') await artifacts.saveVersion(key, ts, store);
+    await pruneVersions(key);
+  }
+  async function pruneVersions(key) {
+    if (typeof artifacts.listVersions !== 'function' || typeof artifacts.deleteVersion !== 'function') return;
+    let list = [];
+    try { list = await artifacts.listVersions(key); } catch (e) { /* silent-ok: 版本列表读取失败按空处理，不阻断归档 */ list = []; }
+    list = (list || []).slice().sort((a, b) => String(a.version).localeCompare(String(b.version)));
+    const max = maxVersionsOf();
+    const overflow = list.slice(0, Math.max(0, list.length - max));
+    for (const v of overflow) {
+      try { await artifacts.deleteVersion(key, v.version); } catch (e) { /* silent-ok: 删除单个旧版本失败不影响其余滚动清理 */ }
+    }
+  }
+  async function listVersionsOf(key) {
+    if (typeof artifacts.listVersions !== 'function') return [];
+    try { return (await artifacts.listVersions(key)) || []; } catch (e) { return []; }
+  }
+
+  // ---- 查询的 key 口径：repo+base+target 或 16 位 hex key ----
+  function resolveQueryKey(query) {
+    const q = query || {};
+    const key = String(q.key || '').trim();
+    if (key) return key;
+    const repo = String(q.repo || '').trim();
+    const base = String(q.base || '').trim();
+    const target = String(q.target || '').trim();
+    if (!repo || !base || !target) return '';
+    return storeKey(repo, base, target);
+  }
+
+  const bad = (code, error) => ({ ok: false, code, error });
+
+  // =========================================================================
+  // 触发说明（等价于 POST /api/generate）
+  // =========================================================================
+  async function triggerExplain(input, ctx) {
+    const body = input || {};
+    const user = (ctx && ctx.user) || { username: 'local', displayName: '本地模式', role: 'owner' };
+    const allowRepo = (ctx && typeof ctx.allowRepo === 'function') ? ctx.allowRepo : () => true;
+    const via = (ctx && ctx.via) || 'ui';
+    const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart, journey, autoCritic } = body;
+
+    const explainSel = toolSelectionOf(body, 'explain');
+    if (explainSel.error) return bad(400, explainSel.error);
+
+    // MR 模式：先拉源码到本地，再走与本地仓库完全一致的路径（对齐 triggerFindings 的 mr 分支）。
+    // repo/base/target 在 mr 模式下可省略，由 resolveMrRepo 填充本地 repo 与真实 source/target 分支。
+    let mr = null;
+    let kbBranchMap = {};
+    let kbWarnings = [];
+    let localRepo = repo, localBase = base, localTarget = target;
+    if (body.mr) {
+      const resolved = await resolveMrRepo(body.mr);
+      if (!resolved.ok) return resolved;
+      localRepo = resolved.repo;
+      localBase = resolved.base;
+      localTarget = resolved.target;
+      mr = resolved.mr;
+    } else {
+      if (!repo || !base || !target) return bad(400, '缺少 repo / base / target');
+      if (!validateRepo(repo)) return bad(400, '仓库无效');
+      if (!allowRepo(repo)) return bad(400, '当前角色（viewer）只能评审代码克隆目录之内的仓库');
+      for (const ref of [base, target]) {
+        if (!isSafeRef(repo, ref)) return bad(400, `分支不存在或 ref 不合法：${ref}`);
+      }
+    }
+
+    const expectKey = storeKey(localRepo, localBase, localTarget);
+    if (key && key !== expectKey) return bad(400, 'key 与本次比对的仓库/分支不匹配');
+    if (body.idem != null && String(body.idem).length > 128) return bad(400, '幂等键过长（≤128 字符）');
+
+    // 背景说明：文本或文件（文件优先）
+    const intentInput = resolveIntentInput(body);
+    if (intentInput.error) return bad(400, intentInput.error);
+    const intentPrep = await intentPreparer.prepare(intentInput.raw, expectKey);
+
+    // git 知识库来源：预检分支 + 实拉（mr 模式本地已有真实分支，跳过 prepareKb，与 triggerFindings 同口径）
+    if (!body.mr) {
+      const kbPrep = await prepareKb({ repo, target, body });
+      if (kbPrep.need) return { ok: true, needKbBranch: kbPrep.need };
+      kbBranchMap = kbPrep.branchMap;
+      kbWarnings = kbPrep.warnings || [];
+    }
+
+    // sha 锚定
+    const baseSha = revResolve(localRepo, localBase);
+    const targetSha = revResolve(localRepo, localTarget);
+    let store = await loadStore(expectKey);
+    if (store && store.meta && (baseSha || targetSha)) {
+      const m = Object.assign({}, store.meta);
+      if (baseSha) m.baseSha = baseSha;
+      if (targetSha) m.targetSha = targetSha;
+      store.meta = m;
+      await saveStore(expectKey, store);
+    }
+    const hasHunks = store && store.meta && Object.keys(store.hunks || {}).length;
+    if (!force && !paths && !(hunkIds && hunkIds.length) && hasHunks) {
+      return { ok: true, reused: true, key: expectKey };
+    }
+
+    let files = diffFilesCached(localRepo, localBase, localTarget);
+    if (paths && paths.length) {
+      files = files.filter(f => paths.includes(f.path));
+      if (!files.length) return bad(400, '所选文件没有代码差异');
+    }
+    if (hunkIds && hunkIds.length) {
+      const want = new Set(hunkIds);
+      files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
+        .filter(f => f.hunks.length);
+      if (!files.length) return bad(400, '这些改动已经不存在了，请刷新差异');
+    }
+    const skip = resolveSkip(body);
+    const fr = filterFiles(files, skip);
+    files = fr.files;
+    if (!files.length && fr.skipped.length) return bad(400, skipNote(fr.skipped) + '，没有需要生成的文件');
+    if (!files.length) return bad(400, '两个分支没有代码差异');
+
+    // 高成本二次确认
+    let est = await estimateCached(localRepo, localBase, localTarget, {
+      paths: files.map(f => f.path), hunkIds: hunkIds || null, useKb: !!useKb, kind: 'explain', kb,
+      kbBranchMap
+    });
+    let explainIds = null;
+    let pickedExplain = null;
+    if (explainSel.ids && explainSel.ids.length) {
+      const picked = pickToolEntries(explainSel.ids);
+      if (picked.missing.length) return bad(400, engineTools.unavailable(picked.missing[0]).error);
+      explainIds = picked.picked.map(e => e.id);
+      pickedExplain = picked.picked;
+      const n = Math.max(1, explainIds.length);
+      const verifyCost = explainpick.estimateVerifyCost(est, n);
+      est = Object.assign({}, est, { totalIn: est.totalIn * n, totalOut: est.totalOut * n });
+      est.estCost = +((est.estCost * n) + verifyCost).toFixed(2);
+      est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
+      est.generatorCount = explainIds.length;
+      est.priceNote += n >= 2
+        ? `；多生成器择优 ×${n}（${picked.picked.map(e => e.label || e.name).join('、')}）+ 事实核查（每份候选一次核查）`
+        : `；按勾选的生成器（${picked.picked.map(e => e.label || e.name).join('、')}）计价`;
+    }
+    if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
+
+    // 同 key 不叠跑
+    const busyG = await activeJobOf(expectKey);
+    if (busyG) {
+      if (!body.replaceActive) return { ok: true, activeJob: busyG };
+      await cancelAndWait(busyG.id);
+    }
+
+    // 幂等键
+    const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
+    if (idemKey) {
+      const claim = await idem.claim('externalSeen', idemKey);
+      if (claim.dup) {
+        return {
+          ok: true, deduplicated: true,
+          jobId: (claim.seen && claim.seen.jobId) || '',
+          key: (claim.seen && claim.seen.key) || expectKey
+        };
+      }
+    }
+
+    // 归档上一版产物（reused 已在上方短路，不会走到这里）
+    await archiveCurrentVersion(expectKey);
+
+    const payload = {
+      repo: localRepo, base: localBase, target: localTarget, key: expectKey, paths: paths || null, hunkIds: hunkIds || null,
+      useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+      tools: explainIds ? { explain: explainIds } : null,
+      kbBranchMap, kbWarnings,
+      autoCritic: !!autoCritic,
+      journey: !!journey,
+      skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
+      intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
+      baseSha, targetSha, mr,
+      remaining: null,
+      via
+    };
+    const label = `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
+      `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
+      `${flowchart && viaAgent ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
+    const job = queue.enqueue('generate', payload, label);
+
+    const runConfig = buildRunConfigSnapshot(payload, {
+      kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap
+    });
+    await appendRun(expectKey, { jobId: job.id, runConfig });
+
+    if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
+
+    return { ok: true, jobId: job.id, key: expectKey };
+  }
+
+  // =========================================================================
+  // 触发检查（等价于 POST /api/findings/generate）
+  // =========================================================================
+  async function triggerFindings(input, ctx) {
+    const body = input || {};
+    const user = (ctx && ctx.user) || { username: 'local', displayName: '本地模式', role: 'owner' };
+    const allowRepo = (ctx && typeof ctx.allowRepo === 'function') ? ctx.allowRepo : () => true;
+    const via = (ctx && ctx.via) || 'ui';
+    const { repo, base, target, key, paths, useKb, confirmCost, mode, autoVerify } = body;
+
+    // MR 模式：先拉源码到本地，再走与本地仓库完全一致的路径（对称 triggerExplain）。
+    // repo/base/target 在 mr 模式下可省略，由 resolveMrRepo 填充本地 repo 与真实 source/target 分支。
+    let mr = null;
+    let kbBranchMap = {}, kbWarnings = [];
+    let localRepo = repo, localBase = base, localTarget = target;
+    if (body.mr) {
+      const resolved = await resolveMrRepo(body.mr);
+      if (!resolved.ok) return resolved;
+      localRepo = resolved.repo;
+      localBase = resolved.base;
+      localTarget = resolved.target;
+      mr = resolved.mr;
+    } else {
+      if (!repo || !base || !target) return bad(400, '缺少 repo / base / target');
+      if (!validateRepo(repo)) return bad(400, '仓库无效');
+      if (!allowRepo(repo)) return bad(400, '当前角色（viewer）只能评审代码克隆目录之内的仓库');
+      for (const ref of [base, target]) {
+        if (!isSafeRef(repo, ref)) return bad(400, `分支不存在或 ref 不合法：${ref}`);
+      }
+    }
+
+    const expectKey = storeKey(localRepo, localBase, localTarget);
+    if (key && key !== expectKey) return bad(400, 'key 与本次比对的仓库/分支不匹配');
+    if (body.idem != null && String(body.idem).length > 128) return bad(400, '幂等键过长（≤128 字符）');
+
+    const intentInput = resolveIntentInput(body);
+    if (intentInput.error) return bad(400, intentInput.error);
+    const intentPrep = await intentPreparer.prepare(intentInput.raw, expectKey);
+
+    const agentOnly = mode === 'agent';
+    const parallel = mode === 'parallel';
+    const wantAgents = parallel || agentOnly;
+    const checkSel = toolSelectionOf(body, 'check');
+    if (checkSel.error) return bad(400, checkSel.error);
+
+    let models = [];
+    let agentRunners = [];
+    let checkIds = null;
+    let pickedCheck = null;
+    if (checkSel.ids && checkSel.ids.length) {
+      const picked = pickToolEntries(checkSel.ids);
+      if (picked.missing.length) return bad(400, engineTools.unavailable(picked.missing[0]).error);
+      checkIds = picked.picked.map(e => e.id);
+      pickedCheck = picked.picked;
+      models = picked.picked.filter(e => e.kind !== 'agent').map(e => Object.assign({ id: e.id }, e.cfg));
+      agentRunners = picked.picked.filter(e => e.kind === 'agent').map(e => ({ label: e.label, cfg: e.cfg, id: e.id }));
+    } else {
+      models = agentOnly ? [] : llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
+      agentRunners = wantAgents ? agentRunnersForFindings() : [];
+    }
+    if (!models.length && !agentRunners.length) {
+      return bad(400, checkIds
+        ? '勾选的工具都不可用（可能已被停用或删除），请重新勾选'
+        : (agentOnly
+          ? '本地 agent 未开启或不可用（设置 → 本地 Agent 开启「用本地 code agent 解读」）'
+          : '未配置任何可用模型或本地 agent（右上角「设置」）'));
+    }
+
+    let files = null, diffText = null;
+    if (body.mr) {
+      files = diffFilesCached(localRepo, localBase, localTarget);
+    } else {
+      const kbPrep = await prepareKb({ repo, target, body });
+      if (kbPrep.need) return { ok: true, needKbBranch: kbPrep.need };
+      kbBranchMap = kbPrep.branchMap;
+      files = diffFilesCached(repo, base, target);
+    }
+
+    if (paths && paths.length) {
+      files = files.filter(f => paths.includes(f.path));
+      if (!files.length) return bad(400, '所选文件没有代码差异');
+    }
+    const skip = resolveSkip(body);
+    const fr = filterFiles(files, skip);
+    files = fr.files;
+    if (!files.length && fr.skipped.length) return bad(400, skipNote(fr.skipped) + '，没有需要检查的文件');
+    if (!files.length) return bad(400, '两个分支没有代码差异');
+
+    let est = estimateFromFiles(files, 'findings');
+    if (checkIds) {
+      const n = models.length;
+      if (n > 0) {
+        est.totalIn *= n; est.totalOut *= n;
+        est.estCost = +(est.estCost * n).toFixed(2);
+      } else {
+        est.estCost = 0;
+      }
+      est.modelCount = n;
+    } else if (parallel) {
+      const n = Math.max(1, models.length);
+      est.totalIn *= n; est.totalOut *= n;
+      est.estCost = +(est.estCost * n).toFixed(2);
+      est.modelCount = n;
+    }
+    if ((checkIds || wantAgents) && agentRunners.length) {
+      est.agentCount = agentRunners.length;
+      est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入上方估算）`;
+    }
+    if (checkIds) {
+      est.priceNote += `；按勾选的 ${checkIds.length} 个工具计价（模型 ×${models.length}${agentRunners.length ? '、本地 agent ×' + agentRunners.length : ''}）`;
+    }
+    if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
+
+    const busyF = await activeJobOf(expectKey);
+    if (busyF) {
+      if (!body.replaceActive) return { ok: true, activeJob: busyF };
+      await cancelAndWait(busyF.id);
+    }
+
+    const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
+    if (idemKey) {
+      const claim = await idem.claim('externalSeen', idemKey);
+      if (claim.dup) {
+        return {
+          ok: true, deduplicated: true,
+          jobId: (claim.seen && claim.seen.jobId) || '',
+          key: (claim.seen && claim.seen.key) || expectKey
+        };
+      }
+    }
+
+    await archiveCurrentVersion(expectKey);
+
+    const baseSha = revResolve(localRepo, localBase);
+    const targetSha = revResolve(localRepo, localTarget);
+    const payload = {
+      repo: localRepo || null, base: localBase, target: localTarget, key: expectKey,
+      paths: paths || null, useKb: !!useKb,
+      mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
+      tools: checkIds ? { check: checkIds } : null,
+      autoVerify: !!autoVerify,
+      kbBranchMap, kbWarnings,
+      skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
+      intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
+      baseSha, targetSha,
+      remaining: null,
+      via
+    };
+    const label = `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
+      (checkIds
+        ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
+        : (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : '')));
+    const job = queue.enqueue('findings', payload, label);
+
+    const runConfig = buildRunConfigSnapshot(payload, {
+      kind: 'findings', by: actorOf(user), via,
+      pickedCheck, models: checkIds ? null : models, agentRunners: checkIds ? null : agentRunners,
+      intentInput, kbBranchMap
+    });
+    await appendRun(expectKey, { jobId: job.id, runConfig });
+
+    if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
+
+    return { ok: true, jobId: job.id, key: expectKey };
+  }
+
+  // =========================================================================
+  // MR 拉源码到本地（triggerExplain / triggerFindings 的 mr 模式共用前置）
+  // =========================================================================
+  async function resolveMrRepo(mrInput) {
+    const projectId = mrInput && mrInput.projectId;
+    const iid = mrInput && mrInput.iid;
+    if (!projectId || iid == null) return bad(400, 'mr 需要 projectId 与 iid');
+    if (!gitlab || typeof gitlab.getMRDiff !== 'function') return bad(502, 'GitLab 集成不可用');
+    try {
+      const { mr } = await gitlab.getMRDiff(projectId, iid);
+      const sourceProjectId = mr.sourceProjectId || mr.projectId;
+      let gitUrl = '';
+      let name = '';
+      if (typeof gitlab.getProject === 'function') {
+        try {
+          const proj = await gitlab.getProject(sourceProjectId);
+          gitUrl = proj.httpUrlToRepo || proj.sshUrlToRepo || '';
+          name = proj.pathWithNamespace || repoNameFromUrl(gitUrl) || String(sourceProjectId);
+        } catch (e) { /* silent-ok: getProject 失败交给下方统一的人话化 git 错误 */ }
+      }
+      if (!gitUrl) {
+        throw new Error('无法从 GitLab 取到该项目的克隆地址（http_url_to_repo）');
+      }
+      const targetDir = path.join(codeDirOf(), name || repoNameFromUrl(gitUrl) || String(sourceProjectId));
+      const st = dirState(targetDir);
+      if (st === 'file' || st === 'nonempty') {
+        return bad(409, `本地已有同名非空目录（${targetDir}），不会覆盖；请清理或改用它`);
+      }
+      if (st === 'missing' || st === 'empty') {
+        await cloneRepo(gitUrl, targetDir, {});
+      } else if (st === 'repo') {
+        await fetchRepo(targetDir);
+      }
+      if (!validateRepo(targetDir)) {
+        return bad(502, '拉取源码后无法作为 git 仓库使用：' + targetDir);
+      }
+      return { ok: true, repo: targetDir, base: mr.sourceBranch, target: mr.targetBranch, mr };
+    } catch (e) {
+      return bad(502, humanizeGitError(e, '克隆/拉取源码'));
+    }
+  }
+
+  // =========================================================================
+  // 查询接口
+  // =========================================================================
+
+  async function jobStatus(query) {
+    const key = resolveQueryKey(query);
+    let rows = [];
+    if (key && typeof queue.listByKey === 'function') {
+      try { rows = await queue.listByKey(key); } catch (e) { /* silent-ok: 列任务失败按空处理，不影响查询返回 */ rows = []; }
+    }
+    const jobs = (rows || []).map(j => {
+      const out = {
+        id: j.id, type: j.type, label: j.label || '', status: j.status,
+        createdAt: j.createdAt, progress: (j.progress || []).slice(-20)
+      };
+      if (j.partial !== undefined && j.partial !== null) out.partial = j.partial;
+      if (Array.isArray(j.failedPaths) && j.failedPaths.length) out.failedPaths = j.failedPaths;
+      if (j.failureSummary) out.failureSummary = j.failureSummary;
+      return out;
+    });
+    let latest = null;
+    if (rows && rows.length) {
+      const j = rows[0];
+      latest = {
+        id: j.id, status: j.status, done: ['done', 'failed', 'canceled'].includes(j.status),
+        error: j.error || null, canceled: !!j.canceled,
+        progress: (j.progress || []).slice(-20),
+        partial: j.partial !== undefined ? j.partial : null,
+        failedPaths: Array.isArray(j.failedPaths) ? j.failedPaths : null,
+        failureSummary: j.failureSummary || null
+      };
+    }
+    return { key, jobs, latest };
+  }
+
+  async function findingsQuery(query) {
+    const key = resolveQueryKey(query);
+    const severity = String((query && query.severity) || '').trim().toLowerCase();
+    const status = String((query && query.status) || '').trim().toLowerCase();
+    const limit = Math.max(1, Math.min(500, Number((query && query.limit) || 100) || 100));
+    const store = await loadStore(key);
+    const emptySummary = () => ({ total: 0, bySeverity: { blocker: 0, major: 0, minor: 0, info: 0 }, open: 0, adopted: 0, dismissed: 0 });
+    if (!store) {
+      return { key, generatedAt: null, summary: emptySummary(), blockers: [], findings: [] };
+    }
+    const sum = findingsSummary(store);
+    let all = sum.all.slice();
+    if (severity && SEVERITIES.includes(severity)) {
+      const minRank = severityRank(severity);
+      all = all.filter(f => severityRank(f.severity) <= minRank);
+    }
+    if (status) all = all.filter(f => f.status === status);
+    const findings = all.slice(0, limit).map(f => {
+      const ctx = store.contexts && store.contexts[f.hunkId];
+      return Object.assign({}, f, { file: (ctx && ctx.file) || f.file || '' });
+    });
+    const blockers = findings.filter(f => f.severity === 'blocker');
+    return {
+      key,
+      generatedAt: (store.meta && store.meta.generatedAt) || null,
+      summary: { total: sum.total, bySeverity: sum.bySeverity, open: sum.open, adopted: sum.adopted, dismissed: sum.dismissed },
+      blockers,
+      findings
+    };
+  }
+
+  async function historyQuery(query) {
+    const key = resolveQueryKey(query);
+    const store = await loadStore(key);
+    const versions = (await listVersionsOf(key)).map(v => ({ version: v.version, at: v.at || null, jobId: v.jobId || null, kind: v.kind || null }));
+    if (!store) return { key, latest: null, runs: [], versions };
+    const fsum = findingsSummary(store);
+    const latest = {
+      repo: store.repo || '',
+      base: store.base, target: store.target,
+      generatedAt: (store.meta && store.meta.generatedAt) || null,
+      updatedAt: store.updatedAt || (store.meta && store.meta.generatedAt) || null,
+      summary: { total: fsum.total, bySeverity: fsum.bySeverity, open: fsum.open },
+      runConfig: (store.meta && store.meta.runConfig) || null
+    };
+    const runs = (store.meta && store.meta.runs) || [];
+    return { key, latest, runs, versions };
+  }
+
+  async function reviewVersion(query) {
+    const key = String((query && query.key) || '').trim();
+    const version = String((query && query.version) || '').trim();
+    if (!/^[0-9a-f]{16}$/.test(key)) return bad(400, 'key 不合法');
+    if (!/^[A-Za-z0-9_-]+$/.test(version)) return bad(400, 'version 不合法');
+    if (typeof artifacts.loadVersion !== 'function') return bad(404, '当前存储不支持产物多版本');
+    const store = await artifacts.loadVersion(key, version);
+    if (!store) return bad(404, '该版本不存在');
+    return { ok: true, store: ensureStoreShape(store) };
+  }
+
+  async function estimate(input) {
+    const body = input || {};
+    const { repo, base, target, paths, useKb, hunkIds, kind, mode } = body;
+    if (!repo || !base || !target) return bad(400, '缺少 repo / base / target');
+    if (!validateRepo(repo)) return bad(400, '仓库无效');
+    for (const ref of [base, target]) {
+      if (!isSafeRef(repo, ref)) return bad(400, `分支不存在或 ref 不合法：${ref}`);
+    }
+    const skip = resolveSkip(body);
+    let est;
+    if (skipActive(skip)) {
+      let files = diffFilesCached(repo, base, target);
+      if (paths && paths.length) files = files.filter(f => paths.includes(f.path));
+      const fr = filterFiles(files, skip);
+      const fpaths = fr.files.map(f => f.path);
+      est = fpaths.length
+        ? await estimateCached(repo, base, target, { paths: fpaths, hunkIds: hunkIds || null, useKb: !!useKb, kind: kind || 'explain', kb })
+        : estimateFromFiles([], kind || 'explain');
+      if (fr.skipped.length) est.skipNote = skipNote(fr.skipped);
+    } else {
+      est = await estimateCached(repo, base, target, { paths, hunkIds: hunkIds || null, useKb: !!useKb, kind: kind || 'explain', kb });
+    }
+    const baseEst = { totalIn: est.totalIn, totalOut: est.totalOut, estCost: est.estCost, totalHunks: est.totalHunks };
+    const basePriceNote = est.priceNote;
+    if (mode === 'agent') {
+      const runners = agentRunnersForFindings();
+      est.modelCount = 0;
+      est.estCost = 0;
+      est.agentCount = runners.length;
+      est.priceNote = `本地 agent ×${runners.length}（${runners.map(r => r.label).join('、')}；按本机 CLI 计费，不计入模型费用）`;
+    } else if (mode === 'parallel') {
+      const n = Math.max(1, llm.reviewModelsInUse('parallel').length);
+      est.totalIn *= n; est.totalOut *= n;
+      est.estCost = +(est.estCost * n).toFixed(2);
+      est.modelCount = n;
+      est.priceNote += `；多模型并行 ×${n}`;
+      const agentRunners = agentRunnersForFindings();
+      if (agentRunners.length) {
+        est.agentCount = agentRunners.length;
+        est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入估算）`;
+      }
+    }
+    // 勾选工具时按勾选数重算（与 /api/estimate 同口径）
+    const estKind = kind === 'explain' ? 'explain' : 'findings';
+    const toolsIn = (body && body.tools && typeof body.tools === 'object') ? body.tools : null;
+    let selKind = estKind;
+    if (toolsIn && !toolsIn[estKind === 'explain' ? 'explain' : 'check']) {
+      if (toolsIn.explain) selKind = 'explain';
+      else if (toolsIn.check) selKind = 'findings';
+    }
+    const selTool = toolSelectionOf(body, selKind === 'explain' ? 'explain' : 'check');
+    if (selTool.error) return bad(400, selTool.error);
+    if (selTool.ids && selTool.ids.length) {
+      const picked = pickToolEntries(selTool.ids);
+      if (picked.missing.length) return bad(400, engineTools.unavailable(picked.missing[0]).error);
+      const modelN = picked.picked.filter(e => e.kind !== 'agent').length;
+      const agentN = picked.picked.filter(e => e.kind === 'agent').length;
+      const labels = picked.picked.map(e => (e.kind === 'agent' ? 'agent:' : '') + (e.label || e.name || e.id));
+      if (selKind === 'explain') {
+        const n = Math.max(1, picked.picked.length);
+        const verifyCost = explainpick.estimateVerifyCost(baseEst, n);
+        est.totalIn = baseEst.totalIn * n;
+        est.totalOut = baseEst.totalOut * n;
+        est.estCost = +(baseEst.estCost * n + verifyCost).toFixed(2);
+        est.generatorCount = picked.picked.length;
+        est.priceNote = basePriceNote + (n >= 2
+          ? `；多生成器择优 ×${n}（${labels.join('、')}）+ 事实核查（每份候选一次核查，按 ¥${verifyCost} 量级估算）`
+          : `；按勾选的生成器（${labels.join('、')}）计价`);
+      } else {
+        est.modelCount = modelN;
+        est.agentCount = agentN;
+        est.totalIn = baseEst.totalIn * Math.max(1, modelN);
+        est.totalOut = baseEst.totalOut * Math.max(1, modelN);
+        est.estCost = modelN > 0 ? +(baseEst.estCost * modelN).toFixed(2) : 0;
+        est.priceNote = basePriceNote + `；按勾选的 ${picked.picked.length} 个工具计价（模型 ×${modelN}` +
+          (agentN ? `、本地 agent ×${agentN}（按本机 CLI 计费，不计入估算）` : '') + '）';
+      }
+      est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
+    }
+    return { ok: true, estimate: est };
+  }
+
+  return {
+    triggerExplain, triggerFindings,
+    jobStatus, findingsQuery, historyQuery, reviewVersion, estimate,
+    repoAllowed, storeKey, versionStamp
+  };
+}
+
+module.exports = { createTriggerService, diffFilesCached, _diffCache: diffCache };

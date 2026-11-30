@@ -9,6 +9,9 @@ storage:
   artifacts: local
   # 元数据（任务/会话/报告索引/webhook 幂等）：json（默认）| sqlite（node:sqlite，零依赖）| postgres（需 npm install pg）
   metadata: json
+  # 产物多版本保留上限（v2.16.0，API/MCP 外部触发）：每次重跑把上一版产物归档为 <key>.v<ts>.json，
+  # 超过上限先进先出滚动删除最老版本。默认 10。
+  maxVersions: 10
   # ---- S3/MinIO（仅 artifacts: s3 时需要；缺配置会明确报错，不会静默降级） ----
   # s3:
   #   endpoint: http://127.0.0.1:9000     # MinIO 或任意 S3 兼容端点（path-style）
@@ -28,6 +31,8 @@ storage:
 queue:
   # inprocess（默认：任务落盘、重启续跑）| redis（M6：任务状态持久化到 Redis，多实例共享；零 npm 依赖 RESP 实现）
   driver: inprocess
+  # 任务级并发（v2.16.0，API/MCP 外部触发）：全局同时在跑任务数上限。默认 2（不写 = 2，兼容现状）。
+  concurrency: 2
   # ---- Redis（仅 driver: redis 时需要；连不上会明确报错退出，不会静默降级） ----
   # redis:
   #   url: redis://127.0.0.1:6379          # 带密码：redis://:password@127.0.0.1:6379
@@ -72,3 +77,9 @@ agent:
   # 不配置时按常见相对位置探测；开启 agent 又找不到时会给出明确指引。
   # 多本地 Agent 并行评审（v2.2）在页面「设置 → 多本地 Agent 并行评审」里添加（存 settings.json），无需在此配置。
   bridgeScript: ""
+
+# MCP 服务（v2.16.0，API/MCP 外部触发）：零依赖 JSON-RPC 2.0 over HTTP/SSE，挂在本服务的 /mcp。
+# 复用现有账号鉴权（Authorization: Bearer <token> 或会话 cookie）；工具级角色门禁与 REST 一致。
+# 仅 HTTP/SSE 形态（stdio 列为后续可选项，本期不实现）。
+mcp:
+  enabled: true

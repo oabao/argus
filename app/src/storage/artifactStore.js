@@ -76,6 +76,46 @@ class LocalFsArtifactStore {
     const p = contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json'));
     if (fs.existsSync(p)) fs.unlinkSync(p);
   }
+
+  // ---- 产物多版本（v2.16.0，config.storage.maxVersions 默认 10，FIFO） ----
+  // 布局：data/reviews/<key>.json（最新）+ <key>.v<ts>.json（历史版本快照）。
+  // version 只允许字母/数字/下划线/短横线（防止拼文件名穿越），ts 由触发层生成（紧凑时间戳）。
+  _versionPath(key, version) {
+    return contained(this.reviewsDir, path.join(this.reviewsDir, String(key) + '.v' + String(version) + '.json'));
+  }
+  saveVersion(key, version, store) {
+    // 快照原样落盘，不动 updatedAt（它是「那一时刻」的冻结产物）
+    const p = this._versionPath(key, version);
+    fs.writeFileSync(p, JSON.stringify(store, null, 2), 'utf8');
+  }
+  loadVersion(key, version) {
+    try { return JSON.parse(fs.readFileSync(this._versionPath(key, version), 'utf8')); }
+    catch (e) { return null; }
+  }
+  deleteVersion(key, version) {
+    const p = this._versionPath(key, version);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  }
+  listVersions(key) {
+    const prefix = String(key) + '.v';
+    const out = [];
+    let names = [];
+    try { names = fs.readdirSync(this.reviewsDir); } catch (e) { /* silent-ok: reviews 目录不存在按空处理 */ names = []; }
+    for (const f of names) {
+      if (!f.startsWith(prefix) || !f.endsWith('.json')) continue;
+      const version = f.slice(prefix.length, -5);
+      if (!/^[A-Za-z0-9_-]+$/.test(version)) continue;
+      let at = '', kind = null;
+      try {
+        const s = JSON.parse(fs.readFileSync(path.join(this.reviewsDir, f), 'utf8'));
+        at = s.updatedAt || (s.meta && s.meta.generatedAt) || '';
+        kind = (s.meta && s.meta.runConfig && s.meta.runConfig.kind) || null;
+      } catch (e) { /* silent-ok: 单个版本文件损坏时跳过，不影响其余版本列表 */ }
+      out.push({ version, at, kind });
+    }
+    out.sort((a, b) => String(a.version).localeCompare(String(b.version)));
+    return out;
+  }
   listReviews() {
     const out = [];
     for (const f of fs.readdirSync(this.reviewsDir)) {

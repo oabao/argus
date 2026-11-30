@@ -33,6 +33,8 @@ const worktree = require('../core/worktree');
 // v2.17：工具选择（模型/agent 的 id、指纹与重复校验）与「多生成器择优」的成本口径
 const engineTools = require('../engine/tools');
 const explainpick = require('../engine/explainpick');
+// v2.16.0：API/MCP 外部触发的触发服务层（REST 与 MCP 共用同一套核心逻辑）
+const { createTriggerService } = require('../trigger/trigger');
 
 // 版本号：包根目录的 VERSION（app/ 的上一级）。前端据此分辨「页面是不是旧版」。
 const APP_VERSION = (() => {
@@ -331,6 +333,8 @@ function askHistoryMaxOf(llm) {
 
 function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
+  // v2.16.0：触发服务层（REST 与 MCP 共用）。server.js 会显式注入，缺省时这里自建（兼容直接调 createApi 的单测）。
+  const trigger = deps.trigger || createTriggerService(deps);
   // v2.15.31：说明 / 发现的版本操作（core/versions.js 纯函数，接口层只做分派与落盘）
   const {
     ensureNote, appendNoteVersion, restoreNoteVersion, noteView, setNoteView,
@@ -531,6 +535,13 @@ function createApi(deps) {
   const rejectOutsideRepo = (res) =>
     json(res, 400, { error: '当前角色（viewer）只能评审代码克隆目录之内的仓库' });
 
+  // v2.16.0：把触发服务的 TriggerResult 统一转成 HTTP 响应（成功剥掉内部 ok 标记，保持旧响应形状）
+  function respondTrigger(res, r) {
+    if (!r || !r.ok) return json(res, (r && r.code) || 400, { error: (r && r.error) || '触发失败' });
+    const { ok, ...rest } = r;
+    return json(res, 200, rest);
+  }
+
   // ---- v2.6.33（加固 2）：webhook 幂等并发安全 ----
   // 此前是「先查后写且写不 await」，两个并发 webhook 会重复自动评审同一 MR（双倍花费）。
   // 现在三层防护：① 进程内 in-flight 互斥；② 先 await 占位写（state:'running'）再执行、
@@ -654,7 +665,8 @@ function createApi(deps) {
       const r = auth.login(body.username, body.password, ip);
       if (!r.ok) return json(res, 401, { error: r.error });
       setSessionCookie(res, r.token);
-      return json(res, 200, { ok: true, user: r.user, ...authFlags() });
+      // v2.16.0：外部调用方拿 token 走 Authorization: Bearer（与 register 已有 token 字段对齐；前端只用 cookie，无影响）
+      return json(res, 200, { ok: true, token: r.token, user: r.user, ...authFlags() });
     }
     if (req.method === 'POST' && pathname === '/api/auth/register') {
       // 自助注册：空表 → owner；否则 developer（allowSignup: false 时明确拒绝，不静默成功）
@@ -1634,109 +1646,11 @@ function createApi(deps) {
     }
 
     // ================= AI 说明生成（队列化，断点续跑） =================
+    // v2.16.0：退化为薄壳 —— 校验/估算/幂等/快照/入队全部收敛到触发服务层（trigger.triggerExplain）。
+    // 关键口径修正：响应与入队 payload 的 key 一律用服务端重算的 expectKey（不再用用户未传时的 body.key）。
     if (req.method === 'POST' && pathname === '/api/generate') {
-      const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart, journey, autoCritic } = body;
-      // v2.17：本次勾选的说明生成器（可选）。1 个 → 单生成器；≥2 → 逐处择优。
-      const explainSel = toolSelectionOf(body, 'explain');
-      if (explainSel.error) return json(res, 400, { error: explainSel.error });
-      // v2.10.0：作者填的「本次改动背景」；v2.11.0 起超长会先提炼并落盘（见 engine/intent.js）
-      const intentPrep = await intentPreparer.prepare(body.intent, key || '');
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
-      // 安全（v2.6.30）：base/target 会拼进 git diff —— 必须是真实 ref 且不得以 - 开头（防选项注入）
-      for (const ref of [base, target]) {
-        if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
-      }
-      // 安全（v2.6.30）：key 必须与 (repo, base, target) 绑定 —— 服务端重算一次，
-      // 防止拿别的评审的合法 key 触发对任意仓库/分支的生成与写盘
-      const expectKey = storeKey(repo, base, target);
-      if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
-      // v2.15.0：知识库 git 来源 —— 先预检分支（缺分支且用户还没选 → 回 needKbBranch，不入队），
-      // 再按本次 target 分支实拉同步（用户要求「每次生成前强制先拉」）
-      const kbPrep = await prepareKb({ repo, target, body });
-      if (kbPrep.need) return json(res, 200, { needKbBranch: kbPrep.need });
-      // 加固 6：sha 锚定 —— rev-parse 结果写进 store.meta（只在已有 meta 时合并，语义同 /api/diff）
-      const baseSha = revResolve(repo, base);
-      const targetSha = revResolve(repo, target);
-      const store = await loadStore(key);
-      if (store && store.meta && (baseSha || targetSha)) {
-        const meta = Object.assign({}, store.meta);
-        if (baseSha) meta.baseSha = baseSha;
-        if (targetSha) meta.targetSha = targetSha;
-        store.meta = meta;
-        await saveStore(key, store);
-      }
-      const hasHunks = store && store.meta && Object.keys(store.hunks).length;
-      if (!force && !paths && !(hunkIds && hunkIds.length) && hasHunks) {
-        return json(res, 200, { reused: true, key });
-      }
-      // 加固 4：diff 解析走模块级缓存（同一 repo|baseSha|targetSha 只算一次）
-      let files = diffFilesCached(repo, base, target);
-      if (paths && paths.length) {
-        files = files.filter(f => paths.includes(f.path));
-        if (!files.length) return json(res, 400, { error: '所选文件没有代码差异' });
-      }
-      if (hunkIds && hunkIds.length) {
-        const want = new Set(hunkIds);
-        files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
-          .filter(f => f.hunks.length);
-        if (!files.length) return json(res, 400, { error: '这些改动已经不存在了，请刷新差异' });
-      }
-      // v2.9.0：目录/非代码文档过滤（引擎 deriveFiles 用同一份 payload 参数再过滤一次，口径一致）
-      const skip = resolveSkip(body);
-      const fr = filterFiles(files, skip);
-      files = fr.files;
-      if (!files.length && fr.skipped.length) return json(res, 400, { error: skipNote(fr.skipped) + '，没有需要生成的文件' });
-      if (!files.length) return json(res, 400, { error: '两个分支没有代码差异' });
-
-      // 高成本二次确认（服务端复核，防绕过前端，INV-5）；估算与执行同口径（过滤后的文件集）
-      let est = await estimateCached(repo, base, target, {
-        paths: files.map(f => f.path), hunkIds: hunkIds || null, useKb: !!useKb, kind: 'explain', kb,
-        kbBranchMap: kbPrep.branchMap
-      });
-      // v2.17：勾了生成器 → 校验 id 真实可用，并按「生成器数 + 核查开销」重算估值
-      let explainIds = null;
-      if (explainSel.ids && explainSel.ids.length) {
-        const picked = pickToolEntries(explainSel.ids);
-        if (picked.missing.length) return json(res, 400, engineTools.unavailable(picked.missing[0]));
-        explainIds = picked.picked.map(e => e.id);
-        const n = Math.max(1, explainIds.length);
-        const verifyCost = explainpick.estimateVerifyCost(est, n);
-        est = Object.assign({}, est, { totalIn: est.totalIn * n, totalOut: est.totalOut * n });
-        est.estCost = +((est.estCost * n) + verifyCost).toFixed(2);
-        est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
-        est.generatorCount = explainIds.length;
-        est.priceNote += n >= 2
-          ? `；多生成器择优 ×${n}（${picked.picked.map(e => e.label || e.name).join('、')}）+ 事实核查（每份候选一次核查）`
-          : `；按勾选的生成器（${picked.picked.map(e => e.label || e.name).join('、')}）计价`;
-      }
-      if (est.confirmNeeded && !confirmCost) {
-        return json(res, 200, { needConfirm: true, estimate: est });
-      }
-
-      // v2.15.4：这份评审已经有任务在跑 → 让用户决定（默认不叠着跑）
-      const busyG = await activeJobOf(expectKey);
-      if (busyG) {
-        if (!body.replaceActive) return json(res, 200, { activeJob: busyG });
-        await cancelAndWait(busyG.id);
-      }
-      const job = queue.enqueue('generate', {
-        repo, base, target, key, paths: paths || null, hunkIds: hunkIds || null,
-        useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
-        // v2.17：勾选的生成器清单（null = 未勾选，引擎走旧默认）
-        tools: explainIds ? { explain: explainIds } : null,
-        // v2.15.0：本次实际使用的「知识库来源 → 分支」映射与同步告警（进度里要说给用户看）
-        kbBranchMap: kbPrep.branchMap || {}, kbWarnings: kbPrep.warnings || [],
-        // v2.15.46：勾选「完成后自动审稿并改写」→ 收尾自动串行入队 critic → criticfix
-        autoCritic: !!autoCritic,
-        // v2.14.0：勾选走读旅程 → 说明任务收尾时自动串行入队同 key 的 journey 任务
-        journey: !!journey,
-        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
-        intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
-        remaining: null
-      }, `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
-        `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
-        `${flowchart && viaAgent ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`);
-      return json(res, 200, { jobId: job.id, key });
+      const r = await trigger.triggerExplain(body, { user: me, allowRepo: repo => repoWhitelisted(repo, req), via: 'api' });
+      return respondTrigger(res, r);
     }
 
     // ================= v2.14.0：代码走读旅程（契约 docs/走读旅程-契约.md §6） =================
@@ -1929,126 +1843,10 @@ function createApi(deps) {
     }
 
     // ================= v2：AI 评审发现（Findings）生成（+ 多模型并行 + MR 模式） =================
+    // v2.16.0：退化为薄壳 —— 校验/评审器选择/估算/幂等/快照/入队收敛到触发服务层（trigger.triggerFindings）。
     if (req.method === 'POST' && pathname === '/api/findings/generate') {
-      const { repo, base, target, key, paths, useKb, confirmCost, mode, mr: mrParam, autoVerify } = body;
-      // v2.10.0：作者填的「本次改动背景」；v2.11.0 超长会先提炼并落盘
-      const intentPrep = await intentPreparer.prepare(body.intent, key || '');
-      // v2.9.3：mode 三态 —— single（主模型）/ parallel（模型+agent）/ agent（只用本地 agent）
-      const agentOnly = mode === 'agent';
-      const parallel = mode === 'parallel';
-      const wantAgents = parallel || agentOnly;
-      // v2.17：勾选优先 —— 「勾选就是勾选」（不再保留「主模型永远参与」的老语义）；
-      // 未勾选（未传/空数组）才回落到 mode 的老逻辑。
-      const checkSel = toolSelectionOf(body, 'check');
-      if (checkSel.error) return json(res, 400, { error: checkSel.error });
-      let models = [];
-      let agentRunners = [];
-      let checkIds = null;
-      if (checkSel.ids && checkSel.ids.length) {
-        const picked = pickToolEntries(checkSel.ids);
-        if (picked.missing.length) return json(res, 400, engineTools.unavailable(picked.missing[0]));
-        checkIds = picked.picked.map(e => e.id);
-        models = picked.picked.filter(e => e.kind !== 'agent').map(e => Object.assign({ id: e.id }, e.cfg));
-        agentRunners = picked.picked.filter(e => e.kind === 'agent').map(e => ({ label: e.label, cfg: e.cfg, id: e.id }));
-      } else {
-        models = agentOnly ? [] : llm.reviewModelsInUse(parallel ? 'parallel' : 'single');
-        agentRunners = wantAgents ? agentRunnersForFindings() : [];
-      }
-      if (!models.length && !agentRunners.length) {
-        return json(res, 400, {
-          error: checkIds
-            ? '勾选的工具都不可用（可能已被停用或删除），请重新勾选'
-            : (agentOnly
-              ? '本地 agent 未开启或不可用（设置 → 本地 Agent 开启「用本地 code agent 解读」）'
-              : '未配置任何可用模型或本地 agent（右上角「设置」）')
-        });
-      }
-
-      let files, diffText = null, mr = null;
-      let kbBranchMap = {}, kbWarnings = [];       // v2.15.0：知识库 git 来源的本次口径
-      if (mrParam) {
-        try {
-          const r = await gitlab.getMRDiff(mrParam.projectId, mrParam.iid);
-          diffText = r.diffText; mr = r.mr;
-        } catch (e) { return json(res, 502, { error: e.message }); }
-        // 安全（v2.6.30）：MR 模式同样要求 key 与 (gitlab-mr:<project>!<iid>, source, target) 绑定
-        const expectMrKey = storeKey(mrRepoId(mr.projectId, mr.iid), mr.sourceBranch, mr.targetBranch);
-        if (key && key !== expectMrKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
-        files = decorateHunks(parseUnifiedDiff(diffText));
-      } else {
-        // 安全（v2.6.30）：ref 校验（防选项注入）+ key 与 (repo, base, target) 绑定
-        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
-        for (const ref of [base, target]) {
-          if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
-        }
-        const expectKey = storeKey(repo, base, target);
-        if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
-        // v2.15.0：知识库 git 来源的分支预检 + 按 target 实拉（MR 模式没有本地 target 分支，跳过）
-        const kbPrep = await prepareKb({ repo, target, body });
-        if (kbPrep.need) return json(res, 200, { needKbBranch: kbPrep.need });
-        kbBranchMap = kbPrep.branchMap;
-        // 加固 4：diff 解析走模块级缓存（同一 repo|baseSha|targetSha 只算一次）
-        files = diffFilesCached(repo, base, target);
-      }
-      if (paths && paths.length) {
-        files = files.filter(f => paths.includes(f.path));
-        if (!files.length) return json(res, 400, { error: '所选文件没有代码差异' });
-      }
-      // v2.9.0：目录/非代码文档过滤（MR 与本地仓库同口径）
-      const skip = resolveSkip(body);
-      const fr = filterFiles(files, skip);
-      files = fr.files;
-      if (!files.length && fr.skipped.length) return json(res, 400, { error: skipNote(fr.skipped) + '，没有需要检查的文件' });
-      if (!files.length) return json(res, 400, { error: '两个分支没有代码差异' });
-
-      let est = estimateFromFiles(files, 'findings');
-      if (checkIds) {
-        // v2.17：勾选时按实际选中的模型数计价（只勾 agent → 模型费用为 0）
-        const n = models.length;
-        if (n > 0) {
-          est.totalIn *= n; est.totalOut *= n;
-          est.estCost = +(est.estCost * n).toFixed(2);
-        } else {
-          est.estCost = 0;
-        }
-        est.modelCount = n;
-      } else if (parallel) {
-        const n = Math.max(1, models.length);
-        est.totalIn *= n; est.totalOut *= n;
-        est.estCost = +(est.estCost * n).toFixed(2);
-        est.modelCount = n;
-      }
-      if ((checkIds || wantAgents) && agentRunners.length) {
-        est.agentCount = agentRunners.length;
-        est.priceNote += `；本地 agent ×${agentRunners.length}（${agentRunners.map(r => r.label).join('、')}，按本机 CLI 计费，不计入上方估算）`;
-      }
-      if (checkIds) {
-        est.priceNote += `；按勾选的 ${checkIds.length} 个工具计价（模型 ×${models.length}${agentRunners.length ? '、本地 agent ×' + agentRunners.length : ''}）`;
-      }
-      if (est.confirmNeeded && !confirmCost) {
-        return json(res, 200, { needConfirm: true, estimate: est });
-      }
-      const busyF = await activeJobOf(key);
-      if (busyF) {
-        if (!body.replaceActive) return json(res, 200, { activeJob: busyF });
-        await cancelAndWait(busyF.id);
-      }
-      const job = queue.enqueue('findings', {
-        repo: repo || null, base, target, key, paths: paths || null, useKb: !!useKb,
-        mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
-        // v2.17：勾选的检查工具清单（null = 未勾选，引擎走 mode 老逻辑）
-        tools: checkIds ? { check: checkIds } : null,
-        // v2.15.47：检查完自动让 agent 复核「证据不足」的发现（证据不足的不当作问题呈现）
-        autoVerify: !!autoVerify,
-        kbBranchMap, kbWarnings,
-        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
-        intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
-        remaining: null
-      }, `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
-        (checkIds
-          ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
-          : (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : ''))));
-      return json(res, 200, { jobId: job.id, key });
+      const r = await trigger.triggerFindings(body, { user: me, allowRepo: repo => repoWhitelisted(repo, req), via: 'api' });
+      return respondTrigger(res, r);
     }
 
     // ================= v2：发现处置（人守门：采纳 / 驳回 / 重新打开） =================
@@ -2802,6 +2600,33 @@ function createApi(deps) {
         return json(res, 200, out);
       }
       return json(res, 405, { error: '该方法不支持' });
+    }
+
+    // ================= v2.16.0：API/MCP 外部触发的查询接口（viewer 登录即可） =================
+    if (req.method === 'GET' && pathname === '/api/external/status') {
+      const r = await trigger.jobStatus({ repo: q.get('repo'), base: q.get('base'), target: q.get('target'), key: q.get('key') });
+      return json(res, 200, r);
+    }
+    if (req.method === 'GET' && pathname === '/api/external/findings') {
+      const r = await trigger.findingsQuery({
+        repo: q.get('repo'), base: q.get('base'), target: q.get('target'), key: q.get('key'),
+        severity: q.get('severity'), status: q.get('status'), limit: q.get('limit')
+      });
+      return json(res, 200, r);
+    }
+    if (req.method === 'GET' && pathname === '/api/external/history') {
+      const r = await trigger.historyQuery({ repo: q.get('repo'), base: q.get('base'), target: q.get('target'), key: q.get('key') });
+      return json(res, 200, r);
+    }
+    if (req.method === 'GET' && pathname === '/api/external/review-version') {
+      const r = await trigger.reviewVersion({ key: q.get('key'), version: q.get('version') });
+      if (!r.ok) return json(res, r.code || 400, { error: r.error });
+      return json(res, 200, r.store);
+    }
+    if (req.method === 'POST' && pathname === '/api/external/estimate') {
+      const r = await trigger.estimate(body);
+      if (!r.ok) return json(res, r.code || 400, { error: r.error });
+      return json(res, 200, r.estimate);
     }
 
     return json(res, 404, { error: 'API 不存在：' + pathname });
