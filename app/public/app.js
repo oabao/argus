@@ -899,10 +899,27 @@
         : '<span class="src-badge local">本地</span>';
       // git 来源即使目录被删了也能按原地址重新克隆，所以不算 disabled；本地来源则必须路径还在
       const canRestore = !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
+      // T02：MR 触发任务在历史里展示 MR 标题 / 负责人 / 打开链接；悬停展示注入背景
+      const mr = it.mr || null;
+      const isMr = !!(mr && (mr.title || mr.webUrl));
+      const mrTitle = mr ? String(mr.title || '') : '';
+      const mrAuthor = mr && mr.author ? String(mr.author).replace(/^@/, '') : '';
+      const mrWebUrl = mr && mr.webUrl ? String(mr.webUrl) : '';
+      // 背景优先展示 T01 落库的 mr.background，其次回退作者 intent（旧产物），都没有则不展示
+      const hoverBg = (((mr && mr.background) ? String(mr.background).trim() : '') || String(it.intent || '').trim()).slice(0, 500);
+      const mrBlock = isMr
+        ? '<span class="hist-mr-badge">' +
+            `<span class="mr-title">${esc(mrTitle)}</span>` +
+            (mrAuthor ? `<span class="mr-author">@${esc(mrAuthor)}</span>` : '') +
+          '</span>' +
+          (mrWebUrl ? `<a class="mr-link" href="${esc(mrWebUrl)}" target="_blank" rel="noopener noreferrer">打开 MR</a>` : '')
+        : '';
       // v2.15.52：data-key 供删除定位；行尾给一个「删除」入口（用户实测：历史只能增不能删）
-      return '<div class="hist-item' + (canRestore ? '' : ' disabled') + '" data-idx="' + i + '" data-key="' + esc(it.key || '') + '">' +
+      return '<div class="hist-item' + (canRestore ? '' : ' disabled') + '" data-idx="' + i + '" data-key="' + esc(it.key || '') + '"' +
+        (isMr && hoverBg ? ` title="${esc(hoverBg)}"` : '') + '>' +
         '<div class="hist-top">' +
           srcBadge +
+          mrBlock +
           `<span class="hist-repo" title="${esc(it.repo)}">${esc(name)}</span>` +
           `<span class="hist-branch">${esc(it.base)} → ${esc(it.target)}</span>` +
           `<span class="hist-time">${esc(fmtTime(it.openedAt) || '')}</span>` +
@@ -941,6 +958,10 @@
           toast('删除失败：' + (e.message || e));
         }
       });
+    });
+    // T02：点「打开 MR」只打开链接，不触发整行「恢复评审」
+    list.querySelectorAll('.mr-link').forEach(a => {
+      a.addEventListener('click', (ev) => ev.stopPropagation());
     });
     list.querySelectorAll('.hist-item').forEach(el => {
       el.addEventListener('click', () => {

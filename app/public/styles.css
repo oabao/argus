@@ -983,6 +983,18 @@ body.split-dragging * { cursor: col-resize !important; }
 .hist-badge.warn { background: var(--sev-major-soft); color: var(--sev-major); }
 .hist-badge.none { background: var(--bg); color: var(--faint); }
 
+/* T02：MR 触发任务的历史条目 —— 标题徽章 / 负责人 / 打开链接（与历史列表风格一致）。
+   类名用 .hist-mr-badge，避开 L1113 处旧全局 .mr-badge（供评审工具条 #mrBadge 使用）的同名冲突。 */
+.hist-mr-badge { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.mr-title { font-weight: 600; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mr-author { flex-shrink: 0; color: var(--muted); font-size: 12px; }
+.mr-link {
+  flex: none; font-size: 12px; line-height: 1.7; padding: 0 8px; border-radius: 4px;
+  background: var(--primary-soft); color: var(--primary); text-decoration: none;
+  white-space: nowrap; cursor: pointer;
+}
+.mr-link:hover { background: var(--primary); color: #fff; }
+
 .toast {
   /* 抬到页脚之上，避免提示条压住联系方式（页脚高 34px） */
   position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%);

@@ -25,6 +25,7 @@ const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
+const { createMrBackgroundPreparer, assembleBackground } = require('../engine/mrbackground');
 const { createKbSource, humanizeGitError } = require('../engine/kbsource');
 const { ensureStoreShape, findingsSummary, SEVERITIES, severityRank } = require('../core/contract');
 const { asBool, rank } = require('../core/auth');
@@ -130,6 +131,32 @@ function pathUnderDir(p, dir) {
   return r === c || r.startsWith(c + path.sep);
 }
 
+// MR 元数据 → store.mr（author 只取 username；background 来自 description 提炼，空=''）。
+// client.js 的 getMRDiff 已把 author 归一为 username 字符串；这里做一层防御：若未来 author
+// 变回对象，也能取到 username，不影响既有产物。
+function mrStoreMeta(mr, background) {
+  if (!mr) return null;
+  const rawAuthor = mr.author;
+  const author = rawAuthor == null
+    ? ''
+    : (typeof rawAuthor === 'object' ? String(rawAuthor.username || '') : String(rawAuthor));
+  return {
+    projectId: mr.projectId,
+    iid: mr.iid,
+    title: mr.title,
+    author,
+    webUrl: mr.webUrl,
+    description: mr.description,
+    state: mr.state,
+    sourceBranch: mr.sourceBranch,
+    targetBranch: mr.targetBranch,
+    sourceProjectId: mr.sourceProjectId,
+    targetProjectId: mr.targetProjectId,
+    lastCommit: mr.lastCommit,
+    background: background || ''
+  };
+}
+
 function createTriggerService(deps) {
   const artifacts = deps.artifacts;
   const queue = deps.queue;
@@ -151,6 +178,7 @@ function createTriggerService(deps) {
     (site && typeof site.getDataDir === 'function' ? site.getDataDir() : os.tmpdir());
 
   const intentPreparer = createIntentPreparer({ llm, getDataDir });
+  const mrBgPreparer = createMrBackgroundPreparer({ llm });
 
   const kbsource = createKbSource({
     artifacts,
@@ -314,6 +342,8 @@ function createTriggerService(deps) {
         bytes: (o.intentInput && o.intentInput.raw ? o.intentInput.raw.length : 0),
         file: (o.intentInput && o.intentInput.file) || ''
       },
+      mr: o.mr ? { iid: o.mr.iid, title: o.mr.title, author: o.mr.author } : null,
+      backgroundFromDescription: !!o.backgroundFromDescription,
       tools
     };
   }
@@ -321,6 +351,7 @@ function createTriggerService(deps) {
   // ---- 运行历史（meta.runs[]，cap 20）+ 本次快照落盘 ----
   async function appendRun(key, run) {
     let store = await loadStore(key) || { repo: '', base: '', target: '', hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
+    if (run.mr) store.mr = run.mr;
     store.meta = Object.assign({}, store.meta || {}, { runConfig: run.runConfig });
     store.meta.runs = (store.meta.runs || []).concat([
       { jobId: run.jobId, at: run.runConfig.at, kind: run.runConfig.kind, runConfig: run.runConfig }
@@ -502,6 +533,17 @@ function createTriggerService(deps) {
     // 归档上一版产物（reused 已在上方短路，不会走到这里）
     await archiveCurrentVersion(expectKey);
 
+    // MR description 提炼「项目背景知识」+ 与 intent 合并（放在 reused/needConfirm 短路之后、
+    // 构造 payload 之前：避免为待确认/复用白花一次 LLM 调用；提炼失败/空 → background=''，降级为仅 intent）
+    let mrBackground = '';
+    let backgroundFromDescription = false;
+    if (mr) {
+      const mrBg = await mrBgPreparer.prepare(mr.description);
+      mrBackground = mrBg.background;
+      backgroundFromDescription = mrBg.used;
+    }
+    const storeMr = mrStoreMeta(mr, mrBackground);
+
     const payload = {
       repo: localRepo, base: localBase, target: localTarget, key: expectKey, paths: paths || null, hunkIds: hunkIds || null,
       useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
@@ -510,7 +552,9 @@ function createTriggerService(deps) {
       autoCritic: !!autoCritic,
       journey: !!journey,
       skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
-      intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
+      intent: assembleBackground(mrBackground, intentPrep.intent),
+      intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
+      mrBackground,
       baseSha, targetSha, mr,
       remaining: null,
       via
@@ -521,9 +565,10 @@ function createTriggerService(deps) {
     const job = queue.enqueue('generate', payload, label);
 
     const runConfig = buildRunConfigSnapshot(payload, {
-      kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap
+      kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap,
+      mr: storeMr, backgroundFromDescription
     });
-    await appendRun(expectKey, { jobId: job.id, runConfig });
+    await appendRun(expectKey, { jobId: job.id, runConfig, mr: storeMr });
 
     if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
 
@@ -665,6 +710,17 @@ function createTriggerService(deps) {
 
     const baseSha = revResolve(localRepo, localBase);
     const targetSha = revResolve(localRepo, localTarget);
+
+    // MR description 提炼「项目背景知识」+ 与 intent 合并（同 triggerExplain：短路后、payload 前）
+    let mrBackground = '';
+    let backgroundFromDescription = false;
+    if (mr) {
+      const mrBg = await mrBgPreparer.prepare(mr.description);
+      mrBackground = mrBg.background;
+      backgroundFromDescription = mrBg.used;
+    }
+    const storeMr = mrStoreMeta(mr, mrBackground);
+
     const payload = {
       repo: localRepo || null, base: localBase, target: localTarget, key: expectKey,
       paths: paths || null, useKb: !!useKb,
@@ -673,7 +729,9 @@ function createTriggerService(deps) {
       autoVerify: !!autoVerify,
       kbBranchMap, kbWarnings,
       skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
-      intent: intentPrep.intent, intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
+      intent: assembleBackground(mrBackground, intentPrep.intent),
+      intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
+      mrBackground,
       baseSha, targetSha,
       remaining: null,
       via
@@ -687,9 +745,10 @@ function createTriggerService(deps) {
     const runConfig = buildRunConfigSnapshot(payload, {
       kind: 'findings', by: actorOf(user), via,
       pickedCheck, models: checkIds ? null : models, agentRunners: checkIds ? null : agentRunners,
-      intentInput, kbBranchMap
+      intentInput, kbBranchMap,
+      mr: storeMr, backgroundFromDescription
     });
-    await appendRun(expectKey, { jobId: job.id, runConfig });
+    await appendRun(expectKey, { jobId: job.id, runConfig, mr: storeMr });
 
     if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
 
@@ -831,7 +890,8 @@ function createTriggerService(deps) {
       generatedAt: (store.meta && store.meta.generatedAt) || null,
       updatedAt: store.updatedAt || (store.meta && store.meta.generatedAt) || null,
       summary: { total: fsum.total, bySeverity: fsum.bySeverity, open: fsum.open },
-      runConfig: (store.meta && store.meta.runConfig) || null
+      runConfig: (store.meta && store.meta.runConfig) || null,
+      mr: (store.mr && { title: store.mr.title, author: store.mr.author, webUrl: store.mr.webUrl }) || null
     };
     const runs = (store.meta && store.meta.runs) || [];
     return { key, latest, runs, versions };
