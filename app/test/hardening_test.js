@@ -275,6 +275,39 @@ function callOf(api) {
     assert.strictEqual(jobs.length, 1, '重试成功应入队一次');
   });
 
+  // ---------- 2.6 MR base/target 方向（import/webhook 与 trigger 同口径：base=targetBranch, target=sourceBranch） ----------
+  await ok('MR 导入：落盘 store.base=targetBranch、store.target=sourceBranch', async () => {
+    const gl = {
+      configured: () => true, baseUrl: 'http://gl',
+      getMRDiff: async () => ({ mr: { projectId: 1, iid: 81, sourceBranch: 'feat/x', targetBranch: 'main', title: 't', webUrl: 'u' }, diffText: DIFF_TEXT })
+    };
+    const { api, artifacts } = buildApi({ gitlab: gl });
+    const call = callOf(api);
+    const r = await call('POST', '/api/gitlab/import', { projectId: 1, iid: 81 });
+    assert.strictEqual(r.status, 200, 'import 应 200，实际 ' + r.status + ' ' + r.body);
+    const store = await artifacts.loadReview(r.json().key);
+    assert.ok(store, 'import 应落盘产物');
+    assert.strictEqual(store.base, 'main', 'base 应为 targetBranch（main）');
+    assert.strictEqual(store.target, 'feat/x', 'target 应为 sourceBranch（feat/x）');
+  });
+  await ok('webhook 自动评审：落盘 store.base=targetBranch、store.target=sourceBranch', async () => {
+    const gl = {
+      configured: () => true, baseUrl: 'http://gl',
+      verifyWebhook: (req, body) => ({ ok: true, event: body.ev }),
+      idempotencyKey: ev => 'evt-' + ev.iid,
+      getMRDiff: async () => ({ mr: { projectId: 12, iid: 82, sourceBranch: 'feat/y', targetBranch: 'main' }, diffText: DIFF_TEXT })
+    };
+    const { api, artifacts } = buildApi({ gitlab: gl });
+    const call = callOf(api);
+    const ev = { action: 'open', projectId: 12, iid: 82 };
+    const r = await call('POST', '/api/webhook/gitlab', { ev });
+    assert.strictEqual(r.status, 200, 'webhook 应 200，实际 ' + r.status + ' ' + r.body);
+    const store = await artifacts.loadReview(r.json().key);
+    assert.ok(store, 'webhook 应落盘产物');
+    assert.strictEqual(store.base, 'main', 'base 应为 targetBranch（main）');
+    assert.strictEqual(store.target, 'feat/y', 'target 应为 sourceBranch（feat/y）');
+  });
+
   // ---------- 1. /api/diff 剪枝幽灵条目 ----------
   await ok('/api/diff：已消失改动的 hunks/findings/comments/threads/流程图一并剪掉', async () => {
     const { api, artifacts } = buildApi();

@@ -48,6 +48,26 @@ function buildRepo(dir, fileName, marker) {
   gitRun(dir, 'commit', '-q', '-am', 'change');
 }
 
+// 造一个「远端」仓库：main + 两条 feature 分支（feat-a 改 a.js、feat-b 改 b.js），
+// 供假 GitLab 返回同一个 http_url_to_repo，让两个 MR 落到同一个 targetDir 去 clone。
+function buildOriginRepo(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  gitRun(dir, 'init', '-q', '-b', 'main');
+  gitRun(dir, 'config', 'commit.gpgsign', 'false');
+  fs.writeFileSync(path.join(dir, 'a.js'), 'export const a = 1;\n');
+  fs.writeFileSync(path.join(dir, 'b.js'), 'export const b = 1;\n');
+  gitRun(dir, 'add', '.');
+  gitRun(dir, 'commit', '-q', '-m', 'base');
+  gitRun(dir, 'checkout', '-q', '-b', 'feat-a');
+  fs.writeFileSync(path.join(dir, 'a.js'), 'export const a = 2;\n');
+  gitRun(dir, 'commit', '-q', '-am', 'feat a');
+  gitRun(dir, 'checkout', '-q', 'main');
+  gitRun(dir, 'checkout', '-q', '-b', 'feat-b');
+  fs.writeFileSync(path.join(dir, 'b.js'), 'export const b = 2;\n');
+  gitRun(dir, 'commit', '-q', '-am', 'feat b');
+  gitRun(dir, 'checkout', '-q', 'main');
+}
+
 // ---------- 假模型服务 ----------
 // 只有一件事要认准：这次请求的 prompt 里带的是哪个仓库的标记、要回哪几个 hunk id。
 const seen = [];          // { at, repo, ids, seq }
@@ -89,6 +109,40 @@ function startFakeModel() {
   return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port })));
 }
 
+// ---------- 假 GitLab 服务 ----------
+// 只服务本项目（projectId=1）：两个 iid（1/2）各自返回一条 source 分支 + 一段 diff，
+// /projects/1 固定返回同一个 http_url_to_repo（本地 origin 路径）与 path_with_namespace，
+// 于是两个 MR 会 clone 到同一个本地目录 —— 正是要测的「目录级锁」竞态窗口。
+function startFakeGitlab(originPath) {
+  const srv = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    const send = (obj) => {
+      const payload = JSON.stringify(obj);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+      res.end(payload);
+    };
+    const changes = /\/api\/v4\/projects\/1\/merge_requests\/(\d+)\/changes$/.exec(u.pathname);
+    if (changes) {
+      const iid = Number(changes[1]);
+      const src = iid === 1 ? 'feat-a' : 'feat-b';
+      const file = iid === 1 ? 'a.js' : 'b.js';
+      return send({
+        project_id: 1, iid, title: 'MR ' + iid, state: 'opened',
+        source_branch: src, target_branch: 'main',
+        source_project_id: 1, target_project_id: 1,
+        web_url: 'http://gl/1/-/merge_requests/' + iid, sha: 'abc' + iid,
+        author: { username: 't' }, description: '',
+        changes: [{ new_path: file, old_path: file, new_file: false, deleted_file: false, renamed_file: false, diff: '@@ -1,1 +1,1 @@\n-1\n+2\n' }]
+      });
+    }
+    if (/\/api\/v4\/projects\/1$/.test(u.pathname)) {
+      return send({ id: 1, http_url_to_repo: originPath, ssh_url_to_repo: '', default_branch: 'main', path_with_namespace: 'root/concurrent-mr' });
+    }
+    send({ message: 'not found' });
+  });
+  return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port })));
+}
+
 async function httpJson(port, method, pathname, body) {
   const res = await fetch('http://127.0.0.1:' + port + pathname, {
     method,
@@ -102,7 +156,7 @@ async function httpJson(port, method, pathname, body) {
 }
 
 (async () => {
-  let server = null, fake = null;
+  let server = null, fake = null, fakeGitlab = null;
   const t0 = Date.now();
   try {
     console.log('两个仓库同时生成说明 —— 并发隔离验证');
@@ -112,10 +166,17 @@ async function httpJson(port, method, pathname, body) {
     fake = await startFakeModel();
     console.log('  · 假模型服务：127.0.0.1:' + fake.port);
 
-    // 隔离副本 + 免登录 + 模型指向假服务
+    // 场景三用：本地 origin 仓库 + 假 GitLab（返回同一个 clone 地址，制造目录级 clone 竞态）
+    const origin = path.join(WORK, 'origin');
+    buildOriginRepo(origin);
+    fakeGitlab = await startFakeGitlab(origin);
+    console.log('  · 假 GitLab 服务：127.0.0.1:' + fakeGitlab.port);
+
+    // 隔离副本 + 免登录 + 模型指向假服务 + GitLab 指向假服务
     fs.mkdirSync(APP, { recursive: true });
     execFileSync('rsync', ['-a', '--exclude', 'data', APP_SRC + '/', APP + '/'], { stdio: 'pipe' });
-    fs.writeFileSync(path.join(APP, 'config.yaml'), 'title: CONC\nauth:\n  enabled: false\n', 'utf8');
+    fs.writeFileSync(path.join(APP, 'config.yaml'),
+      'title: CONC\nauth:\n  enabled: false\ngitlab:\n  baseUrl: http://127.0.0.1:' + fakeGitlab.port + '\n  token: t\n', 'utf8');
     fs.mkdirSync(DATA, { recursive: true });
     fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({
       provider: 'custom',
@@ -266,6 +327,26 @@ async function httpJson(port, method, pathname, body) {
     check('场景二：f1 与 f2 两个分支的知识库快照都在（并发同步没有互相覆盖）',
       branches.includes('f1') && branches.includes('f2'), JSON.stringify(branches));
 
+    // ---------- 场景三：同一项目两个 MR 并发首次 clone 同一目录（目录级锁） ----------
+    // 两个 MR（iid 不同、source 分支不同）同属一个项目 → 同一 targetDir。若不加目录级锁，
+    // 并发冷启动时双方都读到 dirState=='missing' 都去 clone 同一目录，后到者 502。
+    console.log('· 场景三：同一项目两个 MR 并发首次 clone 同一目录（目录级锁）…');
+    const [mr1, mr2] = await Promise.all([
+      httpJson(port, 'POST', '/api/generate', { mr: { projectId: 1, iid: 1 }, confirmCost: true, intent: 'mr1' }),
+      httpJson(port, 'POST', '/api/generate', { mr: { projectId: 1, iid: 2 }, confirmCost: true, intent: 'mr2' })
+    ]);
+    check('场景三：两个 MR 都入队成功（无 502）',
+      !!(mr1.json && mr1.json.jobId && mr2.json && mr2.json.jobId),
+      JSON.stringify({ a: mr1.status, b: mr2.status, ra: mr1.json, rb: mr2.json }));
+    const targetDir = path.join(DATA, 'repos', 'root', 'concurrent-mr');
+    let valid = false;
+    try { execFileSync('git', ['-C', targetDir, 'rev-parse', '--is-inside-work-tree'], { stdio: 'pipe' }); valid = true; } catch (e) { valid = false; }
+    check('场景三：最终目录是合法 git 仓库', valid, targetDir);
+    let branches3 = '';
+    try { branches3 = execFileSync('git', ['-C', targetDir, 'branch', '--format=%(refname:short)'], { stdio: 'pipe' }).toString(); } catch (e) { branches3 = ''; }
+    check('场景三：两个 source 分支的本地分支都已补建（feat-a / feat-b）',
+      branches3.includes('feat-a') && branches3.includes('feat-b'), JSON.stringify(branches3));
+
     // 两个任务并行，总耗时应明显小于串行（每个请求 400ms + 逐 hunk），只做量级提示不作断言
     console.log('  · 两个任务总耗时 ' + ((Date.now() - tStart) / 1000).toFixed(1) + 's（假模型每次请求 400ms）');
   } catch (e) {
@@ -274,6 +355,7 @@ async function httpJson(port, method, pathname, body) {
   } finally {
     try { if (server && !server.killed) server.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
     try { if (fake && fake.srv) fake.srv.close(); } catch (e) { /* 忽略 */ }
+    try { if (fakeGitlab && fakeGitlab.srv) fakeGitlab.srv.close(); } catch (e) { /* 忽略 */ }
     try { fs.rmSync(WORK, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
   }
   const fail = results.filter(x => !x).length;
