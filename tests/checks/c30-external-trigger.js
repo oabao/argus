@@ -45,6 +45,13 @@ function call(port, method, p, body, headers) {
     const data = body === undefined ? null : JSON.stringify(body);
     const h = Object.assign({ 'Content-Type': 'application/json' }, headers || {});
     if (data) h['Content-Length'] = Buffer.byteLength(data);
+    // 客户端超时 30s：**不要把超时当解药**（v2.16.4 QA 实测结论）。
+    // 曾经的问题：A6 把大仓库（200 文件 × 100 行）的生成任务入队后，紧接着的 A9（POST /api/generate + intent）
+    // 会被那个后台任务拖慢（中等负载 37s、load avg 17 时实测 98.9s；跳过 A6 只要 1.2s），压在边界上就假红。
+    // 一度把这里抬到 60s「止损」，但负载一高 60s 依然不够（60 < 98.9），等于把假红概率降低而不是消除。
+    // 正确修法是把**测试内部互相踩**拆开：A5/A6 已挪到本文件最末尾（见 K3 小节）单独跑，
+    // 于是这里的 30s 重新成为有意义的安全网（A9 实测 1.2s，余量 25 倍）。
+    // 真正的产品问题（大仓库后台生成期间任何 HTTP 请求都会被拖到几十秒）另开性能单，不在测试里掩盖。
     const req = http.request({ host: '127.0.0.1', port, path: p, method, headers: h, timeout: 30000 }, res => {
       let raw = '';
       res.on('data', d => { raw += d; });
@@ -240,16 +247,13 @@ const repos = [];
       a4.status === 400 && a4.json && /key|不匹配/i.test(String(a4.json.error || '')),
       'status=' + a4.status + ' ' + bodyText(a4).slice(0, 160));
 
-    // A5/A6：高成本二次确认（大 diff 触发 confirmNeeded；估算纯逻辑，不依赖模型）
-    const a5 = await call(port, 'POST', '/api/generate', { repo: bigRepo.dir, base: 'main', target: 'feature' }, COOKIE(cookies.owner));
-    await R.checkAsync('A5 高成本（confirmNeeded）且未带 confirmCost → needConfirm + estimate，不入队',
-      a5.status === 200 && a5.json && a5.json.needConfirm === true && !!a5.json.estimate && !a5.json.jobId,
-      'status=' + a5.status + ' ' + bodyText(a5).slice(0, 200));
-
-    const a6 = await call(port, 'POST', '/api/generate', { repo: bigRepo.dir, base: 'main', target: 'feature', confirmCost: true }, COOKIE(cookies.owner));
-    await R.checkAsync('A6 高成本但带 confirmCost:true → 直接入队，返回 jobId',
-      a6.status === 200 && a6.json && !!a6.json.jobId,
-      'status=' + a6.status + ' ' + bodyText(a6).slice(0, 160));
+    // A5/A6（高成本二次确认）**故意挪到文件最后**：见 K3 小节。
+    // 原因（v2.16.4 QA 实测）：A6 会把「200 文件 × 100 行」的大仓库生成任务塞进 inprocess 队列，
+    // 该任务的同步 git/diff 工作会和事件循环抢时间，导致**紧接着的每一个 HTTP 请求**都被拖慢：
+    //   · A9 紧跟 A6 时：负载中等 37s、负载高（load avg 17）实测 **98.9s**；
+    //   · A9 跳过 A6 时：**1.2s**。
+    // 这不是 A9 这个接口的行为问题，而是「测试内部互相踩」——所以修法是把 A6 挪到最后，
+    // 而不是把 A9 的客户端超时从 30s 抬到 60s（抬了在负载高时依然会假红：60s < 98.9s）。
 
     // A9/A10/A11/A12：背景说明 intent / intentFile（intentFile 是新增字段，实现后转绿）
     const a9Intent = '重构下单流程，抽取风控校验';
@@ -617,6 +621,20 @@ const repos = [];
     await R.checkAsync('K2 触发来源可追溯 → 任务 payload 带 via 标识（api）',
       a1Job && a1Job.payload && a1Job.payload.via === 'api',
       'via=' + JSON.stringify(a1Job && a1Job.payload && a1Job.payload.via));
+
+    // =====================================================================
+    // K3. 高成本二次确认（原 A5/A6，挪到最末：大仓库任务一旦入队会拖慢后续所有 HTTP 请求，
+    //     压在 A9 前面会让 A9 在负载高时被拖到 60s+ 而假红 —— 详见上面 A5/A6 处的说明）
+    // =====================================================================
+    const a5 = await call(port, 'POST', '/api/generate', { repo: bigRepo.dir, base: 'main', target: 'feature' }, COOKIE(cookies.owner));
+    await R.checkAsync('A5 高成本（confirmNeeded）且未带 confirmCost → needConfirm + estimate，不入队',
+      a5.status === 200 && a5.json && a5.json.needConfirm === true && !!a5.json.estimate && !a5.json.jobId,
+      'status=' + a5.status + ' ' + bodyText(a5).slice(0, 200));
+
+    const a6 = await call(port, 'POST', '/api/generate', { repo: bigRepo.dir, base: 'main', target: 'feature', confirmCost: true }, COOKIE(cookies.owner));
+    await R.checkAsync('A6 高成本但带 confirmCost:true → 直接入队，返回 jobId',
+      a6.status === 200 && a6.json && !!a6.json.jobId,
+      'status=' + a6.status + ' ' + bodyText(a6).slice(0, 160));
 
     // 收尾清理
     for (const r of repos) r.rm();
