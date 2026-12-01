@@ -3255,9 +3255,9 @@
       "title": "MR 拉源码到本地：cloneRepo/fetchRepo/validateRepo，key=storeKey(本地repo,source,target)",
       "type": "功能",
       "priority": "P0",
-      "status": "partial",
-      "cases": ["tests/checks/c30-external-trigger.js"],
-      "note": "验收点 A15/B5/C1~C6：MR 模式先落本地 git 仓库再走本地仓库完整路径，不降级 flowchart/journey/critic/viaAgent；失败 502 + 人话化 git 错误。真 GitLab 远端 + 真克隆留集成环境桩（c30 内为 skipCase，未真跑，故 partial 而非 covered）"
+      "status": "covered",
+      "cases": ["tests/checks/c30-external-trigger.js", "tests/checks/c32-mr-mode-fix.js"],
+      "note": "验收点 A15/B5/C1~C6：MR 模式先落本地 git 仓库再走本地仓库完整路径，不降级 flowchart/journey/critic/viaAgent；失败 502 + 人话化 git 错误。c32 用本地 clone + mock gitlab 确定性覆盖 clone→ensureLocalBranch→diff 全链路（A~F 12 条），另有真机 Docker GitLab 验证过全流程。EXT-03 转 covered。"
     },
     {
       "id": "EXT-04",
