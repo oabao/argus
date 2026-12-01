@@ -22,6 +22,7 @@ const crypto = require('crypto');
 
 const { validateRepo, isSafeRef, cloneRepo, fetchRepo, ensureLocalBranch, repoNameFromUrl } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
+const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（与 http/api.js 共用）
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
@@ -172,6 +173,8 @@ function createTriggerService(deps) {
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   const loadStore = (key) => artifacts.loadReview(key);
   const saveStore = (key, store) => artifacts.saveReview(key, store);
+  // MR 产物定位器（与 http/api.js 同一实现：按 repo 反查、正反方向都比）
+  const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
   const idem = createIdempotency(meta);
 
   const getDataDir = () =>
@@ -436,8 +439,12 @@ function createTriggerService(deps) {
       }
     }
 
-    const expectKey = storeKey(localRepo, localBase, localTarget);
-    if (key && key !== expectKey) return bad(400, 'key 与本次比对的仓库/分支不匹配');
+    // MR 模式：key 用 MR 产物的 key（不是本地 clone 路径的 key，见 mrExpectKey 注释）
+    let expectKey = storeKey(localRepo, localBase, localTarget);
+    if (mr) expectKey = await mrExpectKey(mr, localBase, localTarget, key);
+    if (key && key !== expectKey) {
+      return bad(400, mr ? 'key 与本次比对的 MR 不匹配' : 'key 与本次比对的仓库/分支不匹配');
+    }
     if (body.idem != null && String(body.idem).length > 128) return bad(400, '幂等键过长（≤128 字符）');
 
     // 背景说明：文本或文件（文件优先）
@@ -556,6 +563,9 @@ function createTriggerService(deps) {
       intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
       mrBackground,
       baseSha, targetSha, mr,
+      // 产物身份 repo：MR 产物必须挂 gitlab-mr:<pid>!<iid>（运行期 repo 是本地 clone 路径，
+      // 引擎落盘时用这个字段，新建产物才不会把本地路径写成身份）。非 MR = null，口径不变。
+      storeRepo: mr ? `gitlab-mr:${mr.projectId}!${mr.iid}` : null,
       remaining: null,
       via
     };
@@ -606,8 +616,12 @@ function createTriggerService(deps) {
       }
     }
 
-    const expectKey = storeKey(localRepo, localBase, localTarget);
-    if (key && key !== expectKey) return bad(400, 'key 与本次比对的仓库/分支不匹配');
+    // MR 模式：key 用 MR 产物的 key（与 triggerExplain 同口径，见 mrExpectKey 注释）
+    let expectKey = storeKey(localRepo, localBase, localTarget);
+    if (mr) expectKey = await mrExpectKey(mr, localBase, localTarget, key);
+    if (key && key !== expectKey) {
+      return bad(400, mr ? 'key 与本次比对的 MR 不匹配' : 'key 与本次比对的仓库/分支不匹配');
+    }
     if (body.idem != null && String(body.idem).length > 128) return bad(400, '幂等键过长（≤128 字符）');
 
     const intentInput = resolveIntentInput(body);
@@ -733,6 +747,8 @@ function createTriggerService(deps) {
       intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
       mrBackground,
       baseSha, targetSha,
+      // 产物身份 repo（与 triggerExplain 同口径，见那里的注释）
+      storeRepo: mr ? `gitlab-mr:${mr.projectId}!${mr.iid}` : null,
       remaining: null,
       via
     };
@@ -753,6 +769,34 @@ function createTriggerService(deps) {
     if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
 
     return { ok: true, jobId: job.id, key: expectKey };
+  }
+
+  // =========================================================================
+  // MR 模式的产物 key（BugFix：MR 生成写回哪一份产物）
+  // =========================================================================
+  // MR 评审的产物挂在「MR 逻辑标识」下：repo = gitlab-mr:<projectId>!<iid>，
+  // 而 resolveMrRepo 解析出来的 repo 是本地 clone 路径 —— 两者算出来的 storeKey 必然不同。
+  // 若直接用本地路径的 key，生成/检查结果会写进**另一份**产物，用户眼前这份 MR 产物永远是空的
+  // （现象：产物 hunks=0 / md=''，看起来像「生成没触发」，实际任务跑完写到了别处）。
+  //
+  // 三级口径（与 http/api.js 的 /api/files 完全一致，共用 core/mrstores.js）：
+  //  · 前端带来的 key 属于同一个 MR → 直接沿用（UI 路径，写回用户当前打开的这份产物）；
+  //  · 没带 key（外部 API / MCP 触发）→ 按 repo 反查已有产物，**正反两个方向都比**
+  //    （历史产物有 base=source / target=target_branch 的反向形态，硬算一条公式会算到另一个 key 上，
+  //     例如用户眼前那份是 storeKey('gitlab-mr:1!1','feature/drop-logger','main')，
+  //     按 localBase/localTarget 硬算却得到 'main'/'feature/drop-logger' 的 key，方向相反）；
+  //  · 确实没有已有产物 → 才按 MR 标识 + 真实分支新建。
+  async function mrExpectKey(mr, localBase, localTarget, frontKey) {
+    const want = String(frontKey || '').trim();
+    if (want) {
+      const st = await loadStore(want);
+      const sm = (st && st.mr) || null;
+      if (sm && String(sm.projectId) === String(mr.projectId) && String(sm.iid) === String(mr.iid)) return want;
+    }
+    const repoId = `gitlab-mr:${mr.projectId}!${mr.iid}`;
+    const found = await mrStoreLocator.findMrEntry(repoId, localBase, localTarget);
+    if (found && found.key) return found.key;
+    return storeKey(repoId, localBase, localTarget);
   }
 
   // =========================================================================
@@ -912,6 +956,11 @@ function createTriggerService(deps) {
     const body = input || {};
     const { repo, base, target, paths, useKb, hunkIds, kind, mode } = body;
     if (!repo || !base || !target) return bad(400, '缺少 repo / base / target');
+    // repo 是 MR 逻辑标识（gitlab-mr:<pid>!<iid>）却没带 mr：给出可操作的说法，
+    // 不要回一句「仓库无效」（validateRepo 现在对逻辑标识直接判否，也不会再去 spawn git）
+    if (/^gitlab-mr:/.test(String(repo))) {
+      return bad(400, 'MR 评审的估算请带上 mr:{projectId,iid}（repo 是逻辑标识，本机没有这个仓库）');
+    }
     if (!validateRepo(repo)) return bad(400, '仓库无效');
     for (const ref of [base, target]) {
       if (!isSafeRef(repo, ref)) return bad(400, `分支不存在或 ref 不合法：${ref}`);

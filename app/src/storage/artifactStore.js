@@ -129,7 +129,14 @@ class LocalFsArtifactStore {
   }
 
   // ---- 知识库（按仓库隔离，格式同 v1） ----
-  repoHash(repo) { return crypto.createHash('sha1').update(path.resolve(repo)).digest('hex').slice(0, 12); }
+  // MR 评审的 repo 是逻辑标识（gitlab-mr:<pid>!<iid>），不是文件路径 —— 与 storeKey 同口径：
+  // 逻辑标识直接参与哈希，不做 path.resolve（否则同一个 MR 在换个启动目录后 hash 就变了，
+  // 「这个项目的默认工具」/知识库会凭空换一份）。
+  repoHash(repo) {
+    const s = String(repo || '');
+    const id = /^gitlab-mr:/.test(s) ? s : path.resolve(s);
+    return crypto.createHash('sha1').update(id).digest('hex').slice(0, 12);
+  }
   loadKb(repo) {
     try { return JSON.parse(fs.readFileSync(path.join(this.kbDir, this.repoHash(repo) + '.json'), 'utf8')); }
     catch (e) { return { docs: [] }; }

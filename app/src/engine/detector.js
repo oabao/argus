@@ -850,6 +850,7 @@ function createDetector(deps) {
       try {
         await mergeSave(artifacts, key, {
           repo: repo ? path.resolve(repo) : '', base, target,
+          storeRepo: payload.storeRepo, mr: payload.mr,   // MR 产物身份（新建时也要挂对，见 explainer._mergeSave）
           contexts,
           ...(fileFindings ? { removeFindingIds: f.hunks.map(h => h.id), findings: fileFindings } : {})
         });
@@ -894,6 +895,7 @@ function createDetector(deps) {
     // 未处理文件/其他任务的发现与处置原样保留；meta 浅合并（不冲掉说明任务的元信息）
     const finalStore = await mergeSave(artifacts, key, {
       repo: repo ? path.resolve(repo) : '', base, target,
+      storeRepo: payload.storeRepo, mr: payload.mr,   // 同上：产物身份以 MR 逻辑标识为准
       contexts,
       findings: newFindings,
       removeFindingIds: deadFindingIds,

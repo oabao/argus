@@ -1181,10 +1181,13 @@
   // ---------- 成本评估 ----------
   async function refreshEstimate(paths) {
     if (!state.key) { state.estimate = null; state.estimateError = null; return; }
+    const mr = mrPayload();
     try {
       state.estimate = await api('/api/estimate', {
         repo: state.repo, base: state.base, target: state.target,
-        paths: paths || null, useKb: state.useKb
+        paths: paths || null, useKb: state.useKb,
+        // MR 态 repo 是逻辑标识（gitlab-mr:<pid>!<iid>），必须带 mr 才能估出成本
+        ...(mr ? { mr } : {})
       });
       state.estimateError = null;
     } catch (e) {
@@ -1775,10 +1778,10 @@
         ? `<button class="mini" data-preview="${esc(f.path)}" title="预览渲染效果（${previewKind(f.path) === 'md' ? 'Markdown，含 Mermaid' : 'HTML'}）">预览</button>`
         : '') +
       (skipWhy ? '' :
-        // v2.7.0（5.7）：MR 模式无本地仓库，单文件生成禁用并说明原因
-        (state.mr
-          ? `<button class="mini" data-gen-file="${esc(f.path)}" disabled title="MR 模式：说明生成需本地仓库（可用「运行 AI 检查」）">仅生成此文件</button>`
-          : `<button class="mini" data-gen-file="${esc(f.path)}" title="按当前模型/agent 配置重建这个文件的说明与流程图（覆盖旧产物，成本最小）">仅生成此文件</button>`));
+        // BugFix(MR 生成)：MR 态也能单文件生成（请求体带 mr，服务端拉源码后走同一链路）——
+        // 这里曾按 state.mr 输出 disabled + 「需本地仓库」的错误解释，与说明卡上的 #btnGenFile
+        // 口径分裂（同一功能两个入口，一个能点一个不能点），现已统一。
+        `<button class="mini" data-gen-file="${esc(f.path)}" title="按当前模型/agent 配置重建这个文件的说明与流程图（覆盖旧产物，成本最小）">仅生成此文件</button>`);
     block.appendChild(title);
 
     // v2.7.0：被跳过的文件（二进制改动 / 仅权限变更）不能留一片空白 —— 明确说明为什么没有代码可看
@@ -3685,7 +3688,9 @@
   $('kbToggle').checked = state.useKb;
     updateKbCountLabel();
     updateCriticBadge();   // v2.9.5：审稿待改进数
-    // MR 模式：说明生成/知识库不可用（无本地 git），显示 MR 徽章与回写按钮
+    // MR 模式：显示 MR 徽章与「回写」按钮；知识库开关仍不可用（要本地 git 仓库，MR 产物没有）。
+    // 注意：说明生成在 MR 态**是可用的**（请求体带 mr，服务端 resolveMrRepo 拉源码后走同一链路），
+    // 别再把这条注释当成「主按钮该禁用」的依据。
     const mrB = $('mrBadge');
     if (mrB) {
       mrB.classList.toggle('hidden', !state.mr);
@@ -3699,25 +3704,22 @@
     } else {
       $('kbToggle').disabled = !state.kbDocs;
     }
-    // 主按钮在 MR 模式下不可用（没有本地 git），title 要说明原因 —— 但别覆盖角色门控写下的 title
-    const mrWhy = 'MR 模式：说明生成需本地仓库（可用「运行 AI 检查」）';
+    // BugFix(MR 生成)：说明生成在 MR 模式下同样可用（请求体带 mr，服务端拉源码后走同一链路），
+    // 这里不再按 state.mr 改写 title 成「需本地仓库」——那句话已经不成立，等于给用户错误解释。
+    // 仍保留「别覆盖角色门控写下的 title」的既有约定。
     const genBtn = $('btnGenerate');
     if (genBtn && !genBtn.dataset.origTitle) {
-      genBtn.title = state.mr
-        ? mrWhy
-        : '为差异生成 AI 改动说明（可先查看成本评估）';
+      genBtn.title = '为差异生成 AI 改动说明（可先查看成本评估）';
     }
-    // v2.7.0（5.7）：「全部重算」与说明卡上的「仅生成此文件」同样在 MR 模式禁用并说明原因
+    // v2.7.0（5.7）：「全部重算」与说明卡上的「仅生成此文件」同口径（MR 态也可用）
     const regenBtn = $('btnRegen');
     if (regenBtn && !regenBtn.dataset.origTitle) {
-      regenBtn.title = state.mr
-        ? mrWhy
-        : '忽略已有产物，全部重新生成（会先弹成本确认）';
+      regenBtn.title = '忽略已有产物，全部重新生成（会先弹成本确认）';
     }
     const genFileBtn = $('btnGenFile');
     if (genFileBtn) {
-      genFileBtn.disabled = !!state.mr;
-      genFileBtn.title = state.mr ? mrWhy : '只给这个文件生成说明（成本最小）';
+      genFileBtn.disabled = false;
+      genFileBtn.title = '只给这个文件生成说明（成本最小）';
     }
     // v2.7.0：动作按钮的可用性集中判断（有对象 + 角色够），避免「点了才吃 403」
     syncActionAvailability();
@@ -3993,6 +3995,10 @@
     const scope = scopeEl ? scopeEl.value : 'missing';
     const skip = costSkipParams();
     const toolsP = state.genPicks.length ? { tools: { explain: state.genPicks.slice() } } : {};
+    // MR 模式：成本窗的估算同样要走 GitLab 侧的 diff（后端 /api/estimate 支持 mr），
+    // 否则 MR 态的 repo 是逻辑标识，会吃 400「仓库无效」，确认窗永远显示「暂无差异，无法估算」。
+    const mrP = mrPayload();
+    const mrParm = mrP ? { mr: mrP } : {};
     const draw = render || (est => {
       const e = est;
       $('costBody').innerHTML = e && e.fileCount ? (
@@ -4008,18 +4014,18 @@
     if (fixedHunks && fixedHunks.length) {
       api('/api/estimate', {
         repo: state.repo, base: state.base, target: state.target, useKb: state.useKb,
-        paths: fixed && fixed.length ? fixed : null, hunkIds: fixedHunks, ...toolsP
+        paths: fixed && fixed.length ? fixed : null, hunkIds: fixedHunks, ...toolsP, ...mrParm
       }).then(draw).catch(() => draw(null));
       return;
     }
     if (fixed && fixed.length) {
       api('/api/estimate', {
-        repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: fixed, ...toolsP
+        repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: fixed, ...toolsP, ...mrParm
       }).then(draw).catch(() => draw(null));
       return;
     }
     if (scope === 'all') {
-      api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, ...skip, ...toolsP })
+      api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, ...skip, ...toolsP, ...mrParm })
         .then(draw).catch(() => draw(null));
       return;
     }
@@ -4030,7 +4036,7 @@
       return;
     }
     api('/api/estimate', {
-      repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: missing, ...skip, ...toolsP
+      repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: missing, ...skip, ...toolsP, ...mrParm
     }).then(draw).catch(() => draw(null));
   }
 
@@ -4196,6 +4202,16 @@
     });
   });
 
+  // MR 模式：给「生成说明 / 运行 AI 检查 / 成本预估」统一附带的 mr 标识。
+  // 服务端拿到 {projectId, iid} 后会把源码拉到本地（resolveMrRepo），用 MR 的真实分支
+  // 覆盖 repo/base/target 再走完整评审链路 —— 不再把 gitlab-mr:<pid>!<iid> 当本地仓库路径。
+  // 非 MR 模式返回 null（调用方用 `...(mr ? { mr } : {})` 附带，本地请求体保持一字不变）。
+  function mrPayload() {
+    const m = state.mr;
+    if (!m || m.projectId == null || m.iid == null) return null;
+    return { projectId: m.projectId, iid: m.iid };
+  }
+
   // hunkIds：增量重建，只处理这批改动（内容变过 = 新锚点）
   // viaAgent：true = 用本地 agent 逐文件深读生成（方案 2 全量 agent）
   // flowchart：true = 同时生成流程图（有 agent 参与时生效，v2.6）
@@ -4204,9 +4220,13 @@
   // tools：v2.15.40 本次勾选的生成器（state.genPicks，空 = 没勾过，只发 viaAgent 走老口径）
   async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart, skip, intent) {
     const intentText = (intent != null ? String(intent) : currentIntent()).trim();
+    const mr = mrPayload();
     const body = {
       repo: state.repo, base: state.base, target: state.target, key: state.key,
       force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
+      // MR 模式：必须带 mr（后端据此拉源码），repo 仍是 MR 逻辑标识（后端以 mr 解析结果为准），
+      // key 是当前这份 MR 产物的 key —— 生成结果写回用户眼前这份产物，不再另起一份空产物。
+      ...(mr ? { mr } : {}),
       viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
       intent: intentText,
       // v2.14.0：成本确认窗里的「同时生成代码走读旅程」（说明任务完成后服务端串行入队同 key 的 journey 任务）
@@ -6441,7 +6461,7 @@
   async function refreshFndEstimate() {
     const seq = ++fndEstSeq;
     const mode = currentFindingsMode();
-    const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
+    const mrParam = mrPayload();
     try {
       const est = await api('/api/estimate', {
         repo: state.repo, base: state.base, target: state.target,
@@ -6528,7 +6548,7 @@
   // extra 里目前用到：intent（本次改动背景）、paths（只检查这些文件）。
   function findingsRunBody(extra) {
     const mode = currentFindingsMode();
-    const mrParam = state.mr ? { projectId: state.mr.projectId, iid: state.mr.iid } : null;
+    const mrParam = mrPayload();
     const skip = fndSkipParams();
     return Object.assign({
       repo: state.repo, base: state.base, target: state.target, key: state.key,
@@ -7475,9 +7495,12 @@
   function syncActionAvailability() {
     const hasKey = !!state.key;
     const hasMd = !!(state.store && state.store.md);
-    setActionAvail('btnGenerate', hasKey && !state.mr, 'POST /api/generate');
+    // BugFix(MR 生成)：MR 模式同样可以生成说明 —— 请求体带 mr，服务端 resolveMrRepo 拉源码后
+    // 走与本地仓库完全一致的链路（此前 `&& !state.mr` 是 MR 还不支持生成时的旧限制，
+    // 结果是 MR 态按钮永远禁用且不说原因，用户以为「API 没触发」）
+    setActionAvail('btnGenerate', hasKey, 'POST /api/generate');
     setActionAvail('btnFindings', hasKey, 'POST /api/findings/generate');
-    setActionAvail('btnRegen', hasKey && !state.mr, 'POST /api/generate');
+    setActionAvail('btnRegen', hasKey, 'POST /api/generate');
     setActionAvail('btnClear', hasKey, 'POST /api/store/clear');
     setActionAvail('btnArchive', hasKey, 'POST /api/report/archive');
     setActionAvail('btnReport', hasKey, null);
@@ -9917,8 +9940,10 @@
   // ---------- 入口可用性（走既有 syncActionAvailability：viewer 不可点） ----------
   function jrSyncAvailability() {
     const hasKey = !!state.key;
+    // 走读旅程在 MR 态**真不支持**：/api/journey/generate 没有 mr 分支，会拿 gitlab-mr:<pid>!<iid>
+    // 当仓库路径校验 → 必吃 400。三个入口统一 !state.mr（此前 jrRegen 漏了，MR 态可点但点了必失败）。
     setActionAvail('btnJourney', hasKey && !state.mr, 'POST /api/journey/generate');
-    setActionAvail('jrRegen', hasKey, 'POST /api/journey/generate');
+    setActionAvail('jrRegen', hasKey && !state.mr, 'POST /api/journey/generate');
     const emptyGen = $('jrEmptyGen');
     if (emptyGen) setActionAvail('jrEmptyGen', hasKey && !state.mr, 'POST /api/journey/generate');
     const prev = $('jrPrev');

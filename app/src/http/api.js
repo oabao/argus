@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { runGit, validateRepo, listBranches, detectDefaultBranch, isSafeRef, fileLines } = require('../core/git');
+const { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, isSafeRef, fileLines } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { asBool, rank } = require('../core/auth');
@@ -25,6 +25,7 @@ const {
   validateOrder, SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS, SKELETON_BATCH
 } = require('../engine/journey');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
+const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（api 与 trigger 共用）
 const { createIntentPreparer } = require('../engine/intent');
 const { createKbSource } = require('../engine/kbsource');   // v2.15.0：知识库的 git 来源
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
@@ -382,6 +383,8 @@ function createApi(deps) {
   const loadStore = (key) => artifacts.loadReview(key);
   const saveStore = (key, store) => artifacts.saveReview(key, store);
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
+  // MR 产物定位器（api 与 trigger 共用同一实现，见 core/mrstores.js）
+  const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
 
   // v2.15.6：会话 cookie 名跟随实例（默认带端口），避免同机多实例互相顶掉登录态
   function setSessionCookie(res, token) {
@@ -408,82 +411,15 @@ function createApi(deps) {
     return name && name !== 'local' ? name : 'local';
   };
 
-  // MR 评审产物 key：与本地仓库 key 同一命名空间（repo 字符串带 gitlab-mr: 前缀）
-  const mrRepoId = (projectId, iid) => `gitlab-mr:${projectId}!${iid}`;
+  // ---- MR 评审产物定位（/api/files 的 MR 分支用）----
+  // 实现抽到 core/mrstores.js：trigger 侧要按同一口径把生成结果写回「用户眼前那份 MR 产物」，
+  // 两处必须是同一份查找逻辑（三级递降：正方向 → 反方向 → 按 repo 反查消歧），否则会各写一套再漂移。
+  const { mrRepoId, findMrStore } = mrStoreLocator;
 
-  // ---- MR 产物的文件正文来源（/api/files 在 MR 态用；本地没有这个仓库，跑不了 git diff） ----
-  // 按 repo（gitlab-mr:<projectId>!<iid>）定位产物：先试传入的 base/target 方向，再试反方向
-  // （历史数据里同一 MR 的 base/target 方向不一：有的 feature→main，有的 main→feature），
-  // 都取不到再按 repo 反查全部产物（repo 里已含 projectId!iid，唯一确定一个 MR）。
-  // 返回 null = 该 MR 产物不存在。
-  async function findMrStore(repo, base, target) {
-    const repoId = String(repo || '');
-    if (!/^gitlab-mr:/.test(repoId)) return null;
-    const b = String(base || ''), t = String(target || '');
-    if (b && t) {
-      const same = await loadStore(storeKey(repoId, b, t));
-      if (same && same.mr) return same;
-      const reversed = await loadStore(storeKey(repoId, t, b));
-      if (reversed && reversed.mr) return reversed;
-    }
-    const all = await artifacts.listReviews();
-    const cand = all.filter(({ store: s }) => s && s.mr && String(s.repo) === repoId);
-    if (!cand.length) return null;
-    const picked = await pickMrStore(cand, b, t);
-    return picked ? picked.store : null;
-  }
-
-  // 候选产物里挑「当前这一份」—— 同一 MR 可能留下多份产物（重新导入、换了源/目标分支 → key 变），
-  // 盲取第一个会把别的分支对的正文返回给前端（hunk id 也会与 state.store.hunks 锚点错位）。
-  // 消歧顺序：
-  //  · 有 base/target 提示 → 用产物自带的 mr.targetBranch/sourceBranch（权威）正/反向精确匹配；
-  //  · 没有提示（前端 MR 态的真实请求：/api/gitlab/open 不返回 base/target，见 /api/files 分支注释）
-  //    → 拿 GitLab 上 MR 的当前分支当裁判；拿不到再取最新的一份（重新导入只会产生更新的产物）。
-  //  · 任何情况下都不把 `.v<ts>` 归档版本当成当前产物。
-  function mrBranchesOf(store) {
-    const mr = (store && store.mr) || {};
-    return {
-      base: String(mr.targetBranch || (store && store.base) || ''),
-      target: String(mr.sourceBranch || (store && store.target) || '')
-    };
-  }
-  function mrStoreUpdatedAt(store) {
-    return String((store && (store.updatedAt || (store.stats && store.stats.at))) || '');
-  }
-  function newestMrCandidate(list) {
-    return list.slice().sort((x, y) => mrStoreUpdatedAt(y.store).localeCompare(mrStoreUpdatedAt(x.store)))[0];
-  }
-  async function pickMrStore(cand, b, t) {
-    const current = cand.filter(c => !/\.v\d/.test(String(c.key || '')));   // 归档版本不是当前产物
-    const pool = current.length ? current : cand;
-    if (b && t) {
-      const direct = pool.find(({ store: s }) => { const x = mrBranchesOf(s); return x.base === b && x.target === t; });
-      if (direct) return direct;
-      const reversed = pool.find(({ store: s }) => { const x = mrBranchesOf(s); return x.base === t && x.target === b; });
-      if (reversed) return reversed;
-      return newestMrCandidate(pool);
-    }
-    // 没有分支提示：只有「多份且分支对不一致」才值得问一次 GitLab，避免正常单份产物多跑一次网络请求
-    if (pool.length > 1) {
-      const pairs = new Set(pool.map(({ store: s }) => { const x = mrBranchesOf(s); return x.base + '|' + x.target; }));
-      if (pairs.size > 1) {
-        const anyMr = pool[0].store.mr || {};
-        try {
-          const live = await gitlab.getMR(anyMr.projectId, anyMr.iid);
-          const liveBase = String((live && live.target_branch) || '');
-          const liveTarget = String((live && live.source_branch) || '');
-          const hit = pool.find(({ store: s }) => {
-            const x = mrBranchesOf(s);
-            return liveBase && liveTarget && x.base === liveBase && x.target === liveTarget;
-          });
-          if (hit) return hit;
-        } catch (e) {
-          // silent-ok: GitLab 不可达时退化为「取最新产物」，本接口仍返回可得正文，不因此报错
-        }
-      }
-    }
-    return newestMrCandidate(pool);
-  }
+  // 逻辑标识（MR 评审）遇到「按仓库路径用」的接口时的统一说法：不跑 git，直接讲清怎么办
+  const MR_NO_LOCAL_REPO_MSG = '这是 GitLab MR 评审（repo 为逻辑标识 gitlab-mr:<projectId>!<iid>），没有本地仓库；本操作用不到它';
+  const MR_OPEN_HINT_MSG = 'MR 评审请用「从 GitLab 打开」进入（POST /api/gitlab/open），不支持按仓库路径重新比对';
+  const MR_ESTIMATE_HINT_MSG = 'MR 评审的估算请带上 mr:{projectId,iid}（服务端据此从 GitLab 取 diff 估算）';
 
   // 从产物 contexts 还原 hunk 正文 —— 输出结构与 /api/files 本地分支完全一致：
   // { files: { [path]: { path, hunks: [{ id, header, lines }] } } }
@@ -1464,6 +1400,8 @@ function createApi(deps) {
 
     // 本地已有仓库时刷新远端（不改动工作区内容，只读语义的 fetch）
     if (req.method === 'POST' && pathname === '/api/repo/fetch') {
+      // MR 逻辑标识不是磁盘路径：先让路再说，别 path.resolve 成假路径去跑 git
+      if (isLogicalRepoId(body.repo)) return json(res, 400, { error: MR_NO_LOCAL_REPO_MSG });
       const repo = path.resolve(String(body.repo || ''));
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
       const job = queue.enqueue('fetch', { repo }, `拉取远端更新：${path.basename(repo)}`);
@@ -1471,6 +1409,7 @@ function createApi(deps) {
     }
 
     if (req.method === 'POST' && pathname === '/api/repo') {
+      if (isLogicalRepoId(body.repo)) return json(res, 400, { error: MR_NO_LOCAL_REPO_MSG });
       const repo = path.resolve(body.repo || '');
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
@@ -1485,6 +1424,22 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/tree') {
       const repo = q.get('repo') || '';
       const ref = q.get('ref') || 'HEAD';
+      // MR 评审没有本地仓库，但「排除目录」选择器仍要能列目录：目录由产物 contexts 里的文件路径推出。
+      // （此前这里直接 validateRepo('gitlab-mr:…') → 必 400 + 顺带 spawn 一次注定失败的 git）
+      if (isLogicalRepoId(repo)) {
+        const hit = await mrStoreLocator.findMrEntry(repo, '', '');
+        if (!hit) return json(res, 404, { error: 'MR 产物不存在，请先在「GitLab」里打开该 MR' });
+        const files = Object.values(((hit.store && hit.store.contexts) || {}))
+          .map(c => String((c && c.file) || '')).filter(Boolean);
+        const dirSet = new Set();
+        for (const f of files) {
+          const parts = f.split('/');
+          for (let i = 1; i < parts.length; i++) dirSet.add(parts.slice(0, i).join('/'));
+        }
+        const dirs = [...dirSet].sort();
+        const MAX_DIRS = 4000;
+        return json(res, 200, { dirs: dirs.slice(0, MAX_DIRS), total: dirs.length, truncated: dirs.length > MAX_DIRS, mr: true });
+      }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：白名单之外一律拒绝
       if (!isSafeRef(repo, ref)) return json(res, 400, { error: '分支不存在或 ref 不合法：' + ref });
@@ -1497,6 +1452,7 @@ function createApi(deps) {
 
     if (req.method === 'POST' && pathname === '/api/diff') {
       const { repo, base, target } = body;
+      if (isLogicalRepoId(repo)) return json(res, 400, { error: MR_OPEN_HINT_MSG });
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // 安全：isSafeRef 额外拒绝以 - 开头的 ref（防 git 选项注入，如 --output=/tmp/x）
@@ -1684,6 +1640,8 @@ function createApi(deps) {
           if (fr.skipped.length) est.skipNote = skipNote(fr.skipped);
         } catch (e) { return json(res, 502, { error: e.message }); }
       } else {
+        // 逻辑标识却没带 mr：说明调用方漏了参数，直接给可操作提示（不去跑 git）
+        if (isLogicalRepoId(repo)) return json(res, 400, { error: MR_ESTIMATE_HINT_MSG });
         if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
         if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
         // 安全：估算也会跑 git diff，ref 必须先过校验（防选项注入；estimateCached 内同样有）
@@ -2186,6 +2144,10 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/blob') {
       const repo = q.get('repo'), p = q.get('path');
       const base = q.get('base'), target = q.get('target');
+      // MR 评审没有本地仓库（产物只存 hunk 片段）—— 明确说清「展开不了全文」，别回一句「仓库无效」
+      if (isLogicalRepoId(repo)) {
+        return json(res, 400, { error: 'MR 评审只保存了差异片段，无法展开全文（需要完整上下文请到 GitLab 查看）' });
+      }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // v2.6.30：{fresh:true} 跳过 blob 缓存 —— 分支名指向的提交会前进，缓存会把「旧代码」当当前内容返回
@@ -2250,8 +2212,20 @@ function createApi(deps) {
       if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: '参数不合法' });
       const store = await loadStore(key);
       if (!store) return json(res, 404, { error: '评审记录不存在' });
-      const repo = store.repo || (store.meta && store.meta.repo) || '';
-      if (!repo || !validateRepo(repo)) return json(res, 404, { error: '仓库不可用（可能已被移动或删除）' });
+      const storeRepo = store.repo || (store.meta && store.meta.repo) || '';
+      // MR 评审：storeRepo 是逻辑标识（本机没有这个仓库）。生成时用过的本地 clone 路径记在
+      // meta.runConfig.repo —— 它还在就从那里读（流程图「看代码」在 MR 态可用）；
+      // 不在了就如实说明，别把逻辑标识交给 git（此前会 spawn 一次注定失败的 git 并吞掉异常）。
+      const mrClone = isLogicalRepoId(storeRepo)
+        ? String((store.meta && store.meta.runConfig && store.meta.runConfig.repo) || '').trim() : '';
+      const repo = isLogicalRepoId(storeRepo) ? (mrClone && validateRepo(mrClone) ? mrClone : '') : storeRepo;
+      if (!repo || !validateRepo(repo)) {
+        return json(res, 404, {
+          error: isLogicalRepoId(storeRepo)
+            ? 'MR 评审的产物只保存了差异片段；生成时的本地 clone 已不可用，无法读取完整文件正文'
+            : '仓库不可用（可能已被移动或删除）'
+        });
+      }
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       const ref = String(store.target || 'HEAD');
       // 先按原样判危险形态（绝对路径 / 盘符 / .. 段 / NUL），再归一化：否则 "/etc/x" 会被
@@ -2694,8 +2668,13 @@ function createApi(deps) {
 
       if (req.method === 'GET' && pathname === '/api/project-defaults') {
         const repo = String(q.get('repo') || '').trim();
-        if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+        // MR 评审：repo 是逻辑标识，本机没有这个仓库 —— 跳过「路径校验 + 白名单」，
+        // 按逻辑标识算 hash（artifacts.repoHash 对逻辑标识不做 path.resolve）。
+        // 此前这里直接 validateRepo('gitlab-mr:…') → 400，MR 态的「项目默认工具」永远加载不到。
+        if (!isLogicalRepoId(repo)) {
+          if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+          if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+        }
         const hash = artifacts.repoHash(repo);
         const obj = readOne(hash);
         // 没有默认值不是错误：返回 tools:null（前端据此用「全局默认」）
@@ -2703,7 +2682,7 @@ function createApi(deps) {
         // 防篡改：文件里的 repoHash 必须是同一仓库重算出来的值，否则当作没有
         if (String(obj.repoHash || '') !== hash) return json(res, 200, { tools: null });
         return json(res, 200, {
-          repo: obj.repo || path.resolve(repo),
+          repo: obj.repo || (isLogicalRepoId(repo) ? repo : path.resolve(repo)),
           repoHash: hash,
           tools: shapeTools(obj.tools),
           updatedAt: obj.updatedAt || null
@@ -2711,8 +2690,10 @@ function createApi(deps) {
       }
       if (req.method === 'POST' && pathname === '/api/project-defaults') {
         const repo = String((body && body.repo) || '').trim();
-        if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+        if (!isLogicalRepoId(repo)) {   // MR 逻辑标识：同 GET，无本地仓库可校验
+          if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
+          if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+        }
         // repoHash 一律服务端重算（不信客户端传的）—— 否则可以拿着 A 仓库的 hash 覆盖 B 的默认值
         const hash = artifacts.repoHash(repo);
         const rawTools = (body && body.tools) || {};
@@ -2727,7 +2708,8 @@ function createApi(deps) {
           }
           fit[kind] = ids;
         }
-        const out = { repo: path.resolve(repo), repoHash: hash, tools: fit, updatedAt: new Date().toISOString() };
+        // 逻辑标识原样存（不要 path.resolve，否则会写成 /…/app/gitlab-mr:1!1 这种假路径）
+        const out = { repo: isLogicalRepoId(repo) ? repo : path.resolve(repo), repoHash: hash, tools: fit, updatedAt: new Date().toISOString() };
         try { writeOne(hash, out); }
         catch (e) { return json(res, 500, { error: '保存默认工具失败：' + String(e.message).slice(0, 120) }); }
         return json(res, 200, out);

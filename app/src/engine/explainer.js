@@ -164,11 +164,23 @@ async function mergeSave(artifacts, key, patch, metaPatch) {
 }
 async function _mergeSave(artifacts, key, patch, metaPatch) {
   const p = patch || {};
+  // BugFix(MR)：产物身份 repo。MR 评审的产物挂在**逻辑标识**（gitlab-mr:<pid>!<iid>）下，
+  // 而运行期 payload 里的 repo 是本地 clone 路径 —— 由调用方用 p.storeRepo 指明身份：
+  //  · 已有产物：身份一旦是 gitlab-mr: 就永不覆盖（本地路径不能顶掉身份，否则 /api/files 的 MR 分支、
+  //    /api/gitlab/open 都认不出这份产物，找不回正文、MR 徽章/回写也失效）；
+  //  · 新建产物：直接用身份 repo 兜底建，否则新建出来就是「本地路径身份」的孤儿产物。
+  // 本地仓库产物（storeRepo 为空）口径一字未变：repo 仍是真实仓库路径。
+  const identityRepo = p.storeRepo != null ? p.storeRepo : p.repo;
   const latest = ensureStoreShape(await artifacts.loadReview(key) || {
-    repo: p.repo || '', base: p.base || null, target: p.target || null,
+    repo: identityRepo || '', base: p.base || null, target: p.target || null,
     hunks: {}, contexts: {}, threads: {}, md: '', meta: null
   });
-  if (p.repo != null) latest.repo = p.repo;
+  if (identityRepo != null && (p.storeRepo != null || !/^gitlab-mr:/.test(String(latest.repo || '')))) {
+    latest.repo = identityRepo;
+  }
+  // MR 元信息：新建的 MR 产物补上身份（projectId/iid/分支/title…），/api/gitlab/open 才认得它是 MR 产物。
+  // 已有值一律不动（导入 / webhook 写的 mr 是权威，运行期只读它）。
+  if (p.mr != null && !latest.mr) latest.mr = p.mr;
   if (p.base != null) latest.base = p.base;
   if (p.target != null) latest.target = p.target;
   if (!latest.flowcharts) latest.flowcharts = {}; // ensureStoreShape 只兜底 v2 契约字段，flowcharts 在此补
@@ -764,6 +776,7 @@ function createExplainer(deps) {
       try {
         await mergeSave(artifacts, key, {
           repo: path.resolve(repo), base, target,
+          storeRepo: payload.storeRepo, mr: payload.mr,   // MR 产物身份（新建时也要挂对，见 _mergeSave）
           hunks, contexts, flowcharts,
           removeFlowchartIds: docSkipRemove
         });
@@ -838,6 +851,7 @@ function createExplainer(deps) {
     // findingsModel / findingsAt 等发现任务的元信息不会被覆盖回滚（此前整份覆盖会冲掉它们）
     const finalStore = await mergeSave(artifacts, key, {
       repo: path.resolve(repo), base, target,
+      storeRepo: payload.storeRepo, mr: payload.mr,   // 同上：产物身份以 MR 逻辑标识为准
       hunks, contexts, flowcharts,
       removeHunkIds: deadHunkIds,
       removeFlowchartIds: deadFcIds,

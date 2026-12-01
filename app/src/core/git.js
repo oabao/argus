@@ -41,6 +41,7 @@ function cloneRepo(gitUrl, targetDir, { branch, depth, onLog } = {}) {
 
 // 只拉取远端最新（已存在的仓库，且工作区干净时）；失败不影响原仓库
 function fetchRepo(repo, onLog) {
+  if (isLogicalRepoId(repo)) return Promise.reject(new Error('不是磁盘上的 git 仓库（MR 逻辑标识）：' + String(repo)));
   return new Promise((resolve, reject) => {
     const child = spawn('git', ['-C', repo, 'fetch', '--all', '--prune'], { windowsHide: true });
     let err = '';
@@ -51,11 +52,19 @@ function fetchRepo(repo, onLog) {
   });
 }
 
+// MR 评审的 repo 是「逻辑标识」而不是磁盘路径：repo = gitlab-mr:<projectId>!<iid>。
+// 任何把它当路径用的 git 调用都会失败（stderr 里冒 `fatal: cannot change to 'gitlab-mr:1!1'`，
+// 而异常被各调用点的 catch 吞掉，只在服务端日志留噪音、用户只看到「仓库无效」这种说不出原因的错）。
+// 这里收一个口子：逻辑标识一律不进 git（与「路径不存在」的既有返回值一致，调用方语义不变）。
+const isLogicalRepoId = (repo) => /^gitlab-mr:/.test(String(repo || ''));
+
 function runGit(repo, args) {
+  if (isLogicalRepoId(repo)) throw new Error('不是磁盘上的 git 仓库（MR 逻辑标识）：' + String(repo));
   return execFileSync('git', ['-C', repo, ...args], { maxBuffer: 128 * 1024 * 1024 }).toString('utf8');
 }
 
 function validateRepo(repo) {
+  if (isLogicalRepoId(repo)) return false;   // MR 逻辑标识不是路径：直接判否，不 spawn git（见 runGit 注释）
   try { runGit(repo, ['rev-parse', '--is-inside-work-tree']); return true; } catch (e) { return false; }
 }
 
@@ -133,6 +142,7 @@ function verifyRef(repo, ref) {
 // 例如 base='--output=/tmp/x' 拼进 `git diff ${base}...${target}` 就会把 diff 写到任意文件），
 // 再要求它确实指向一个已有 commit。凡是要把 ref 拼进 git 命令的地方都必须先过这一关。
 function isSafeRef(repo, ref) {
+  if (isLogicalRepoId(repo)) return false;   // MR 逻辑标识没有本地 ref 可校验（同 runGit 注释）
   const r = String(ref == null ? '' : ref);
   if (!r || r.startsWith('-')) return false;
   return verifyRef(repo, r);
@@ -170,4 +180,4 @@ function fileLines(repo, ref, p, opts) {
   return lines;
 }
 
-module.exports = { runGit, validateRepo, listBranches, detectDefaultBranch, verifyRef, isSafeRef, ensureLocalBranch, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };
+module.exports = { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, verifyRef, isSafeRef, ensureLocalBranch, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };
