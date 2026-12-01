@@ -1286,7 +1286,8 @@ tr.hunk-head .hh-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: 
   color: var(--muted); font-size: 12px; word-break: break-all;
 }
 
-/* 历史条目来源徽章：Git 用品牌蓝，本地用状态绿（沿用主题变量，明暗主题均可读） */
+/* 历史条目来源徽章：Git 用品牌蓝，本地用状态绿，MR（GitLab 拉来的产物）用 AI 紫
+   —— 三者都沿用主题变量，明暗主题下都可读 */
 .src-badge {
   flex-shrink: 0; display: inline-block; padding: 0 6px; border-radius: 4px;
   font-size: 12px; line-height: 1.7; border: 1px solid var(--border);
@@ -1294,6 +1295,9 @@ tr.hunk-head .hh-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: 
 }
 .src-badge.git { background: var(--primary-soft); color: var(--primary); }
 .src-badge.local { background: var(--ok-soft); color: var(--ok-text); }
+/* MR 产物的 repo 是 gitlab-mr:<projectId>!<iid> 逻辑标识，不是本地路径，单独给一个紫色徽章。
+   对比度：暗色 4.03:1，与同目录 git 徽章 4.45:1 同水平，属既有色板问题 —— 留到色板统一整改单处理，本单不动。 */
+.src-badge.mr { background: var(--ai-soft); color: var(--ai); border-color: var(--ai); }
 .hist-top .src-badge { align-self: center; }
 
 /* ================= 站点页脚（联系方式与文档入口） ================= */

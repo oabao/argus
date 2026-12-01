@@ -411,6 +411,97 @@ function createApi(deps) {
   // MR 评审产物 key：与本地仓库 key 同一命名空间（repo 字符串带 gitlab-mr: 前缀）
   const mrRepoId = (projectId, iid) => `gitlab-mr:${projectId}!${iid}`;
 
+  // ---- MR 产物的文件正文来源（/api/files 在 MR 态用；本地没有这个仓库，跑不了 git diff） ----
+  // 按 repo（gitlab-mr:<projectId>!<iid>）定位产物：先试传入的 base/target 方向，再试反方向
+  // （历史数据里同一 MR 的 base/target 方向不一：有的 feature→main，有的 main→feature），
+  // 都取不到再按 repo 反查全部产物（repo 里已含 projectId!iid，唯一确定一个 MR）。
+  // 返回 null = 该 MR 产物不存在。
+  async function findMrStore(repo, base, target) {
+    const repoId = String(repo || '');
+    if (!/^gitlab-mr:/.test(repoId)) return null;
+    const b = String(base || ''), t = String(target || '');
+    if (b && t) {
+      const same = await loadStore(storeKey(repoId, b, t));
+      if (same && same.mr) return same;
+      const reversed = await loadStore(storeKey(repoId, t, b));
+      if (reversed && reversed.mr) return reversed;
+    }
+    const all = await artifacts.listReviews();
+    const cand = all.filter(({ store: s }) => s && s.mr && String(s.repo) === repoId);
+    if (!cand.length) return null;
+    const picked = await pickMrStore(cand, b, t);
+    return picked ? picked.store : null;
+  }
+
+  // 候选产物里挑「当前这一份」—— 同一 MR 可能留下多份产物（重新导入、换了源/目标分支 → key 变），
+  // 盲取第一个会把别的分支对的正文返回给前端（hunk id 也会与 state.store.hunks 锚点错位）。
+  // 消歧顺序：
+  //  · 有 base/target 提示 → 用产物自带的 mr.targetBranch/sourceBranch（权威）正/反向精确匹配；
+  //  · 没有提示（前端 MR 态的真实请求：/api/gitlab/open 不返回 base/target，见 /api/files 分支注释）
+  //    → 拿 GitLab 上 MR 的当前分支当裁判；拿不到再取最新的一份（重新导入只会产生更新的产物）。
+  //  · 任何情况下都不把 `.v<ts>` 归档版本当成当前产物。
+  function mrBranchesOf(store) {
+    const mr = (store && store.mr) || {};
+    return {
+      base: String(mr.targetBranch || (store && store.base) || ''),
+      target: String(mr.sourceBranch || (store && store.target) || '')
+    };
+  }
+  function mrStoreUpdatedAt(store) {
+    return String((store && (store.updatedAt || (store.stats && store.stats.at))) || '');
+  }
+  function newestMrCandidate(list) {
+    return list.slice().sort((x, y) => mrStoreUpdatedAt(y.store).localeCompare(mrStoreUpdatedAt(x.store)))[0];
+  }
+  async function pickMrStore(cand, b, t) {
+    const current = cand.filter(c => !/\.v\d/.test(String(c.key || '')));   // 归档版本不是当前产物
+    const pool = current.length ? current : cand;
+    if (b && t) {
+      const direct = pool.find(({ store: s }) => { const x = mrBranchesOf(s); return x.base === b && x.target === t; });
+      if (direct) return direct;
+      const reversed = pool.find(({ store: s }) => { const x = mrBranchesOf(s); return x.base === t && x.target === b; });
+      if (reversed) return reversed;
+      return newestMrCandidate(pool);
+    }
+    // 没有分支提示：只有「多份且分支对不一致」才值得问一次 GitLab，避免正常单份产物多跑一次网络请求
+    if (pool.length > 1) {
+      const pairs = new Set(pool.map(({ store: s }) => { const x = mrBranchesOf(s); return x.base + '|' + x.target; }));
+      if (pairs.size > 1) {
+        const anyMr = pool[0].store.mr || {};
+        try {
+          const live = await gitlab.getMR(anyMr.projectId, anyMr.iid);
+          const liveBase = String((live && live.target_branch) || '');
+          const liveTarget = String((live && live.source_branch) || '');
+          const hit = pool.find(({ store: s }) => {
+            const x = mrBranchesOf(s);
+            return liveBase && liveTarget && x.base === liveBase && x.target === liveTarget;
+          });
+          if (hit) return hit;
+        } catch (e) {
+          // silent-ok: GitLab 不可达时退化为「取最新产物」，本接口仍返回可得正文，不因此报错
+        }
+      }
+    }
+    return newestMrCandidate(pool);
+  }
+
+  // 从产物 contexts 还原 hunk 正文 —— 输出结构与 /api/files 本地分支完全一致：
+  // { files: { [path]: { path, hunks: [{ id, header, lines }] } } }
+  // contexts[hunkId] = { file, header, diffText, truncated, lines }
+  // 其中 diffText 就是 hunk 正文各行 join('\n') 的结果（见 diffparse.decorateHunks），
+  // split 回来即可得到前端渲染用的 lines；id 直接用产物里的 id，保证与说明/发现/评论的锚点一致。
+  function mrHunksFromContexts(store, paths) {
+    const want = new Set(paths);
+    const out = {};
+    for (const [id, c] of Object.entries((store && store.contexts) || {})) {
+      if (!c || !want.has(String(c.file))) continue;
+      const body = String(c.diffText || '');
+      if (!out[c.file]) out[c.file] = { path: c.file, hunks: [] };
+      out[c.file].hunks.push({ id, header: c.header || '', lines: body ? body.split('\n') : [] });
+    }
+    return out;
+  }
+
   // v2.9.0：生成/检查的文件过滤（跳过目录 / 跳过非代码文档）。
   // body 显式携带（含空数组/ false = 本次不过滤）优先；未携带回落设置默认（genSkipDirs/genSkipNonCode）。
   function resolveSkip(body) {
@@ -1493,6 +1584,47 @@ function createApi(deps) {
     }
     if (req.method === 'POST' && pathname === '/api/files') {
       const { repo, base, target, paths } = body;
+      // BugFix(MR)：MR 触发/导入的评审，repo 是逻辑标识 gitlab-mr:<projectId>!<iid>，磁盘上没有
+      // 这个仓库 —— 落到下面的 validateRepo 必然 400「仓库无效」，前端文件块就停在 failed 占位，
+      // 看不到代码正文。这里前置一个 MR 分支，正文从该 MR 产物里取；
+      // 非 MR 路径（真实 repo）的校验与顺序一字未动（下面几行保持原样）。
+      if (/^gitlab-mr:/.test(String(repo || ''))) {
+        // 入参校验与本地路径同口径，不因为走 MR 分支就跳过
+        if (!Array.isArray(paths) || !paths.length) return json(res, 400, { error: '缺少 paths' });
+        if (paths.length > 40) return json(res, 400, { error: '一次最多加载 40 个文件' });
+        const wantPaths = paths.map(String).filter(Boolean);
+        const store = await findMrStore(repo, base, target);
+        if (!store) return json(res, 404, { error: 'MR 产物不存在' });
+        const out = mrHunksFromContexts(store, wantPaths);
+        // 需要现场补拉的两种情况：
+        //  1) 产物里查不到（二进制 / 仅权限变更 / 早期没落 contexts 的产物）；
+        //  2) 该文件有超大 hunk —— 产物的 diffText 只在 120 行内保存（diffparse.MAX_DIFF_LINES），
+        //     用 contexts 还原会少行，现场按 MR 重新解析才能拿到完整 lines（与本地路径口径一致）。
+        // 拉不到（GitLab 不可达等）就退回 contexts 的结果，前端行为不变。
+        const needLive = wantPaths.filter(p => {
+          if (!(p in out)) return true;
+          return out[p].hunks.some(h => {
+            const c = (store.contexts || {})[h.id];
+            return !!(c && c.truncated);
+          });
+        });
+        if (needLive.length && store.mr && store.mr.projectId && store.mr.iid) {
+          try {
+            const { diffText } = await gitlab.getMRDiff(store.mr.projectId, store.mr.iid);
+            for (const f of decorateHunks(parseUnifiedDiff(String(diffText || '')))) {
+              if (!needLive.includes(f.path)) continue;
+              out[f.path] = {
+                path: f.path,
+                hunks: (f.hunks || []).map(h => ({ id: h.id, header: h.header, lines: h.lines }))
+              };
+            }
+          } catch (e) {
+            // silent-ok: GitLab 不可达 / 无凭据时补拉失败是预期降级 —— 已先返回产物 contexts 里的正文，
+            // 缺失项在前端仍显示「失败可重试」，用户点一下就会重走本接口。
+          }
+        }
+        return json(res, 200, { files: out });
+      }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       for (const ref of [base, target]) {

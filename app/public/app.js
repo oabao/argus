@@ -892,13 +892,21 @@
       const cover = it.hunks ? `${it.covered}/${it.hunks} 处有说明` : '未记录改动数';
       const badge = it.covered ? '' : 'none';
       const src = (it.source && it.source.src === 'git') ? 'git' : 'local';
-      // v2.5：来源徽章 —— git 显示「Git · 仓库名（或 gitUrl 简写）」，本地显示「本地」
+      // BugFix：MR 触发产物的 repo 是「逻辑标识」而不是磁盘路径（格式 gitlab-mr:<projectId>!<iid>，
+      // 见服务端 mrRepoId），所以既不能当「本地」展示，也不能参与「路径是否存在」的判定 ——
+      // /api/history 的 repoExists 是 fs.existsSync(repo)，对这种伪路径必然 false（误报「仓库路径不存在」）。
+      const isMrRepo = /^gitlab-mr:/.test(String(it.repo || ''));
+      // v2.5：来源徽章 —— git 显示「Git · 仓库名（或 gitUrl 简写）」，本地显示「本地」，MR 显示「MR !iid」
       const gitLabel = (name && name !== '(未知仓库)') ? name : (gitUrlShort(it.source && it.source.gitUrl) || '仓库');
-      const srcBadge = src === 'git'
-        ? `<span class="src-badge git" title="${esc((it.source && it.source.gitUrl) || '')}">Git · ${esc(gitLabel)}</span>`
-        : '<span class="src-badge local">本地</span>';
-      // git 来源即使目录被删了也能按原地址重新克隆，所以不算 disabled；本地来源则必须路径还在
-      const canRestore = !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
+      const mrIid = (it.mr && it.mr.iid) ? String(it.mr.iid) : '';
+      const srcBadge = isMrRepo
+        ? `<span class="src-badge mr" title="${esc(it.repo)}">MR${mrIid ? ' !' + esc(mrIid) : ''}</span>`
+        : (src === 'git'
+          ? `<span class="src-badge git" title="${esc((it.source && it.source.gitUrl) || '')}">Git · ${esc(gitLabel)}</span>`
+          : '<span class="src-badge local">本地</span>');
+      // git 来源即使目录被删了也能按原地址重新克隆，所以不算 disabled；本地来源则必须路径还在；
+      // MR 产物没有本地路径，恢复时走 /api/gitlab/open（按产物 key 重新拉 diff），永远可点
+      const canRestore = isMrRepo || !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
       // T02：MR 触发任务在历史里展示 MR 标题 / 负责人 / 打开链接；悬停展示注入背景
       const mr = it.mr || null;
       const isMr = !!(mr && (mr.title || mr.webUrl));
@@ -929,7 +937,8 @@
           `<span class="hist-badge ${badge}">${esc(cover)}</span>` +
           (it.generatedAt ? `<span>生成于 ${esc(fmtTime(it.generatedAt))}</span>` : '<span>尚未生成说明</span>') +
           (it.files !== null && it.files !== undefined ? `<span>${it.files} 个文件</span>` : '') +
-          (it.repoExists ? '' : (src === 'git'
+          // MR 产物的 repo 不是磁盘路径，任何「路径不存在」的提示对它都是误报 → 一律不显示
+          (it.repoExists || isMrRepo ? '' : (src === 'git'
             ? '<span class="hist-badge warn">仓库目录已不存在，将重新拉取</span>'
             : '<span class="hist-badge warn">仓库路径不存在</span>')) +
         '</div></div>';
@@ -967,7 +976,9 @@
       el.addEventListener('click', () => {
         const it = r.items[+el.dataset.idx];
         const src = (it && it.source && it.source.src === 'git') ? 'git' : 'local';
-        const canRestore = it && (it.repoExists || (src === 'git' && !!(it.source.gitUrl)));
+        // BugFix：MR 产物没有本地 repo 路径，不能只看 repoExists（恒 false 会让整行永远不可点）
+        const isMrRepo = /^gitlab-mr:/.test(String((it && it.repo) || ''));
+        const canRestore = it && (isMrRepo || it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl)));
         if (!canRestore) return;
         closeModal($('histMask'));
         restoreFromHistory(it);
@@ -1016,6 +1027,21 @@
     const src = (it.source && it.source.src === 'git') ? 'git' : 'local';
     const source = it.source || {};
     const repo = it.repo || '';
+    // BugFix：MR 产物的 repo 是逻辑标识（gitlab-mr:<projectId>!<iid>），不是磁盘路径 ——
+    // 不能走下面的「仓库路径是否存在」校验，也不能把伪路径回填进 repoPath；
+    // 它的恢复入口是 /api/gitlab/open（按产物 key 让服务端重新拉 MR diff），与打开 MR 面板同一条链路。
+    const isMrRepo = /^gitlab-mr:/.test(String(repo));
+    if (isMrRepo) {
+      if (!it.key) { cfgError('这条 MR 历史记录缺少产物 key，无法恢复'); return; }
+      // /api/gitlab/open 不返回 base/target，这里用历史里的分支名回填输入框，
+      // 让状态行的「base → target」（refreshRepoCtx 的回退取值）显示真实分支而不是残留值
+      if (it.base) $('baseBranch').value = it.base;
+      if (it.target) $('targetBranch').value = it.target;
+      try {
+        await loadMr(it.key);
+      } catch (e) { cfgError(e.message || String(e)); }
+      return;
+    }
 
     // 先把来源信息回填到配置区：后续 /api/diff 才能继续持久化完整 source
     setSrc(src, { persist: false });
