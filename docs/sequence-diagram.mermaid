@@ -1,0 +1,35 @@
+sequenceDiagram
+    participant C as 客户端(MCP/REST)
+    participant T as TriggerService
+    participant G as GitLab client
+    participant P as MrBackgroundPreparer
+    participant LLM as llm(说明模型)
+    participant Q as Queue
+    participant S as Store(artifactStore)
+    participant E as Explainer/Detector
+    participant H as historyQuery/API
+
+    C->>T: triggerExplain/triggerFindings({mr:{projectId,iid}})
+    T->>G: getMRDiff(projectId, iid)
+    G-->>T: {mr:{title,author,webUrl,description,...}, diffText}
+    T->>T: resolveMrRepo：clone/fetch 源码 + 补 source/target 分支
+    T->>T: expectKey = storeKey(localRepo, base, target)
+    T->>T: intentPrep = prepare(userIntent)（长度治理不变）
+
+    alt reused / needConfirm
+        T-->>C: 提前返回（无新任务，不落库、不提炼）
+    else 正式触发
+        T->>P: prepare(mr.description)
+        P->>LLM: llmChat(MRBG_SYS, description)
+        LLM-->>P: 背景文本（失败/空→''）
+        P-->>T: {background, used}
+        T->>T: payload.intent = assembleBackground(background, intent)
+        T->>Q: enqueue('generate'|'findings', payload)
+        T->>S: appendRun：store.mr=mr(含background)+runConfig
+        Q->>E: handler(job)
+        E->>E: 读 payload.intent 作为「改动背景」注入提示词
+    end
+
+    H->>S: loadStore(key)
+    S-->>H: store（含 store.mr）
+    H-->>C: latest.mr = {title, author, webUrl}

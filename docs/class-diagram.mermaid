@@ -1,0 +1,64 @@
+classDiagram
+    class MRMeta {
+        +string projectId
+        +string|number iid
+        +string title
+        +string author
+        +string webUrl
+        +string description
+        +string state
+        +string sourceBranch
+        +string targetBranch
+        +string sourceProjectId
+        +string targetProjectId
+        +string lastCommit
+        +string background
+    }
+
+    class Store {
+        +string repo
+        +string base
+        +string target
+        +MRMeta mr
+        +object meta
+        +object hunks
+        +object findings
+        +object comments
+    }
+
+    class MrBackgroundPreparer {
+        <<engine/mrbackground.js>>
+        +prepare(description) Promise~object~
+        +assembleBackground(mrBg, intent) string
+    }
+
+    class TriggerService {
+        <<trigger/trigger.js>>
+        +triggerExplain(input, ctx)
+        +triggerFindings(input, ctx)
+        +resolveMrRepo(mrInput)
+        +buildRunConfigSnapshot(payload, opts)
+        +appendRun(key, run)
+        +historyQuery(query)
+    }
+
+    class HistoryLatest {
+        +string repo
+        +string base
+        +string target
+        +string generatedAt
+        +object summary
+        +object runConfig
+        +MRSummary mr
+    }
+
+    class MRSummary {
+        +string title
+        +string author
+        +string webUrl
+    }
+
+    Store --> MRMeta : "0..1 mr"
+    TriggerService --> MrBackgroundPreparer : uses
+    TriggerService ..> Store : loadStore/saveStore
+    HistoryLatest --> MRSummary : "0..1 mr"
