@@ -88,6 +88,11 @@
           "file": "15-API与MCP外部触发.md",
           "title": "API 与 MCP 外部触发",
           "desc": "CI/脚本/Agent/IDE 经 REST 或 MCP 复用评审引擎：登录 token、触发与查询接口、MCP 工具清单、幂等与产物多版本"
+        },
+        {
+          "file": "16-开放API参考.md",
+          "title": "开放 API 参考（完整字段与示例）",
+          "desc": "字段级参数表、全部 curl 示例与响应 JSON、端到端脚本、MCP 完整示例、错误码总表"
         }
       ]
     },
