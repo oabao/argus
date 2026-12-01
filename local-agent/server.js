@@ -20,6 +20,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { sessionArgs, isCscStyle } = require('./lib/session-args');
 
 const PORT = Number(process.env.GDE_PORT || 8790);
 const HOST = '127.0.0.1';
@@ -155,21 +156,6 @@ function presetEnv(name, apiKey, model) {
   if (!p || typeof p.env !== 'function') return {};
   const env = p.env(apiKey || '', model || '');
   return Object.fromEntries(Object.entries(env).filter(([, v]) => v !== '' && v != null));
-}
-
-// ---------- agent 定义 ----------
-// v0.4.0：会话复用参数 —— 只有调用方给了 sessionId 才加；各 CLI 形态不同。
-// claude / csc（Claude Code 同源）用 --resume；cs / opencode（opencode 内核）用 --session。
-// codex 的 exec --ephemeral 天生不保留会话，custom 无法通用 —— 这两者不加（退化为无状态）。
-function sessionArgs(agentName, cfg) {
-  const id = cfg.sessionId;
-  if (!id) return [];
-  if (agentName === 'claude') return ['--resume', id];
-  if (agentName === 'costrict') return isCscStyle(cfg) ? ['--resume', id] : ['--session', id];
-  if (agentName === 'opencode') return ['--session', id];
-  // dsh：--session-id 采纳指定 Session（未知 id 直接报错，由 runAgent 的「全新会话」兜底级接住）
-  if (agentName === 'dsh') return ['--session-id', id];
-  return [];
 }
 
 // ---------- dsh 的模型覆盖（--patch） ----------
@@ -405,14 +391,6 @@ function agentEnvSpecs() {
   }
   return envSpecsCache;
 }
-
-// CoStrict 有两个形态完全不同的 CLI，靠可执行文件名区分（v0.3.3）：
-//   cs  —— opencode 内核：cs run [message..] --format json，输出 {type:'text',part:{text}}
-//   csc —— CoStrict CSC，Claude Code 兼容：csc -p "prompt" --output-format stream-json
-//          （文档：docs.costrict.ai/en/csc/reference/cli-reference；它没有 run 子命令，
-//            把 run 当子命令传会报 "too many arguments. Expected 1 argument but got 2."）
-const CSC_STYLE = /(^|\/)(csc|costrict|costrict-cli)(\.\w+)?$/;
-const isCscStyle = (cfg) => CSC_STYLE.test(String((cfg && cfg.bin) || ''));
 
 // 内网环境默认值：Claude Code 系 CLI（claude / csc）启动时会做联网预检
 //（WebFetch 域名安全校验、遥测上报、自动更新检查）。机器没有外网时会在 stderr 打

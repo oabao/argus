@@ -1283,11 +1283,12 @@
       "title": "复用本地 agent 会话：换提交自动换会话 / 24h / 10 次 / 加锁 / 失败退回",
       "type": "功能",
       "priority": "P2",
-      "status": "partial",
+      "status": "covered",
       "cases": [
-        "tests/checks/c10-ops.js"
+        "tests/checks/c10-ops.js",
+        "tests/checks/c33-bridge-session.js"
       ],
-      "note": "c10-ops 已覆盖本仓库内的全部判据：开关可保存回读、engine/agent.js 真的消费 agentSessionReuse（不是死开关）、24h 与 10 次两个失效上限、换提交（sessionKey 变）换会话、sessionLocks 加锁。**剩下的「桥接把 sessionId 落成 CLI 的 --resume」不在本仓库**——那段跑在 local-agent 桥接服务（8790 端口，独立部署，~/.gde-agent/config.json）里，需要真实 agent CLI 才能验，所以保持 P2 部分覆盖：这是仓库边界，不是没写用例。"
+      "note": "c10-ops 已覆盖本仓库内的全部判据：开关可保存回读、engine/agent.js 真的消费 agentSessionReuse（不是死开关）、24h 与 10 次两个失效上限、换提交（sessionKey 变）换会话、sessionLocks 加锁。sessionArgs 纯函数单测（tests/checks/c33-bridge-session.js）覆盖 sessionId→CLI 参数映射（claude/costrict 的 csc 与 cs 两形态/opencode/dsh + 空 sessionId），端到端会话恢复效果属 CLI 集成、非单测范畴。"
     },
     {
       "id": "EXP-15",
