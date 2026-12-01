@@ -138,6 +138,23 @@ function isSafeRef(repo, ref) {
   return verifyRef(repo, r);
 }
 
+// 确保本地存在同名分支（MR 模式专用）：clone 只会 checkout 一个分支（默认分支或 --branch），
+// 其余分支只留下 refs/remotes/origin/*；而 `git diff base...target` / `rev-parse base^{commit}`
+// 需要两侧都能被本地解析。本地已有则不动；否则从 origin/<branch> 补建一个本地跟踪分支
+// （不切换工作区、不覆盖已有分支、不碰当前 HEAD）。
+function ensureLocalBranch(repo, branch) {
+  const name = String(branch == null ? '' : branch).trim();
+  if (!name || name.startsWith('-')) return false;
+  try { runGit(repo, ['rev-parse', '--verify', '--quiet', 'refs/heads/' + name]); return true; }
+  catch (e) { /* silent-ok: 本地分支不存在是常态，往下尝试从远端跟踪分支建 */ }
+  try { runGit(repo, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/' + name]); }
+  catch (e) { return false; }  // 远端引用也不存在 → 该分支确实拉不到
+  try {
+    runGit(repo, ['branch', '--track', name, 'origin/' + name]);
+    return true;
+  } catch (e) { return false; }
+}
+
 // 文件行内容（带内存缓存），供前端「展开上下文」使用
 // v2.6.27：ref 是分支名（不是 commit sha）时，同一个 key 对应的内容会随新提交变化。
 // 代码抽屉（/api/code）必须看「现在」的文件，所以它用 {fresh:true} 跳过读缓存，
@@ -153,4 +170,4 @@ function fileLines(repo, ref, p, opts) {
   return lines;
 }
 
-module.exports = { runGit, validateRepo, listBranches, detectDefaultBranch, verifyRef, isSafeRef, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };
+module.exports = { runGit, validateRepo, listBranches, detectDefaultBranch, verifyRef, isSafeRef, ensureLocalBranch, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };

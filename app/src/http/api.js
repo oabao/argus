@@ -1173,12 +1173,12 @@ function createApi(deps) {
         if (!diffText.trim()) return json(res, 400, { error: '该 MR 没有可评审的文件变更' });
         const files = decorateHunks(parseUnifiedDiff(diffText));
         const repoId = mrRepoId(mr.projectId, mr.iid);
-        const key = storeKey(repoId, mr.sourceBranch, mr.targetBranch);
+        const key = storeKey(repoId, mr.targetBranch, mr.sourceBranch);
         let store = await loadStore(key) || {
-          repo: repoId, base: mr.sourceBranch, target: mr.targetBranch,
+          repo: repoId, base: mr.targetBranch, target: mr.sourceBranch,
           hunks: {}, contexts: {}, threads: {}, md: '', meta: null
         };
-        store.base = mr.sourceBranch; store.target = mr.targetBranch;
+        store.base = mr.targetBranch; store.target = mr.sourceBranch;
         store.contexts = {};
         for (const f of files) {
           for (const h of f.hunks) {
@@ -1271,7 +1271,7 @@ function createApi(deps) {
         try {
           const { mr, diffText } = await gitlab.getMRDiff(ev.projectId, ev.iid);
           const repoId = mrRepoId(mr.projectId, mr.iid);
-          const key = storeKey(repoId, mr.sourceBranch, mr.targetBranch);
+          const key = storeKey(repoId, mr.targetBranch, mr.sourceBranch);
           const store = await loadStore(key);
           if (store) {
             store.mr = Object.assign({}, store.mr, mr);
@@ -1300,8 +1300,8 @@ function createApi(deps) {
         }
         const files = decorateHunks(parseUnifiedDiff(diffText));
         const repoId = mrRepoId(mr.projectId, mr.iid);
-        const key = storeKey(repoId, mr.sourceBranch, mr.targetBranch);
-        let store = await loadStore(key) || { repo: repoId, base: mr.sourceBranch, target: mr.targetBranch, hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
+        const key = storeKey(repoId, mr.targetBranch, mr.sourceBranch);
+        let store = await loadStore(key) || { repo: repoId, base: mr.targetBranch, target: mr.sourceBranch, hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
         store.mr = mr;
         store.contexts = {};
         for (const f of files) for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
@@ -1309,7 +1309,7 @@ function createApi(deps) {
         await saveStore(key, store);
         const mode = (config.gitlab && config.gitlab.autoReview && config.gitlab.autoReview.mode) === 'parallel' ? 'parallel' : 'single';
         const job = queue.enqueue('findings', {
-          repo: null, base: mr.sourceBranch, target: mr.targetBranch, key,
+          repo: null, base: mr.targetBranch, target: mr.sourceBranch, key,
           paths: null, useKb: false, mode, diffText, mr, remaining: null, via: 'webhook'
         }, `webhook 自动评审：MR !${mr.iid}`);
         await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), jobId: job.id, key, state: 'done' });

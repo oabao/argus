@@ -20,7 +20,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 
-const { validateRepo, isSafeRef, cloneRepo, fetchRepo, repoNameFromUrl } = require('../core/git');
+const { validateRepo, isSafeRef, cloneRepo, fetchRepo, ensureLocalBranch, repoNameFromUrl } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
@@ -48,6 +48,22 @@ function lruSet(map, k, v, max) {
   if (map.has(k)) map.delete(k);
   map.set(k, v);
   while (map.size > max) map.delete(map.keys().next().value);
+}
+
+// ---- MR 拉源码的目录级串行化（进程内 promise 链式锁，复用 kbsource.withRepoLock 的思路）----
+// 为什么必须锁：两个 MR 同属一个项目时 targetDir 相同（按项目定位，不是按 MR），
+// 并发冷启动时双方都读到 dirState=='missing' 就都去 clone 同一目录，后到者报 502。
+// 锁的 key = path.resolve(targetDir)：同一目录的后到者排队等先到者完成后，重新 dirState
+// 判断（此时已是 repo，走 fetch），不再二次 clone。
+const dirLocks = new Map();
+function withDirLock(dir, fn) {
+  const key = path.resolve(String(dir || ''));
+  const prev = dirLocks.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run.catch(() => {});
+  dirLocks.set(key, tail);
+  tail.then(() => { if (dirLocks.get(key) === tail) dirLocks.delete(key); });
+  return run;
 }
 
 function revResolve(repo, ref) {
@@ -704,19 +720,34 @@ function createTriggerService(deps) {
         throw new Error('无法从 GitLab 取到该项目的克隆地址（http_url_to_repo）');
       }
       const targetDir = path.join(codeDirOf(), name || repoNameFromUrl(gitUrl) || String(sourceProjectId));
-      const st = dirState(targetDir);
-      if (st === 'file' || st === 'nonempty') {
-        return bad(409, `本地已有同名非空目录（${targetDir}），不会覆盖；请清理或改用它`);
-      }
-      if (st === 'missing' || st === 'empty') {
-        await cloneRepo(gitUrl, targetDir, {});
-      } else if (st === 'repo') {
-        await fetchRepo(targetDir);
-      }
-      if (!validateRepo(targetDir)) {
-        return bad(502, '拉取源码后无法作为 git 仓库使用：' + targetDir);
-      }
-      return { ok: true, repo: targetDir, base: mr.sourceBranch, target: mr.targetBranch, mr };
+      // 同一项目（同一 targetDir）的并发 MR 冷启动会同时读到 dirState=='missing' 并都去 clone，
+      // 后到者 502。整段「判断 → clone/fetch → 补分支」放进目录级锁里：后到者排队等先到者完成，
+      // 再重新 dirState 判断（此时已是 repo，走 fetch）。
+      return await withDirLock(targetDir, async () => {
+        const st = dirState(targetDir);
+        if (st === 'file' || st === 'nonempty') {
+          return bad(409, `本地已有同名非空目录（${targetDir}），不会覆盖；请清理或改用它`);
+        }
+        if (st === 'missing' || st === 'empty') {
+          await cloneRepo(gitUrl, targetDir, {});
+        } else if (st === 'repo') {
+          await fetchRepo(targetDir);
+        }
+        if (!validateRepo(targetDir)) {
+          return bad(502, '拉取源码后无法作为 git 仓库使用：' + targetDir);
+        }
+        // clone 只 checkout 默认分支，非默认分支仅留 refs/remotes/origin/*；而 `git diff base...target`
+        // 需要两侧都能被本地解析 —— 这里补建本地跟踪分支，避免 isSafeRef / rev-parse 报 unknown revision。
+        for (const b of [mr.sourceBranch, mr.targetBranch]) {
+          if (b && !ensureLocalBranch(targetDir, b)) {
+            return bad(502, `拉取源码后找不到分支：${b}（本地与远端引用均缺失）`);
+          }
+        }
+        // 对齐平台「base=基准 / target=目标」的语义：MR 的基准是 target_branch（main，比较的底），
+        // 评审对象是 source_branch（feature，本次改动）。这样 git diff base...target 产出的是
+        // source 相对 base 的增量（即 MR 的实际改动），而不是空 diff。
+        return { ok: true, repo: targetDir, base: mr.targetBranch, target: mr.sourceBranch, mr };
+      });
     } catch (e) {
       return bad(502, humanizeGitError(e, '克隆/拉取源码'));
     }
