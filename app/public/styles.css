@@ -13,6 +13,9 @@
   --ai: #7048E8; --ai-dark: #5F3DC4; --ai-soft: #F4F0FE;
   /* 严重度四色（全站同义） */
   --sev-blocker: #C92A2A; --sev-major: #D9480F; --sev-minor: #B08900; --sev-info: #1971C2;
+  /* 「危险红当正文色」的专用变量：暗色下 #F03E3E 在深底上只有 3.9:1，不达 AA，
+     所以暗色统一换成更浅一档（#FF8787）。新增的红色正文一律用它，别再各写一份。 */
+  --sev-blocker-text: #C92A2A;
   --sev-blocker-soft: #FCEBEB; --sev-major-soft: #FDEEE5; --sev-minor-soft: #FBF3DD; --sev-info-soft: #E7F0FB;
   /* 状态 */
   --ok: #2F9E44; --ok-soft: #E6FCF5; --ok-text: #08744D;
@@ -37,6 +40,7 @@
   --primary: #748FFC; --primary-dark: #91A0FF; --primary-soft: #2A2F45; --on-primary: #10131C;
   --ai: #9775FA; --ai-dark: #B197FC; --ai-soft: #302A47;
   --sev-blocker: #F03E3E; --sev-major: #F76707; --sev-minor: #F1B73F; --sev-info: #4DABF7;
+  --sev-blocker-text: #FF8787;
   --sev-blocker-soft: #3A2325; --sev-major-soft: #3A2A20; --sev-minor-soft: #37301E; --sev-info-soft: #1F2B3C;
   --ok: #51CF66; --ok-soft: #1A2E28; --ok-text: #96E0C3;
   --add-bg: var(--ok-soft); --add-num: #23392F; --del-bg: #33201F; --del-num: #402826;
@@ -2078,3 +2082,109 @@ details.fnd-suppressed > summary:hover { color: var(--text); }
 }
 .hist-item .hist-del:hover { color: #d9534f; border-color: #d9534f; background: rgba(217, 83, 79, .06); }
 .hist-item.disabled .hist-del { color: var(--muted); }
+
+/* ================= v2.18：评审组合（Review Preset） =================
+   硬约束（设计 §10）：不新增色板 / 字体 / 圆角 / 组件族；下面每个颜色都来自既有变量。
+   新增的 class 只是布局容器（flex / gap / padding / 边框位置），视觉元素全部复用
+   .tool-kind / .tool-main / .tool-chip / .agent-switch / .msg / .hint / .empty / .sec-title。 */
+
+/* 组合行：纵向两行（标题行 + 摘要行），沿用 .kb-doc 的边/圆角/间距 */
+.preset-row { display:flex; flex-direction:column; gap:4px; padding:8px 10px;
+              border:1px solid var(--border); border-radius:8px; margin-bottom:6px; }
+.preset-row .hd { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.preset-row .nm { font-weight:600; }
+.preset-row .sum { font-size:12px; color:var(--muted); }
+.preset-row .acts { margin-left:auto; display:inline-flex; gap:6px; }
+/* ID 是"重名时指认用"的次要信息：默认压暗，hover 提亮，仍可全选复制（触屏无 hover，
+   所以它不是唯一出口 —— title 与列表说明文案都提到 ID 的作用） */
+.preset-row .pid { font-size:11.5px; color:var(--faint); font-family:Menlo,monospace;
+                   user-select:all; opacity:.55; transition:opacity .12s; }
+.preset-row:hover .pid { opacity:1; }
+/* 失效：整行标红（与 .tool-row.dup / .file-ph.failed 同一套语义） */
+.preset-row.bad { border-color:var(--sev-blocker); background:var(--sev-blocker-soft); }
+.preset-row.bad .sum { color:var(--sev-blocker); }
+/* 暗色下 --sev-blocker 当正文只有 3.78:1 → 正文回 --text，红只留在边框/徽章/前缀 */
+[data-theme="dark"] .preset-row.bad .sum { color:var(--text); }
+/* 但「缺失：」这个前缀必须保住强调（否则暗色下两行同色，看不出哪行是原因） */
+.preset-row.bad .sum b { color:var(--sev-blocker); }
+/* 从入口「修复」跳进来时高亮那一行（一次性，不常驻） */
+.preset-row.sel { border-color:var(--primary); background:var(--primary-soft); }
+
+/* 下拉 + 管理按钮一行。★ 按钮必须 flex:0 0 auto + nowrap：否则会被 select 挤到只剩一个字宽，
+   「管理」竖排成「管/理」，按钮高度反超 select 把整行撑高。 */
+.preset-pick { display:flex; align-items:center; gap:8px; }
+.preset-pick > select { flex:1 1 auto; min-width:0; margin-top:0; }
+.preset-pick > button { flex:0 0 auto; white-space:nowrap; }
+
+/* 只读摘要：这一组是「当前用什么在评审」 */
+.preset-sum { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; margin-top:4px; }
+.preset-sum.bad { color:var(--sev-blocker); }
+/* 失效行里"坏掉的东西"才用红：模式徽章降到中性，避免蓝红混杂 */
+.preset-sum.bad .tool-main { background:var(--panel-2); color:var(--muted); border-color:var(--border-2); }
+.preset-sum .ps-lead { color:var(--muted); }
+
+/* 非阻断警示（说明侧只取前 3 个 / agent 被截掉）
+   正文用 --text 保证 AA；黄色只给 ⚠ 图标与左侧竖条（inset box-shadow，与 .skipped-note 同款手法） */
+.preset-warn { display:flex; align-items:flex-start; gap:6px; font-size:12px; color:var(--text);
+               background:var(--sev-minor-soft); border-radius:6px; padding:5px 8px 5px 11px;
+               margin-top:4px; box-shadow:inset 3px 0 0 var(--sev-minor); }
+.preset-warn .ico { color:var(--sev-minor); flex:0 0 auto; }
+.preset-warn .wbody { flex:1 1 auto; min-width:0; }
+/* 警示的第二层「为什么」：折叠明细，默认收起（避免三级信息一次全灌给用户） */
+.preset-warn details > summary { cursor:pointer; list-style:none; color:var(--primary); }
+.preset-warn details > summary::-webkit-details-marker { display:none; }
+.preset-warn details > summary::after { content:' ▾'; }
+.preset-warn details[open] > summary::after { content:' ▴'; }
+.preset-warn .why { margin-top:2px; color:var(--text); font-size:12px; }
+
+/* 编辑页勾选区的「前 3 / 仅检查」分段：序号徽章 + 分隔线 */
+.preset-seq { flex:0 0 auto; font-size:11px; line-height:18px; padding:0 5px; border-radius:999px;
+              background:var(--primary); color:var(--on-primary); }
+.preset-split { display:flex; align-items:center; gap:8px; margin:6px 0 2px;
+                border-top:1px dashed var(--border-2); padding-top:6px; flex-basis:100%; }
+/* 编辑页分组标题右侧的「已选 N / 6」：口径恒为总上限，别一组写 4/6 另一组写 1/2 */
+.preset-head { display:flex; align-items:baseline; gap:8px; }
+.preset-count { font-size:11.5px; color:var(--muted); }
+.preset-count.full { color:var(--primary); }
+/* 编辑视图底部操作区 sticky：编辑页比列表长，保存按钮不能滚出视野 */
+.preset-actions { position:sticky; bottom:0; background:var(--panel); padding-top:10px;
+                  box-shadow:0 -1px 0 var(--border); }
+/* 组合编辑页里的所有红字（顶部失效 banner、名称/工具/全局校验）统一走危险红变量：
+   暗色下 --sev-blocker 当正文只有 3.9:1，这里必须一起换，否则「同一页同一种红两种对比度」 */
+#presetMask .msg, #presetStaleBanner { color:var(--sev-blocker-text); }
+/* 窄屏：≤900 已由既有规则统一收宽度（styles.css 的 @media (max-width:900px)），
+   这里只补内边距 —— 不要再写 760 断点，否则 #presetMask 会比同屏其它弹窗窄 8px */
+@media (max-width:900px){ #presetMask .modal { padding:16px; } }
+
+/* 工具条只读徽章（紫 = AI 语义；异常态转红）
+   尾部用 ›（"可进入"）而不是 ▾（"可展开选择"）：工具条不放全局下拉，▾ 是假下拉信号 */
+.preset-badge { display:inline-flex; align-items:center; gap:5px; background:var(--ai-soft); color:var(--ai);
+                border:1px solid transparent; border-radius:999px; font-size:12px; padding:2px 10px;
+                max-width:320px; min-width:110px; overflow:hidden; white-space:nowrap; cursor:pointer; }
+/* 工具条空间紧张时宁可让名字省略，也不要把它压成「组合：组…」（min-width 保底 + .nm 省略号） */
+.preset-badge::after { content:' ›'; opacity:.6; }
+.preset-badge > .nm { overflow:hidden; text-overflow:ellipsis; }
+/* 双组合时每个名字各自截断，否则长名会从字中间被硬切 */
+.preset-badge > .pname { max-width:96px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+                         background:var(--panel); border-radius:4px; padding:0 5px; }
+.preset-badge > .sep { opacity:.5; }
+.preset-badge.bad { background:var(--sev-blocker-soft); color:var(--sev-blocker);
+                    border-color:var(--sev-blocker); font-weight:500; }
+/* 暗色下 --sev-blocker(#F03E3E) 压在 --sev-blocker-soft(#3A2325) 上只有 3.78:1，不达 AA；
+   这里用同色相更浅一档（与 .risk-chip 的红系同一个视觉层级），红语义不变 */
+.preset-badge.bad { color:var(--sev-blocker-text); }
+[data-theme="dark"] .preset-badge.bad { color:var(--sev-blocker-text); }
+/* 失效徽章（列表「引用失效 N」/ 摘要缺失项 / 编辑页「已失效」）：红系。
+   设计 §12.2 指定用 .tool-kind.bad，之前只加了类没给样式 → 渲染成灰底灰字，
+   在浅色下几乎读不出「这是错误」（复评细节 5） */
+.tool-kind.bad { background:var(--sev-blocker-soft); color:var(--sev-blocker-text); border-color:var(--sev-blocker); }
+[data-theme="dark"] .tool-kind.bad { color:var(--sev-blocker-text); }
+/* 失效项 chip（编辑页/摘要区）：红框红字，但**不**降透明度（要能读出来是什么坏了） */
+/* P3：失效 chip **本体**也要红（原来只有 11px 的「已失效」标签在提示，chip 仍是蓝框蓝字，扫视会漏）。
+   用 .tool-pick.on.bad 提高权重压过 .tool-pick.on 的蓝色。 */
+.tool-pick.bad, .tool-pick.on.bad {
+  opacity:1; background:var(--sev-blocker-soft);
+  border-color:var(--sev-blocker); color:var(--sev-blocker-text);
+}
+.tool-pick.bad .tool-kind, .tool-pick.bad .preset-seq { color:var(--sev-blocker-text); }
+[data-theme="dark"] .tool-pick.bad, [data-theme="dark"] .tool-pick.on.bad { color:var(--sev-blocker-text); }

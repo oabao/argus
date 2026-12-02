@@ -111,6 +111,9 @@
     <button id="rbRepoCtx" class="rb-repo-ctx" title="当前评审对象：点击展开配置区，换仓库 / 换分支">—</button>
     <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request"></span>
     <span id="reviewMeta" class="rb-meta"></span>
+    <!-- v2.18：当前评审组合（只读徽章）。正常态显示「组合：X · 并行×N」（说明/检查不同则两个都显示），
+         异常态变红并直达修复/新建 —— 置灰按钮的原因必须出现在按钮旁边，不能只藏在没打开的弹窗里 -->
+    <span id="presetBadge" class="preset-badge hidden" role="button" tabindex="0" title="当前评审组合（说明 / 检查）—— 点击管理"></span>
     <span id="riskBadges" class="risk-badges keep-on-fold" title="AI 发现按严重度统计（点击「发现清单」查看明细并处置）"></span>
     <span id="agentBadge" class="agent-badge hidden keep-on-fold" title="解读由本地 code agent 完成（能读整个仓库）">本地 Agent</span>
     <span id="barSummary" class="bar-summary keep-on-fold hidden" title="当前评审策略要点"></span>
@@ -123,11 +126,8 @@
   </div>
   <!-- 第二行：操作（策略选择 + 主操作 + 低频操作收纳） -->
   <div class="rb-row rb-actions">
-    <span class="seg seg-sm" id="findingsModeSeg" title="AI 检查的评审器策略：单模型（主模型）、并行评审（模型+本地 agent）、本地 agent（只用 agent 深读）">
-      <button id="fmSingle" class="seg-btn active">单模型</button>
-      <button id="fmParallel" class="seg-btn">并行评审</button>
-      <button id="fmAgent" class="seg-btn" style="display:none">本地 agent</button>
-    </span>
+    <!-- v2.18：删除「单模型 / 并行 / 本地 agent」可点段控 —— 组合化之后策略由组合推导，
+         保留它会出现「工具栏说并行、组合说单模型」两个真相。模式改由上方 #presetBadge 承载。 -->
     <label class="kb-toggle" id="kbToggleWrap" title="生成说明与提问时自动检索知识库相关片段注入模型上下文">
       <input type="checkbox" id="kbToggle"><span>知识库</span><span id="kbCount" class="kb-count"></span>
     </label>
@@ -530,7 +530,10 @@
     <!-- v2.15.42 工具选择：模型与 Agent 合成一份清单（主模型 / 主 Agent 固定在顶部、不可删除） -->
     <h4 class="sec-title">其它工具</h4>
     <div class="agent-sec">
-      <p class="hint">这是一份清单：主模型与主 Agent 固定在最上面（始终参与，不可删除），下面是你自己加的副模型 / 副 Agent。生成说明与运行检查时可以逐个勾选本次用哪些。</p>
+      <p class="hint">这是一份清单：主模型与主 Agent 固定在最上面（始终参与，不可删除），下面是你自己加的副模型 / 副 Agent。要指定「谁来评审」，请到「评审组合」里把它们打包成一个组合 —— 之后生成说明与运行检查都只选组合。</p>
+      <div class="preset-pick" style="margin:6px 0 2px">
+        <button id="btnPresetManageFromSettings" class="mini" type="button" title="新建 / 编辑评审组合">管理评审组合</button>
+      </div>
       <p class="hint">每行的「测试」只测<b>这一行</b>——评审跑的就是它们，<b>主模型测通不代表副模型能用</b>（各自的地址 / 模型名 / 密钥互不相干）。同一份配置不能存两条（provider / 模型 / 密钥全一样会被判重复）。</p>
       <div id="toolsList" class="tools-list"></div>
       <div class="rule-add">
@@ -764,16 +767,18 @@
       <label><input type="radio" name="genScope" value="missing" checked> 仅生成暂无说明的部分（省钱）</label>
       <label><input type="radio" name="genScope" value="all"> 全部重新生成（现有说明也会被覆盖）</label>
     </div>
-    <!-- v2.15.42：生成器多选（原来只有「模型直连 / 本地 agent」二选一）。
-         弹窗已经很长，默认收成一行摘要，点「调整」才展开多选。 -->
-    <div class="scope-row" id="genToolGroup">
-      <label class="hint">生成器</label>
-      <div class="tool-pick-sum">
-        <span id="genToolSumText">生成器：主模型 · 1 个</span>
-        <button id="btnGenToolEdit" class="mini" type="button" title="展开/收起生成器多选">调整</button>
+    <!-- v2.18：评审组合（替代原「生成器」多选）。组合是唯一入口 —— 零散勾选移到「评审组合」管理页，
+         这里只选组合 + 只读摘要（回答「这次到底谁在评审」）。 -->
+    <div class="scope-row" id="genPresetGroup">
+      <label class="hint" for="genPresetSelect">评审组合</label>
+      <div class="preset-pick">
+        <select id="genPresetSelect"></select>
+        <button id="btnGenPresetManage" class="mini" type="button" title="新建 / 编辑评审组合">管理</button>
       </div>
-      <div id="genToolPicks" class="tool-picks hidden"></div>
-      <div id="genToolHint" class="hint"></div>
+      <div id="genPresetSummary" class="preset-sum"></div>
+      <!-- >3 个工具时的黄字警示（非阻断）：一级一行短句 + 折叠「为什么」，见设计 §13.3 -->
+      <div id="genPresetWarn" class="preset-warn hidden"></div>
+      <div id="genPresetHint" class="hint"></div>
     </div>
     <!-- v2.6：流程图 —— 只有勾了本地 agent 才可勾（直连模型读不到仓库全貌，画不出真实调用链） -->
     <div class="scope-row" id="fcGroup">
@@ -807,12 +812,12 @@
     <div id="costNote" class="hint"></div>
     <!-- v2.15.0：当前仓库有 git 知识库来源时才显示（同步到目标分支，缺分支会让你选） -->
     <div id="kbGitHint" class="hint hidden"></div>
-    <!-- v2.15.42：把这个项目的工具选择记下来（下次打开自动预填） -->
+    <!-- v2.18：记住这次选的组合（说明侧与检查侧各自记忆，允许「说明用轻组合、检查用严组合」） -->
     <div class="scope-row tool-remember">
-      <label class="kb-toggle" title="记住后，这个项目下次打开本窗会按这次的勾选预填">
-        <input type="checkbox" id="chkGenRemember" checked><span>记住这个项目的选择</span>
+      <label class="kb-toggle" title="记住后，下次打开本窗会用回这次选的组合">
+        <input type="checkbox" id="chkGenRemember" checked><span>记住这次选的组合</span>
       </label>
-      <span id="genDefaultChip" class="tool-chip hidden">已按本项目默认预填</span>
+      <span id="genDefaultChip" class="tool-chip hidden">上次用的组合</span>
     </div>
     <div class="modal-actions">
       <button id="btnCostGo" class="primary">确认生成</button>
@@ -866,21 +871,16 @@
         有设计文档或需求文档？<button id="fndKbLink" type="button" class="mini">导入知识库</button>
       </div>
     </div>
-    <!-- v2.15.42：评审器多选（本次用哪几个模型 / agent 去检查）；快捷动作放在标题右侧 -->
-    <div class="scope-row" id="fndToolGroup">
-      <div class="tool-pick-head">
-        <label class="hint">评审器</label>
-        <span class="tool-pick-acts">
-          <button id="btnFndPickAll" class="mini" type="button" title="勾上全部已启用的模型与 Agent">全选</button>
-          <button id="btnFndPickModels" class="mini" type="button" title="只勾模型（主模型 + 已启用的副模型）">仅模型</button>
-          <button id="btnFndPickAgents" class="mini" type="button" title="只勾本地 Agent（主 Agent + 已启用的副 Agent）">仅 Agent</button>
-          <button id="btnFndPickDefault" class="mini" type="button" title="按这个项目保存过的默认重新勾选">恢复项目默认</button>
-        </span>
+    <!-- v2.18：评审组合（与生成侧同构：文字、位置、option 文案、徽章完全一样，用户只需学一次）。
+         差别只有两处：① 摘要可能多一个「仲裁」徽章；② 检查侧没有黄字警示（6 个上限保存时已校验）。 -->
+    <div class="scope-row" id="fndPresetGroup">
+      <label class="hint" for="fndPresetSelect">评审组合</label>
+      <div class="preset-pick">
+        <select id="fndPresetSelect"></select>
+        <button id="btnFndPresetManage" class="mini" type="button" title="新建 / 编辑评审组合">管理</button>
       </div>
-      <div id="fndToolPicks" class="tool-picks"></div>
-      <!-- 快捷动作不可用时给一行**看得见**的原因（不能只写在 title 里，悬停才知道等于没说） -->
-      <div id="fndToolLock" class="hint hidden"></div>
-      <div id="fndToolHint" class="hint"></div>
+      <div id="fndPresetSummary" class="preset-sum"></div>
+      <div id="fndPresetHint" class="hint"></div>
     </div>
     <div class="scope-row">
       <label class="hint">文件过滤</label>
@@ -892,10 +892,10 @@
     </div>
     <div id="fndSkipNote" class="hint"></div>
     <div class="scope-row tool-remember">
-      <label class="kb-toggle" title="记住后，这个项目下次打开本窗会按这次的勾选预填">
-        <input type="checkbox" id="chkFndRemember" checked><span>记住这个项目的选择</span>
+      <label class="kb-toggle" title="记住后，下次打开本窗会用回这次选的组合">
+        <input type="checkbox" id="chkFndRemember" checked><span>记住这次选的组合</span>
       </label>
-      <span id="fndDefaultChip" class="tool-chip hidden">已按本项目默认预填</span>
+      <span id="fndDefaultChip" class="tool-chip hidden">上次用的组合</span>
     </div>
     <div class="modal-actions">
       <button id="btnFndGo" class="primary">开始检查</button>
@@ -906,6 +906,79 @@
 </div>
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+<!-- ============ v2.18：评审组合（一个弹窗、两个视图，不做第三层） ============ -->
+<!-- 为什么不做「列表 → 再叠一个编辑弹窗」：560px 下三层会把内容压到 400px 以内，
+     且 Esc/焦点归还的语义会变成「退一层再退一层」。同弹窗内切视图 + 标题改文案 + ← 返回列表，
+     Esc 仍然只有一层含义（关整个管理页）。 -->
+<div id="presetMask" class="mask hidden">
+  <div class="modal wide">
+    <h3 id="presetTitle">评审组合</h3>
+
+    <!-- 视图 A：列表 -->
+    <div id="presetListView">
+      <p class="hint">组合 = 「谁来评审」。生成说明与运行检查都只选组合，不再逐个勾模型 / agent。</p>
+      <div class="modal-actions" style="margin-top:0">
+        <button id="btnPresetNew" class="primary" type="button">新建组合</button>
+        <span class="spacer"></span>
+        <button id="btnPresetClose" class="ghost" type="button">关闭</button>
+      </div>
+      <div id="presetList"></div>
+    </div>
+
+    <!-- 视图 B：编辑 -->
+    <div id="presetEditView" class="hidden">
+      <div class="modal-actions" style="margin-top:0">
+        <button id="btnPresetBack" class="mini" type="button" title="返回列表（有未保存修改时会提示）">← 返回列表</button>
+        <span class="spacer"></span>
+        <span id="presetTeamChip" class="tool-main hidden" title="团队组合对所有人生效，仅管理员可修改">团队 · 保存后全员生效</span>
+      </div>
+
+      <!-- 引用失效的顶部提示条（B2）：编辑页必须第一眼就能看出「哪里坏了、为什么存不了」 -->
+      <div id="presetStaleBanner" class="msg hidden"></div>
+
+      <label for="presetName">名称</label>
+      <input id="presetName" type="text" maxlength="40" placeholder="例：严格评审（双模型 + 仲裁）">
+      <div id="presetNameMsg" class="msg"></div>
+
+      <label for="presetScope">可见范围</label>
+      <select id="presetScope">
+        <option value="personal">个人（仅自己可见）</option>
+        <option value="team">团队（全员可用，仅管理员可修改）</option>
+      </select>
+
+      <div class="sec-title preset-head">评审模型<span id="presetModelCount" class="preset-count"></span></div>
+      <div id="presetModelPicks" class="tool-picks"></div>
+
+      <div class="sec-title preset-head">本地 Agent<span id="presetAgentCount" class="preset-count"></span></div>
+      <div id="presetAgentPicks" class="tool-picks"></div>
+
+      <div id="presetToolsMsg" class="msg"></div>
+      <div id="presetToolsHint" class="hint"></div>
+
+      <div class="sec-title preset-head">说明侧行为（不影响 AI 检查）</div>
+      <label class="agent-switch" id="lblChkViaAgent" title="用本地 agent 深读仓库后撰写说明；同时才能生成流程图">
+        <input type="checkbox" id="chkViaAgent"><span>用本地 agent <b class="b">深读</b>（可同时出流程图）</span>
+      </label>
+      <div id="presetViaAgentHint" class="hint"></div>
+
+      <div class="sec-title preset-head">检查侧行为（仅并行多模型时生效）</div>
+      <label class="agent-switch hidden" id="lblChkArbitrator" title="多模型的近似重复发现由主模型终审合并">
+        <input type="checkbox" id="chkArbitrator"><span>LLM <b class="b">仲裁去重</b>（近似重复由主模型终审合并）</span>
+      </label>
+      <div id="presetArbHint" class="hint"></div>
+
+      <div id="presetFormMsg" class="hint"></div>
+      <div class="modal-actions preset-actions">
+        <button id="btnPresetSave" class="primary" type="button">保存</button>
+        <button id="btnPresetCancel" class="ghost" type="button">取消</button>
+        <span class="spacer"></span>
+        <!-- 删除只在「编辑已有组合」时动态创建（列表视图/新建视图里它没有意义，
+             也不该在静态 DOM 里出现 —— u5 的 A3 会扫静态危险按钮并要求先确认） -->
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- ============ v2.14.0：代码走读旅程用到的弹窗（复用 .mask / .modal 与 openModal/closeModal） ============ -->
 <!-- 基础知识点详情：按 full 各节 / arch 分层条 / why / where / link 渲染 -->
