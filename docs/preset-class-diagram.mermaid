@@ -1,0 +1,141 @@
+classDiagram
+    direction LR
+
+    class Preset {
+        +string id
+        +string name
+        +string scope
+        +string owner
+        +string[] models
+        +string[] agents
+        +bool viaAgent
+        +bool arbitrator
+        +string createdAt
+        +string updatedAt
+    }
+
+    class PresetCore {
+        <<pureFunctions>>
+        +newPresetId() string
+        +normalizePresetInput(input, opts) Result
+        +validateRefs(preset, catalog) MissingList
+        +presetToolIds(preset, kind) Result
+        +deriveMode(preset) string
+        +visibleTo(preset, user) bool
+        +findNameConflict(list, opts) PresetOrNull
+        +toDto(preset, user, catalog) object
+    }
+
+    class PresetStore {
+        <<storageAdapter>>
+        +list(user) Promise
+        +get(id) Promise
+        +save(input, user) Promise
+        +remove(id, user) Promise
+        +resolve(ref, user) Promise
+        +expand(ref, user, kind) Promise
+    }
+
+    class MetadataRepo {
+        <<interface>>
+        +put(collection, obj)
+        +get(collection, id)
+        +delete(collection, id)
+        +list(collection)
+        +setRoot(dataDir)
+    }
+
+    class JsonFileRepo {
+        <<default>>
+    }
+    class SqliteRepo
+    class PostgresRepo {
+        <<asyncImpl>>
+    }
+
+    class ToolCatalog {
+        <<toolPool>>
+        +modelToolEntries() ToolEntryList
+        +agentToolEntries() ToolEntryList
+    }
+
+    class ToolEntry {
+        +string id
+        +string kind
+        +string label
+        +object cfg
+    }
+
+    class TriggerService {
+        <<serviceLayer>>
+        +triggerExplain(input, ctx) Result
+        +triggerFindings(input, ctx) Result
+        +estimate(input, ctx) Result
+        +listPresets(ctx) Result
+        +buildRunConfigSnapshot(payload, opts) object
+    }
+
+    class Detector {
+        <<engine>>
+        +runFindings(payload)
+        +arbitratorOn bool
+    }
+
+    class Api {
+        <<httpLayer>>
+        +getPresets(user) Result
+        +savePreset(body, user) Result
+        +deletePreset(body, user) Result
+        +estimateWithPreset(body, user) Result
+        +respondTrigger(res, r)
+    }
+
+    class RoutePerms {
+        <<authMatrix>>
+    }
+
+    class McpTools {
+        <<mcpRegistry>>
+        +listPresets
+        +triggerExplainWithPreset
+        +triggerCheckWithPreset
+        +estimateWithPreset
+    }
+
+    class FrontendApp {
+        <<publicAppJs>>
+        +loadPresets()
+        +renderPresetPicker(kind)
+        +openPresetManager()
+        +savePresetForm()
+        +syncActionAvailability()
+        +doGenerate()
+        +doFindings()
+    }
+
+    class PresetManagerUI {
+        <<presetMask>>
+        +nameInput
+        +scopeSelect
+        +modelsChecklist
+        +agentsChecklist
+        +chkViaAgent
+        +chkArbitrator
+    }
+
+    Api --> PresetStore
+    Api --> TriggerService
+    TriggerService --> PresetStore
+    PresetStore ..> PresetCore
+    PresetStore ..> MetadataRepo
+    MetadataRepo <|.. JsonFileRepo
+    MetadataRepo <|.. SqliteRepo
+    MetadataRepo <|.. PostgresRepo
+    PresetStore ..> ToolCatalog
+    ToolCatalog *-- ToolEntry
+    PresetStore ..> Preset
+    McpTools --> TriggerService
+    Detector ..> Preset
+    FrontendApp --> Api
+    FrontendApp --> PresetManagerUI
+    RoutePerms ..> Api

@@ -276,6 +276,7 @@ function createTriggerService(deps) {
   "intent": "string?",                          // 文本
   "intentFile": "string?",                      // + 新增：服务器文件路径（dataDir/codeDir 内）
   "tools": { "explain": "string[]?" },
+  "preset": "string?（v2.18 新增：评审组合的名字或 ID ps_xxxxxxxx；传了即接管 tools/viaAgent/mode/arbitrator）",
   "skipDirs": "string[]?",
   "skipNonCode": "boolean?",
   "kbBranchPlan": "object?（git 知识库来源→分支；mr 模式拉源码后照常预检）",
@@ -301,6 +302,7 @@ function createTriggerService(deps) {
   "intent": "string?",
   "intentFile": "string?",                      // + 新增
   "tools": { "check": "string[]?" },
+  "preset": "string?（v2.18 新增：评审组合的名字或 ID；传了即接管 tools/mode/arbitrator）",
   "skipDirs": "string[]?",
   "skipNonCode": "boolean?",
   "kbBranchPlan": "object?",
@@ -313,8 +315,10 @@ function createTriggerService(deps) {
 **`TriggerResult` 联合类型**（REST 与 MCP 统一转成响应）：
 
 ```jsonc
-// 成功入队
-{ "ok": true, "jobId": "string", "key": "string" }
+// 成功入队（warnings / preset 为可选字段，没有就不出现 —— 老客户端无感）
+{ "ok": true, "jobId": "string", "key": "string",
+  "warnings": ["组合「严格评审」含 5 个工具，本次生成说明只用前 3 个（…）；运行 AI 检查不受影响"],
+  "preset": { "id": "ps_1a2b3c4d", "name": "严格评审", "scope": "team" } }
 // 说明：产物已存在且未强制（复用）
 { "ok": true, "reused": true, "key": "string" }
 // 幂等命中（同 idem 已在跑/已跑过）
@@ -325,9 +329,20 @@ function createTriggerService(deps) {
 { "ok": true, "needKbBranch": true, "missing": ["string"] }
 // 该 key 已有任务在跑
 { "ok": true, "activeJob": { "id","type","label","progress":[] } }
-// 失败
-{ "ok": false, "code": 400, "error": "..." }
+// 失败（reason/field/missing/preset 都属于「可路由」的机器可读信息，respondTrigger 原样透出）
+{ "ok": false, "code": 400, "error": "...", "reason": "PRESET_*", "field": "preset", "missing": [{"kind":"model","id":"m_x"}] }
 ```
+
+**评审组合（v2.18）相关的 reason 一览**：
+
+| reason | HTTP | 场景 |
+|---|---|---|
+| `PRESET_EMPTY` | 400 | `preset` 传了空串 / 只有空白 |
+| `PRESET_NOT_FOUND` | 400 | 名字或 ID 解析不到（**别人的 personal 组合也按不存在处理**，不泄漏存在性） |
+| `PRESET_NAME_AMBIGUOUS` | 400 | 同名的可见组合 ≥ 2 个（附 `candidates[]`，请改用组合 ID） |
+| `PRESET_STALE` | 400 | 组合引用的工具已失效（附 `missing[]` 与 `preset{id,name,scope}`）；**入队前**返回，不会留下半份产物 |
+| `PRESET_CONFLICT` | 400 | 同时传了 `preset` 与 `tools`/`viaAgent`/`mode`/`arbitrator`（不静默忽略） |
+| `PRESET_EMPTY_TOOLS` | 400 | 组合里没有任何工具（脏数据兜底） |
 
 ### 3.4 与现有 handler 的关系（重构原则）
 
@@ -425,6 +440,9 @@ curl -s -X POST http://127.0.0.1:8788/api/auth/login \
 | 7 | POST | `/api/external/estimate` | 触发前成本预评估（可选） | developer | **新增** |
 | 8 | GET | `/api/external/review-version` | 取历史某版本产物 | viewer | **新增** |
 | 9 | POST | `/api/external/review-restore` | 回退到历史某版本（可选诉求） | reviewer | **新增** |
+| 10 | GET | `/api/presets` | 列出**当前账号可见**的评审组合（含 mode/issues/canEdit） | viewer | **新增 v2.18** |
+| 11 | POST | `/api/presets/save` | 新建 / 修改组合（team 范围需 admin+） | developer | **新增 v2.18** |
+| 12 | POST | `/api/presets/delete` | 删除组合（team 范围需 admin+） | developer | **新增 v2.18** |
 
 > 说明：`/api/job`、`/api/jobs?key=` 已存在且够用（§8 已核对），不重复造；新增的 4/5/6 是"仓库 + 两个对比分支"口径的便捷入口（内部算 `storeKey` 后复用现有存储）。
 
@@ -465,6 +483,36 @@ curl -s -X POST http://127.0.0.1:8788/api/auth/login \
 请求体：见 §3.3 `FindingsInput`。
 
 响应体：同上（`reused` 仅说明链路有，检查链路无）。`mode` 三态 + `tools.check` 勾选优先的语义与现状一致。
+
+#### 4.3.2b 评审组合（`GET /api/presets` / `POST /api/presets/save` / `POST /api/presets/delete`）
+
+组合 = 「谁来评审」的具名打包（models / agents / viaAgent / arbitrator）。生成说明与运行检查**只选组合**，
+不再逐个勾模型 / agent；`preset` 参数接受**名字或组合 ID**。
+
+```jsonc
+// GET /api/presets → 200（只列当前账号可见的：personal 仅本人、team 全员）
+{ "presets": [ {
+  "id": "ps_1a2b3c4d", "name": "严格评审", "scope": "team", "owner": "zhangsan",
+  "models": ["main-model", "m_9f8e7d6c"], "agents": ["main-agent"],
+  "viaAgent": true, "arbitrator": true,
+  "mode": "parallel",                 // 由参与者推导（供 UI 显示），不落库
+  "canEdit": true,                     // personal 本人 / team 且 rank>=admin
+  "issues": [],                        // 空 = 可用；非空 = 引用失效（与触发侧同一处判定）
+  "createdAt": "…", "updatedAt": "…"
+} ] }
+
+// POST /api/presets/save  body: { id?, name, scope, models[], agents[], viaAgent?, arbitrator? }
+// 200
+{ "ok": true, "preset": { …同上 DTO… }, "normalized": { "arbitrator": false } }  // normalized 仅在服务端改写时出现
+
+// POST /api/presets/delete  body: { id } → { "ok": true, "id": "ps_1a2b3c4d" }
+```
+
+错误：`PRESET_NAME_REQUIRED`（空名/超 40 字）、`PRESET_NAME_INVALID`（控制字符）、`PRESET_NAME_TAKEN`（同名，附 `field:"name"` 与 `conflict{id,name,scope}`）、`PRESET_NO_TOOL`（一个工具都没选）、`PRESET_TOO_MANY`（> 6）、`PRESET_STALE`（引用失效，附 `missing[]`）、`PRESET_BAD_SCOPE`（scope 非 personal/team）、`PRESET_FORBIDDEN`（改他人 personal 或非 admin 改 team）、`PRESET_NOT_FOUND`（id 不存在或不可见）。
+
+> 保存口径：工具上限按**检查侧 6**；`arbitrator` 仅在 `models.length >= 2` 时保留（否则归一为 false 并回 `normalized`）；
+> 重名判定域 = **保存者可见集合**（个人比「我的 personal + 全部 team」，团队比全部），保证「能存上 ⇒ 之后按名解析一定唯一」。
+> 存储走 `meta` 的 `collection='presets'`（一项一个文件，原子写；切 `storage.metadata: postgres` 可跨实例共享团队组合）。
 
 #### 4.3.3 `GET /api/job?id=`（复用）
 
@@ -611,7 +659,13 @@ curl -s -X POST http://127.0.0.1:8788/api/auth/login \
 | `review_job_status` | `GET /api/external/status` | `{repo?,base?,target?,key?,jobId?}` | `{key, jobs, latest}` |
 | `review_findings` | `GET /api/external/findings` | `{repo,base,target,severity?,status?,limit?}` 或 `{key,...}` | `{key, summary, blockers, findings}` |
 | `review_history` | `GET /api/external/history` | `{repo,base,target}` | `{key, latest, runs}` |
-| `review_estimate` | `POST /api/external/estimate` | `{repo,base,target,kind,...}` | estimate JSON |
+| `review_estimate` | `POST /api/external/estimate` | `{repo,base,target,kind,preset?,...}` | estimate JSON（超 3 个时带 `warnings[]`） |
+| `list_presets` | `GET /api/presets` | `{}` | `{presets:[Dto]}`（含 `mode`/`issues`/`canEdit`） |
+
+> `review_trigger_explain` / `review_trigger_check` / `review_estimate` 的 `inputSchema` 都增了
+> `preset: {type:'string', description:'评审组合名或 ID（ps_xxxxxxxx）；可用 list_presets 查询'}`。
+> 传了 `preset` 就不要再传 `tools` / `viaAgent` / `mode` / `arbitrator`（会 400 `PRESET_CONFLICT`）。
+> MCP 不提供组合的写操作：写组合是管理动作，走 UI / 管理 API 更合适。
 
 `tools/list` 中每个 tool 的 `inputSchema` 用 JSON Schema 描述（与 §3.3 同源，保证 REST/MCP 契约一致）。
 

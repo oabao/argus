@@ -1,0 +1,90 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户(admin/owner)
+    participant FE as 前端 app.js
+    participant API as api.js
+    participant PS as PresetStore
+    participant CORE as core/presets.js
+    participant META as MetadataRepo
+    participant CAT as llm/agent 工具池
+    participant TR as trigger.js
+    participant Q as queue
+    participant DET as detector.js
+
+    Note over U,CAT: 阶段一 · 创建评审组合
+    U->>FE: 点「管理组合」→ 新建
+    FE->>API: GET /api/settings（已有接口，取工具池）
+    API-->>FE: reviewModels[] / reviewAgents[]（含 id、脱敏）
+    FE->>FE: 渲染组合表单（模型多选 / agent 多选）<br/>勾选 ≥2 个模型后显示「LLM 仲裁」
+    U->>FE: 填名称、scope=team、勾 2 模型 + 1 agent、开仲裁
+    FE->>API: POST /api/presets/save {name,scope,models,agents,viaAgent,arbitrator}
+    API->>API: routePerm('POST /api/presets/save')=developer<br/>再判 scope=team ⇒ rank>=admin
+    API->>PS: save(input, user)
+    PS->>CAT: modelToolEntries() / agentToolEntries()
+    PS->>CORE: normalizePresetInput + validateRefs
+    CORE-->>PS: {preset} 或 {error, field}
+    PS->>META: list('presets') ⇒ 名字冲突检查(可见集合内唯一)
+    META-->>PS: 已有组合[]
+    PS->>CORE: findNameConflict(...)
+    PS->>CORE: deriveMode(preset) ⇒ parallel / single / agent（不落库）
+    PS->>META: put('presets', preset)「data/meta/presets.ps_1a2b3c4d.json」
+    PS-->>API: {ok:true, preset: dto}
+    API-->>FE: 200 {ok, preset}
+    FE->>FE: 刷新组合列表 + 选中该组合
+
+    Note over FE,Q: 阶段二 · 生成入口只选组合
+    FE->>API: GET /api/presets
+    API->>PS: list(user)
+    PS->>META: list('presets') 「await（postgres 异步）」
+    PS->>CORE: visibleTo(preset,user) + validateRefs
+    PS-->>API: [{...,issues:[],canEdit}]
+    API-->>FE: 200 {presets:[...]}
+    alt 一个组合都没有
+        FE->>FE: btnGenerate / btnFindings 置灰<br/>提示「先创建评审组合」+ 去创建入口
+    else 选中组合含失效引用
+        FE->>FE: 按钮置灰 + 提示「引用的工具已失效，请修复组合」
+    else 正常
+        FE->>FE: 启用按钮，body 只带 preset（不再带 tools / viaAgent / arbitrator）
+    end
+
+    Note over FE,DET: 阶段三 · 触发 → 展开 → 评审
+    U->>FE: 点「生成 AI 说明」
+    FE->>API: POST /api/estimate {repo,base,target,kind:'explain',preset:'严格评审'}
+    API->>PS: resolve('严格评审', user)
+    PS->>META: get / list ⇒ ID 直查或按名匹配
+    PS-->>API: {ok, preset, missing}
+    API->>CORE: presetToolIds(preset,'explain')
+    CORE-->>API: {ids:[前3个], truncated:{total,used,dropped}}<br/>（超 3 个只提示、不报错，见 1.4.1）
+    API-->>FE: 200 est + warnings[]（黄字警示来源）
+    U->>FE: 确认生成
+    FE->>API: POST /api/generate {repo,base,target,preset:'严格评审',confirmCost:true,...}
+    API->>TR: triggerExplain(body, ctx{user,allowRepo,via:'api'})
+    TR->>PS: expand('严格评审', user, 'explain')
+    PS->>META: get / list
+    PS->>CAT: 池快照 ⇒ 逐 id 判存在性
+    alt 引用失效（模型/agent 已从池里删除）
+        PS-->>TR: {ok:false, code:400, reason:'PRESET_STALE', missing:[...]}
+        TR-->>API: 硬失败（不降级、不跳过）
+        API-->>FE: 400 {error:'组合「X」引用的工具已失效：m_xxx…请修复后重试', reason}
+        FE->>FE: 弹「去修复组合」
+    else 解析成功
+        PS-->>TR: {ok:true, preset, toolIds:[...], viaAgent, arbitrator, mode}
+        TR->>TR: payload.tools.explain = toolIds<br/>payload.viaAgent = preset.viaAgent<br/>（preset 存在时不带 arbitrator 键）
+        TR->>Q: enqueue('generate', payload, label)
+        TR->>TR: buildRunConfigSnapshot ⇒ runConfig.preset={id,name,scope}
+        TR->>API: appendRun(key,{jobId,runConfig}) 写 store.meta
+        TR-->>API: {ok:true, jobId, key, warnings?(说明侧超 3 个时的提示)}
+        API-->>FE: 200 {jobId,key}
+    end
+
+    Note over Q,DET: 阶段四 · 检查侧组合 → 并行 + 仲裁
+    FE->>API: POST /api/findings/generate {preset:'ps_1a2b3c4d',...}
+    API->>TR: triggerFindings(body, ctx)
+    TR->>PS: expand(ref, user, 'check')
+    PS-->>TR: {toolIds, mode:'parallel', arbitrator:true}
+    TR->>TR: payload.tools.check = toolIds<br/>payload.mode = deriveMode(preset)<br/>payload.arbitrator = preset.arbitrator
+    TR->>Q: enqueue('findings', payload, label)
+    Q->>DET: runFindings(payload)
+    DET->>DET: checkIds 非空 ⇒ 按 id 取 runner；effectiveMode=parallel
+    DET->>DET: arbitratorOn = effectiveMode==='parallel' &&<br/>(payload.arbitrator ?? settings.arbitratorEnabled)
+    DET-->>Q: 发现（含仲裁去重）
