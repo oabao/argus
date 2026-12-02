@@ -242,6 +242,35 @@ const STUB_JOB_TRUNC = {
     const BASE = 'http://127.0.0.1:' + port + '/';
     console.log('  · 实例端口：' + port + '（假模型端口：' + fake.port + '）');
 
+    // v2.18：并行已经不是工具条上的段控 —— 策略由「评审组合」推导。
+    // 等价路径：建一个含 2 个模型（主模型 + 副模型）的组合，再在检查确认窗的下拉里选它。
+    // 幂等：同名组合已存在就直接复用（本用例会换仓库反复进确认窗）。
+    let parallelPresetId = '';
+    const ensureParallelPreset = async () => {
+      if (parallelPresetId) return parallelPresetId;
+      const st = await httpJson(port, 'GET', '/api/settings');
+      let models = (((st.json || {}).reviewModels) || []).filter(m => m.enabled !== false).map(m => m.id).filter(Boolean);
+      if (!models.length) {
+        // settings.json 是直接写盘的（副模型还没有 id）→ 回写一次让后端补算稳定 id
+        await httpJson(port, 'POST', '/api/settings', st.json || {});
+        const st2 = await httpJson(port, 'GET', '/api/settings');
+        models = (((st2.json || {}).reviewModels) || []).filter(m => m.enabled !== false).map(m => m.id).filter(Boolean);
+      }
+      const list = await httpJson(port, 'GET', '/api/presets');
+      const hit = (((list.json || {}).presets) || []).find(p => p.name === '并行评审');
+      if (hit) { parallelPresetId = hit.id; return parallelPresetId; }
+      const saved = await httpJson(port, 'POST', '/api/presets/save', {
+        name: '并行评审', scope: 'personal', models: ['main-model'].concat(models).slice(0, 2),
+        agents: [], viaAgent: false, arbitrator: false
+      });
+      parallelPresetId = (((saved.json || {}).preset) || {}).id || '';
+      if (!parallelPresetId) throw new Error('建「并行评审」组合失败：' + saved.status + ' ' + saved.text);
+      console.log('  · 并行组合：' + parallelPresetId + '（' + JSON.stringify((saved.json.preset || {}).models) + '）');
+      return parallelPresetId;
+    };
+    // 页面在 bootstrap 时只拉一次组合列表 —— 先把组合建好，再打开页面，下拉里才有它
+    await ensureParallelPreset();
+
     browser = await chromium.launch({ headless: true, executablePath: EXE });
     const page = await browser.newPage({ viewport: { width: 1440, height: 950 } });
     const errs = [];
@@ -269,21 +298,27 @@ const STUB_JOB_TRUNC = {
         await page.click('#btnBarFold');
         await page.waitForTimeout(250);
       }
-      // 并行 ×2：主模型 + 副模型（两个都失败才是用户截图那种 2/2）
+      // 并行 ×2：主模型 + 副模型（两个都失败才是用户截图那种 2/2）。
+      // v2.18：不再点工具条段控（#fmParallel 已删除，策略由组合推导），
+      // 组合在 runFindings 打开确认窗后用 #fndPresetSelect 选。
       const masks = await visibleMasks();
       if (masks.length) throw new Error('换仓库后还开着遮罩，点不到工具条：' + masks.join(', '));
-      await page.click('#fmParallel');
-      await page.waitForTimeout(150);
-      const parallelOn = await page.evaluate(() =>
-        document.getElementById('fmParallel').classList.contains('active'));
-      if (!parallelOn) throw new Error('并行评审模式没切上');
-      await page.waitForTimeout(150);
     };
 
     // 走真实 UI 发起一次检查（确认窗 → 「没填背景」确认 → 提交）
     const runFindings = async () => {
+      const pid = await ensureParallelPreset();     // v2.18：等价于原来点「并行评审」
       await page.click('#btnFindings');
       await page.waitForFunction(() => !document.getElementById('fndGoMask').classList.contains('hidden'), null, { timeout: 10000 });
+      // 在确认窗的组合下拉里选中「并行评审」（策略由组合推导：2 个模型 → 并行）
+      await page.selectOption('#fndPresetSelect', pid);
+      await page.waitForTimeout(200);
+      const picked = await page.evaluate(() => ({
+        val: (document.getElementById('fndPresetSelect') || {}).value || '',
+        sum: (document.getElementById('fndPresetSummary') || {}).textContent || ''
+      }));
+      if (picked.val !== pid) throw new Error('组合没选上：' + JSON.stringify(picked));
+      if (!/并行/.test(picked.sum)) throw new Error('只读摘要没显示「并行」：' + JSON.stringify(picked));
       await page.waitForFunction(() => !document.getElementById('btnFndGo').disabled, null, { timeout: 20000 });
       await page.click('#btnFndGo');
       const warn = await page.waitForFunction(

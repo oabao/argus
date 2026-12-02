@@ -149,6 +149,16 @@ function cleanup() {
     }).then(r => r.json());
     check('站点工作目录已初始化', !!(init && init.ok), JSON.stringify(init));
 
+    // v2.18：生成/检查只选「评审组合」，而组合要引用可用工具 —— 不配模型时工具池为空，
+    // 首屏不会自动种组合，主按钮会按设计置灰（本用例要走到确认窗/分支弹窗，必须有一个组合）。
+    // 这里给一个**指向不可达端点**的模型：本用例验的是知识库分支握手，请求在入队前就返回 needKbBranch，
+    // 根本不会真的调用模型。
+    fs.mkdirSync(DATA, { recursive: true });
+    fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({
+      provider: 'custom', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'k-kbg', model: 'kbg-stub',
+      reviewModels: [], reviewAgents: [], agentEnabled: false
+    }, null, 2), 'utf8');
+
     browser = await chromium.launch({ headless: true, executablePath: EXE });
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     page = await ctx.newPage();

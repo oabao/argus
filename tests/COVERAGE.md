@@ -8,11 +8,11 @@
 
 ## 总览
 
-- 条目总数：**252**
-- 已覆盖 ✅ 251（100%） · 部分 ⚠️ 1 · 缺口 ❌ 0 · 人工 🔧 0
-- P0 条目 95 条：可跑 95 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
+- 条目总数：**288**
+- 已覆盖 ✅ 288（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
+- P0 条目 117 条：可跑 117 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
   注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。
-- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 252 条，不可跑 0 条（其中部分覆盖 1 条）——
+- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 288 条，不可跑 0 条（其中部分覆盖 0 条）——
   所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
 
 | 状态 | 含义 | 判定口径 |
@@ -26,25 +26,25 @@
 
 | 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 功能 | 103 | 102 | 1 | 0 | 0 | 0 |
+| 功能 | 134 | 134 | 0 | 0 | 0 | 0 |
 | UI布局 | 30 | 30 | 0 | 0 | 0 | 0 |
 | 准确性 | 46 | 46 | 0 | 0 | 0 | 0 |
 | 健壮性 | 32 | 32 | 0 | 0 | 0 | 0 |
 | 安全 | 25 | 25 | 0 | 0 | 0 | 0 |
 | 兼容 | 3 | 3 | 0 | 0 | 0 | 0 |
 | 发布 | 7 | 7 | 0 | 0 | 0 | 0 |
-| **合计** | 252 | 251 | 1 | 0 | 0 | 0 |
+| **合计** | 288 | 288 | 0 | 0 | 0 | 0 |
 
 ## 按区域
 
 | 区域 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 仓库接入 | 12 | 12 | 0 | 0 | 0 | 0 |
+| 仓库接入 | 14 | 14 | 0 | 0 | 0 | 0 |
 | 走读视图 | 15 | 15 | 0 | 0 | 0 | 0 |
-| AI 说明 | 25 | 24 | 1 | 0 | 0 | 0 |
+| AI 说明 | 27 | 27 | 0 | 0 | 0 | 0 |
 | 改动流程图 | 11 | 11 | 0 | 0 | 0 | 0 |
-| AI 评审发现 | 19 | 19 | 0 | 0 | 0 | 0 |
-| 走读旅程 | 15 | 15 | 0 | 0 | 0 | 0 |
+| AI 评审发现 | 23 | 23 | 0 | 0 | 0 | 0 |
+| 走读旅程 | 18 | 18 | 0 | 0 | 0 | 0 |
 | 协作 | 7 | 7 | 0 | 0 | 0 | 0 |
 | 知识库 | 8 | 8 | 0 | 0 | 0 | 0 |
 | 规则库 | 2 | 2 | 0 | 0 | 0 | 0 |
@@ -53,7 +53,7 @@
 | 团队与权限 | 17 | 17 | 0 | 0 | 0 | 0 |
 | 数据与部署 | 10 | 10 | 0 | 0 | 0 | 0 |
 | 评测台 | 5 | 5 | 0 | 0 | 0 | 0 |
-| UI 布局 | 29 | 29 | 0 | 0 | 0 | 0 |
+| UI 布局 | 30 | 30 | 0 | 0 | 0 | 0 |
 | 准确性 | 19 | 19 | 0 | 0 | 0 | 0 |
 | 健壮性 | 9 | 9 | 0 | 0 | 0 | 0 |
 | 安全 | 7 | 7 | 0 | 0 | 0 | 0 |
@@ -62,9 +62,13 @@
 | 接线与资产 | 7 | 7 | 0 | 0 | 0 | 0 |
 | 文档一致性 | 6 | 6 | 0 | 0 | 0 | 0 |
 | 组合覆盖 | 3 | 3 | 0 | 0 | 0 | 0 |
-| 本地 agent 桥接 | 2 | 2 | 0 | 0 | 0 | 0 |
+| 本地 agent 桥接 | 5 | 5 | 0 | 0 | 0 | 0 |
+| AI 说明 / AI 检查 | 1 | 1 | 0 | 0 | 0 | 0 |
+| 平台管理服务 | 4 | 4 | 0 | 0 | 0 | 0 |
+| API/MCP 外部触发 | 10 | 10 | 0 | 0 | 0 | 0 |
+| 评审组合 | 6 | 6 | 0 | 0 | 0 | 0 |
 
-## 仓库接入（12 条：✅12 ⚠️0 ❌0 🔧0）
+## 仓库接入（14 条：✅14 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -79,7 +83,9 @@
 | ACC-08 | Git 来源：代码目录留空落到 <站点>/repos；目标非空拒绝克隆并给两条路 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c7-gaps.js` | 目标目录已存在且非空 → 拒绝克隆并给出可行动提示；用户原文件未被改动 |
 | ACC-09 | 历史恢复 git 来源：先 fetch 更新；本地目录被删按原地址重克隆 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c15-history-git.js`<br>`tests/ui/u3-history.js` | c15 用本地 bare 仓库当远端、走产品自己的 /api/repo/prepare 真克隆造两条 git 来源历史：① 目录还在的恢复路径 —— fetch 前看不到 origin/hotfix，POST /api/repo/fetch 后 job done 且进度含「* [new branch] hotfix -> origin/hotfix」，证明真连了远端而不是空转回 ok；fetch 不动本地工作区；fetch 后按历史 base/target 重看差异 key 与历史项一致。② 目录被删 —— repoExists=false 但 gitUrl 仍在，prepare{gitUrl, workspace: source.codeDir} 200 且目标路径等于原 repo 路径，重克隆后仓库可用、历史 repoExists 恢复 true、同一 base/target 的 key 与历史项完全一致、/api/store 产物仍可读。另有边界（已存在 409 EXISTS、缺 gitUrl 400 NO_GITURL、删后 fetch 400、地址不可达 job failed）与 4 条前端契约静态断言（restoreFromHistory 真的按 repoExists 分派 fetch/prepare） |
 | ACC-10 | 首次引导：选站点工作目录 / 代码克隆目录 / 「用默认目录」，选完不再询问 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 只有 /api/site/init 的越界校验（security_test）；引导弹窗与「用默认目录」路径无 UI 用例。建议 u1-layout 或单独 ui_site.js |
+| BASE-DEFAULT | base 默认选仓库主分支（origin/HEAD → main/master → 当前分支），target 仍是当前分支 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u19-base-default.js` | 用户要求：仓库分支的 base 默认选择仓库的主分支。原实现把默认值写死成 'main'（applyRepo → fillBranches(...,'main')）：主分支叫 master/develop 时取不到 main → 退化成 sorted[0] = 当前分支（listBranches 把 current 置顶），而当前分支往往正是要评的 feature → base 与 target 撞车却不自知。修法：core/git.js 新增 detectDefaultBranch(repo,current,names)，按 ①git 记录的 refs/remotes/origin/HEAD（正常 clone 就有）→ ②其它 remote 的 HEAD → ③ 常见命名 main/master → ④ 当前分支 的顺序推断，只读不写；/api/repo 返回 defaultBranch；前端 applyRepo 用它做 base 默认值（回落 'main' 兼容旧服务端）。target 逻辑不动。u19 按 tests/acceptance/base-default-branch.md 写，8 条全绿：A1 main、A2 master（feature 提交更新也不能选它）、A3 origin/HEAD→develop、C1 无 remote 且无 main/master→当前分支、C2 target 不受影响、C3 单分支、B1/B2 刷新后仍是上次看的那一对（不被默认值覆盖）。注意用例刻意让仓库停在 feature 分支：若切回主分支，「当前分支」恰好等于主分支，未修的实现也会绿（假通过）。 |
 | HIST-02 | 历史记录刷新后仍在；删除一条不影响另一条 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u3-history.js` |  |
+| HISTORY-DEL | 历史记录支持单条删除：二次确认、真删产物与流程图、不影响其它历史 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u18-history-delete.js` | 用户实测：历史里堆了很多试过的分支组合，没有任何删除入口。后端本来就有 /api/store/clear（deleteReview + deleteFlowcharts，权限 reviewer），缺的是前端入口与参数校验。做法：①每条历史加「删除」按钮（含仓库路径失效的条目），点击先 confirm 并写清会删掉说明/发现/评论/流程图且无法恢复；②ev.stopPropagation 防止顺带触发整行的「恢复」；③删成功后从列表移除并 toast，删空显示空态；④后端 /api/store/clear 补两道闸：key 必须是 16 位 hex（否则 400，避免 storage 层 contained 抛错变 500）、loadStore 取不到就 404（此前静默 200 会让人以为删掉了）。u18 按 tests/acceptance/history-delete.md 写，19 条 0 跳过：A1 每行有入口、A2 确认文案说清删什么、A3 消失且服务端文件真删/重开不再出现、A4 取消不删、B1 产物文件删除、B2 流程图目录连带清理且不误删别的、B3 另一条不受影响、C1 点删除不触发恢复、C2 删后同一对分支是全新产物、C3 非法 key 400 与不存在 404。修复前 7 条红（无入口 + 静默 200），去掉 stopPropagation 的反向验证让 C1 与另外 3 条转红。 |
 
 ## 走读视图（15 条：✅15 ⚠️0 ❌0 🔧0）
 
@@ -101,11 +107,12 @@
 | VIEW-14 | 说明卡：悬停预览 / 点击钉住 / 再点取消 / 拖选文本不误触发 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js` | u9 对 #card 断言说明卡显隐状态机：悬停预览出现、点击钉住后移开鼠标不消失、再点取消钉住后移出即收；卡内 mouse down-move-up 拖选文本不会误收起卡片 |
 | VIEW-16 | 上下文行可继续展开（diff 折叠行加载更多） | 功能 | P2 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 文档承诺「上下文行可继续展开」，无用例（含折叠行展开后行号是否连续） |
 
-## AI 说明（25 条：✅24 ⚠️1 ❌0 🔧0）
+## AI 说明（27 条：✅27 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | AI-PARSE-01 | 从模型/agent 回答里抽 JSON：容忍工具调用轨迹里的花括号、代码围栏、多对象与截断 | 修复 | P0 | ✅ 已覆盖 | `app/test/extractjson_test.js`<br>`app/test/journey_test.js` | 线上事故：原实现取「第一个 { 到最后一个 }」，而 agent 回答会混出 [Claude Code] Bash：find … {} 之类轨迹 → 恒为 null → 走读旅程「填肉每批 0 处」「逐处导语全部缺失」，模型其实答得完整。改为围栏优先 + 括号配对扫描取最大可解析对象；整段是数组时返回 null（契约只认对象）。extractjson_test 10 条含事故原文；journey_test 34 条保持绿；填肉 0 处时进度日志会写出原因（非法 JSON / hunkId 被改写）。 |
+| AQA-01 | 生成说明后自动审稿，判「建议改进」自动按意见改写（可在生成前关闭） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c25-auto-critic.js` | 用户口径：人看到的第一版就该准确，不该「先生成→手动点审稿→手动点修正」。实现为队列串行 generate → critic(autoFix) → criticfix(rounds=1)，开关在成本确认窗「质量」里，默认开。两道护栏由 c25 钉住：① autoCritic=false 时绝不偷偷入队审稿（不白花调用费）；② 改写只在分数严格提高时写回（越改越差保留原稿，fixHandler 原有逻辑）。 |
 | EXP-01 | 模型直连 / 本地 agent 两种模式与来源标注 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | EXP-02 | 成本预估 + 高成本二次确认 + 服务端复核 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | EXP-03 | 生成范围：只补缺失 / 全部重算 / 仅此文件 | 功能 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
@@ -116,6 +123,7 @@
 | EXP-11 | 文件过滤：跳过目录 / 跳过非代码文档，说明与检查同口径、按仓库记忆 | 功能 | P0 | ✅ 已覆盖 | `tests/matrix/m1-shape-matrix.js`<br>`app/test/filter_test.js`<br>`app/test/ui_skipdir.js` | m1 用「过滤矩阵仓库」（docs/ 下 .py+.md、docs 外非代码文件）把四组开关拆开验：不开/只开 skipDirs/只开 skipNonCode/全开，每组三层证据（任务标签、进度播报「按过滤规则跳过 N 个文件（目录过滤 x、非代码文档 y）」、产物 hunk 集合）；N 只算被规则跳过的文件数、两条规则同时命中只算 1 次。同口径：假模型录制入参，说明与检查送进模型的**文件集合与 hunk 集合分别相等**，被过滤文件一次没进模型，两侧播报一字不差。口径备忘：.md 被 pathfilter 归为非代码（与 03-AI说明 一致），per-repo 记忆在浏览器 localStorage，服务端只有全局默认——纯前端回填归 ui_skipdir |
 | EXP-16 | 停止语义：当前文件跑完再停、已生成保留、可按「只补缺失」续跑 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_live_progress.js`<br>`app/test/job_background_test.js` |  |
 | EXP-19 | agent 读的必须是目标提交：工作区 / 临时 worktree / 建不出来如实告知 | 准确性 | P0 | ✅ 已覆盖 | `app/test/worktree_test.js` |  |
+| INTENT-SCOPE | 「本次改动背景」草稿按 (仓库+基准分支+目标分支) 隔离：切分支不串、切回来还在 | 修复 | P0 | ✅ 已覆盖 | `tests/ui/u17-intent-scope.js` | 用户实测（截图）：切了分支，成本确认窗里的「本次改动背景」还是上一个分支填的内容 → 把错误背景送进模型上下文，拿 A 分支的目标去评 B 分支的改动，必然出「偏离需求」类误报。根因：浏览器端草稿记忆只按仓库存（localStorage 键 crv_intent:<repo>），切分支照样命中。修法：键扩成 crv_intent:<repo>::<base>::<target>，读写 5 处调用点全部带分支（生成窗 / 检查窗 / currentIntent 兜底 / 两处写入）；旧键不再读取并顺手清掉（分不清所属分支，宁可空着让用户重填）。服务端 meta.intent 本来按 key(repo,base,target) 隔离，不受影响。u17 按 tests/acceptance/intent-scope.md 写（10 通过 1 跳过）：A1 切分支为空、C1 不填直接生成时发给服务端的 intent 为空（并旁证系统确实提醒过「没填背景」）、A2 切回恢复、D1 同分支不清空、B1/B2 检查侧与生成侧一致且共用一份。修复前 A1/C1/B1 三条红，即为反向验证。A3（只换 base）因测试仓库只有一个 base 无法构造，已在用例里显式 skip 并注明由键含 base 字段保证。 |
 | CTX-01 | 追问/划词的上下文完整性：划词追问带该处改动上下文、截断如实标注、选区超限有提示 | 修复 | P1 | ✅ 已覆盖 | `tests/checks/c17-agent-context.js` | 用户实测疑问：划词追问传给后端的只有选中几行，上下文可能不全。核实：sel 产物原来只存 {file,lines,hunkHeader,code}，hunkContext 首次分析后即丢；客户端 hunkContextOf 固定取 hunk 头 120 行再截 1600 字符，提示词却写「完整改动」；说明卡追问的大 hunk（>120 行）不标注截断；选区超 80 行/6000 字符静默无反应。修法：sel 存 hunkContext；sel-ask 的模型消息带【该处改动的上下文】；上下文围绕选区取（200 行/6000 字符）并回报 total/shown，prompt 写「共 N 行、仅前 M 行」；/api/ask 同样标注 ctx.truncated；超限改为 toast 提示。c17 用假模型端点抓请求体断言。 |
 | EXP-06 | 本次改动背景注入 + 超长提炼 + 与代码冲突以代码为准 | 功能 | P1 | ✅ 已覆盖 | `app/test/intent_test.js` |  |
 | EXP-07 | 说明卡：追问 / 划词 / 实时解读 / 保存为正式说明 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
@@ -129,7 +137,7 @@
 | EXP-21 | 单处「按意见重写」出建议稿不覆盖原文，点「采用此稿」才写回 | 功能 | P1 | ✅ 已覆盖 | `app/test/critic_test.js` |  |
 | VER-01 | 说明的多版本：编辑/重新生成/保存为正式说明都追加版本，默认最新、历史只读、可恢复（老产物自动折 v1） | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c18-versions.js` | 只追加不覆盖：note/edit 追加 manual 版本；note/version 只切「当前查看」（历史不动）；note/restore 把老版本复制成新版本（via=restore）；同内容重复保存不刷版本号；/api/hunk/keep 与生成/重新生成走同一套 appendNoteVersion（explainer._mergeSave 已改）。老产物（只有 body）由 contract.ensureStoreShape → core/versions.ensureStoreVersions 在读取路径自动折成 v1，不改写磁盘。c18 断言 16 条（含 version 越界 400、viewer 403）。 |
 | ASKHIST-01 | 追问带上多少轮历史可配置（settings.askHistoryMax：默认 6、非法回落 6、上限 20，/api/ask 与 /api/sel-ask 同口径） | 功能 | P2 | ✅ 已覆盖 | `tests/checks/c19-ask-history.js` | TDD 五步产出：先写用例（只动 tests/）→ 人工确认冻结 → 跑红（5/10 失败）→ agent 生成实现（只动 app/src/http/api.js）→ 跑绿（52 组 0 失败）。实现为 askHistoryMaxOf(llm)：Number 解析失败/小于 1 回落 6，上限 20。跑绿时曾被 g3 守卫拦下（静默 catch），回喂后补了 silent-ok 注释。 |
-| EXP-14 | 复用本地 agent 会话：换提交自动换会话 / 24h / 10 次 / 加锁 / 失败退回 | 功能 | P2 | ⚠️ 部分 | `tests/checks/c10-ops.js` | c10-ops 已覆盖本仓库内的全部判据：开关可保存回读、engine/agent.js 真的消费 agentSessionReuse（不是死开关）、24h 与 10 次两个失效上限、换提交（sessionKey 变）换会话、sessionLocks 加锁。**剩下的「桥接把 sessionId 落成 CLI 的 --resume」不在本仓库**——那段跑在 local-agent 桥接服务（8790 端口，独立部署，~/.gde-agent/config.json）里，需要真实 agent CLI 才能验，所以保持 P2 部分覆盖：这是仓库边界，不是没写用例。 |
+| EXP-14 | 复用本地 agent 会话：换提交自动换会话 / 24h / 10 次 / 加锁 / 失败退回 | 功能 | P2 | ✅ 已覆盖 | `tests/checks/c10-ops.js`<br>`tests/checks/c33-bridge-session.js` | c10-ops 已覆盖本仓库内的全部判据：开关可保存回读、engine/agent.js 真的消费 agentSessionReuse（不是死开关）、24h 与 10 次两个失效上限、换提交（sessionKey 变）换会话、sessionLocks 加锁。sessionArgs 纯函数单测（tests/checks/c33-bridge-session.js）覆盖 sessionId→CLI 参数映射（claude/costrict 的 csc 与 cs 两形态/opencode/dsh + 空 sessionId），端到端会话恢复效果属 CLI 集成、非单测范畴。 |
 
 ## 改动流程图（11 条：✅11 ⚠️0 ❌0 🔧0）
 
@@ -147,10 +155,11 @@
 | FLOW-11 | 生命周期：说明重建则流程图同步重建；orphan/清空产物时删除，不留「新说明+旧图」 | 准确性 | P1 | ✅ 已覆盖 | `tests/checks/c7-gaps.js` | 清空产物后 data/flowcharts/<key>/<hunk>.html 一并删除（不留「新说明 + 旧图」） |
 | FLOW-07 | 抽屉「⌖ 回到改动行」浮出条件；Esc 先清搜索再关抽屉 | 功能 | P2 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 键盘与锚点交互无用例 |
 
-## AI 评审发现（19 条：✅19 ⚠️0 ❌0 🔧0）
+## AI 评审发现（23 条：✅23 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
+| AQA-02 | 检查完自动让 agent 复核「证据不足」的发现：无证据/有反证的不作为问题呈现，但过滤必须可查 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c26-suppressed.js` | 用户口径：上下文缺失的不要作为问题呈现（不是降级、不是标待核对）。实现：检查收尾对 confidence<high 或 evidence 摘不出『文件:行号』的 draft 发现逐条 verifyOne（只用本地 agent，不用模型自证；agent 不可用整轮跳过并说明），R1 反证→refuted、R2 无证据→unverified，两者都打 suppressed 标记（不删数据）；解析失败（unverified 技术故障）不 suppress。契约层把 suppressed 加进 validateFinding 白名单，findingsSummary 的 total/bySeverity/open 排除它、单列 suppressed 与 suppressedAll，前端发现清单底部给『已自动复核过滤 N 条』折叠区并可点开看证据链。 |
 | FND-01 | 单模型/并行/纯 agent 三种模式 | 功能 | P0 | ✅ 已覆盖 | `app/test/findings_mode_test.js` |  |
 | FND-02 | 契约校验：非法输出拒收并重试 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | FND-04 | 人守门：采纳/驳回/重开 + 处置留痕 | 功能 | P0 | ✅ 已覆盖 | `app/test/consistency_test.js` |  |
@@ -159,19 +168,22 @@
 | FND-07 | 失败摘要 + 只重试失败文件 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_findings_fail.js` |  |
 | FND-10 | 失败原因归类人话（连不上/鉴权/404/限流/5xx/超时/桥接/契约）且凭据打码 | 安全 | P0 | ✅ 已覆盖 | `app/test/findings_fail_test.js` |  |
 | FND-11 | 「重试这 N 个文件」只重查失败、旧发现不删、成功后整体替换 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_findings_fail.js` |  |
+| FND-14 | 检查提示词按执行者分版：agent 必须读仓库核实，模型直连上下文缺失一律不报 | 修复 | P0 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 2026-11-26 用户反馈：一条「严重」发现的依据写着「未在本次 diff 中给出」，追问为何说扫全库。根因是提示词对模型直连也写着「你有权读取仓库/必须结合全库代码」，而模型没有读取能力。现按执行者分版：agent 版保留全库取证与反例搜索；模型版如实声明材料范围，且上下文缺失的条目**一律不报**（不是降级 minor）；落库前再兜一道 ctxGap 过滤。c9 的 PROMPT-01~06 钉住两版差异，并抓真实请求体防 via 传错 |
 | VFY-01 | 复核一条发现：隔离上下文的质疑方去仓库取证，命中反例则降级并保留原级别 | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c13-verify-api.js` | c13 端到端：verification 落盘（含 counter/commands/premises/rule），blocker→major，severity 仍保留原值可追溯 |
 | VFY-02 | 复核的权限边界：viewer 403、reviewer 可用 | 安全 | P0 | ✅ 已覆盖 | `tests/checks/c13-verify-api.js`<br>`tests/checks/c3-authz.js` | c13 实测 viewer 403 / reviewer 200；c3 的权限矩阵也覆盖该路由 |
 | VFY-03 | 复核失败（模型不可用/输出非 JSON）逐条降级为 unverified，不 5xx、不改级别 | 健壮性 | P0 | ✅ 已覆盖 | `tests/checks/c12-verify.js`<br>`tests/checks/c13-verify-api.js` | c12 的 R0 分支 + c13 的模型不可用实测：宁可不判，也不乱降 |
 | VFY-04 | 判定规则确定：R1 反例→降一档 / R2 前提未验证→上限 major / R3 无证据→不改级别 / R4 有据→维持 | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c12-verify.js` | c12 31 条纯函数断言；同一输入两次判定完全一致（不依赖模型，可复现） |
 | AI-FIND-02 | 发现「依据」的长度契约：上限 600 字符，超长截断必须留痕（末尾 … + 界面提示），不静默切半句 | 修复 | P1 | ✅ 已覆盖 | `app/test/diffparse_test.js` | 线上反馈：发现详情的「原始依据」停在「…明确写『等」，用户以为界面没渲染完。根因是契约层 evidence 按 200 字符 cleanStr 硬切、不加省略号。修法：新增 cleanText（截断补 …），evidence 上限 600、提示词口径 200→300 字（给模型留超写空间）；description/suggestion/title 同样改为留痕截断；界面在依据以 … 结尾时显示「依据超长，已截断（悬停可看全部）」并加 title。diffparse_test 断言：300 字完整保留、900 字截到 600 且以 … 结尾。 |
+| FIND-ACT | 说明卡里的发现条目：整条可进详情、一键引用走引用条（不塞满输入框、不冲掉草稿） | 修复 | P1 | ✅ 已覆盖 | `tests/ui/u16-card-find-actions.js` | 用户实测两处：①放大态左栏点「详情 ›」没反应；②点「引用到追问」把整条发现（标题/位置/问题/依据/建议/指令）一股脑塞进输入框，用户还要补自己的问题，前面压一大坨，还会冲掉已打的字。根因：①bindCardFindings 只选 .card-finding（常态说明卡），放大态左栏条目 class 是 .exp-find → 整条与「详情 ›」都没绑事件；②quoteFinding 直接 input.value = 整段。做法：绑定扩到 .card-finding,.exp-find（两种形态 data-find-hid/li 一致）；引用改为 setCardRef({kind:'finding', text:完整内容, label:'【严重度·类别】标题 · 文件'})，引用条只显示一行摘要、全文挂 title，输入框留空或保留用户草稿；发送时按类型拼装（新增 buildAskQuestion）。顺带修掉两个既有问题：原来「AI 说明」也被套 ``` 代码围栏发给模型；withCardRef 是从未被调用的死代码，与 doAsk 内联拼装是两份口径，现已收敛成 buildAskQuestion 一份。u16 15 条（详情可开、输入框留空、摘要一行、title 有全文、草稿不被冲、/api/ask 请求体含完整内容且只有一段材料、发送后清空）。 v2.15.49 复盘后改成**事件委托**（治本）：病根是「同一语义两份渲染，各自按自己的 class 重新绑定」——v2.15.46 只改了常态 .card-finding，放大态 .exp-find 漏绑；而 u8 只覆盖常态，测试也拦不住。现在在 #card 上委托一次、按属性（data-find-hid + data-find-li）找条目，任何新增形态只要带这两个属性就自动可用，不再依赖「某个 render 记得调用绑定」（幂等，重复调用不重复绑）。u16 新增一条断言直接验这个机制：现插一个「假想的新形态」节点，点击应能打开详情。 v2.15.50：用户要求「不准跟着实现写」。补 tests/acceptance/{README,card-find-actions}.md（模板 + 24 条用户视角验收点 + 形态矩阵），u16 按清单重写为 31 条（断言名带编号，定位改用 data-find-hid 属性 + 按钮文案，不认实现里的 class）。清单首跑即抓出 E1：常态卡显示已驳回的发现、放大态不显示（两处过滤口径不一致），已统一为「驳回的与自动过滤的都不算本处发现」。三处反向验证（改回漏绑 → A4/A7 红；改回塞满输入框 → A6/C1/C3/C4/C5 红；改回旧过滤 → E1 红），证明断言抓得住问题而非给实现背书。 |
 | FND-03 | 跨评审器合并 + detectedBy 共识标注 + LLM 仲裁 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | FND-08 | 副模型可单独测连（主模型通 ≠ 副模型可用） | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | c9 实跑：POST /api/llm/test 带 testTarget=reviewModel + reviewModelId → ok=true（主模型通不代表副模型可用，这条单独测副模型） |
 | FND-09 | 大文件自动分批（每批 2 处改动）避免输出截断漏评 | 健壮性 | P1 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 单文件 5 处改动 → 拆成多批调用（实测 6 次请求 ≥2），不是一次塞爆 |
 | FND-13 | 评审策略段控三档：「本地 agent」档仅在开启 agent 时出现 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 按钮 display:none 的逻辑无断言；属权限/配置态可见性 |
+| RERUN-01 | 重跑检查时旧发现的去留：成功文件整体替换（不残留）、失败文件保留并明说、消失锚点清掉 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c29-rerun-replace.js` | 用户提问：「重新运行 AI 检查时会删掉之前的重新触发吗，老的会不会残留？因为之前的可能有问题」。语义（c29 12 条钉住）：①该文件检查成功 → 先 delete 该文件所有 hunk 的旧发现，再写本轮结果（重查=替换，不叠加），新结果 0 条时旧的全清；②检查失败（超时/连不上/鉴权）→ 旧发现原样保留，进度明说「这些文件的旧发现未被改动，可重试」——不允许「检查失败=问题清空」；③本轮 diff 里已消失的 hunk → 发现清掉；④已采纳/驳回的发现同样被替换（重查不按处置状态豁免），但采纳时落的评审评论存于 store.comments，不随发现消失；⑤suppressed（自动复核过滤）属于发现对象，替换时不留残影。替换粒度是**文件**，所以「重跑后还有旧发现」只会发生在检查没成功的文件上。用例里 hunkId 用 anchor.computeHunkId 算，并额外断言「算出的 id 与引擎落库的 id 一致」——否则替换分支命中不了，用例会假通过。 ⑥边界：fileFailed 只在「全部评审器失败/全部批次失败」时为真，所以「部分评审器失败」（1 个说 0 条 + 1 个挂了）仍按成功侧结果整体替换 —— 旧发现被清，进度里必须出现「⚠ 部分评审器失败」。用户问的「上一轮报问题、这一轮没发现」正是这一路径：只要该文件这次检查成功（含部分失败），旧问题就被删除，界面显示「✓ 未发现问题」。用例 15 条。 |
 | VER-02 | 检查发现的版本：编辑标题/说明/依据追加版本、可切历史只读、可恢复；重查按标题续链 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c18-versions.js` | finding/edit 只允许改 title/description/evidence/suggestion（严重度/分类属模型结论不动），追加 manual 版本；finding/version、finding/restore 同说明口径；序号越界 400（列表刷新后不会改错条目）。重查时 mergeFindingList 按「标题归一化」把新旧发现对上，同一问题续链、新问题从 v1 起。权限：说明编辑 developer（与追问同），发现编辑 reviewer（与处置同）—— c18 覆盖 developer 可改说明但改发现 403、viewer 改说明 403。 |
 | FND-12 | LLM 仲裁：近似重复交主模型终审、失败回退确定性合并不丢发现 | 功能 | P2 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 仲裁关：提示词无仲裁要求；仲裁开 + 并行两评审器 → 调用数从 2 增到 ≥3（真的多发了合并请求） |
 
-## 走读旅程（15 条：✅15 ⚠️0 ❌0 🔧0）
+## 走读旅程（18 条：✅18 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -190,6 +202,9 @@
 | JR-13 | 排队按评审记：切仓库回来仍在、换评审不串 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey_queue.js` |  |
 | JR-14 | 上千处改动全量展示，缩放只改呈现密度不分页不截断 | 健壮性 | P1 | ✅ 已覆盖 | `tests/checks/c8-gaps.js` | 1000 处改动：totalHunks=1000、旅程节点 1000 个、id 无重复、strict 1:1，降级来源如实标注 |
 | JR-15 | 旅程接口权限：读 viewer / 写（generate\|order\|progress）developer | 安全 | P1 | ✅ 已覆盖 | `tests/checks/c3-authz.js` | c3「旅程权限」小节 10 条：GET /api/journey viewer 可读，generate/order/progress viewer 403、developer 通过 |
+| JR-16 | 模型/agent 输出容错：骨架回答被截断时救回顺序、填肉节点键名被改写仍能对上 | 功能 | P1 | ✅ 已覆盖 | `app/test/journey_test.js` | 真实故障（33 处改动的评审）：① 骨架回答被 max_tokens 截断 → JSON 不完整 → 整条链路降级 order-by-path，33 个节点标题全退回改动摘要，可 order 明明就在那段文本里；② 填肉两批都 0/12，因为模型把 hunkId 写成 "5cc0c136（src/app.js:12）"，旧代码只认严格相等的键。修法：salvageOrder() 用 pickIds() 按出现顺序捡出「属于本次的」id（只照抄、不推断），救回后标 partial-order 而非 order-by-path，进度里写「已从文本里救回 N/M 步」；normalizeNodesPayload() 依次尝试严格键→去空白引号→值里的 id/hunkId/hunk→键内 8 位 id（大小写不敏感），nodes 为数组/序数键也能对齐，全批对不上时把模型实际用的键名带进进度。journey_test 38 条（新增 4 组）。 |
+| JR-17 | 真实 agent 下的质量：禁止 agent 读工作区（版本不一致）、批内上限压到 6/20、节点模块名归一到骨架模块 | 功能 | P1 | ✅ 已覆盖 | `app/test/journey_test.js` | 用户反馈「走读旅程效果一直不好」，用真实 agent(claude)+真实模型(deepseek-flash) 在 /Users/zmb/study/starrocks 上（base origin/3.5.12_hotfix_20260210 → target ..._20260211，32 文件/65 处改动）复现并定位三件事：① agent 工作区是 4.0.11，diff 来自 3.5.12 hotfix，它 Grep 后得出「当前 HEAD 搜不到这些符号」并回解释而非 JSON（每次 14~20 步工具调用、30~117 秒）；② 填肉一批 12 处只写 4~7 处，60% 节点退回 header 摘要（patched 27/65）；③ 骨架给 6 个中文模块名、填肉写路径名 → 模块全被 normalizeModules 丢掉（0 个），36 个节点落「未归类」。修法：提示词加 NO_EXPLORE_NOTE（只用给定片段、不用工具）+ why 必填；BATCH_SIZE 12→6、SKELETON_BATCH 60→20；批内骨架失败重试一次；normalizeModules 不再丢弃未被引用的模块；alignModules/dirKeyOf 把节点模块名归一到骨架模块（完全一致→互相包含→路径包含→所在目录）。实测对比：骨架失败批 1→0、patched 27→10、模块 0→17（归一后收敛）、单次调用 30~117s→4~22s。 |
+| JR-18 | 填肉按「处数+字符预算」组批：19KB 的大批会让 agent 超时，patched 归零 | 功能 | P1 | ✅ 已覆盖 | `app/test/journey_test.js` | 用户指出「10/65 还是有 10 个失败」（其实是 10 个节点退回摘要）。查真实日志：第 9 批 diffText=19476 字符 → agent 超时 240s（6 处全丢），第 7 批 14542 字符 → 只写回 2/6，合计正好 10。根因是按「处数」组批不保证输入规模。修法：planMeatBatches(list, maxCount=6, maxChars=6000) 按字符预算切批（单个超 4000 字符的 hunk 独占一批并截断标注），MEAT_BATCH_CHARS 可被 CRG_MEAT_CHARS 覆盖。实测同一 diff：15 批全部 100%（6/6、3/3、2/2…），patched 0/65、模块 9 个（5 骨架名 + fe/be/docs/test）、未归类 0、耗时 226s。另：alignModules 的目录兜底加收敛——目录分组 >8 时退化为一级目录，避免 26 个碎片模块。 |
 
 ## 协作（7 条：✅7 ⚠️0 ❌0 🔧0）
 
@@ -295,7 +310,7 @@
 | BENCH-03 | 评委匿名 A/B/C + 逐处乱序；映射只存评分记录 | 准确性 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
 | BENCH-04 | 六维权重归一化 / 存为默认 / 报告内实时重算不改归档 | 准确性 | P2 | ✅ 已覆盖 | `app/test/bench_test.js` |  |
 
-## UI 布局（29 条：✅29 ⚠️0 ❌0 🔧0）
+## UI 布局（30 条：✅30 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -304,6 +319,7 @@
 | UI-01 | 三档视口（1440/1024/768）关键区块可见且不重叠 | UI布局 | P0 | ✅ 已覆盖 | `tests/ui/u1-layout.js` | u1 实跑 61 通过 / 0 失败 / 3 跳过：每视口 3 条（三区块可见且有面积 / 两两交集面积=0 允许 1px / 主内容区无越界）+ 整页不横向溢出（1440=1440、1024=1024、768=768）。3 条 skip 是无任务时 #jobBar 高 0 的条件跳过 |
 | UI-18 | 放大态位置锁：说明卡/划词卡放大后永远居中在视口内，不会被内联坐标顶出屏幕（含隐藏重开、缩窗、Esc 回原位） | 修复 | P0 | ✅ 已覆盖 | `tests/ui/u12-card-expand.js` | 线上事故：放大态用 left:50%+translate(-50%,-50%) 居中时，任何一条路径写入内联 left/top 都会让卡片先移到该坐标再被 translate 拉走半个身位 → 整卡跑到视口左上角外，标题栏（含 ✕ / 收回）不可见，且放大态按设计禁止拖动 → 用户拖不回来也关不掉。修法三条腿：① styles.css 用 inset:0+margin:auto 居中并 !important 锁死位置（不再依赖位移变换）；② 隐藏统一走 hideCard()，隐藏前先收回放大态（划词小按钮压卡片 / 钉住取消后鼠标移开 / 点 ✕ / 仅生成此文件 / 清除记录 / 评论此改动 等 8 处调用点）；③ showCard 与 reanchorCard 在放大态下绝不写内联 left/top。EXP-46/47/48 从结果验：强写脏内联仍居中（120,36 1200×828）、隐藏再叫回 inline 为空、✕ 关闭不残留 expanded。 |
 | UI-19 | 常态说明卡（420px 浮层）长正文可滚动，不被 overflow:hidden 裁断 | 修复 | P0 | ✅ 已覆盖 | `tests/ui/u12-card-expand.js` | 线上事故：v2.15.24 为放大态加了 .card-split 骨架，但常态把它写成 display:block —— .card-main 高度变成内容高度，.card-body 的 flex:1 1 auto + overflow:auto 全部失效，且 #card 是 overflow:hidden：长说明既没有滚动条又被一裁到底，用户看到「无法滚动」。修法：常态 .card-split 保持 flex column（min-height:0/min-width:0），放大态显式 flex-direction:row，保证 card→split→main→body 的 flex 高度链完整。u12 EXP-49：塞 30 段正文后 scrollHeight>clientHeight 且滚轮能改 scrollTop，卡片自身溢出为 0。 |
+| CARD-01 | 说明卡：审稿意见很长时不得把说明挤掉，两块各自可滚 | 修复 | P1 | ✅ 已覆盖 | `tests/checks/c24-card-layout.js` | 2026-11-26 用户报「审稿之后说明看不到了、也不能滑动」。根因：审稿块没有 flex 限高，作为 .card-main 的 flex item 时 min-height:auto 不肯收缩，把 #cardBody 压到 48px 以下；#card 又是 overflow:hidden，说明滚不动（高度不够）、审稿也滚不动（visible）→ 整卡卡死。c24 把真实 styles.css 套在还原的 DOM 上，用无头浏览器量高度，并含「放大态不得出现嵌套滚动」的反向断言 |
 | CTRL-03 | 27 个遮罩/弹窗：可通过入口打开、三种方式关闭、关闭后主区恢复可点 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js` | u5 每条遮罩三类断言：① 能通过真实入口打开且可见有面积；② 背景不可点 = 视口中心被 elementFromPoint().closest(".mask") 判定的**这一层或打开它之前的父弹窗**拦下，且在它自己矩形内取点命中非零（父子流程允许、别的遮罩插进来算失败）；③ 三种关闭（右上 × / Esc / 点遮罩空洞）都能关，关掉后主区中心不再落在任何 .mask 内。非模态抽屉（jrDrawer）单列：判「不覆盖文件树/差异区」而不是「有遮罩拦住」。登录/站点目录两个设计上不许关的如实跳过。原 Q-03 的两处误报根因（drawer 非模态、treeMask 中心命中父弹窗行）已修，豁免正则已删 |
 | CTRL-04 | 79 个输入框/下拉：有提示或 label、密码不明文、越界值有提示 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js` |  |
 | CTRL-05 | 空状态不塌：未加载差异/无说明/旅程空/报告空/知识库空 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u5-controls.js` |  |
@@ -429,12 +445,56 @@
 | PAIR-02 | 旅程 × 过滤 × 知识库交叉：节点集合 == 过滤后改动集合 | 准确性 | P0 | ✅ 已覆盖 | `tests/matrix/m3-pairwise.js` |  |
 | PAIR-03 | UI 状态组合（主题×视口×抽屉×说明卡）无遮挡、无横向溢出 | UI布局 | P1 | ✅ 已覆盖 | `tests/ui/u11-layering-combos.js`<br>`tests/matrix/m3-pairwise.js` | u11 跑 16 组（浅/深 × 1440/768 × 抽屉收/展 × 卡关/开）：① 无横向溢出（scrollWidth ≤ innerWidth+1）；② 关键区块不重叠且页脚贴底（≤900 按纵向判「文件树底 ≤ diff 顶」，>900 按横排判「文件树右缘 ≤ diff 左缘」）；③ 抽屉/说明卡不压住文件树（窄屏判「抽屉顶 ≥ 文件树底 + 不越出视口右缘」）；④ 主题生效且 5 个取样点对比度 ≥3:1（实测浅 6.49 / 深 6.57），无白字白底。另加两条产品缺陷回归断言：抽屉展开后 diff ≥300px 且抽屉不越界、缩窗后已打开的说明卡仍在视口内 |
 
-## 本地 agent 桥接（2 条：✅2 ⚠️0 ❌0 🔧0）
+## 本地 agent 桥接（5 条：✅5 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| AG-01 | 桥接脚本路径解析顺序（设置 > 环境变量 > config.yaml > 自动探测），找不到时报错可自解释并自动拉起成功 | 修复 | P0 | ✅ 已覆盖 | `app/test/agent_bridge_test.js` | 线上问题：桥接脚本放在另一个项目目录时，原探测只认 config.yaml + 两个写死相对路径 → 必然落空 → 每次解读静默退回模型直连，界面只闪一条「没找到本地 agent 桥接脚本」。修法：新增设置项「桥接脚本路径」（settings.agentScript）+ 环境变量 GDE_BRIDGE_SCRIPT，候选列表按「设置 → 环境变量 → config.yaml → 包内 local-agent → 同级 gitlab-diff-explainer → cwd」解析，且每次调用重新读设置（改完立即生效）；找不到时错误文案给出「去哪填」+「已尝试哪些路径」，/api/agent/status 额外回传 script 便于排障。agent_bridge_test 5 条：设置生效并自动拉起（autoStarted=true、/status 读到 agents）、已在跑不重复 spawn、设置路径失效回退 config、全找不到时报错含设置指引与已尝试路径、环境变量可用。 |
+| AG-01 | 桥接脚本路径解析顺序（设置 > 环境变量 > config.yaml > 自动探测），找不到时报错可自解释并自动拉起成功 | 修复 | P0 | ✅ 已覆盖 | `app/test/agent_bridge_test.js` | 线上问题：桥接脚本放在另一个项目目录时，原探测只认 config.yaml + 两个写死相对路径 → 必然落空 → 每次解读静默退回模型直连，界面只闪一条「没找到本地 agent 桥接脚本」。修法：新增设置项「桥接脚本路径」（settings.agentScript）+ 环境变量 GDE_BRIDGE_SCRIPT，候选列表按「设置 → 环境变量 → config.yaml → 包内 local-agent → 同级 gitlab-diff-explainer → cwd」解析，且每次调用重新读设置（改完立即生效）；找不到时错误文案给出「去哪填」+「已尝试哪些路径」，/api/agent/status 额外回传 script 便于排障。agent_bridge_test 7 条：设置生效并自动拉起（autoStarted=true、/status 读到 agents）、已在跑不重复 spawn、设置路径失效回退 config、全找不到时报错含设置指引与已尝试路径、环境变量可用、（v2.15.46 桥接并入仓库后新增）默认自动探测命中仓库自带 local-agent/server.js、GDE_BRIDGE_AUTODETECT=0 时显式路径照常生效且候选不再含猜测项。用例端口改为运行时取空闲端口（固定端口会被上一轮泄漏的桥接进程占住，让「应该失败」的用例假装成功）。 |
+| AG-03 | 接入 dsh（DeepSeek Harness）：headless --json 事件流解析、只读权限、exit 0 的失败必须判失败 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c27-dsh.js`<br>`app/test/bridge_compat.js` | dsh = DeepSeek 官方开源 agent harness。桥接按 `dsh --profile headless --json --permission-mode read-only --approval-policy never <prompt>` 调用；会话复用走 --session-id。解析 NDJSON 七类事件（session/status/thinking/text/tool_call/tool_result/final），dsh 分支必须排在「{text} 当正文」的兜底之前，否则 thinking 会被当答案吐出去；opencode 的 {type:'text',part:{text}} 不能被同一条分支吞掉（要求顶层 o.text 是字符串）。两个坑：①失败也 exit 0，错因只在 reason.kind=error —— 靠 ctx.fail 判死，否则 chars:0 假成功；②final.text 就是最后一条 assistant 文本、已随 text 事件流过 —— 只在没流式过时兜底，避免正文重复。权限压到 read-only + never（非交互下 approval=ask 会卡住等人批）。模型不能由平台指定（headless 无 --model），cli 降级 4 级（完整 → 去权限 → 去 --json → headless 位置参数）。用例 4 条：正常解析（思考不进正文、正文只出现一次）、老版本不认权限参数降 1 级、只发 final 时靠 final.text 兜底、缺凭证（exit 0 + reason.error）必须报错。 v2.15.47 补充：dsh 的模型可指定 —— headless 没有 --model，桥接写一个 patch 文件覆盖 agent-default-model 再经 --patch 传入（实测生效：填错模型名会报 supported API model names）。两个坑：①--patch 是 launcher 参数，必须排在 --json 之前，否则被当成 headless 的未知选项（实测 unknown option '--patch'），模型静默回退；②YAML 标量一律加双引号，否则 [1m] 这类标记会被当流式序列。c27 加 3 条断言（--patch 出现 / 顺序 / patch 内容），假 dsh 夹具也要认识 --patch —— 夹具不认识新参数会让桥接一路降级到第 4 级，看着「成功」其实参数全丢了。 |
+| AG-04 | 按选中的 agent 渲染环境变量字段（claude 要 ANTHROPIC_*、dsh 只认 DEEPSEEK_API_KEY），规格单一真源 | 功能 | P0 | ✅ 已覆盖 | `tests/ui/u15-agent-env-fields.js`<br>`tests/checks/c28-agent-env-specs.js` | 问题：不同 CLI 认的凭证完全不同，而界面只有一个把 ANTHROPIC_* 写死在占位符里的空文本框 —— 选 dsh 的人照着填必然 MISSING_CREDENTIAL，「填了却没用」最难自查。做法：规格放 app/public/agent-env-specs.json（唯一真源，界面 fetch 它渲染、桥接读它并在 /status 的 envSpecs 透出，不写第二份）；按 agent 渲染字段（必填标 *、Key 用密码框、placeholder 给真实示例、dsh 的模型名提示原生名而非 [1m]）；三个位模型留空可「按主模型补齐」；切换 agent 时把上一个 agent 用不到但仍留在文本框里的变量提示出来但不删。关键设计：textarea 仍是唯一真源，字段只是它的结构化编辑器，改字段即时写回对应 KEY=VALUE 行 —— 不引入第二套状态，保存/回显/校验全走原逻辑。u15 15 条（dsh 只出 DEEPSEEK_* / claude 出全套 / 即时写回 / 不删已填 / 补齐 / 副 Agent 同套），c28 16 条（规格结构、followKey 合法、字段名不被 sanitizeEnv 拒、/status 与文件一致、前端无硬编码）。 |
 | CTX-02 | agent 模式：追问/划词必须回仓库核对（不得只看选中片段），并要求回答给「依据：文件:行」 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c17-agent-context.js` | 用户拍板：agent 必须读整仓库确认，核心是追问质量。实现：/api/sel-explain、/api/sel-ask、/api/ask 的 agentPayload.question 统一追加 AGENT_READ_DIRECTIVE ——「不要只依据我贴的片段；先 Read/Grep/git log 核对定义、调用方、下层实现与失败传导；回答末尾给依据：文件:行；读不到就说未能确认」。c17 用假桥接抓 /explain 的 payload 断言指令确实下发（含选中文本与用户问题）。 |
+| AG-02 | 桥接已随包分发后「自动探测」可显式关闭（GDE_BRIDGE_AUTODETECT=0），找不到脚本时仍自解释并列出未尝试位置 | 修复 | P1 | ✅ 已覆盖 | `app/test/agent_bridge_test.js` | local-agent/ 并入仓库后，四个相对位置候选通常必然存在 → 用户显式填的路径不生效很难察觉（猜到的脚本总能顶上）。加 GDE_BRIDGE_AUTODETECT=0/false/off/no：只认设置/环境变量/config，不再猜；报错文案把「未尝试的位置」一并列出，避免「我明明有 local-agent/ 啊」的困惑。用例第 4 条据此隔离自动探测，另加第 6 条（默认能命中仓库自带 local-agent/server.js）、第 7 条（关探测不影响显式路径）；端口由固定 1887x 改为运行时取空闲端口，避免上一轮泄漏的桥接进程占住端口让「应该失败」的用例假成功。 |
+
+## AI 说明 / AI 检查（1 条：✅1 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| TOOL-01 | 模型与 Agent 集中配置：每条带稳定 id、保存禁止重复、每次调用可勾选工具、按项目保存默认、说明侧多生成器择优 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c16-tools.js` | 指纹含密钥摘要（同 provider/模型/密钥才算重复，换 key 即另一条）；保存时同 kind 内指纹唯一、副模型不得与主模型同指纹、副 agent 不得与主 agent 同指纹，冲突 400 {error:'工具重复：A 与 B …', field:'reviewModels'\|'reviewAgents'}。GET /api/settings 回传 id 并脱敏（副 agent 的 token 整段掩成 ***、env 只回显键名）。请求 tools:{explain:[1~3],check:[1~6]} 的元素是工具 id，不存在/停用 → 400「工具不可用：<id>」；不传/空数组完全沿用旧默认（生成按 viaAgent、检查按 mode）。检查侧「勾选就是勾选」——只勾 agent 时模型 0 次调用；估算与执行同口径。说明侧 explain ≥2 时逐处各写一份，用事实核查（verify.js 的 support−counter）择优，meta 记 explainGenerators/explainChosen/explainScores（前 40 处明细，其余计数）；单侧失败与全部失败都如实降级，不让 job 失败。按项目默认落 <dataDir>/projects/<repoHash>.json（repoHash 服务端重算 + [0-9a-f]{12} 校验 + 原子写），未保存返回 {tools:null} 而非 404；GET viewer / POST developer。 |
+
+## 平台管理服务（4 条：✅4 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| MGR-01 | 管理服务的 TDD 两道路径闸门、补丁抽取与开发任务进度采集（--selftest 17 项纳入发版编排） | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c20-manager.js` | manager 不 require 站点模块，长期只有人工跑 --selftest，c20 把它纳入 run-all：跑 --selftest 断言 17 项全绿（并检查自检里「用例补丁动 app/ → 拒绝」「实现补丁动 tests/ → 拒绝」两条样本仍在，防止改成永远放行也能自检通过）+ 静态契约。v2.15.33 进度：dev.prog{startedAt,steps,chars,lastAt,lines,label,done,ms} 由 askBridge 的 step/delta/meta 事件累积（progReduce 纯函数，delta 每跨 400 字才记一行、日志上限 80 行），/api/state 暴露，ui.html renderProg 渲染（进行中/已完成徽标、已走 N 步、收到 N 字、最近动静；>30 秒无动静提示可能卡住）。失败时 catch 里 progDone + 记一行，避免面板永远「进行中」；新建/丢弃工作区重置进度。 |
+| MGR-02 | 管理平台鉴权：只认站点所有者、默认拒绝、会话签名/过期/登出、非回环监听需显式开关；manager 随发布包分发 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c21-manager-auth.js` | v2.15.34 前管理服务完全没有鉴权，边界只有「监听 127.0.0.1」。现口径：读 <dataDir>/users.json，用站点同一套 scrypt 本地校验（不依赖站点进程，站点挂了也能进），只认 role=owner 且未停用；developer/admin 口令正确也 401 且不区分「账号不存在/不是所有者」。会话为 HMAC-SHA256 签名 cookie argus_mgr（HttpOnly+SameSite=Strict，12h，密钥 manager/session.key 0600），登出用内存吊销表。除 /login 与 /api/mgr/{status,login,boot} 外所有路径默认要求会话。无所有者时登录返回 409 NEED_SETUP，仅开放「拉起站点」一个动作（10 秒节流）。非回环监听且未设 allowRemote → 退出码 2。打包：manager 四件随包，附 start-manager.sh/.bat，包里无 .git 时开发页显式禁用（env.git=false）。c21 真起实例覆盖 23 条 HTTP 断言（含首次启动落盘 config.json）；--selftest 30 项含会话/口令/限流/回环判定。 |
+| MGR-03 | 监听地址：站点与管理页各自开放到局域网（CRV_HOST=0.0.0.0 / managerHost + allowRemote） | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c22-lan-exposure.js` | 两个独立开关：站点侧 manager 启动时把 appHost 作为 CRV_HOST 传给子进程（server.js 读 CRV_HOST，默认 127.0.0.1）；管理页侧 managerHost + allowRemote。c22 用 lsof 判断「真的绑到哪张网卡」——站点默认只见 127.0.0.1:port，CRV_HOST=0.0.0.0 时见 *:port；管理页 allowRemote=true 启动后同样 *:port，且回环仍可访问。保存链路：非法地址 400（不再静默改成 127.0.0.1）、填 0.0.0.0 不勾 allowRemote 400、非法端口 400 且不动内存配置（先校验副本再提交）、勾选后 200 + needRestart + 落盘、取消勾选自动回落 127.0.0.1。展示地址 0.0.0.0 换成具体网卡 IP（内网优先、最多 3 个），因为浏览器打不开 http://0.0.0.0。UI：启动页新增「管理服务监听」卡片（IP/端口/允许局域网访问/保存）与「当前实际监听 + 需重启」提示。--selftest 34 项含 listenUrls/回环判定。 |
+| MGR-04 | 导入发布包的投放目录：dist/ 与 manager/packages/ 双目录扫描，空态显示实际绝对路径 | 功能 | P2 | ✅ 已覆盖 | `tests/checks/c20-manager.js` | 用户问「这里的 dist 是哪个目录」——页面空态只写「（dist/ 里没有 tar.gz）」，从发布包跑管理服务的人不知道往哪放（包里没有 dist/）。现在 packageDirs() 扫两个目录：<仓库根>/dist（源码仓库 pack-all 产物）与 <仓库根>/manager/packages（包里已预建，给用户丢包用）；同名以 dist 优先。state 增 pkgDirs（path/label/exists/count），页面把绝对路径与各自包数量直接列出来，都没有时写「把 argus-vX.Y.Z-linux.tar.gz 放到上面任一目录」。/api/import 用 packagePathOf(file) 在两个目录里找回实际路径，找不到时报错带上「找过哪些目录」。manager/packages/ 已加 .gitignore（运行时投放目录）。 |
+
+## API/MCP 外部触发（10 条：✅10 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| EXT-01 | 触发说明：REST /api/generate + MCP review_trigger_explain，key 一律用服务端重算口径 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 A1~A14：入队、仓库/ref 校验、key 绑定、高成本二次确认、intent 文本、intentFile containment、idem 幂等去重。关键修正是「外部调用方不传 key 时也必须回 16 位 hex key 且任务可按 key 查到」 |
+| EXT-02 | 触发检查：REST /api/findings/generate + MCP review_trigger_check，mode/勾选/无评审器报错 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 B 组：触发检查与说明共用同一触发服务层；未配置任何可用模型/agent 时 400 明确提示。真模型/真 agent 执行留集成环境桩 |
+| EXT-03 | MR 拉源码到本地：cloneRepo/fetchRepo/validateRepo，key=storeKey(本地repo,source,target) | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js`<br>`tests/checks/c32-mr-mode-fix.js` | 验收点 A15/B5/C1~C6：MR 模式先落本地 git 仓库再走本地仓库完整路径，不降级 flowchart/journey/critic/viaAgent；失败 502 + 人话化 git 错误。c32 用本地 clone + mock gitlab 确定性覆盖 clone→ensureLocalBranch→diff 全链路（A~F 12 条），另有真机 Docker GitLab 验证过全流程。EXT-03 转 covered。 |
+| EXT-04 | 背景说明 intent 文本/文件二选一，intentFile 仅限 dataDir/codeDir 之内 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 A9~A12：文件优先于文本，越界 400 拒绝；快照只落 intent 元信息（has/bytes/file）不落原文 |
+| EXT-05 | 幂等 idem 键：externalSeen 命名空间（与 webhookSeen 隔离），同事件不重复执行 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 A13/A14：进程内 in-flight 互斥 + meta 落盘 running/done，命中回 deduplicated:true + jobId + key |
+| EXT-06 | 查询任务状态：GET /api/external/status + MCP review_job_status（repo+base+target 或 key） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 D1~D3：返回 {key, jobs, latest}；无任务回空 jobs:[] + latest:null 不报错 |
+| EXT-07 | 查询检查结果：GET /api/external/findings + MCP review_findings（severity/status 过滤 + blockers + file 回填） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 E1~E6：summary total/bySeverity/open、blockers 便捷字段、按严重度及以上/处置状态过滤、每条发现带 file |
+| EXT-08 | 查历史 + 配置快照：GET /api/external/history + MCP review_history（runConfig/runs/versions） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 F1~F6：runConfig 只含工具 id/label/kind（不含密钥），intent 只落元信息，runs cap 20，versions 列表 |
+| EXT-10 | MCP 服务（JSON-RPC 2.0 over HTTP/SSE）：initialize/tools/list/tools/call/ping + queue.concurrency 可配 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 I/J/K：initialize 返回 protocolVersion/serverInfo.name=argus，6+ tool 及 inputSchema，tools/call 与 REST 同结果，非法/不存在工具 isError 不崩溃；API/MCP 触发任务可见且带 via 标识；queue.concurrency 默认 2 可配 |
+| EXT-09 | 产物多版本：<key>.v<ts>.json + maxVersions FIFO + GET /api/external/review-version | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c30-external-trigger.js` | 验收点 G 组：重复触发归档上一版、reused 不归档、超上限 FIFO 滚动删除、取某版本归一化产物；不覆盖 <key>.json 最新读写口径 |
+
+## 评审组合（6 条：✅6 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| PRESET-01 | 组合 CRUD：保存 / 按 id 读取 / 列表 / 删除，id 由服务端生成（ps_ + 8 位 hex） | 功能 | P0 | ✅ 已覆盖 | `app/test/preset_store_test.js`<br>`tests/checks/c28-preset.js`<br>`app/test/ui_preset.js` | 数据层：save→get 往返字段不丢、update 保留 createdAt 而 updatedAt 前进、客户端自填 id 一律忽略、remove 幂等（第二次 removed:false 供 API 判 404）、并发保存 8 个不互丢（同步 meta / 异步 meta / 真实磁盘三后端同跑）；REST 三路由与 403 分支由 T02/T05 的 c28-preset.js 补｜T05：已挂 c28（真 REST+payload）/ui_preset（界面） |
+| PRESET-02 | 名字与 ID 双解析：可见集合内解析，ID 不可见按「不存在」处理，名字 0 条/多条各有明确错误 | 功能 | P0 | ✅ 已覆盖 | `app/test/preset_store_test.js`<br>`app/test/preset_trigger_test.js`<br>`tests/checks/c28-preset.js` | 空 ref → PRESET_EMPTY；ps_xxx 直查后**再过可见性**（猜别人的 personal id 返回 PRESET_NOT_FOUND 且不泄漏 owner）；名字 trim 后精确匹配、大小写敏感；0 条 NOT_FOUND、≥2 条 NAME_AMBIGUOUS 并在文案里给出可复制的组合 ID；跨用户同名 personal 不造成歧义｜T05：已挂 c28（真 REST+payload） |
+| PRESET-03 | 保存时挡住重名：名字唯一域 = 保存者可见集合（personal 比「我的 personal + 全部 team」，team 比全部） | 功能 | P0 | ✅ 已覆盖 | `app/test/preset_store_test.js`<br>`tests/checks/c28-preset.js` | personal 撞自己的 personal / 撞 team 都报 PRESET_NAME_TAKEN；跨用户 personal 允许同名（彼此不可见）；team 保存与全部组合比（保证存完一定能按名解析）；update 用 excludeId 排除自身但不会漏掉别人的同名 team；错误体带 field=name 与占用方的 scope｜T05：已挂 c28（真 REST：重名 400 / update 排除自身 / 跨用户 personal 可同名） |
+| PRESET-04 | 引用失效硬失败：id 不在（modelToolEntries ∪ agentToolEntries）里 → PRESET_STALE + missing[]，不静默跳过 | 功能 | P0 | ✅ 已覆盖 | `app/test/preset_store_test.js`<br>`app/test/preset_trigger_test.js`<br>`tests/checks/c28-preset.js` | 数据层：模型被删/停用、agent 不可用、工具池为空三种情况都判失效；文案点名组合与工具并给下一步动作；DTO.issues 与 validateRefs.missing 同一处产出（列表标红与触发拦截不会打架）；保存时与入队前两处调用同一函数，触发链路的 400 由 T03/T05 补｜T05：已挂 c28（真 REST+payload） |
+| PRESET-05 | 仲裁按组合生效：arbitrator 只在 models>=2 时保留，mode 由 deriveMode 推导且与 detector 的 effectiveMode 同源 | 功能 | P0 | ✅ 已覆盖 | `app/test/preset_store_test.js`<br>`app/test/preset_trigger_test.js`<br>`tests/checks/c28-preset.js` | 归档：单模型即使传 arbitrator=true 也存成 false 且回 normalized:{arbitrator:false}；deriveMode 四象限（双模型+agent=parallel / 单模型=single / 只有 agent=agent / 空=agent）；viaAgent 不参与 mode 推导；源码级断言 presets.deriveMode 与 detector.js 的 effectiveMode 公式同构（防两处漂移）；detector 三态判定与 5 行兼容矩阵由 T03 补｜T05：已挂 c28（真 REST+payload） |
+| PRESET-06 | 说明侧超 3 个只警示不阻断：取前 3（models 在前、agents 在后）+ truncated 明细 + warnings 文案 | 功能 | P0 | ✅ 已覆盖 | `app/test/preset_store_test.js`<br>`app/test/preset_trigger_test.js`<br>`tests/checks/c28-preset.js`<br>`app/test/ui_preset.js` | presetToolIds('explain') 超 TOOL_LIMITS.explain 时**不返回 error**，按用户勾选顺序取前 3，truncated={total,used,dropped:[{id,label,kind}]}；dropped 含 agent 时警示文案追加「本地 agent 不在前 3 个…（流程图不可用）」；检查侧返回全量不截断；触发响应 warnings[] 与 runConfig.presetTruncated 由 T03 补｜T05：已挂 c28（真 REST+payload）/ui_preset（界面） |
 
 ## P0 缺口（阻断发版）
 
@@ -453,6 +513,11 @@
   - AI-PARSE-01：type 不在约定集合内（修复）
   - AI-FIND-02：type 不在约定集合内（修复）
   - CTX-01：type 不在约定集合内（修复）
+  - CARD-01：type 不在约定集合内（修复）
+  - FND-14：type 不在约定集合内（修复）
+  - AG-02：type 不在约定集合内（修复）
+  - FIND-ACT：type 不在约定集合内（修复）
+  - INTENT-SCOPE：type 不在约定集合内（修复）
 
 ## 怎么跑
 

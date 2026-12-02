@@ -292,27 +292,37 @@ R.begin();
     await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
 
-    // ---------- FND-13 策略段控三档 ----------
+    // ---------- FND-13 组合化之后的「策略可见性」（v2.18 契约变更） ----------
+    // 旧契约：「工具条三档段控 + 检查确认窗的评审器多选」必须同时在。
+    // 新契约：策略由**评审组合**推导 —— 工具条只放只读徽章 #presetBadge（文本含模式词），
+    // 检查确认窗只放下拉 #fndPresetSelect。旧的段控与勾选胶囊**必须不存在**（防止有人加回来变成两个真相）。
     const seg = await page.evaluate(() => {
-      const box = document.getElementById('reviewBar');
-      const txt = box ? box.textContent : '';
-      return { single: /单模型/.test(txt), parallel: /并行/.test(txt), agent: /纯 agent|仅 agent|本地 agent/.test(txt) };
-    });
-    R.checkAsync('FND-13 评审策略三档可见（单模型 / 并行 / 本地 agent）', seg.single && seg.parallel, JSON.stringify(seg));
-    // v2.15.40：三档从「模式开关」变成「快捷预设」—— 勾选落在检查确认窗的「评审器」多选里，
-    // 所以两边必须同时存在：只有段控没有多选 = 预设点了不知道落到哪；只有多选没有段控 = 老入口丢了。
-    const fndTools = await page.evaluate(() => {
-      const acts = ['btnFndPickAll', 'btnFndPickModels', 'btnFndPickAgents', 'btnFndPickDefault'];
+      const badge = document.getElementById('presetBadge');
+      const txt = badge ? badge.textContent : '';
       return {
-        seg: !!document.getElementById('findingsModeSeg'),
-        picks: !!document.getElementById('fndToolPicks'),
-        hint: !!document.getElementById('fndToolHint'),
-        missingActs: acts.filter(id => !document.getElementById(id)),
-        remember: !!document.getElementById('chkFndRemember')
+        badge: !!badge,
+        text: txt,
+        // 有组合 → 文本带模式词；本夹具没配模型（工具池为空）→ 按设计是空态文案
+        //「未配置组合 · 点此新建」/「组合失效 · 点此修复」。两种都算在位，但都必须是**可见原因**。
+        ok: /单模型|并行|本地 agent|未配置组合|组合失效/.test(txt)
       };
     });
-    R.checkAsync('FND-13 三档作为快捷预设：检查确认窗有「评审器」多选 + 全选/仅模型/仅 Agent/恢复默认 + 记住本项目',
-      fndTools.seg && fndTools.picks && fndTools.hint && fndTools.remember && fndTools.missingActs.length === 0,
+    R.checkAsync('FND-13 策略由组合推导：工具条 #presetBadge 在位（模式词 或 空态/失效的可见原因）',
+      seg.badge && seg.ok, JSON.stringify(seg));
+    // 组合是唯一入口：确认窗有下拉 + 管理按钮 + 只读摘要；旧的段控 / 勾选胶囊 / 快捷按钮全部不存在
+    const fndTools = await page.evaluate(() => {
+      const gone = ['findingsModeSeg', 'fndToolPicks', 'fndToolHint', 'genToolPicks',
+        'btnFndPickAll', 'btnFndPickModels', 'btnFndPickAgents', 'btnFndPickDefault', 'btnGenToolEdit'];
+      return {
+        select: !!document.getElementById('fndPresetSelect'),
+        manage: !!document.getElementById('btnFndPresetManage'),
+        summary: !!document.getElementById('fndPresetSummary'),
+        remember: !!document.getElementById('chkFndRemember'),
+        stillThere: gone.filter(id => document.getElementById(id))
+      };
+    });
+    R.checkAsync('FND-13 组合是唯一入口：检查确认窗有组合下拉 + 管理 + 只读摘要；旧段控/勾选胶囊已移除',
+      fndTools.select && fndTools.manage && fndTools.summary && fndTools.remember && fndTools.stillThere.length === 0,
       JSON.stringify(fndTools));
 
     // ---------- ROB-07 服务断开提示 ----------
@@ -472,13 +482,21 @@ R.begin();
     const warn = await page.evaluate(async () => {
       const btn = document.getElementById('btnGenerate') || [...document.querySelectorAll('button')].find(b => /生成.*说明|开始生成/.test(b.textContent || ''));
       if (!btn) return { none: true };
+      const badge = document.getElementById('presetBadge');
+      const badgeTxt = badge ? badge.textContent : '';
+      // v2.18 契约变更：主按钮还要求「有一个可用组合」。本夹具没有配模型 → 工具池为空 →
+      // 首屏自动种组合会跳过 → 按钮按设计（设计 §15「工具池为空」）置灰，原因在工具条徽章上。
+      if (btn.disabled) return { disabled: true, badgeTxt };
       btn.click();
       await new Promise(r => setTimeout(r, 900));
       const m = document.getElementById('intentWarnMask');
       return { mask: !!m, shown: m ? !m.classList.contains('hidden') : false, costShown: !!(document.getElementById('costMask') && !document.getElementById('costMask').classList.contains('hidden')) };
     });
-    R.checkAsync('EXP-17 背景为空时先提醒一次（弹提示，而不是直接开始烧钱）',
-      !warn.none && (warn.shown || warn.costShown), JSON.stringify(warn));
+    R.checkAsync('EXP-17 背景为空时先提醒一次（要么弹提示，要么按钮置灰且原因可见）',
+      warn.disabled
+        ? /未配置组合|组合失效/.test(warn.badgeTxt || '')
+        : (!warn.none && (warn.shown || warn.costShown)),
+      JSON.stringify(warn));
     await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
 

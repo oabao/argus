@@ -677,40 +677,82 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
       await page.waitForTimeout(900);
       R.check('TOOL-A1 收尾：删掉冲突行后可以正常保存（弹窗关闭）', !(await page.isVisible('#settingsMask')));
 
-      // ---------- E19 + B5：生成确认窗（流程图置灰 / 生成器上限 3） ----------
+      // =====================================================================
+      // v2.18 契约变更：生成 / 检查入口**只选组合**，不再逐个勾模型 / agent。
+      // 原 E19 / B5 / B6 / D13 / D14 / D15 / C9 / C10 / C12 这批「勾选胶囊」用例随控件一起重写：
+      // 内部用 /api/presets/save 造组合（服务端仍接受 tools，上面那批 API 级用例继续覆盖老契约），
+      // 界面侧验证「选组合 → 只读摘要 → 请求体带 preset → 失效时按钮置灰且原因可见」。
+      // =====================================================================
+      // 先把主 Agent 打开（远端桥接：不会真的拉起本机桥接进程），否则造不出「4 个工具」的组合
+      const agentOn0 = await api('POST', '/api/settings', {
+        agentEnabled: true, agentBridgeUrl: 'http://agent.invalid:8790', agentName: 'auto'
+      });
+      R.check('TOOL-E19 前置：主 Agent 可开启（远端桥接，避免用例把桥接进程拉起来）', agentOn0.status === 200, agentOn0.status + '');
+
+      const presetApi = async (name, models, agents) => {
+        const r = await api('POST', '/api/presets/save', {
+          name, scope: 'personal', models, agents,
+          viaAgent: !!(agents && agents.length), arbitrator: models.length >= 2
+        });
+        return (r.json || {}).preset || null;
+      };
+      const pOne = await presetApi('UI-单模型组', [ID.main], []);
+      const pTwo = await presetApi('UI-双模型组', [ID.main, ID.alpha], []);
+      const pFour = await presetApi('UI-四工具组', [ID.main, ID.alpha, ID.beta], [ID.agent]);
+      R.check('TOOL-E19 前置：能通过 API 建出三个组合（1 / 2 / 4 个工具）',
+        !!pOne && !!pTwo && !!pFour,
+        JSON.stringify([pOne && pOne.id, pTwo && pTwo.id, pFour && pFour.id]));
+      // 组合列表是页面 bootstrap 时拉一次的（和设置一样）：由外部 API 新建的组合，刷新一次页面才可见
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(1400);
+      await loadRepo(repoA.dir);
+
+      // ---------- 生成确认窗：原生下拉 + 只读摘要 + 超限警示 ----------
       await page.click('#btnGenerate');
       await page.waitForSelector('#costMask:not(.hidden)', { timeout: 15000 });
       await page.waitForTimeout(1200);
-      const fcDisabled = await page.$eval('#chkFlowchart', el => el.disabled);
-      const fcTitle = await page.$eval('#lblGenFc', el => el.title);
-      R.check('TOOL-E19 没勾任何 agent 时「同时生成流程图」置灰且给出原因',
-        fcDisabled && /本地 Agent/.test(fcTitle), JSON.stringify({ disabled: fcDisabled, title: fcTitle }));
-      await page.click('#btnGenToolEdit');
-      await page.waitForTimeout(300);
-      const picks0 = await pickState(page, '#genToolPicks');
-      R.check('TOOL-B5 生成器清单把主模型、主 Agent、三个副模型都列出来（共 5 行）',
-        picks0.length === 5, JSON.stringify(picks0.map(p => p.id)));
-      // 勾满 3 个
-      for (const p of picks0.filter(x => x.id !== 'main-agent').slice(0, 3)) {
-        if (!p.on) { await page.click(`#genToolPicks input[data-tool-pick="${p.id}"]`); await page.waitForTimeout(120); }
-      }
-      const picks3 = await pickState(page, '#genToolPicks');
-      const onIds = picks3.filter(p => p.on).map(p => p.id);
-      const offRest = picks3.filter(p => !p.on);
-      const offEnabled = offRest.filter(p => /最多选 3 个/.test(p.title));
-      const offDisabledTool = offRest.filter(p => /没启用/.test(p.title));
-      R.check('TOOL-B5 勾满 3 个后，没勾的「可用」项全部置灰且不可点（title 说明「最多选 3 个」）',
-        onIds.length === 3 && offEnabled.every(p => p.off) && offEnabled.length >= 1,
-        JSON.stringify({ on: onIds, full: offEnabled.map(p => [p.id, p.off, p.title]) }));
-      R.check('TOOL-B5 本来就没启用的项（主 Agent 未开启）置灰原因是「没启用」而不是「满了」',
-        offDisabledTool.every(p => p.off), JSON.stringify(offDisabledTool.map(p => [p.id, p.title])));
-      const sumText = await page.$eval('#genToolSumText', el => el.textContent);
-      R.check('TOOL-B5 折叠行摘要显示「去重后 3 个」', /去重后\s*3\s*个/.test(sumText), sumText);
+      const genUi = await page.evaluate(() => {
+        const sel = document.getElementById('genPresetSelect');
+        return {
+          tag: sel ? sel.tagName : '',
+          groups: sel ? [...sel.querySelectorAll('optgroup')].map(g => g.label) : [],
+          options: sel ? [...sel.querySelectorAll('option')].map(o => o.textContent) : [],
+          legacy: ['genToolPicks', 'btnGenToolEdit', 'genToolSumText', 'findingsModeSeg', 'fmParallel', 'fndToolPicks', 'btnFndPickAll']
+            .filter(id => document.getElementById(id))
+        };
+      });
+      R.check('TOOL-B5 下拉是原生 <select> + <optgroup>，option 文案 `[个人] 名称 · 形态`',
+        genUi.tag === 'SELECT' && genUi.groups.length >= 1 && genUi.options.some(t => /^\[(个人|团队)\] .+ · /.test(t)),
+        JSON.stringify(genUi));
+      R.check('TOOL-B5 旧的生成器勾选胶囊 / 策略段控 / 评审器快捷按钮已全部移除',
+        genUi.legacy.length === 0, JSON.stringify(genUi.legacy));
 
-      // ---------- B6：勾 2 个 → 抓 /api/generate 请求体 ----------
-      if (onIds[2]) { await page.click(`#genToolPicks input[data-tool-pick="${onIds[2]}"]`); } // 取消第三个，留 2 个
-      await page.waitForTimeout(250);
-      await page.fill('#genIntent', '浏览器用例：验证 tools.explain 请求体');
+      const pickGen = async (id) => {
+        await page.selectOption('#genPresetSelect', id);
+        await page.waitForTimeout(800);
+        return page.evaluate(() => ({
+          sum: (document.getElementById('genPresetSummary') || {}).textContent || '',
+          warn: !document.getElementById('genPresetWarn').classList.contains('hidden'),
+          warnTxt: (document.getElementById('genPresetWarn') || {}).textContent || '',
+          fcDisabled: document.getElementById('chkFlowchart').disabled,
+          fcTitle: document.getElementById('lblGenFc').title,
+          goDisabled: document.getElementById('btnCostGo').disabled,
+          chipWarn: !!document.querySelector('#genPresetWarn details')
+        }));
+      };
+      const one = await pickGen(pOne.id);
+      R.check('TOOL-E19 单模型组合：「同时生成流程图」置灰且给原因（组合不含 agent 深读）',
+        one.fcDisabled && /本地 Agent/.test(one.fcTitle), JSON.stringify(one));
+      R.check('TOOL-B5 只读摘要显示「本次使用：」（替代原来的勾选摘要）', /本次使用：/.test(one.sum), one.sum);
+      const four = await pickGen(pFour.id);
+      R.check('TOOL-E19 超 3 个 → 黄字警示（短句 + 折叠「为什么」），且**不阻断**确认生成',
+        four.warn && /说明只用前 3 个工具/.test(four.warnTxt) && four.chipWarn && four.goDisabled === false,
+        JSON.stringify(four));
+      const two = await pickGen(pTwo.id);
+      R.check('TOOL-B5 只有 2 个工具 → 不出现超限警示（也不禁用按钮）', two.warn === false, JSON.stringify(two));
+
+      // ---------- B6：请求体带 preset，不再出现 tools / viaAgent ----------
+      await page.fill('#genIntent', '浏览器用例：验证 preset 请求体');
       genReqs.length = 0;
       const [genResp] = await Promise.all([
         page.waitForResponse(r => /\/api\/generate$/.test(new URL(r.url()).pathname), { timeout: 30000 }),
@@ -719,228 +761,126 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
       const genRespJson = await genResp.json().catch(() => null);
       await page.waitForTimeout(400);
       const body6 = genReqs[0] || null;
-      R.check('TOOL-B6 点「确认生成」后 /api/generate 的 tools.explain 里有 2 个真实 id',
-        !!body6 && body6.tools && Array.isArray(body6.tools.explain) && body6.tools.explain.length === 2 &&
-        body6.tools.explain.every(x => /^(main-model|m_[0-9a-f]{8})$/.test(String(x))),
-        JSON.stringify(body6 && body6.tools));
-      // 让这次任务跑完（后面 D14 要用「记住这个项目的选择」写下的默认值）
+      R.check('TOOL-B6 点「确认生成」后请求体带 preset（= 选中的那个组合）',
+        !!body6 && body6.preset === pTwo.id, JSON.stringify(body6 && body6.preset));
+      R.check('TOOL-B6 请求体里不再出现 tools / viaAgent / mode / arbitrator（组合接管；冲突会被 400 拒）',
+        !!body6 && body6.tools === undefined && body6.viaAgent === undefined &&
+        body6.mode === undefined && body6.arbitrator === undefined,
+        JSON.stringify({ tools: body6 && body6.tools, viaAgent: body6 && body6.viaAgent }));
       const job6 = await waitJob(api, keyA, genRespJson && genRespJson.jobId, 120000);
-      R.check('TOOL-B6 浏览器发起的那次生成跑完了（jobId 来自响应，不是猜的）', !!job6 && job6.status === 'done',
-        'job=' + JSON.stringify(job6 && job6.status) + ' resp=' + JSON.stringify(genRespJson).slice(0, 80));
-      const defA = (await api('GET', '/api/project-defaults?repo=' + encodeURIComponent(repoA.dir))).json || {};
-      R.check('TOOL-D13 勾着「记住这个项目的选择」生成后，项目默认 = 本次勾选',
-        JSON.stringify((defA.tools || {}).explain) === JSON.stringify(body6 && body6.tools.explain),
-        JSON.stringify(defA.tools));
+      R.check('TOOL-B6 浏览器发起的那次生成跑完了（jobId 来自响应，不是猜的）',
+        !!job6 && job6.status === 'done', 'job=' + JSON.stringify(job6 && job6.status));
 
-      // ---------- D14：关窗重开 → 预填 + 「已按本项目默认预填」 ----------
-      await page.waitForTimeout(800);
+      // ---------- D13/D14：记住这次选的组合 → 重开确认窗预填它 ----------
+      await page.waitForTimeout(600);
       await page.click('#btnGenerate');
       await page.waitForSelector('#costMask:not(.hidden)', { timeout: 15000 });
-      await page.waitForTimeout(1500);
-      const chip14 = await page.isVisible('#genDefaultChip');
-      await page.click('#btnGenToolEdit');
-      await page.waitForTimeout(300);
-      const picks14 = await pickState(page, '#genToolPicks');
-      R.check('TOOL-D14 重开生成窗：出现「已按本项目默认预填」标记',
-        chip14, 'chipVisible=' + chip14);
-      const prefill14 = picks14.filter(p => p.on).map(p => p.id).sort();
-      const sent14 = ((body6 && body6.tools && body6.tools.explain) || []).slice().sort();
-      R.check('TOOL-D14 重开生成窗：勾选被预填成项目默认那一组（按集合比，勾选本身无序）',
-        JSON.stringify(prefill14) === JSON.stringify(sent14),
-        '预填=' + JSON.stringify(prefill14) + ' 上次发出=' + JSON.stringify(sent14));
+      await page.waitForTimeout(1200);
+      const reopen = await page.evaluate(() => ({
+        val: (document.getElementById('genPresetSelect') || {}).value || '',
+        chip: !document.getElementById('genDefaultChip').classList.contains('hidden'),
+        chipTxt: (document.getElementById('genDefaultChip') || {}).textContent || ''
+      }));
+      R.check('TOOL-D13 记住这次选的组合：重开生成窗仍选中上次那个',
+        reopen.val === pTwo.id, JSON.stringify({ val: reopen.val, want: pTwo.id }));
+      R.check('TOOL-D14 重开生成窗：出现「上次用的组合」标记',
+        reopen.chip && /上次用的组合/.test(reopen.chipTxt), JSON.stringify(reopen));
       await page.click('#btnCostCancel');
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(300);
 
-      // ---------- D15/E18：换仓库 → 不带出上一个项目的默认、不残留选择 ----------
+      // ---------- D15：换仓库不串（组合是账号级资产，不按项目存） ----------
       await loadRepo(repoB.dir);
       await page.click('#btnGenerate');
       await page.waitForSelector('#costMask:not(.hidden)', { timeout: 15000 });
-      await page.waitForTimeout(1500);
-      const chip15 = await page.isVisible('#genDefaultChip');
-      await page.click('#btnGenToolEdit');
-      await page.waitForTimeout(300);
-      const picks15 = await pickState(page, '#genToolPicks');
-      R.check('TOOL-D15 换仓库后不再显示「已按本项目默认预填」', !chip15, 'chipVisible=' + chip15);
-      R.check('TOOL-E18 换仓库后生成器勾选回到默认（只有主模型，不残留上一个仓库的选择）',
-        JSON.stringify(picks15.filter(p => p.on).map(p => p.id)) === JSON.stringify(['main-model']),
-        JSON.stringify(picks15.filter(p => p.on).map(p => p.id)));
+      await page.waitForTimeout(1200);
+      const repoBsel = await page.evaluate(() => (document.getElementById('genPresetSelect') || {}).value || '');
+      R.check('TOOL-D15 换仓库后仍用同一个组合（组合是账号级，不按项目存）',
+        repoBsel === pTwo.id, JSON.stringify({ repoBsel, want: pTwo.id }));
       await page.click('#btnCostCancel');
       await page.waitForTimeout(300);
-      // 切回仓库 A，供检查侧用例用
       await loadRepo(repoA.dir);
 
-      // ---------- C9 / C10（界面数字）/ C12：检查确认窗 ----------
-      // 快捷动作要能验证「仅 Agent」，所以先把主 Agent 打开（远端桥接：不会真的被本机代启动）
-      const agentOn1 = await api('POST', '/api/settings', {
-        agentEnabled: true, agentBridgeUrl: 'http://agent.invalid:8790', agentName: 'auto'
-      });
-      R.check('TOOL-C12 前置：主 Agent 可开启（远端桥接，避免用例把桥接进程拉起来）', agentOn1.status === 200);
-      // 页面的 settingsCache 是打开设置时读的 —— 重开一次设置把缓存刷新到最新（否则勾选清单还是旧的）
-      await page.click('#btnSettings');
-      await page.waitForTimeout(700);
-      await page.click('#btnSettingsCancel');
-      await page.waitForTimeout(300);
-
-      await page.click('#btnFindings');
-      await page.waitForSelector('#fndGoMask:not(.hidden)', { timeout: 15000 });
-      await page.waitForTimeout(1500);
-      let fnd = await pickState(page, '#fndToolPicks');
-      const presetOn = fnd.filter(p => p.on).map(p => p.id);
-      // 仓库 A 已经存过 check 默认（alpha），所以这里的预填应当是「项目默认」而不是「主模型」：
-      // 产品口径是「先按策略预填，项目默认有值再覆盖」（app.js doFindings）。
-      R.check('TOOL-C10 检查窗预填 1 个评审器（仓库 A 有项目默认 → 预填 alpha），并显示「实际调用 1 个评审器」',
-        presetOn.length === 1 && presetOn[0] === ID.alpha &&
-        /实际调用\s*1\s*个/.test(await page.$eval('#fndToolHint', el => el.textContent)),
-        JSON.stringify(presetOn) + ' / ' + (await page.$eval('#fndToolHint', el => el.textContent)));
-      // 全部取消 → 按钮禁用 + 明确提示
-      for (const p of fnd.filter(x => x.on)) { await page.click(`#fndToolPicks input[data-tool-pick="${p.id}"]`); await page.waitForTimeout(150); }
-      const goDisabled = await page.$eval('#btnFndGo', el => el.disabled);
-      const msg9 = await page.$eval('#fndToolMsg', el => el.textContent.trim());
-      R.check('TOOL-C9 勾 0 个评审器：「开始检查」禁用 + 有「至少选择一个评审器」提示',
-        goDisabled && /至少选择一个评审器/.test(msg9), JSON.stringify({ disabled: goDisabled, msg: msg9 }));
-      // 快捷动作：仅模型 / 仅 Agent / 全选
-      await page.click('#btnFndPickModels');
-      await page.waitForTimeout(400);
-      fnd = await pickState(page, '#fndToolPicks');
-      const modelsOn = fnd.filter(p => p.on);
-      R.check('TOOL-C12「仅模型」：勾上的全是模型（主模型 + 三个副模型 = 4 个），一个 Agent 都没有',
-        modelsOn.length === 4 && modelsOn.every(p => p.kind === 'model'),
-        JSON.stringify(modelsOn.map(p => [p.id, p.kind])));
-      await page.click('#btnFndPickAgents');
-      await page.waitForTimeout(500);
-      fnd = await pickState(page, '#fndToolPicks');
-      const agentPicked = fnd.filter(p => p.on);
-      R.check('TOOL-C12「仅 Agent」：只勾 Agent（主 Agent 1 个），不勾任何模型',
-        agentPicked.length === 1 && agentPicked[0].kind === 'agent' && agentPicked[0].id === 'main-agent',
-        JSON.stringify(agentPicked.map(p => [p.id, p.kind])));
-      await page.click('#btnFndPickAll');
-      await page.waitForTimeout(400);
-      fnd = await pickState(page, '#fndToolPicks');
-      R.check('TOOL-C12「全选」：4 个模型 + 1 个 Agent 全部勾上（共 5 个）',
-        fnd.filter(p => p.on).length === 5 &&
-        fnd.filter(p => p.on).filter(p => p.kind === 'agent').length === 1,
-        JSON.stringify(fnd.filter(p => p.on).map(p => p.id)));
-      // 恢复项目默认（仓库 A 有默认：check=[alpha]）
-      await page.click('#btnFndPickDefault');
-      await page.waitForTimeout(900);
-      fnd = await pickState(page, '#fndToolPicks');
-      R.check('TOOL-D14「恢复项目默认」：勾选变成项目里存的那一组（alpha）',
-        JSON.stringify(fnd.filter(p => p.on).map(p => p.id)) === JSON.stringify([ID.alpha]),
-        JSON.stringify(fnd.filter(p => p.on).map(p => p.id)));
-      R.check('TOOL-D14「恢复项目默认」后出现「已按本项目默认预填」标记', await page.isVisible('#fndDefaultChip'));
-      // 界面数字 vs 估算 vs 实跑：勾 2 个（alpha + beta）后界面读「实际调用 2 个」
-      await page.click(`#fndToolPicks input[data-tool-pick="${ID.beta}"]`);
-      await page.waitForTimeout(1000);
-      const hint2 = await page.$eval('#fndToolHint', el => el.textContent);
-      const estBody2 = await page.$eval('#fndGoBody', el => el.textContent.replace(/\s+/g, ' '));
-      R.check('TOOL-C10 界面「实际调用 2 个评审器」与勾选数一致', /实际调用\s*2\s*个/.test(hint2), hint2);
-      R.check('TOOL-C10 界面估算区给出了文件数/改动处与费用（不是空白或报错）',
-        /文件数/.test(estBody2) && /预估费用/.test(estBody2), estBody2.slice(0, 120));
-      await page.fill('#fndIntent', '浏览器用例：检查侧 2 个评审器');
-      const [fndResp] = await Promise.all([
-        page.waitForResponse(r => /\/api\/findings\/generate$/.test(new URL(r.url()).pathname), { timeout: 30000 }),
-        page.click('#btnFndGo')
-      ]);
-      const fndRespJson = await fndResp.json().catch(() => null);
-      R.check('TOOL-C10 界面发起检查的请求体里 tools.check 是 2 个 id（与界面数字一致）',
-        !!fndRespJson && !!fndRespJson.jobId, JSON.stringify(fndRespJson).slice(0, 120));
-      const fjobUI = await waitJob(api, keyA, fndRespJson && fndRespJson.jobId, 120000);
-      const detUI = await detectedBySet(api, keyA);
-      R.check('TOOL-C10 界面勾 2 个 → 实跑 detectedBy 集合大小也是 2（界面/估算/实跑三数一致）',
-        !!fjobUI && fjobUI.status === 'done' && detUI.size === 2,
-        'job=' + JSON.stringify(fjobUI && fjobUI.status) + ' set=' + JSON.stringify([...detUI]));
-
-      // ---------- C12：没有可用 Agent 时的「仅 Agent」（lead 裁定 A 方案）----------
-      // 定稿口径：按钮 disabled + title 写原因 + 快捷区有**可见**提示；不清空已有勾选；不回落模型。
-      // 因此这里**不点击**（禁用态点了也没有可观察行为），只断言状态与提示。
-      await api('POST', '/api/settings', { agentEnabled: false });
-      await page.click('#btnSettings');
-      await page.waitForTimeout(700);
-      await page.click('#btnSettingsCancel');
-      await page.waitForTimeout(300);
+      // ---------- C10：检查侧选组合 → 摘要 + 可提交 ----------
       await page.click('#btnFindings');
       await page.waitForSelector('#fndGoMask:not(.hidden)', { timeout: 15000 });
       await page.waitForTimeout(1200);
-      fnd = await pickState(page, '#fndToolPicks');
-      const beforeNoAgent = fnd.filter(p => p.on).map(p => p.id);
-      const agentBtn = await page.$eval('#btnFndPickAgents', el => ({ disabled: el.disabled, title: el.title }));
-      const agentHint = await visibleHint(page, '#fndToolGroup', /(没有可用|没有启用|未启用).{0,10}(本地 ?)?Agent/);
-      R.check('TOOL-C12 没有可用 Agent 时：「仅 Agent」按钮置灰',
-        agentBtn.disabled === true, JSON.stringify(agentBtn));
-      R.check('TOOL-C12 没有可用 Agent 时：按钮 title 说明原因（点明「没有可用/启用的 Agent」）',
-        /(没有可用|没有启用|未启用).{0,10}(本地 ?)?Agent/i.test(agentBtn.title), agentBtn.title);
-      R.check('TOOL-C12 没有可用 Agent 时：快捷区有**可见**提示文案（不能只靠悬停）',
-        !!agentHint, '未找到可见提示；title=' + agentBtn.title);
-      R.check('TOOL-C12 没有可用 Agent 时：不清空用户已有勾选',
-        beforeNoAgent.length > 0 && JSON.stringify((await pickState(page, '#fndToolPicks')).filter(p => p.on).map(p => p.id)) === JSON.stringify(beforeNoAgent),
-        JSON.stringify(beforeNoAgent));
-      R.check('TOOL-C12 没有可用 Agent 时：勾选里没有任何 Agent（不回落到「假装勾上了 agent」）',
-        !(await pickState(page, '#fndToolPicks')).some(p => p.on && p.kind === 'agent'),
-        JSON.stringify((await pickState(page, '#fndToolPicks')).filter(p => p.on).map(p => [p.id, p.kind])));
+      await page.selectOption('#fndPresetSelect', pTwo.id);
+      await page.waitForTimeout(1100);
+      const fndUi = await page.evaluate(() => ({
+        sum: (document.getElementById('fndPresetSummary') || {}).textContent || '',
+        goDisabled: document.getElementById('btnFndGo').disabled,
+        legacy: ['fndToolPicks', 'fndToolHint', 'btnFndPickModels', 'btnFndPickDefault', 'btnFndPickAll'].filter(id => document.getElementById(id))
+      }));
+      R.check('TOOL-C10 检查侧选组合：摘要显示「本次使用：」+ 旧勾选控件已移除',
+        /本次使用：/.test(fndUi.sum) && fndUi.legacy.length === 0, JSON.stringify(fndUi));
+      R.check('TOOL-C10 检查侧选组合后「开始检查」可用（估算已出、不是空白）',
+        fndUi.goDisabled === false, JSON.stringify(fndUi));
       await page.click('#btnFndCancel');
       await page.waitForTimeout(300);
 
-      // 没有项目默认时「恢复项目默认」应置灰（换到仓库 B）
-      await loadRepo(repoB.dir);
-      await page.click('#btnFindings');
-      await page.waitForSelector('#fndGoMask:not(.hidden)', { timeout: 15000 });
-      await page.waitForTimeout(1600);
-      const fndB = await pickState(page, '#fndToolPicks');
-      const onB = fndB.filter(p => p.on).map(p => p.id);
-      // 仓库 B 没有项目默认：只要「没有把 A 仓库那组默认（[alpha]）带过来」就算达标。
-      // 这里实际预填的是「并行评审」策略 = 全部已启用工具（4 个模型），因为上一个仓库勾了 2 个
-      // 把段控切成了并行评审（app.js syncFndToolHint）。这条只钉住「不串项目」，策略口径另记观察项。
-      R.check('TOOL-D15 仓库 B 没有项目默认 → 不会带出仓库 A 的那组默认（不等于 [alpha]）',
-        JSON.stringify(onB) !== JSON.stringify([ID.alpha]), JSON.stringify(onB));
-      R.check('TOOL-D15 仓库 B 打开检查窗时也不显示「已按本项目默认预填」',
-        !(await page.isVisible('#fndDefaultChip')), 'chip=' + (await page.isVisible('#fndDefaultChip')));
-      R.check('TOOL-C10 仓库 B 预填数 = 当前策略预设（并行评审 → 全部已启用模型 4 个，与界面段控自洽）',
-        onB.length === 4, JSON.stringify(onB));
-      const defBtnDisabled = await page.$eval('#btnFndPickDefault', el => el.disabled);
-      const defBtnTitle = await page.$eval('#btnFndPickDefault', el => el.title);
-      R.check('TOOL-C12 没有项目默认时「恢复项目默认」置灰并说明原因',
-        defBtnDisabled && /还没有保存过默认/.test(defBtnTitle), JSON.stringify({ d: defBtnDisabled, t: defBtnTitle }));
-      await page.click('#btnFndCancel');
-      await page.waitForTimeout(300);
-
-      // ---------- C12（对称）：一个可用模型都没有时，「仅模型」也要置灰 + 可见提示 ----------
-      // 造「零模型」：主模型清空 Key（resolveLLM 抛错 → 不进候选）+ 三个副模型全部 enabled:false
-      const broken = await api('POST', '/api/settings', {
-        apiKey: '',
-        reviewModels: CANONICAL_MODELS().map(m => Object.assign({}, m, { enabled: false }))
+      // ---------- C9：组合引用失效 → 按钮置灰 + 原因可见（按钮旁边 + 弹窗内） ----------
+      const dis = await api('POST', '/api/settings', {
+        reviewModels: CANONICAL_MODELS().map(m => Object.assign({}, m, { enabled: String(m.name) === 'gen-alpha' ? false : m.enabled }))
       });
-      R.check('TOOL-C12 前置：可以造出「零模型」状态（主模型无 Key + 副模型全停用）', broken.status === 200);
-      const catalogNow = (await api('GET', '/api/settings')).json || {};
-      R.check('TOOL-C12 前置：GET /api/settings 里副模型确实全停用、主模型已无 Key',
-        (catalogNow.reviewModels || []).every(m => m.enabled === false) && !catalogNow.apiKey,
-        JSON.stringify({ models: (catalogNow.reviewModels || []).map(m => [m.name, m.enabled]), key: catalogNow.apiKey }));
-      await page.click('#btnSettings');
-      await page.waitForTimeout(700);
-      await page.click('#btnSettingsCancel');
-      await page.waitForTimeout(300);
-      await page.click('#btnFindings');
-      await page.waitForSelector('#fndGoMask:not(.hidden)', { timeout: 15000 });
+      R.check('TOOL-C9 前置：可以停用一个副模型（制造组合引用失效）', dis.status === 200, dis.status + '');
+      await page.reload({ waitUntil: 'domcontentloaded' });
       await page.waitForTimeout(1500);
-      const modelsBtn = await page.$eval('#btnFndPickModels', el => ({ disabled: el.disabled, title: el.title }));
-      const modelsHint = await visibleHint(page, '#fndToolGroup', /(没有可用|没有启用|未启用).{0,10}模型/);
-      R.check('TOOL-C12 没有可用模型时：「仅模型」按钮置灰',
-        modelsBtn.disabled === true, JSON.stringify(modelsBtn));
-      R.check('TOOL-C12 没有可用模型时：按钮 title 说明原因',
-        /(没有可用|没有启用|未启用).{0,10}模型/i.test(modelsBtn.title), modelsBtn.title);
-      R.check('TOOL-C12 没有可用模型时：快捷区有**可见**提示文案', !!modelsHint, 'title=' + modelsBtn.title);
-      const goNoTool = await page.$eval('#btnFndGo', el => el.disabled);
-      R.check('TOOL-C12 一个工具都没有时「开始检查」也是禁用的（0 个评审器不许跑）', goNoTool === true, String(goNoTool));
-      // 零可用工具时最容易被误解成「界面坏了」：清单必须仍有内容（只是全灰），不能是一片空白。
-      // 这条是 tools-frontend 实测提醒后补的（它验证过 2 项全灰；我按「≥2 且全部置灰」判，不锁数量）。
-      const picksNoTool = await pickState(page, '#fndToolPicks');
-      R.check('TOOL-C12 零可用工具时：评审器清单不空白（仍列出工具，且每一项都置灰不可勾）',
-        picksNoTool.length >= 2 && picksNoTool.every(p => p.off),
-        JSON.stringify(picksNoTool.map(p => [p.id, p.off])));
-      const msgNoTool = await page.$eval('#fndToolMsg', el => el.textContent.trim());
-      R.check('TOOL-C12 零可用工具时：明确提示「至少选择一个评审器」（不是静默无反应）',
-        /至少选择一个评审器/.test(msgNoTool), msgNoTool);
-      await page.click('#btnFndCancel');
+      await loadRepo(repoA.dir);
+      // 选中的组合失效 → 两个主按钮都要置灰（原因就在旁边的徽章上）
+      const staleBtns = await page.evaluate(() => {
+        const b = document.getElementById('presetBadge');
+        const g = document.getElementById('btnGenerate');
+        const f = document.getElementById('btnFindings');
+        return {
+          badgeTxt: b ? b.textContent : '',
+          badgeBad: b ? /(^|\s)bad(\s|$)/.test(b.className) : false,
+          gen: !!g && g.disabled, genTitle: g ? g.title : '',
+          fnd: !!f && f.disabled, fndTitle: f ? f.title : ''
+        };
+      });
+      R.check('TOOL-C9 组合引用失效 → 生成/检查两个主按钮都置灰', staleBtns.gen && staleBtns.fnd, JSON.stringify(staleBtns));
+      R.check('TOOL-C9 置灰原因写在按钮旁边的徽章上（组合失效 · 点此修复）',
+        /组合失效/.test(staleBtns.badgeTxt) && staleBtns.badgeBad === true, JSON.stringify(staleBtns));
+      R.check('TOOL-C9 按钮 title 也指得出「组合失效」（双保险，仍以徽章为主出口）',
+        /组合失效|失效/.test(staleBtns.genTitle) && /组合失效|失效/.test(staleBtns.fndTitle),
+        JSON.stringify({ g: staleBtns.genTitle, f: staleBtns.fndTitle }));
+      // 点徽章 → 直达该组合的**编辑视图**（少一次点击），并指出缺了哪个工具
+      await page.click('#presetBadge');
+      await page.waitForTimeout(700);
+      const staleEditor = await page.evaluate(() => {
+        const box = document.getElementById('presetEditView');
+        const list = document.getElementById('presetListView');
+        return {
+          editVisible: !!box && !box.classList.contains('hidden'),
+          listHidden: !!list && list.classList.contains('hidden'),
+          name: (document.getElementById('presetName') || {}).value || '',
+          toolsMsg: (document.getElementById('presetToolsMsg') || {}).textContent || ''
+        };
+      });
+      R.check('TOOL-C9 点徽章直达**编辑视图**（不是列表），并打开那个失效的组合',
+        staleEditor.editVisible && staleEditor.listHidden && /UI-/.test(staleEditor.name), JSON.stringify(staleEditor));
+      // 返回列表看「引用失效 N」徽章与「缺失：」明细（这才是用户能一眼认出来的地方）
+      await page.click('#btnPresetBack');
+      await page.waitForTimeout(400);
+      const staleList = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll('#presetList [data-preset-row]')];
+        const bad = rows.filter(r => /(^|\s)bad(\s|$)/.test(r.className));
+        return {
+          badCount: bad.length,
+          text: bad.map(r => (r.textContent || '').replace(/\s+/g, ' ').trim()).join(' || ')
+        };
+      });
+      R.check('TOOL-C9 列表里失效组合整行标红 + 「引用失效 N」+「缺失：…」明细（不靠颜色也能认）',
+        staleList.badCount >= 1 && /引用失效\s*\d/.test(staleList.text) && /缺失：/.test(staleList.text),
+        JSON.stringify(staleList));
+      await page.click('#btnPresetClose');
       await page.waitForTimeout(300);
+      // 收尾：恢复副模型启用，别影响后面（D16 另起实例，不受影响，但保持设置干净）
+      const ren = await api('POST', '/api/settings', {
+        reviewModels: CANONICAL_MODELS().map(m => Object.assign({}, m, { enabled: true }))
+      });
+      R.check('TOOL-C9 收尾：把副模型恢复启用', ren.status === 200, ren.status + '');
+
       R.check('TOOL-E18 全程无未捕获的前端异常（pageerror）', errs.length === 0, errs.slice(0, 3).join(' | '));
       // console.error 里排除网络层的失败请求（那是用例故意打的断网端点）
       const realConsoleErrs = consoleErrs.filter(t => !/Failed to load resource|net::ERR|the server responded with a status of (400|401|403)/i.test(t));

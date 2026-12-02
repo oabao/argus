@@ -38,7 +38,11 @@ const LEGACY = [
   // v2.15.28：JSON 抽取（工具轨迹里的花括号）+ 后台运行日志
   'extractjson_test.js', 'runlog_test.js',
   // BugFix(MR)：MR 产物定位（core/mrstores.js）—— 含「S3 的 listReviews 是 async」回归守卫
-  'mrstores_test.js'
+  'mrstores_test.js',
+  // 评审组合（T01）：纯逻辑 + 存储层 —— 同步/异步 meta 双跑，钉住「list* 必须 await」与并发写不互丢
+  'preset_store_test.js',
+  // 评审组合（T03）：触发链路 —— 展开 / 互斥 / 失效硬失败 / 超限只警示 / 仲裁兼容矩阵 / 老 payload 形状不变
+  'preset_trigger_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

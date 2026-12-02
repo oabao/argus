@@ -3237,7 +3237,9 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 A1~A14：入队、仓库/ref 校验、key 绑定、高成本二次确认、intent 文本、intentFile containment、idem 幂等去重。关键修正是「外部调用方不传 key 时也必须回 16 位 hex key 且任务可按 key 查到」"
     },
     {
@@ -3247,7 +3249,9 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 B 组：触发检查与说明共用同一触发服务层；未配置任何可用模型/agent 时 400 明确提示。真模型/真 agent 执行留集成环境桩"
     },
     {
@@ -3257,7 +3261,10 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js", "tests/checks/c32-mr-mode-fix.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js",
+        "tests/checks/c32-mr-mode-fix.js"
+      ],
       "note": "验收点 A15/B5/C1~C6：MR 模式先落本地 git 仓库再走本地仓库完整路径，不降级 flowchart/journey/critic/viaAgent；失败 502 + 人话化 git 错误。c32 用本地 clone + mock gitlab 确定性覆盖 clone→ensureLocalBranch→diff 全链路（A~F 12 条），另有真机 Docker GitLab 验证过全流程。EXT-03 转 covered。"
     },
     {
@@ -3267,7 +3274,9 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 A9~A12：文件优先于文本，越界 400 拒绝；快照只落 intent 元信息（has/bytes/file）不落原文"
     },
     {
@@ -3277,7 +3286,9 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 A13/A14：进程内 in-flight 互斥 + meta 落盘 running/done，命中回 deduplicated:true + jobId + key"
     },
     {
@@ -3287,7 +3298,9 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 D1~D3：返回 {key, jobs, latest}；无任务回空 jobs:[] + latest:null 不报错"
     },
     {
@@ -3297,7 +3310,9 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 E1~E6：summary total/bySeverity/open、blockers 便捷字段、按严重度及以上/处置状态过滤、每条发现带 file"
     },
     {
@@ -3307,7 +3322,9 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 F1~F6：runConfig 只含工具 id/label/kind（不含密钥），intent 只落元信息，runs cap 20，versions 列表"
     },
     {
@@ -3317,7 +3334,9 @@
       "type": "功能",
       "priority": "P1",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 G 组：重复触发归档上一版、reused 不归档、超上限 FIFO 滚动删除、取某版本归一化产物；不覆盖 <key>.json 最新读写口径"
     },
     {
@@ -3327,8 +3346,94 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "cases": ["tests/checks/c30-external-trigger.js"],
+      "cases": [
+        "tests/checks/c30-external-trigger.js"
+      ],
       "note": "验收点 I/J/K：initialize 返回 protocolVersion/serverInfo.name=argus，6+ tool 及 inputSchema，tools/call 与 REST 同结果，非法/不存在工具 isError 不崩溃；API/MCP 触发任务可见且带 via 标识；queue.concurrency 默认 2 可配"
+    },
+    {
+      "id": "PRESET-01",
+      "area": "评审组合",
+      "title": "组合 CRUD：保存 / 按 id 读取 / 列表 / 删除，id 由服务端生成（ps_ + 8 位 hex）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/preset_store_test.js",
+        "tests/checks/c28-preset.js",
+        "app/test/ui_preset.js"
+      ],
+      "note": "数据层：save→get 往返字段不丢、update 保留 createdAt 而 updatedAt 前进、客户端自填 id 一律忽略、remove 幂等（第二次 removed:false 供 API 判 404）、并发保存 8 个不互丢（同步 meta / 异步 meta / 真实磁盘三后端同跑）；REST 三路由与 403 分支由 T02/T05 的 c28-preset.js 补｜T05：已挂 c28（真 REST+payload）/ui_preset（界面）"
+    },
+    {
+      "id": "PRESET-02",
+      "area": "评审组合",
+      "title": "名字与 ID 双解析：可见集合内解析，ID 不可见按「不存在」处理，名字 0 条/多条各有明确错误",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/preset_store_test.js",
+        "app/test/preset_trigger_test.js",
+        "tests/checks/c28-preset.js"
+      ],
+      "note": "空 ref → PRESET_EMPTY；ps_xxx 直查后**再过可见性**（猜别人的 personal id 返回 PRESET_NOT_FOUND 且不泄漏 owner）；名字 trim 后精确匹配、大小写敏感；0 条 NOT_FOUND、≥2 条 NAME_AMBIGUOUS 并在文案里给出可复制的组合 ID；跨用户同名 personal 不造成歧义｜T05：已挂 c28（真 REST+payload）"
+    },
+    {
+      "id": "PRESET-03",
+      "area": "评审组合",
+      "title": "保存时挡住重名：名字唯一域 = 保存者可见集合（personal 比「我的 personal + 全部 team」，team 比全部）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/preset_store_test.js",
+        "tests/checks/c28-preset.js"
+      ],
+      "note": "personal 撞自己的 personal / 撞 team 都报 PRESET_NAME_TAKEN；跨用户 personal 允许同名（彼此不可见）；team 保存与全部组合比（保证存完一定能按名解析）；update 用 excludeId 排除自身但不会漏掉别人的同名 team；错误体带 field=name 与占用方的 scope｜T05：已挂 c28（真 REST：重名 400 / update 排除自身 / 跨用户 personal 可同名）"
+    },
+    {
+      "id": "PRESET-04",
+      "area": "评审组合",
+      "title": "引用失效硬失败：id 不在（modelToolEntries ∪ agentToolEntries）里 → PRESET_STALE + missing[]，不静默跳过",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/preset_store_test.js",
+        "app/test/preset_trigger_test.js",
+        "tests/checks/c28-preset.js"
+      ],
+      "note": "数据层：模型被删/停用、agent 不可用、工具池为空三种情况都判失效；文案点名组合与工具并给下一步动作；DTO.issues 与 validateRefs.missing 同一处产出（列表标红与触发拦截不会打架）；保存时与入队前两处调用同一函数，触发链路的 400 由 T03/T05 补｜T05：已挂 c28（真 REST+payload）"
+    },
+    {
+      "id": "PRESET-05",
+      "area": "评审组合",
+      "title": "仲裁按组合生效：arbitrator 只在 models>=2 时保留，mode 由 deriveMode 推导且与 detector 的 effectiveMode 同源",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/preset_store_test.js",
+        "app/test/preset_trigger_test.js",
+        "tests/checks/c28-preset.js"
+      ],
+      "note": "归档：单模型即使传 arbitrator=true 也存成 false 且回 normalized:{arbitrator:false}；deriveMode 四象限（双模型+agent=parallel / 单模型=single / 只有 agent=agent / 空=agent）；viaAgent 不参与 mode 推导；源码级断言 presets.deriveMode 与 detector.js 的 effectiveMode 公式同构（防两处漂移）；detector 三态判定与 5 行兼容矩阵由 T03 补｜T05：已挂 c28（真 REST+payload）"
+    },
+    {
+      "id": "PRESET-06",
+      "area": "评审组合",
+      "title": "说明侧超 3 个只警示不阻断：取前 3（models 在前、agents 在后）+ truncated 明细 + warnings 文案",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/preset_store_test.js",
+        "app/test/preset_trigger_test.js",
+        "tests/checks/c28-preset.js",
+        "app/test/ui_preset.js"
+      ],
+      "note": "presetToolIds('explain') 超 TOOL_LIMITS.explain 时**不返回 error**，按用户勾选顺序取前 3，truncated={total,used,dropped:[{id,label,kind}]}；dropped 含 agent 时警示文案追加「本地 agent 不在前 3 个…（流程图不可用）」；检查侧返回全量不截断；触发响应 warnings[] 与 runConfig.presetTruncated 由 T03 补｜T05：已挂 c28（真 REST+payload）/ui_preset（界面）"
     }
   ]
 }

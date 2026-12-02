@@ -1116,11 +1116,18 @@ async function observe(pg, sel, opts) {
     await R.checkAsync('[J] COL-04 评论弹窗里点成员 chip → 正文插入 @用户名（' + JSON.stringify(mention.value || '') + '）', mention.ok, JSON.stringify(mention));
     await resetUi(page);
 
-    // ---------- 专项：FND-13（评审策略三档：agent 档只在开启 agent 时出现） ----------
+    // ---------- 专项：FND-13（v2.18 契约变更：策略三档段控 → 评审组合） ----------
+    // 旧契约：「单模型 / 并行 / 本地 agent」三档可点段控，agent 档只在开启 agent 时出现。
+    // 新契约：策略由「评审组合」推导，工具条只留只读徽章 #presetBadge；旧的三个按钮**必须不存在**
+    //（保留就会出现「工具栏说并行、组合说单模型」两个真相）。
     const fnd13a = await page.evaluate(() => {
-      const el = document.getElementById('fmAgent');
-      const cs = getComputedStyle(el);
-      return { hidden: el.classList.contains('hidden') || cs.display === 'none', agentEnabled: !!window.__u5_agent };
+      const gone = ['findingsModeSeg', 'fmSingle', 'fmParallel', 'fmAgent'];
+      const badge = document.getElementById('presetBadge');
+      return {
+        stillThere: gone.filter(id => document.getElementById(id)),
+        badge: !!badge,
+        badgeTxt: badge ? (badge.textContent || '').trim() : ''
+      };
     });
     await resetUi(page);
     await maskCaseOpen(page, 'settingsMask', { chain: ['btnSettings'] });
@@ -1132,15 +1139,22 @@ async function observe(pg, sel, opts) {
       if (save) save.click();
       return true;
     });
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(800);
     await resetUi(page);
     const fnd13b = await page.evaluate(() => {
-      const el = document.getElementById('fmAgent');
-      const cs = getComputedStyle(el);
-      return { hidden: el.classList.contains('hidden') || cs.display === 'none' };
+      const badge = document.getElementById('presetBadge');
+      return {
+        stillThere: ['findingsModeSeg', 'fmAgent'].filter(id => document.getElementById(id)),
+        badge: !!badge,
+        badgeTxt: badge ? (badge.textContent || '').trim() : ''
+      };
     });
-    await R.checkAsync('[J] FND-13 未开本地 agent 时「本地 agent」档隐藏（' + JSON.stringify(fnd13a.hidden) + '）', fnd13a.hidden === true, JSON.stringify(fnd13a));
-    await R.checkAsync('[J] FND-13 打开 agent 并保存后「本地 agent」档出现（' + JSON.stringify(fnd13b.hidden) + '）', toggled && fnd13b.hidden === false, JSON.stringify(fnd13b));
+    await R.checkAsync('[J] FND-13 旧「评审策略三档」段控已移除，改由工具条 #presetBadge 承载（' +
+      JSON.stringify(fnd13a.stillThere) + '）',
+      fnd13a.stillThere.length === 0 && fnd13a.badge, JSON.stringify(fnd13a));
+    await R.checkAsync('[J] FND-13 开启本地 agent 并保存后，组合入口仍在位且给出可见状态（「' +
+      fnd13b.badgeTxt + '」）',
+      toggled && fnd13b.stillThere.length === 0 && /组合/.test(fnd13b.badgeTxt), JSON.stringify(fnd13b));
 
     // ---------- 专项：REL-06（前后端版本不一致 → 徽标变黄） ----------
     const verOk = await page.evaluate(() => {
