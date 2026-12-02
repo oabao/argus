@@ -23,6 +23,9 @@ const EXPLAIN_SCHEMA = {
     intent: { type: 'string' },
     intentFile: { type: 'string', description: '服务器本地文件路径（dataDir/codeDir 内）' },
     tools: { type: 'object', properties: { explain: { type: 'array', items: { type: 'string' } } } },
+    // v2.18：评审组合（名字或 ID）。传了即接管 tools / viaAgent / mode / arbitrator；
+    // 同时传其它选择参数会被 400 拒绝（PRESET_CONFLICT），不会静默忽略。
+    preset: { type: 'string', description: '评审组合名或 ID（ps_xxxxxxxx）；可用 list_presets 查询' },
     skipDirs: { type: 'array', items: { type: 'string' } },
     skipNonCode: { type: 'boolean' },
     kbBranchPlan: { type: 'object' },
@@ -48,6 +51,8 @@ const CHECK_SCHEMA = {
     intent: { type: 'string' },
     intentFile: { type: 'string' },
     tools: { type: 'object', properties: { check: { type: 'array', items: { type: 'string' } } } },
+    // v2.18：评审组合（名字或 ID）。传了即接管 tools / viaAgent / mode / arbitrator。
+    preset: { type: 'string', description: '评审组合名或 ID（ps_xxxxxxxx）；可用 list_presets 查询' },
     skipDirs: { type: 'array', items: { type: 'string' } },
     skipNonCode: { type: 'boolean' },
     kbBranchPlan: { type: 'object' },
@@ -129,15 +134,35 @@ function createTools(trigger) {
           useKb: { type: 'boolean' }, mode: { type: 'string' },
           hunkIds: { type: 'array', items: { type: 'string' } },
           tools: { type: 'object' },
+          // v2.18：评审组合（名字或 ID）；与 tools/mode 互斥
+          preset: { type: 'string', description: '评审组合名或 ID（ps_xxxxxxxx）；可用 list_presets 查询' },
           skipDirs: { type: 'array', items: { type: 'string' } },
           skipNonCode: { type: 'boolean' }
         },
         required: ['repo', 'base', 'target']
       },
       run: async (args, ctx) => {
-        const r = await trigger.estimate(args);
-        return r.ok ? r.estimate : { error: r.error };
+        // v2.18：组合需要用户上下文才能解析可见性，因此把 ctx 一起传下去
+        const r = await trigger.estimate(args, ctx);
+        if (!r.ok) {
+          const out = { error: r.error };
+          if (r.reason) out.reason = r.reason;
+          if (r.missing) out.missing = r.missing;
+          if (r.preset) out.preset = r.preset;
+          return out;
+        }
+        const est = r.estimate;
+        if (r.warnings && r.warnings.length) est.warnings = r.warnings;
+        return est;
       }
+    },
+    {
+      // v2.18：列出「我能用的评审组合」—— 外部调用方先拿到名字/ID，再在触发时传 preset
+      name: 'list_presets',
+      description: '列出当前账号可见的评审组合（含 mode / issues / canEdit）；等价 GET /api/presets',
+      minRole: 'viewer',
+      inputSchema: { type: 'object', properties: {} },
+      run: (args, ctx) => trigger.listPresets(ctx)
     },
     {
       name: 'review_version',

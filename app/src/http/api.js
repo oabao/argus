@@ -14,7 +14,7 @@ const crypto = require('crypto');
 const { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, isSafeRef, fileLines } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
-const { asBool, rank } = require('../core/auth');
+const { asBool, rank, atLeast } = require('../core/auth');
 const {
   ensureStoreShape, findingsSummary, commentsSummary, threadComments,
   validateComment, validateFindings, validateFinding
@@ -36,6 +36,8 @@ const engineTools = require('../engine/tools');
 const explainpick = require('../engine/explainpick');
 // v2.16.0：API/MCP 外部触发的触发服务层（REST 与 MCP 共用同一套核心逻辑）
 const { createTriggerService } = require('../trigger/trigger');
+// v2.18：评审组合（纯逻辑：校验 / 重名 / 可见性 / 引用失效 / DTO）；存储走 deps.presets
+const presetCore = require('../core/presets');
 
 // 版本号：包根目录的 VERSION（app/ 的上一级）。前端据此分辨「页面是不是旧版」。
 const APP_VERSION = (() => {
@@ -336,6 +338,8 @@ function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
   // v2.16.0：触发服务层（REST 与 MCP 共用）。server.js 会显式注入，缺省时这里自建（兼容直接调 createApi 的单测）。
   const trigger = deps.trigger || createTriggerService(deps);
+  // v2.18：评审组合存储（server.js 注入）。未装配时 /api/presets* 明确 500，而不是静默返回空表。
+  const presets = deps.presets || null;
   // v2.15.31：说明 / 发现的版本操作（core/versions.js 纯函数，接口层只做分派与落盘）
   const {
     ensureNote, appendNoteVersion, restoreNoteVersion, noteView, setNoteView,
@@ -563,10 +567,123 @@ function createApi(deps) {
     json(res, 400, { error: '当前角色（viewer）只能评审代码克隆目录之内的仓库' });
 
   // v2.16.0：把触发服务的 TriggerResult 统一转成 HTTP 响应（成功剥掉内部 ok 标记，保持旧响应形状）
+  // v2.18：失败时**必须**把 reason / field / missing / preset / candidates 一起透出 ——
+  // 否则前端只知道「失败了」，拿不到可路由的信息（跳不到修复页、高亮不了对应输入、
+  // MCP 调用方也无法按 reason 分支处理）。文案统一放 error，机器可读放 reason。
   function respondTrigger(res, r) {
-    if (!r || !r.ok) return json(res, (r && r.code) || 400, { error: (r && r.error) || '触发失败' });
+    if (!r || !r.ok) {
+      const extra = {};
+      for (const k of ['reason', 'field', 'missing', 'preset', 'candidates']) {
+        if (r && r[k] !== undefined) extra[k] = r[k];
+      }
+      return json(res, (r && r.code) || 400, Object.assign({ error: (r && r.error) || '触发失败' }, extra));
+    }
     const { ok, ...rest } = r;
     return json(res, 200, rest);
+  }
+
+  // v2.18：组合保存 —— 权限 / 字段归一 / 重名 / 引用失效全在这一处（REST 只有这一条写路径）
+  // 返回 { code, body }：调用方只负责 json()，避免每条分支各写一遍响应格式。
+  async function savePresetOf(body, me) {
+    const src = (body && typeof body === 'object') ? body : {};
+    if (!presets) return { code: 500, body: { error: '评审组合功能未启用（服务端未装配 presets）' } };
+    const id = String(src.id === null || src.id === undefined ? '' : src.id).trim();
+
+    // 1) update：id 必须存在、必须可见（不可见按不存在，不泄漏存在性）、必须可写
+    let prev = null;
+    if (id) {
+      prev = await presets.get(id);
+      if (!prev || !presetCore.visibleTo(prev, me)) {
+        return { code: 404, body: { error: '组合不存在：' + id, reason: presetCore.REASON.NOT_FOUND, field: 'id' } };
+      }
+      if (!presetCore.canEditPreset(prev, me)) {
+        return {
+          code: 403,
+          body: {
+            error: prev.scope === 'team' ? '团队组合仅管理员可修改' : '只能修改自己的个人组合',
+            reason: presetCore.REASON.FORBIDDEN,
+            field: 'id'
+          }
+        };
+      }
+    }
+
+    // 2) 字段校验与归一（工具上限按检查侧 6；单模型时的 arbitrator 归一为 false 并回 normalized）
+    const norm = presetCore.normalizePreset(src);
+    if (norm.error) return { code: 400, body: { error: norm.error, reason: norm.reason, field: norm.field } };
+    const value = norm.value;
+
+    // 3) team 范围的写门槛：admin+（与 POST /api/settings 同门槛）。本地模式 role=owner 自然通过。
+    if (value.scope === 'team' && !atLeast(me && me.role, 'admin')) {
+      return {
+        code: 403,
+        body: {
+          error: '团队组合仅管理员可创建或修改',
+          reason: presetCore.REASON.FORBIDDEN,
+          field: 'scope'
+        }
+      };
+    }
+
+    // 4) 重名：唯一域 = 保存者可见集合（personal 比「我的 personal + 全部 team」；team 比全部）
+    //    保证「能保存成功 ⇒ 之后按名解析一定唯一」，用户不会掉进「存好了却解析歧义」的坑。
+    const owner = (prev && prev.owner) || String((me && me.username) || '');
+    const all = await presets.list();
+    const hit = presetCore.findNameConflict({ id, name: value.name, scope: value.scope, owner }, all, { excludeId: id });
+    if (hit) return { code: 400, body: presetCore.nameConflictError(hit) };
+
+    // 5) 引用失效：保存时就拦住 —— 否则用户能存下一个「从出生就坏」的组合，体验更差
+    const refs = presetCore.validateRefs({ name: value.name, models: value.models, agents: value.agents }, presets.catalog());
+    if (!refs.ok) {
+      // 文案要按**场景**说：core 的通用文案是给「触发」写的（「请打开『评审组合』修复该组合后再生成」），
+      // 而这里用户**就在编辑页上**，那句会自相矛盾。保存场景改为「去掉或替换」。
+      const ids = refs.missing.map((m) => m.id).join('、');
+      return {
+        code: 400,
+        body: {
+          error: `组合引用的工具已失效：${ids}（可能已在「设置 → 其它工具」里删除或停用）。`
+            + '请去掉这些工具或换成可用工具后再保存。',
+          reason: refs.reason,
+          field: 'models',
+          missing: refs.missing
+        }
+      };
+    }
+
+    // 6) 落盘：id 与时间戳由 store 负责（客户端自填的非法 id 一律忽略）
+    const rec = await presets.save(Object.assign({}, value, { id: id || undefined, owner }));
+    const out = { ok: true, preset: presetCore.toDto(rec, { catalog: presets.catalog(), user: me }) };
+    if (norm.normalized) out.normalized = norm.normalized;
+    return { code: 200, body: out };
+  }
+
+  // v2.18：组合删除 —— 与保存同一套可见性 / 可写性判定
+  async function deletePresetOf(body, me) {
+    const src = (body && typeof body === 'object') ? body : {};
+    if (!presets) return { code: 500, body: { error: '评审组合功能未启用（服务端未装配 presets）' } };
+    const id = String(src.id === null || src.id === undefined ? '' : src.id).trim();
+    if (!presetCore.PRESET_ID_RE.test(id)) {
+      return {
+        code: 404,
+        body: { error: '组合不存在：' + (id || '（未提供 id）'), reason: presetCore.REASON.NOT_FOUND, field: 'id' }
+      };
+    }
+    const one = await presets.get(id);
+    if (!one || !presetCore.visibleTo(one, me)) {
+      return { code: 404, body: { error: '组合不存在：' + id, reason: presetCore.REASON.NOT_FOUND, field: 'id' } };
+    }
+    if (!presetCore.canEditPreset(one, me)) {
+      return {
+        code: 403,
+        body: {
+          error: one.scope === 'team' ? '团队组合仅管理员可删除' : '只能删除自己的个人组合',
+          reason: presetCore.REASON.FORBIDDEN,
+          field: 'id'
+        }
+      };
+    }
+    await presets.remove(id);
+    return { code: 200, body: { ok: true, id } };
   }
 
   // ---- v2.6.33（加固 2）：webhook 幂等并发安全 ----
@@ -1629,6 +1746,19 @@ function createApi(deps) {
     // ================= 成本评估（kind: explain | findings；mode 乘以并行模型数） =================
     if (req.method === 'POST' && pathname === '/api/estimate') {
       const { repo, base, target, paths, useKb, hunkIds, kind, mode, mr: mrParam } = body;
+      // v2.18：组合 → 展开成与 tools 完全相同的形状，后面复用**同一套**算价分支
+      // （解析/互斥/失效判定只在 trigger.presetExpansion 一份，REST 与 MCP 同源）
+      const px = await trigger.presetExpansion(body, { user: me }, kind === 'explain' ? 'explain' : 'check');
+      if (px.error) {
+        const extraE = { reason: px.reason, field: px.field };
+        if (px.missing) extraE.missing = px.missing;
+        if (px.preset) extraE.preset = px.preset;
+        if (px.candidates) extraE.candidates = px.candidates;
+        return json(res, px.code || 400, Object.assign({ error: px.error }, extraE));
+      }
+      // 有组合时「本次要跑的工具」由组合决定；把 body 换成等价的 tools（不修改调用方对象）
+      const effBody = px.preset ? Object.assign({}, body, { tools: { [kind === 'explain' ? 'explain' : 'check']: px.ids } }) : body;
+      const presetWarnings = (px.preset && px.warnings) ? px.warnings : [];
       const skip = resolveSkip(body); // v2.9.0：估算与最终执行同口径过滤
       let est;
       if (mrParam) {
@@ -1695,13 +1825,14 @@ function createApi(deps) {
       // （决定的读 body.tools 的哪一项、以及上限表用哪一行）。此前这里把 findings 当字段名去读，
       // 导致 `{kind:'findings', tools:{check:[…]}}` 完全走了空分支（勾选不影响估价、也不校验 id）。
       let estKind = kind === 'explain' ? 'explain' : 'findings';
-      const toolsIn = (body && body.tools && typeof body.tools === 'object') ? body.tools : null;
+      // v2.18：有组合时 effBody.tools 就是组合展开的结果 —— 与手勾 tools 走同一套算式
+      const toolsIn = (effBody && effBody.tools && typeof effBody.tools === 'object') ? effBody.tools : null;
       if (toolsIn && !toolsIn[estKind === 'explain' ? 'explain' : 'check']) {
         if (toolsIn.explain) estKind = 'explain';
         else if (toolsIn.check) estKind = 'findings';
       }
       const selKey = estKind === 'explain' ? 'explain' : 'check';
-      const selTool = toolSelectionOf(body, selKey);
+      const selTool = toolSelectionOf(effBody, selKey);
       if (selTool.error) return json(res, 400, { error: selTool.error });
       if (selTool.ids && selTool.ids.length) {
         const picked = pickToolEntries(selTool.ids);
@@ -1733,6 +1864,8 @@ function createApi(deps) {
       }
       // v2.14.0：走读旅程按「骨架 + 每 hunk」的固定口径换算（覆盖上面的按字符折算）
       if (kind === 'journey') est = journeyEstimateOf(est);
+      // v2.18：说明侧超 3 个时，算价阶段就给出同一句警示（确认窗与生成响应文案同源）
+      if (presetWarnings.length) est.warnings = presetWarnings;
       return json(res, 200, est);
     }
 
@@ -2739,9 +2872,29 @@ function createApi(deps) {
       return json(res, 200, r.store);
     }
     if (req.method === 'POST' && pathname === '/api/external/estimate') {
-      const r = await trigger.estimate(body);
-      if (!r.ok) return json(res, r.code || 400, { error: r.error });
-      return json(res, 200, r.estimate);
+      // v2.18：组合需要用户上下文（可见性），ctx 一起传下去；失败时 reason/missing 原样透出
+      const r = await trigger.estimate(body, { user: me });
+      if (!r.ok) return respondTrigger(res, r);
+      const est = Object.assign({}, r.estimate);
+      if (r.warnings && r.warnings.length) est.warnings = r.warnings;
+      if (r.preset) est.preset = r.preset;
+      return json(res, 200, est);
+    }
+
+    // ================= v2.18：评审组合（Review Preset） =================
+    // 读：调用者可见集合（personal 只出本人的、team 全员可见）→ viewer
+    // 写：developer 起；team 范围在 handler 内二次判定「必须 admin+」（跨人可见的公共配置）
+    if (req.method === 'GET' && pathname === '/api/presets') {
+      if (!presets) return json(res, 500, { error: '评审组合功能未启用（服务端未装配 presets）' });
+      return json(res, 200, { presets: await presets.listDtos(me) });
+    }
+    if (req.method === 'POST' && pathname === '/api/presets/save') {
+      const r = await savePresetOf(body, me);
+      return json(res, r.code, r.body);
+    }
+    if (req.method === 'POST' && pathname === '/api/presets/delete') {
+      const r = await deletePresetOf(body, me);
+      return json(res, r.code, r.body);
     }
 
     return json(res, 404, { error: 'API 不存在：' + pathname });

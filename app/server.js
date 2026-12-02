@@ -146,13 +146,27 @@ const site = {
   }
 };
 
-const trigger = createTriggerService({ artifacts, queue, llm, kb, agent, config, auth, site, gitlab, runlog, meta });
+// v2.18：评审组合（Review Preset）—— 复用 metadata 的 collection='presets'（一项一个文件，原子写）。
+// 不新写存储适配器的理由见 docs/system_design-preset.md §1.2：并发保存天然不互相覆盖，
+// 切 storage.metadata: postgres 即可跨实例共享团队组合，且 meta 已注入 api / trigger，装配最省。
+// 工具池用**函数**注入（组合里的 id 与池子实时对齐 —— 池里换 key，组合自动跟着走，不会留僵尸配置）。
+const { createPresetStore } = require('./src/storage/presetStore');
+const presets = createPresetStore({
+  meta,
+  toolCatalog: () => {
+    const models = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
+    const agents = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : [];
+    return models.concat(agents);
+  }
+});
+
+const trigger = createTriggerService({ artifacts, queue, llm, kb, agent, config, auth, site, gitlab, runlog, meta, presets });
 const mcp = createMcpServer({ trigger, appVersion: (() => {
   try { return fs.readFileSync(path.join(ROOT, '..', 'VERSION'), 'utf8').trim(); }
   catch (e) { return '2.15.53'; }
 })() });
 
-const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic, runlog, trigger });
+const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic, runlog, trigger, presets });
 
 // ---------- 静态资源 ----------
 const MIME = {

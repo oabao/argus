@@ -100,7 +100,14 @@ const ROUTE_PERMS = {
   'POST /api/logs/config': 'owner', 'POST /api/logs/prune': 'owner',
   // v2.15.20：/api/critic/run（审稿：批量修正说明并按分数写回）是写操作，此前漏配 → 缺省 viewer，
   //           只读访客能触发模型调用并改写说明；与 /api/explain（改写说明）同级，归 developer
-  'POST /api/critic/run': 'developer'
+  'POST /api/critic/run': 'developer',
+  // v2.18 评审组合（Review Preset）：
+  //   · 读：组合就是「本次用谁做评审」的说明，评审产物的读者都该看得见 → viewer（缺省值，仍显式登记）
+  //   · 写：改组合 = 改变**下一次评审**用哪些模型/agent（会消耗额度、影响结论质量）→ developer；
+  //     team 范围另在 handler 内二次判定「必须 admin+」（跨人可见的公共配置，不能由 developer 擅自改）
+  'GET /api/presets': 'viewer',
+  'POST /api/presets/save': 'developer',
+  'POST /api/presets/delete': 'developer'
 };
 function routePerm(method, pathname) {
   const k = method + ' ' + pathname;

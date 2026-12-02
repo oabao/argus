@@ -672,7 +672,15 @@ function createDetector(deps) {
       else ctx.report(`并行评审（模型：${mNames}；本地 agent：${aNames}）—— 相同问题自动合并，标注共识来源`);
     }
     const settings = llm.loadSettings();
-    const arbitratorOn = effectiveMode === 'parallel' && !!settings.arbitratorEnabled;
+    // v2.18：仲裁开关的三态判定 —— 组合（preset）驱动时由组合说了算，老客户端继续读全局设置。
+    //   payload.arbitrator 不存在（undefined/null）→ 沿用 settings.arbitratorEnabled（老行为逐字不变）；
+    //   存在 → 以它为准，**组合的 false 必须能压过全局的 true**（用户在组合里明确关掉，不能被全局偷偷打开）；
+    //   两种情况下仲裁都只在 parallel 生效 —— 仲裁的用途是给「多模型的近似重复发现」做终审合并，
+    //   单模型/只跑 agent 时没有可合并的对象（设计 §1.6 兼容矩阵第 5 行）。
+    const presetArbitrator = (payload.arbitrator === undefined || payload.arbitrator === null)
+      ? null : !!payload.arbitrator;
+    const arbitratorOn = effectiveMode === 'parallel' &&
+      (presetArbitrator === null ? !!settings.arbitratorEnabled : presetArbitrator);
     if (arbitratorOn) ctx.report('已启用 LLM 仲裁去重（近似重复将由主模型终审合并）');
 
     const files = deriveFiles(payload, ctx);

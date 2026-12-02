@@ -34,6 +34,8 @@ const { defaultDataDir } = require('../core/site');
 const { dirState } = require('../core/fs');
 const engineTools = require('../engine/tools');
 const explainpick = require('../engine/explainpick');
+// v2.18：评审组合（纯逻辑层：解析 / 校验 / 推导 / 展开，零 IO）
+const presetCore = require('../core/presets');
 const { createIdempotency } = require('./idem');
 
 // ---- v2.6.33（加固 4）同款：diff 结果缓存（同一 repo|baseSha|targetSha 只算一次，LRU 8 条）----
@@ -169,6 +171,8 @@ function createTriggerService(deps) {
   const site = deps.site;
   const gitlab = deps.gitlab;
   const meta = deps.meta || { get: () => null, put: () => {}, delete: () => {} };
+  // v2.18：评审组合存储（server.js 注入）。缺省 null = 未装配，此时传 preset 会明确报错而不是静默忽略。
+  const presets = deps.presets || null;
 
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   const loadStore = (key) => artifacts.loadReview(key);
@@ -320,7 +324,7 @@ function createTriggerService(deps) {
           .concat(toolSnapshot((o.agentRunners || []).map(a => ({ id: a.id, label: a.label, kind: 'agent' }))));
       }
     }
-    return {
+    const snap = {
       at: new Date().toISOString(),
       kind: o.kind,
       by: o.by || '',
@@ -349,6 +353,20 @@ function createTriggerService(deps) {
       backgroundFromDescription: !!o.backgroundFromDescription,
       tools
     };
+    // v2.18：组合身份只在**有组合**时出现 —— 无 preset 的老快照字段逐字不变（老客户端/历史页无感）。
+    // 只记 id/name/scope，不存展开快照用于复现（用户决策 1）；组合被删时历史按 name 显示「X（已删除）」。
+    if (o.preset) {
+      snap.preset = {
+        id: String(o.preset.id || ''),
+        name: String(o.preset.name || ''),
+        scope: o.preset.scope === 'team' ? 'team' : 'personal'
+      };
+    }
+    // 说明侧「前 3」截断的审计记录（total = 组合里有几个，used = 本次实际用了几个）
+    if (o.presetTruncated) {
+      snap.presetTruncated = { total: o.presetTruncated.total, used: o.presetTruncated.used };
+    }
+    return snap;
   }
 
   // ---- 运行历史（meta.runs[]，cap 20）+ 本次快照落盘 ----
@@ -402,7 +420,115 @@ function createTriggerService(deps) {
     return storeKey(repo, base, target);
   }
 
-  const bad = (code, error) => ({ ok: false, code, error });
+  const bad = (code, error, extra) => Object.assign({ ok: false, code, error }, extra || {});
+
+  // =========================================================================
+  // v2.18：评审组合（preset）—— 解析 / 互斥 / 失效 / 展开
+  // =========================================================================
+  // 为什么要在这里做（而不是 api.js）：triggerExplain / triggerFindings / estimate 是 REST 与 MCP 的
+  // **单一事实来源** —— 在这一层展开，REST、MCP、Webhook、UI 四条入口自动一致，不需要各改一遍。
+  //
+  // 口径（设计 §1.3 / §1.4 / §1.5）：
+  //   1. 没传 preset（undefined/null/空串）→ 返回 { none:true }，老路径逐字不变；
+  //   2. 传了 preset 又与 tools / viaAgent / mode / arbitrator 同时出现 → 400 硬失败（不静默忽略：
+  //      静默取其一会让调用方以为自己的参数生效了）；
+  //   3. 解析（名字或 ID）在同一份「调用者可见集合」内做，看不到的按不存在处理；
+  //   4. 命中后立刻校验引用：任何一个 id 不在当前工具池里 → 400 PRESET_STALE 并带 missing[]，
+  //      绝不自动跳过（跳过等于悄悄跑了个残缺的评审）；
+  //   5. 展开成 tools/viaAgent/mode/arbitrator：说明侧超 3 个**不报错**，取前 3 + 回 warnings。
+  const LOCAL_USER = { username: 'local', displayName: '本地模式', role: 'owner', id: 'local' };
+
+  /** 当前工具池（模型 + agent），与 api.js 的 pickToolEntries 完全同源 */
+  function toolCatalog() {
+    if (!presets) return [];
+    return presets.catalog();
+  }
+
+  /**
+   * 解析并展开一个组合。
+   * @param {object} body 请求体
+   * @param {object} ctx { user }
+   * @param {'explain'|'check'} kind 展开用途（决定上限：explain=3 截断，check=全量）
+   * @returns {Promise<object>} { none:true } | { error, reason, field, missing?, preset?, candidates? }
+   *                            | { preset, ids, truncated, warnings, viaAgent, arbitrator, mode }
+   */
+  async function presetExpansion(body, ctx, kind) {
+    const src = body || {};
+    const user = (ctx && ctx.user) || LOCAL_USER;
+    const rawRef = src.preset;
+    const ref = String(rawRef === null || rawRef === undefined ? '' : rawRef).trim();
+    if (!ref) return { none: true, warnings: [] };
+
+    // 互斥：组合已包含「谁来做评审」与「用什么方式」，再传零散参数就是两套真相
+    const conflicts = [];
+    if (src.tools !== undefined && src.tools !== null) conflicts.push('tools');
+    if (src.viaAgent !== undefined) conflicts.push('viaAgent');
+    if (src.mode !== undefined) conflicts.push('mode');
+    if (src.arbitrator !== undefined) conflicts.push('arbitrator');
+    if (conflicts.length) {
+      return {
+        code: 400,
+        reason: presetCore.REASON.CONFLICT,
+        field: 'preset',
+        error: `组合已包含评审者与方式，请不要同时传 ${conflicts.join(' / ')}`
+      };
+    }
+
+    if (!presets) {
+      return { code: 500, reason: presetCore.REASON.NOT_FOUND, error: '评审组合功能未启用（服务端未装配 presets）' };
+    }
+
+    const all = await presets.list();
+    const parsed = presetCore.resolvePreset(ref, all, user);
+    if (!parsed.preset) {
+      // 空 ref 已在上面短路，这里只剩 NOT_FOUND / NAME_AMBIGUOUS，统一 400（文案自带下一步动作）
+      return {
+        code: 400,
+        reason: parsed.reason,
+        field: parsed.field || 'preset',
+        error: parsed.error,
+        candidates: parsed.candidates
+      };
+    }
+    const one = parsed.preset;
+    const meta = { id: one.id, name: one.name, scope: one.scope };
+
+    // 引用失效 → 硬失败（入队之前拦住，不产生空任务/半份产物）
+    const refs = presetCore.validateRefs(one, toolCatalog());
+    if (!refs.ok) {
+      return {
+        code: 400, reason: refs.reason, field: 'preset', error: refs.error,
+        missing: refs.missing, preset: meta
+      };
+    }
+
+    const exp = presetCore.presetToolIds(one, kind === 'check' ? 'check' : 'explain', toolCatalog());
+    if (exp.error) {
+      return { code: 400, reason: exp.reason, field: exp.field || 'preset', error: exp.error, preset: meta };
+    }
+    const warnings = [];
+    if (exp.truncated) {
+      const note = presetCore.truncateWarning(one, exp.truncated, toolCatalog());
+      if (note) warnings.push(note);
+    }
+    return {
+      preset: meta,
+      presetRecord: one,
+      ids: exp.ids,
+      truncated: exp.truncated || null,
+      warnings,
+      viaAgent: !!one.viaAgent,
+      arbitrator: !!one.arbitrator,
+      mode: presetCore.deriveMode(one)
+    };
+  }
+
+  /** 当前用户可见的组合（MCP list_presets / 未来 REST 复用） */
+  async function listPresets(ctx) {
+    const user = (ctx && ctx.user) || LOCAL_USER;
+    if (!presets) return { presets: [] };
+    return { presets: await presets.listDtos(user) };
+  }
 
   // =========================================================================
   // 触发说明（等价于 POST /api/generate）
@@ -414,8 +540,23 @@ function createTriggerService(deps) {
     const via = (ctx && ctx.via) || 'ui';
     const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart, journey, autoCritic } = body;
 
-    const explainSel = toolSelectionOf(body, 'explain');
+    // v2.18：组合优先 —— 解析 + 互斥 + 失效校验（全部在入队之前，任何失败都不产生空任务）
+    const px = await presetExpansion(body, ctx, 'explain');
+    if (px.error) return bad(px.code || 400, px.error, px);
+    let explainSel = toolSelectionOf(body, 'explain');
     if (explainSel.error) return bad(400, explainSel.error);
+    // 组合存在时：工具来自组合；viaAgent 也由组合决定（含流程图前置）
+    let viaAgentEff = viaAgent;
+    let presetMeta = null;
+    let presetWarnings = [];
+    let presetTruncated = null;
+    if (px.preset) {
+      explainSel = { ids: px.ids };
+      viaAgentEff = px.viaAgent;
+      presetMeta = px.preset;
+      presetWarnings = px.warnings;
+      if (px.truncated) presetTruncated = { total: px.truncated.total, used: px.truncated.used };
+    }
 
     // MR 模式：先拉源码到本地，再走与本地仓库完全一致的路径（对齐 triggerFindings 的 mr 分支）。
     // repo/base/target 在 mr 模式下可省略，由 resolveMrRepo 填充本地 repo 与真实 source/target 分支。
@@ -553,7 +694,7 @@ function createTriggerService(deps) {
 
     const payload = {
       repo: localRepo, base: localBase, target: localTarget, key: expectKey, paths: paths || null, hunkIds: hunkIds || null,
-      useKb: !!useKb, viaAgent: !!viaAgent, flowchart: !!(flowchart && viaAgent),
+      useKb: !!useKb, viaAgent: !!viaAgentEff, flowchart: !!(flowchart && viaAgentEff),
       tools: explainIds ? { explain: explainIds } : null,
       kbBranchMap, kbWarnings,
       autoCritic: !!autoCritic,
@@ -571,18 +712,25 @@ function createTriggerService(deps) {
     };
     const label = `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
       `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
-      `${flowchart && viaAgent ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
+      `${flowchart && viaAgentEff ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
     const job = queue.enqueue('generate', payload, label);
 
     const runConfig = buildRunConfigSnapshot(payload, {
       kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap,
-      mr: storeMr, backgroundFromDescription
+      mr: storeMr, backgroundFromDescription,
+      // v2.18：只记组合身份（id/name/scope），不存展开快照用于复现（用户决策 1）；
+      // 说明侧被截断时额外记 {total,used}，历史里能查到「当时只用了前 3 个」
+      preset: presetMeta, presetTruncated
     });
     await appendRun(expectKey, { jobId: job.id, runConfig, mr: storeMr });
 
     if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
 
-    return { ok: true, jobId: job.id, key: expectKey };
+    // v2.18：warnings / preset 是可选字段 —— 无警示时不出现，老客户端无感
+    const out = { ok: true, jobId: job.id, key: expectKey };
+    if (presetWarnings.length) out.warnings = presetWarnings;
+    if (presetMeta) out.preset = presetMeta;
+    return out;
   }
 
   // =========================================================================
@@ -594,6 +742,18 @@ function createTriggerService(deps) {
     const allowRepo = (ctx && typeof ctx.allowRepo === 'function') ? ctx.allowRepo : () => true;
     const via = (ctx && ctx.via) || 'ui';
     const { repo, base, target, key, paths, useKb, confirmCost, mode, autoVerify } = body;
+
+    // v2.18：组合优先 —— 解析 + 互斥 + 失效校验（入队之前；PRESET_STALE 不产生空任务）
+    const px = await presetExpansion(body, ctx, 'check');
+    if (px.error) return bad(px.code || 400, px.error, px);
+    let modeEff = mode;
+    let presetMeta = null;
+    let presetArbitrator = null;
+    if (px.preset) {
+      modeEff = px.mode;                 // 与 detector 的 effectiveMode 同源推导（deriveMode）
+      presetArbitrator = px.arbitrator;  // 组合说了算：false 必须能压过全局 settings.arbitratorEnabled=true
+      presetMeta = px.preset;
+    }
 
     // MR 模式：先拉源码到本地，再走与本地仓库完全一致的路径（对称 triggerExplain）。
     // repo/base/target 在 mr 模式下可省略，由 resolveMrRepo 填充本地 repo 与真实 source/target 分支。
@@ -628,11 +788,12 @@ function createTriggerService(deps) {
     if (intentInput.error) return bad(400, intentInput.error);
     const intentPrep = await intentPreparer.prepare(intentInput.raw, expectKey);
 
-    const agentOnly = mode === 'agent';
-    const parallel = mode === 'parallel';
+    const agentOnly = modeEff === 'agent';
+    const parallel = modeEff === 'parallel';
     const wantAgents = parallel || agentOnly;
-    const checkSel = toolSelectionOf(body, 'check');
+    let checkSel = toolSelectionOf(body, 'check');
     if (checkSel.error) return bad(400, checkSel.error);
+    if (px.preset) checkSel = { ids: px.ids };   // 检查侧全量（保存时已按上限 6 校验）
 
     let models = [];
     let agentRunners = [];
@@ -752,6 +913,9 @@ function createTriggerService(deps) {
       remaining: null,
       via
     };
+    // v2.18：仲裁开关只在**有组合时**才进 payload（保持老 payload 形状逐字不变）。
+    // detector 的判定：payload.arbitrator 存在 → 组合说了算；不存在 → 读全局 settings（老行为）。
+    if (presetArbitrator !== null) payload.arbitrator = presetArbitrator;
     const label = `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
       (checkIds
         ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
@@ -762,13 +926,17 @@ function createTriggerService(deps) {
       kind: 'findings', by: actorOf(user), via,
       pickedCheck, models: checkIds ? null : models, agentRunners: checkIds ? null : agentRunners,
       intentInput, kbBranchMap,
-      mr: storeMr, backgroundFromDescription
+      mr: storeMr, backgroundFromDescription,
+      preset: presetMeta
     });
     await appendRun(expectKey, { jobId: job.id, runConfig, mr: storeMr });
 
     if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
 
-    return { ok: true, jobId: job.id, key: expectKey };
+    // v2.18：可选字段，无组合/无警示时不出现（老客户端无感）
+    const out = { ok: true, jobId: job.id, key: expectKey };
+    if (presetMeta) out.preset = presetMeta;
+    return out;
   }
 
   // =========================================================================
@@ -952,9 +1120,13 @@ function createTriggerService(deps) {
     return { ok: true, store: ensureStoreShape(store) };
   }
 
-  async function estimate(input) {
+  async function estimate(input, ctx) {
     const body = input || {};
     const { repo, base, target, paths, useKb, hunkIds, kind, mode } = body;
+    // v2.18：组合先展开成与 tools 完全相同的形状，再走下面**同一套**算价分支
+    // （明确要求：不允许出现第二套计价公式 —— 确认窗的价必须与实际执行一致）
+    const px = await presetExpansion(body, ctx, kind === 'explain' ? 'explain' : 'check');
+    if (px.error) return bad(px.code || 400, px.error, px);
     if (!repo || !base || !target) return bad(400, '缺少 repo / base / target');
     // repo 是 MR 逻辑标识（gitlab-mr:<pid>!<iid>）却没带 mr：给出可操作的说法，
     // 不要回一句「仓库无效」（validateRepo 现在对逻辑标识直接判否，也不会再去 spawn git）
@@ -1001,13 +1173,18 @@ function createTriggerService(deps) {
     }
     // 勾选工具时按勾选数重算（与 /api/estimate 同口径）
     const estKind = kind === 'explain' ? 'explain' : 'findings';
-    const toolsIn = (body && body.tools && typeof body.tools === 'object') ? body.tools : null;
+    // v2.18：有组合时，tools 就是组合展开的结果 —— 与用户手勾 tools 走同一套算式
+    const toolsIn = px.preset
+      ? { [kind === 'explain' ? 'explain' : 'check']: px.ids }
+      : ((body && body.tools && typeof body.tools === 'object') ? body.tools : null);
     let selKind = estKind;
     if (toolsIn && !toolsIn[estKind === 'explain' ? 'explain' : 'check']) {
       if (toolsIn.explain) selKind = 'explain';
       else if (toolsIn.check) selKind = 'findings';
     }
-    const selTool = toolSelectionOf(body, selKind === 'explain' ? 'explain' : 'check');
+    const selTool = px.preset
+      ? { ids: px.ids }
+      : toolSelectionOf(body, selKind === 'explain' ? 'explain' : 'check');
     if (selTool.error) return bad(400, selTool.error);
     if (selTool.ids && selTool.ids.length) {
       const picked = pickToolEntries(selTool.ids);
@@ -1036,12 +1213,17 @@ function createTriggerService(deps) {
       }
       est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
     }
-    return { ok: true, estimate: est };
+    const outEst = { ok: true, estimate: est };
+    // v2.18：说明侧超 3 个时，算价阶段就把同一句警示回给调用方（确认窗与生成的文案同源）
+    if (px.preset && px.warnings && px.warnings.length) outEst.warnings = px.warnings;
+    if (px.preset) outEst.preset = px.preset;
+    return outEst;
   }
 
   return {
     triggerExplain, triggerFindings,
     jobStatus, findingsQuery, historyQuery, reviewVersion, estimate,
+    presetExpansion, listPresets,
     repoAllowed, storeKey, versionStamp
   };
 }
