@@ -1653,7 +1653,13 @@ function createApi(deps) {
       const fsum = findingsSummary(store);
       const totalHunks = files.reduce((s, f) => s + f.hunks.length, 0);
       return json(res, 200, {
-        key: body.key, repo: store.repo, files: files.map(liteFile),
+        key: body.key, repo: store.repo,
+        // v2.20.5：必须回 base/target —— MR 模式没有输入框，前端全靠这里渲染
+        // 「仓库 · 分支 → 分支」。漏掉这两个字段，工具条就一直显示 `? → ?`（用户截图）。
+        // 兜底用 mr 分支名：老产物可能没写 store.base/target。
+        base: store.base || (store.mr && store.mr.targetBranch) || '',
+        target: store.target || (store.mr && store.mr.sourceBranch) || '',
+        files: files.map(liteFile),
         light: true, totalHunks,
         hasStore: true, hasReview: !!(store.meta && Object.keys(store.hunks).length),
         meta: store.meta || null, mr: store.mr,
@@ -2117,7 +2123,9 @@ function createApi(deps) {
       const payloadFiles = body.full ? files : files.map(liteFile);
       const fsum = findingsSummary(store);
       return json(res, 200, {
-        key, repo: path.resolve(repo), files: payloadFiles,
+        key, repo: path.resolve(repo),
+        base: base || '', target: target || '',   // v2.20.5：与 open 同口径回分支名
+        files: payloadFiles,
         light: !body.full, totalHunks,
         hasStore: !!store, hasReview,
         meta: store.meta || null,

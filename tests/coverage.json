@@ -3542,6 +3542,18 @@
         "tests/checks/c35-mr-single-note.js"
       ],
       "note": "验收点 S1/S3：findings/act 后自动 upsert，连续处置只 edit 不新增；GitLab 故障不影响平台操作"
+    },
+    {
+      "id": "GL-15",
+      "area": "GitLab",
+      "title": "MR 模式工具条显示项目路径与分支（不是 gitlab-mr:1!1 · ? → ?）",
+      "type": "正确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c37-mr-ctx-display.js"
+      ],
+      "note": "验收点 D1~D6：open 返回 base/target（老产物用 MR 分支兜底）；projectPath 从 references.full 取 `!` 前段、从 webUrl 兜底；前端不再按路径切分逻辑标识"
     }
   ]
 }

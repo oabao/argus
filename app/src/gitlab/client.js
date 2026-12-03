@@ -81,7 +81,18 @@ function createGitlab(cfg) {
         sourceProjectId: String(mr.source_project_id || mr.project_id),
         targetProjectId: String(mr.target_project_id || mr.project_id),
         webUrl: mr.web_url, lastCommit: mr.sha || (mr.diff_refs && mr.diff_refs.head_sha) || '',
-        description: mr.description || ''
+        description: mr.description || '',
+        // v2.20.5：MR 模式下工具条要显示「项目路径 · 分支 → 分支」而不是 `gitlab-mr:1!1`。
+        // /changes 接口不一定带 path_with_namespace，从 web_url 里取（.../<namespace>/<project>/-/merge_requests/N）。
+        // references.full 形如 `root/argusrepo!1` —— 取 `!` 之前那段才是项目路径。
+        // （第一版写成 replace(/^[^!]*!/,'') 把前半段删掉了，只剩 `1`，实测踩到。）
+        projectPath: (() => {
+          const full = mr.references && mr.references.full ? String(mr.references.full) : '';
+          const at = full.lastIndexOf('!');
+          if (at > 0) return full.slice(0, at);
+          const m = /^https?:\/\/[^/]+\/(.+?)\/-\/merge_requests\/\d+/.exec(String(mr.web_url || ''));
+          return m ? m[1] : '';
+        })()
       },
       diffText: changes.map(c => {
         const newPath = c.new_path || c.path || '';

@@ -3927,6 +3927,21 @@
 
   // v2.7.0：评审栏最左「repo 名 · base → target」，点击展开配置区（路径信息回到它该在的位置）
   function repoShortName() {
+    // v2.20.5：MR 模式下 repo 是逻辑标识 `gitlab-mr:<projectId>!<iid>`，
+    // 按路径切分只会得到 `1!1`（用户截图里那个 `gitlab-mr:1!1` 就是这么来的）。
+    // 该显示的是「MR 所属项目」——优先用 MR 元信息里的项目路径，退而求其次用 MR 编号。
+    const mr = state.mr;
+    if (/^gitlab-mr:/.test(String(state.repo || ''))) {
+      if (mr && mr.projectPath) return mr.projectPath;
+      // 老产物没有 projectPath：从 webUrl 里取（.../<namespace>/<project>/-/merge_requests/N）。
+      // 这一步不能省 —— 只补后端字段的话，已经存在于磁盘上的产物依然显示 `1`（实测）。
+      const u = (mr && mr.webUrl) || '';
+      const mu = /^https?:\/\/[^/]+\/(.+?)\/-\/merge_requests\/\d+/.exec(u);
+      if (mu) return mu[1];
+      const m = /^gitlab-mr:(\d+)!(\d+)$/.exec(String(state.repo || ''));
+      if (mr && mr.iid != null) return `MR !${mr.iid}`;
+      return m ? `MR !${m[2]}` : 'GitLab MR';
+    }
     const p = state.repo || $('repoPath').value.trim() || '';
     return p.split(/[/\\]/).filter(Boolean).pop() || '未选择仓库';
   }
