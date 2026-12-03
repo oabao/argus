@@ -236,7 +236,9 @@ const PWD = 'qa-pass-123456';
     // 且不能写。所以这里从 401 矩阵里排除，另加一组「访客越界必须被拒」的断言（见 3b）。
     const GUEST_READ = new Set([
       'POST /api/gitlab/open', 'GET /api/store', 'GET /api/comments',
-      'GET /api/job', 'GET /api/jobs', 'GET /api/files', 'GET /api/code', 'GET /api/journey'
+      'GET /api/job', 'GET /api/jobs', 'GET /api/files', 'GET /api/code', 'GET /api/journey',
+      // v2.22.0（旅程优化 §7.5.1）：独立总览页的数据，与 GET /api/journey 同级只读
+      'GET /api/journey/view'
     ]);
     const matrixRoutes = ROUTES.filter(r => {
       const k = r.method + ' ' + r.path;
@@ -259,6 +261,10 @@ const PWD = 'qa-pass-123456';
         anonOpen.status !== 401, '实测 ' + anonOpen.status + ' ' + String(anonOpen.text).slice(0, 100));
       const anonStore = await probe(port, 'GET', '/api/store?key=0123456789abcdef', undefined);
       await R.checkAsync('访客-读：匿名读产物 → 不是 401', anonStore.status !== 401, '实测 ' + anonStore.status);
+      // 旅程总览（v2.22.0）：深链点开总览页时未登录也要看得到，但只能看手上那个 key
+      const anonView = await probe(port, 'GET', '/api/journey/view?key=0123456789abcdef', undefined);
+      await R.checkAsync('访客-读：匿名读旅程总览 → 不是 401（总览页给未登录深链用户看）',
+        anonView.status !== 401, '实测 ' + anonView.status + ' ' + String(anonView.text).slice(0, 100));
       // 关键边界：全站级读接口仍然严格 401（访客只知道手上那个 key，不能枚举站点内容）
       for (const p of ['/api/history', '/api/repos', '/api/settings', '/api/gitlab/projects', '/api/users/list', '/api/presets', '/api/reports']) {
         const r = await probe(port, 'GET', p, undefined);

@@ -143,6 +143,10 @@ function buildStore() {
     const modView = (await page.locator('#center').innerText()).replace(/\s+/g, ' ');
     await R.checkAsync('O15i 点模块后中央换成该模块的详情（含走读步骤与风险依据）',
       /走读步骤/.test(modView) && /风险等级判定依据/.test(modView), modView.slice(0, 160));
+    // 走读步骤必须是**真实节点**的标题与文件位置（节点没透传时这里会退化成「无标题」）
+    await R.checkAsync('O15i2 走读步骤列出真实的改动标题与文件位置（不是占位文字）',
+      /第 [a-z0-9]+ 处/.test(modView) && /src\/|conf\/|test\//.test(modView) && !/无标题/.test(modView),
+      modView.slice(0, 300));
     await page.keyboard.press('Escape');
     await sleep(200);
     await R.checkAsync('O15j Esc 能退回总览',

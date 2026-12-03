@@ -107,7 +107,13 @@ const R = createRunner('独立总览页：接口与接线（O1~O15）');
     // ---------- 接线层：页面真的在用这个接口 ----------
     const page = fs.readFileSync(path.join(APP, 'public/journey-overview.html'), 'utf8');
     await R.checkAsync('O15e 总览页真的从 /api/journey/view 取数（不是硬编码假数据）',
-      /\/api\/journey\/view\?key=/.test(page), '页面没有调用该接口');
+      /fetch\(\s*['"]\/api\/journey\/view\?key=/.test(page) &&
+      /await\s+fetch\(\s*['"]\/api\/journey\/view/.test(page),
+      '页面没有真的发起该请求（注释里出现不算）');
+
+    await R.checkAsync('O15e2 总览页没有任何写操作接口（只读大画布）',
+      !/fetch\(\s*['"][^'"]*\/(api\/journey\/(generate|order|progress)|api\/comments)/.test(page),
+      '页面里出现了写接口调用');
 
     await R.checkAsync('O15f 总览页自带空态与错误态（不是白屏）',
       /renderFatal/.test(page) && /还没有生成走读旅程/.test(page), '缺少空态/错误态');

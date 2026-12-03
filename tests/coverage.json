@@ -3566,6 +3566,108 @@
         "tests/checks/c38-mr-desc-block.js"
       ],
       "note": "验收点 M1~M8：不动用户正文、幂等单区块、删除后可恢复、挪位置原位替换、更新失败不影响评审、评论区保留为时间流水。背景：GitLab MR 讨论区是时间正序且 CE 无置顶，评论一定会沉"
+    },
+    {
+      "id": "JR-19",
+      "area": "走读旅程",
+      "title": "独立总览页：四段叙事（问题→办法→牵连→结果）+ 复述句；主链路三问；卡片主文案=改了什么",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_view_test.js",
+        "tests/ui/u20-journey-overview.js"
+      ],
+      "note": "旅程优化 P1（§7.5.1 独立大画布）"
+    },
+    {
+      "id": "JR-20",
+      "area": "走读旅程",
+      "title": "独立总览页：质量状态区（覆盖率/有标题/有导语/排序来源/规则兜底/降级/模块数，数字带单位）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_view_test.js",
+        "tests/ui/u20-journey-overview.js"
+      ],
+      "note": "旅程优化 P1（§7.5.1 独立大画布）"
+    },
+    {
+      "id": "JR-21",
+      "area": "走读旅程",
+      "title": "独立总览页：三种阅读模式（快速⊂标准⊆穷尽）+ 缩放式模块地图 + 模块收敛≤30 且不丢改动",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_view_test.js",
+        "tests/ui/u20-journey-overview.js"
+      ],
+      "note": "旅程优化 P1（§7.5.1 独立大画布）"
+    },
+    {
+      "id": "JR-22",
+      "area": "走读旅程",
+      "title": "独立总览页：GET /api/journey/view（空态 200、非法 key 400、只读访客可读、页面真的调接口）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c40-journey-overview.js"
+      ],
+      "note": "旅程优化 P1（§7.5.1 独立大画布）"
+    },
+    {
+      "id": "JR-23",
+      "area": "走读旅程",
+      "title": "独立总览页：事实边界（推断要标注、规则兜底要说明来源、不把推测写成调用图）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_view_test.js",
+        "tests/checks/c40-journey-overview.js"
+      ],
+      "note": "旅程优化 P1（§7.5.1 独立大画布）"
+    },
+    {
+      "id": "JR-24",
+      "area": "走读旅程",
+      "title": "说明卡关卡后抽屉保持关闭；用户主动重开时步数/缩放/筛选/滚动不丢",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u10-journey-gaps.js",
+        "tests/ui/u11-layering-combos.js"
+      ],
+      "note": "v2.22.0 全量回归暴露并修复的既有缺陷（详见 tests/acceptance/journey-overview.md）"
+    },
+    {
+      "id": "AUTHZ-08",
+      "area": "团队与权限",
+      "title": "登录后顶栏入口不被探测期/只读态误判（用户管理·退出·评测台按身份下发，1024 宽不撑出横向滚动）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u6-signup.js",
+        "tests/ui/u1-layout.js"
+      ],
+      "note": "v2.22.0：探测期 authEnabled=false + applyReadonlyGuest 揭开 READONLY_HIDDEN 导致非 owner 也看到管理员入口"
+    },
+    {
+      "id": "CTRL-10",
+      "area": "UI 布局",
+      "title": "目录选择器「↑ 上级」在磁盘最上层给提示（不是点了没反应的死控件）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u5-controls.js"
+      ],
+      "note": "v2.22.0 u5 A2 棘轮抓到"
     }
   ]
 }

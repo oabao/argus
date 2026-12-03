@@ -521,8 +521,16 @@ async function sceneReset(page) {
       await clickEl(page, '#cardClose');
       await page.waitForTimeout(700);
       const mutexOff = await uiState(page);
-      R.check('UI-05 互斥可回退：说明卡关掉后抽屉自动恢复展开（不是单向丢失）',
-        mutexOff.card === false && mutexOff.drawer === true, JSON.stringify(mutexOff));
+      // v2.21.1（阶段八）：关卡后抽屉**不再自动恢复** —— 旧行为让卡与抽屉互相触发（闪烁）。
+      // 现在断言新的用户期望：卡关掉就结束这一轮；抽屉要用户主动点「走读旅程」才回来，
+      // 回来时位置仍然记得（不是单向丢失 —— 丢失的是「自动展开」，不是「记忆」）。
+      R.check('UI-05 互斥可回退：说明卡关掉后抽屉保持关闭（不自动弹回，避免浮层互相触发）',
+        mutexOff.card === false && mutexOff.drawer === false, JSON.stringify(mutexOff));
+      await clickEl(page, '#jrTab');
+      await page.waitForTimeout(900);
+      const mutexBack = await uiState(page);
+      R.check('UI-05 互斥可回退：用户主动重开旅程后抽屉回来（位置记忆没丢）',
+        mutexBack.card === false && mutexBack.drawer === true, JSON.stringify(mutexBack));
     } else {
       R.skipCase('UI-05 互斥：抽屉开着时打开说明卡 → 抽屉主动收起', '抽屉展开后第一处改动行点不到（视口过窄），无法复现该路径');
     }

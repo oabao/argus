@@ -613,9 +613,25 @@ function wrongRows(rows, targetLines, baseLines) {
     R.checkAsync('JR-12 打开说明卡时抽屉自动收起（互斥，不遮挡代码）', cardOn && drawerOff,
       JSON.stringify({ card: cardOn, drawerHidden: drawerOff }));
 
-    // 关说明卡 → 抽屉回来，并且回到原来那一步 / 缩放 / 筛选 / 滚动
+    // 关说明卡 → 抽屉**不会**自己跳回来（v2.21.1 阶段八的明确设计：
+    //   旧的「关卡后 120ms 自动展开旅程」正是用户抱怨的闪烁来源，用户要的是「继续看代码」）。
+    //   所以这里断言的是新的用户期望：关卡后抽屉保持关闭；用户**主动**点「走读旅程」再打开时，
+    //   步数 / 缩放 / 筛选 / 滚动位置全部保持原样（位置记忆不能因为开过关卡就丢）。
     await page.keyboard.press('Escape');
-    await page.waitForTimeout(1400);                                // 关卡后 120ms 再展开 + 恢复滚动有多帧对齐
+    await page.waitForTimeout(900);
+    const closedAfterCard = await page.evaluate(() => document.getElementById('jrDrawer').classList.contains('hidden'));
+    R.checkAsync('JR-12 关掉说明卡后抽屉保持关闭（不自动弹回来，避免与说明卡互相触发）',
+      closedAfterCard, `drawerHidden=${closedAfterCard}`);
+
+    // 位置记忆落盘（关卡时也要记下「刚才读到哪」，否则重新打开就回不到原处）
+    const posClosed = await page.evaluate((k) => { try { return JSON.parse(localStorage.getItem('crv_jr_' + k) || 'null'); } catch (e) { return null; } }, key);
+    R.checkAsync('JR-12 说明卡关卡后位置记忆仍在（cur / tier / kind / scrollTop 都还在）',
+      !!posClosed && posClosed.cur === order[2] && posClosed.tier === 1 && posClosed.kind === 'biz',
+      JSON.stringify(posClosed && { cur: posClosed.cur, tier: posClosed.tier, kind: posClosed.kind, scrollTop: posClosed.scrollTop }));
+
+    // 用户主动重新打开旅程 → 回到那一处
+    await page.evaluate(() => document.getElementById('jrTab').click());
+    await page.waitForTimeout(1400);
     const after = await page.evaluate(() => ({
       drawerOpen: !document.getElementById('jrDrawer').classList.contains('hidden'),
       curNo: Number(document.getElementById('jrCurNo').textContent || 0),
@@ -627,19 +643,18 @@ function wrongRows(rows, targetLines, baseLines) {
         ? document.querySelector('#jrKindChips button.on').dataset.jrKind : null,
       scrollTop: Math.round(document.getElementById('jrBody').scrollTop)
     }));
-    R.checkAsync('JR-12 关掉说明卡后抽屉自动回来（回到刚才在读的状态，不是关死）', after.drawerOpen, String(after.drawerOpen));
-    R.checkAsync('JR-12 回来时仍是原来那一步（步号 + 当前节点高亮都没被重置）',
+    R.checkAsync('JR-12 用户主动重新打开旅程后抽屉可见', after.drawerOpen, String(after.drawerOpen));
+    R.checkAsync('JR-12 重新打开后仍是原来那一步（步号 + 当前节点高亮都没被重置）',
       after.curNo === before.curNo && after.onId === order[2], JSON.stringify({ before: before.curNo, after: after.curNo, onId: after.onId }));
-    R.checkAsync('JR-12 回来时缩放档位保持 80%（不被重置成默认档）', after.zoom === before.zoom, `${before.zoom} → ${after.zoom}`);
-    R.checkAsync('JR-12 回来时筛选项保持「只看业务代码」', after.kind === before.kind, `${before.kind} → ${after.kind}`);
-    R.checkAsync(`JR-12 回来时滚动位置回到原处（${before.scrollTop} → ${after.scrollTop}）`,
+    R.checkAsync('JR-12 重新打开后缩放档位保持 80%（不被重置成默认档）', after.zoom === before.zoom, `${before.zoom} → ${after.zoom}`);
+    R.checkAsync('JR-12 重新打开后筛选项保持「只看业务代码」', after.kind === before.kind, `${before.kind} → ${after.kind}`);
+    R.checkAsync(`JR-12 重新打开后滚动位置回到原处（${before.scrollTop} → ${after.scrollTop}）`,
       Math.abs(after.scrollTop - before.scrollTop) <= 6, JSON.stringify({ before: before.scrollTop, after: after.scrollTop }));
 
-    // 位置记忆确实落盘（刷新后还能回到原处的前提）
-    const pos = await page.evaluate((k) => { try { return JSON.parse(localStorage.getItem('crv_jr_' + k) || 'null'); } catch (e) { return null; } }, key);
-    R.checkAsync('JR-12 位置记忆落盘：cur / tier / kind / scrollTop / open 都记下来了',
+    const pos = posClosed;
+    R.checkAsync('JR-12 位置记忆落盘：cur / tier / kind / scrollTop 都记下来了',
       !!pos && pos.cur === order[2] && pos.tier === 1 && pos.kind === 'biz'
-      && Math.abs(Number(pos.scrollTop) - before.scrollTop) <= 6 && pos.open === true,
+      && Math.abs(Number(pos.scrollTop) - before.scrollTop) <= 6,
       JSON.stringify(pos && { open: pos.open, cur: pos.cur, tier: pos.tier, kind: pos.kind, scrollTop: pos.scrollTop }));
 
     // 收尾：把界面恢复成「全量 + 100%」再进报告中心断言（不然后面的用例受筛选影响）

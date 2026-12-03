@@ -23,6 +23,7 @@
     storeError: null,          // v2.6.30：产物读取失败留痕（reviewMeta 显示「点击重试」），不再伪装成空数据
     mr: null,                    // 当前评审对象是 GitLab MR 时保存 {projectId, iid, title, webUrl…}
     authEnabled: false, user: null,
+    userReady: false,          // v2.22.0：身份探测完成（无论登录与否）—— 只读访客判定必须先满足它
     needSetup: false,          // 用户表为空 → 引导「创建所有者账号」
     allowSignup: true,         // 是否开放自助注册（邀请制时为 false）
     members: [],               // 成员列表（评论 @ 提示用）：{id, username, displayName, role}
@@ -561,7 +562,11 @@
   $('btnPickRepo').addEventListener('click', () => openFsPicker('repo'));
   $('fsClose').addEventListener('click', closeFsPicker);
   $('fsCancel').addEventListener('click', closeFsPicker);
-  $('fsUp').addEventListener('click', () => { if (fsParentPath) fsBrowse(fsParentPath); });
+  $('fsUp').addEventListener('click', () => {
+    if (!fsParentPath) { fsHint('已经在磁盘最上层，没有更上一级了'); return; }
+    fsHint('正在读取上一级目录…');
+    fsBrowse(fsParentPath);
+  });
   $('fsOk').addEventListener('click', () => fsChoose(fsCurPath));
   $('fsMkdir').addEventListener('click', async () => {
     const name = $('fsNewName').value.trim();
@@ -9337,6 +9342,12 @@
       const r = await api('/api/auth/login', { username, password });
       closeModal($('loginMask'));
       if (!r.enabled || !r.user || r.user.username === 'local') { applyAuthState(null); return; }
+      // v2.22.0 修复：登录接口就告诉了我们登录是开着的，必须同步这个事实。
+      // 不同步的后果：state.authEnabled 停在初始值 false（页面加载时没人重新调 /api/auth/me），
+      // 于是 applyAuthState 按「免登录模式」给顶栏下发状态 —— 用户明明登录了，
+      // 「用户管理」「退出」却一直藏着，只有再刷新一次才出现（tests/ui/u6-signup.js 抓到的）。
+      state.authEnabled = true;
+      state.userReady = true;
       applyAuthState(r.user);
       // v2.7.0：登录成功后把因未登录被拦下的那次动作自动重放一次（否则用户要自己回忆刚才点了什么）。
       // 重放过就留在当前页（页面状态刚恢复，刷新反而会打断），没重放才走原来的刷新。
@@ -9354,6 +9365,7 @@
       const r = await api('/api/auth/register', { username, password, displayName });
       closeModal($('loginMask'));
       state.needSetup = false;
+      if (r.enabled !== false) state.authEnabled = true;   // 同上：注册成功即说明登录是开着的
       applyAuthState(r.user || null);
       const replayed = await replayPendingRequest();
       if (!replayed) location.reload();
@@ -9383,7 +9395,12 @@
   const READONLY_BAR_ID = 'readonlyBar';
 
   function isReadonlyGuest() {
-    return !!state.authEnabled && !state.user;
+    // v2.22.0：必须是「明确的登录模式 + 确实没有用户」。
+    // 老写法 `!!state.authEnabled && !state.user` 在探测期（authEnabled 已置 true、user 还没回来）
+    // 会把**正在登录的人**判成只读访客，于是把 READONLY_HIDDEN 里的按钮全部揭开 ——
+    // 刚登录的 viewer 一进来就看到「用户管理 / 评测台」，而且之后再没人收回（u6 的 7 条红）。
+    // 探测期 state.userReady 还是 false，一律不判只读。
+    return state.userReady === true && state.authEnabled === true && !state.user;
   }
 
   function ensureReadonlyBar() {
@@ -9412,13 +9429,24 @@
 
   function applyReadonlyGuest() {
     const ro = isReadonlyGuest();
+    // v2.22.0：只读态只负责「多藏一层」，不能替别人做决定。
+    // 原实现是 for(READONLY_HIDDEN) el.classList.toggle('hidden', ro) —— 非只读时它会把
+    // btnUsers / btnLogout / btnBench 一律**去掉** hidden，而 applyAuthState 刚按身份把它们藏好，
+    // 于是刚登录的 viewer 一路看到「用户管理」「退出」「评测台」（u6 的 7 条红就是这么来的）。
+    // 口径：只读 → 强制藏；非只读 → 只**揭开自己藏过的**那些，身份相关的交给 applyAuthState。
+
     document.body.classList.toggle('readonly-guest', ro);
     const bar = ensureReadonlyBar();
     bar.classList.toggle('hidden', !ro);
     for (const id of READONLY_HIDDEN) {
       const el = $(id);
-      if (el) el.classList.toggle('hidden', ro);
+      if (!el) continue;
+      if (ro) { el.classList.add('hidden'); continue; }
+      // 非只读：只揭开「上一轮由只读态藏起来」的那些（用 data 打标，不猜别人为何藏）
+      if (el.dataset.roHidden === '1') { el.classList.remove('hidden'); delete el.dataset.roHidden; }
     }
+    if (ro) for (const id of READONLY_HIDDEN) { const el = $(id); if (el) el.dataset.roHidden = '1'; }
+
     // 评审工具条上的所有操作按钮/开关一并禁用（但保留滚动与查看）
     if (ro) {
       document.querySelectorAll('#reviewBar button, #reviewBar input, #reviewBar select')
@@ -9432,25 +9460,38 @@
 
   function applyAuthState(user) {
     state.user = user;
+    state.userReady = true;
+     // 调用到这里说明「身份已经确定」（登录 / 未登录 / 个人模式）
     const chip = $('userChip');
-    if (state.authEnabled && user && user.username !== 'local') {
+    // v2.22.0 修复：探测 /api/auth/me 期间 state.authEnabled 还是初始值 false，
+    // 「用户管理」与「退出」会被这一步误判成「免登录模式」而藏起来，之后没有任何代码再把它揭开 ——
+    // 实测（auth 开启）页面顶栏明明显示「张明宝 · 所有者」，却少了「用户管理」和「退出」两个入口，
+    // 用户只能重新登录一次才出现。所以这两颗按钮的显隐统一按**使用者身份**推导，不依赖 authEnabled。
+    const canAdmin = !!(user && ['admin', 'owner'].includes(user.role));
+    // 「退出」只在**确实是登录用户**时出现；免登录个人模式（auth.enabled=false）没有退出这回事
+    const canLogout = !!(user && user.username !== 'local') && state.authEnabled !== false;
+    // 顶栏身份胶囊与上面两颗按钮同源推导：登录模式显示「张三 · 所有者」，个人模式显示「本地模式」
+    if (user && user.username !== 'local') {
       chip.textContent = `${user.displayName || user.username} · ${ROLE_LABELS[user.role] || user.role}`;
       chip.classList.remove('hidden');
-      $('btnLogout').classList.remove('hidden');
-      const canAdmin = ['admin', 'owner'].includes(user.role);
-      $('btnUsers').classList.toggle('hidden', !canAdmin);
     } else if (!state.authEnabled) {
       // 免登录个人模式：顶栏仍标明「本地模式」，作者记为 local
       chip.textContent = '本地模式';
       chip.classList.remove('hidden');
-      $('btnLogout').classList.add('hidden');
-      $('btnUsers').classList.add('hidden');
     } else {
       chip.classList.add('hidden');
-      $('btnLogout').classList.add('hidden');
-      $('btnUsers').classList.add('hidden');
     }
-    syncBenchEntry(); // v2.8.0：登录态变化后评测台入口重判（owner 才可见）
+    // v2.22.0：登录状态下「用户管理」「退出」按身份下发显隐；未登录时一律隐藏。
+    // （探索日志见 tests/acceptance/journey-overview.md 的「附带修复」一节：
+    //   探测期 state.user 为空 / authEnabled 是初始值，且按钮在后续 await 之后会被重新揭开 ——
+    //   这里不做「未知就保持现状」的推测，直接按当前已知身份下定论。）
+    $('btnLogout').classList.toggle('hidden', !canLogout);
+    $('btnUsers').classList.toggle('hidden', !canAdmin);
+
+    // v2.22.0 修复（评测台入口一直显示）：syncBenchEntry 的判据必须是「已确认是 owner」——
+    // 探测期 state.authEnabled 还是 false，currentRole() 会把「还不知道是谁」当成 owner，
+    // 于是开机那一瞬就把入口露出来了；之后再没有任何代码把它收回去（u6 抓到的 7 条红）。
+    syncBenchEntry();
     // v2.7.0：角色一变，所有写操作按钮的可用性都要跟着变（生成/检查/归档/知识库/设置…）
     syncActionAvailability();
     // v2.20.4：未登录访客 → 只读（藏起配置区与所有写入口，顶部给一条说明）
@@ -10207,14 +10248,20 @@
   let benchOpts = null, benchPoll = null, benchReviews = [];
 
   function syncBenchEntry() {
-    const isOwner = currentRole() === 'owner';
+    // v2.22.0：判据必须是「已确认身份」——
+    //   · 免登录个人模式（authEnabled 明确为 false）：本地用户就是所有者；
+    //   · 登录模式：必须**拿到用户**并且角色是 owner（探测期 user 为空 → 一律隐藏）。
+    // 用 currentRole() 会踩坑：它把「authEnabled 还是初始值 false」的探测期当成 owner，
+    // 开机第一帧就把评测台入口露出来，之后没人收回 —— 非 owner 也一直看得到（u6 抓到的）。
+    const isOwnerKnown = state.authEnabled === false || !!(state.user && state.user.role === 'owner');
+
     const row = $('benchSetRow');
-    if (row) row.style.display = isOwner ? '' : 'none';
+    if (row) row.style.display = isOwnerKnown ? '' : 'none';
     const btn = $('btnBench');
-    if (btn) btn.classList.toggle('hidden', !(isOwner && state.benchEnabled));
+    if (btn) btn.classList.toggle('hidden', !(isOwnerKnown && state.benchEnabled));
     // v2.15.28：后台运行日志同样只给所有者看（日志里有 prompt 与响应正文）
     const lrow = $('logSetRow');
-    if (lrow) lrow.style.display = isOwner ? '' : 'none';
+    if (lrow) lrow.style.display = isOwnerKnown ? '' : 'none';
   }
   function stopBenchPoll() { if (benchPoll) { clearInterval(benchPoll); benchPoll = null; } }
 
