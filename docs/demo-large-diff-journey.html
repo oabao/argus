@@ -1,0 +1,887 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>大规模改动走读地图 · 设计演示</title>
+<style>
+  :root {
+    --bg: #f7f8fa; --panel: #ffffff; --border: #e3e6ec; --text: #1c2330; --text2: #5a6478; --muted: #8b95a8;
+    --blue: #2563eb; --blue-soft: #eef3ff;
+    --green: #15803d; --green-soft: #ecfdf3;
+    --amber: #b45309; --amber-soft: #fff8eb;
+    --red: #b91c1c; --red-soft: #fef2f2;
+    --purple: #7c3aed; --purple-soft: #f5f0ff;
+    --gray: #6b7280; --gray-soft: #f3f4f6;
+    --code-bg: #0f172a; --code-text: #d6deeb;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  [data-theme="dark"] {
+    --bg: #0d1117; --panel: #161b22; --border: #263041; --text: #e6edf5; --text2: #9aa7b8; --muted: #6e7b8d;
+    --blue-soft: #14243f; --green-soft: #10281c; --amber-soft: #2c2110; --red-soft: #2d1414;
+    --purple-soft: #221636; --gray-soft: #1b2129;
+    --code-bg: #0b0f16; --code-text: #cbd5e1;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  /* ---------- 顶部：标题 + 质量状态区（设计 §7.5.5）---------- */
+  header {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 12px 20px; flex-shrink: 0;
+  }
+  .hdr-top { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .hdr-top h1 { font-size: 16px; margin: 0; font-weight: 650; }
+  .hdr-meta { font-size: 12px; color: var(--muted); }
+  .spacer { flex: 1; }
+  .quality {
+    display: flex; gap: 0; margin-top: 10px; border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden; background: var(--bg);
+  }
+  .qcell { padding: 7px 14px; border-right: 1px solid var(--border); min-width: 0; }
+  .qcell:last-child { border-right: 0; }
+  .qcell .qk { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .qcell .qv { font-size: 13px; font-weight: 620; white-space: nowrap; }
+  .qv.good { color: var(--green); } .qv.warn { color: var(--amber); } .qv.bad { color: var(--red); }
+
+  /* ---------- 主体三栏（设计 §7.5.1：左目录 / 中内容 / 右证据）---------- */
+  .shell { flex: 1; display: flex; min-height: 0; }
+  .nav {
+    width: 232px; background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; flex-shrink: 0; min-height: 0;
+  }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); }
+  .tab {
+    flex: 1; padding: 9px 4px; font-size: 12px; text-align: center; cursor: pointer;
+    border: 0; background: transparent; color: var(--text2); border-bottom: 2px solid transparent;
+    font-family: inherit;
+  }
+  .tab.on { color: var(--blue); border-bottom-color: var(--blue); font-weight: 600; }
+  .modes { padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  .modes label { font-size: 11px; color: var(--muted); display: block; margin-bottom: 5px; }
+  .seg { display: flex; gap: 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .seg button {
+    flex: 1; padding: 5px 2px; font-size: 11px; border: 0; background: transparent;
+    color: var(--text2); cursor: pointer; font-family: inherit;
+  }
+  .seg button.on { background: var(--blue); color: #fff; }
+  .navbody { flex: 1; overflow: auto; padding: 8px; }
+
+  .center { flex: 1; overflow: auto; min-width: 0; }
+  .evidence {
+    width: 300px; background: var(--panel); border-left: 1px solid var(--border);
+    overflow: auto; flex-shrink: 0; padding: 12px;
+  }
+  .evidence h3 { font-size: 12px; color: var(--muted); margin: 0 0 8px; text-transform: none; }
+
+  /* ---------- 模块卡片 ---------- */
+  .mod {
+    border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px;
+    background: var(--panel); overflow: hidden; cursor: pointer;
+  }
+  .mod:hover { border-color: var(--blue); }
+  .mod.on { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-soft); }
+  .mod-h { padding: 8px 10px; display: flex; align-items: center; gap: 6px; }
+  .mod-name { font-size: 13px; font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cnt { font-size: 11px; color: var(--text2); background: var(--gray-soft); border-radius: 10px; padding: 1px 7px; }
+  .mod-b { padding: 0 10px 9px; font-size: 11px; color: var(--text2); display: flex; gap: 10px; flex-wrap: wrap; }
+
+  /* 风险徽章：颜色 + 文字（§7.4 不只依赖颜色） */
+  .risk { font-size: 11px; padding: 1px 7px; border-radius: 4px; font-weight: 600; white-space: nowrap; }
+  .risk.high { background: var(--red-soft); color: var(--red); border: 1px solid var(--red); }
+  .risk.mid { background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber); }
+  .risk.low { background: var(--gray-soft); color: var(--gray); border: 1px solid var(--border); }
+
+  /* 来源标签：必须文字化（§7.4） */
+  .src { font-size: 10px; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); }
+  .src.model { background: var(--purple-soft); color: var(--purple); border-color: var(--purple); }
+  .src.rule { background: var(--gray-soft); color: var(--gray); }
+
+  /* ---------- 中央：模块详情 ---------- */
+  .doc { max-width: 860px; margin: 0 auto; padding: 22px 28px 60px; }
+  .doc h2 { font-size: 20px; margin: 0 0 6px; }
+  .doc .sub { color: var(--text2); font-size: 12px; margin-bottom: 18px; }
+  .sec { margin-bottom: 26px; }
+  .sec h3 { font-size: 13px; margin: 0 0 10px; color: var(--text2); font-weight: 600;
+            text-transform: uppercase; letter-spacing: .04em; }
+  .lede { font-size: 15px; line-height: 1.75; }
+
+  /* 数据流图（§7.5.2 必须图形化） */
+  .flow { display: flex; align-items: center; gap: 0; flex-wrap: wrap; row-gap: 10px; }
+  .fnode {
+    border: 1px solid var(--border); background: var(--panel); border-radius: 8px;
+    padding: 8px 12px; font-size: 12px; min-width: 92px; text-align: center;
+  }
+  .fnode .fk { display: block; font-size: 10px; color: var(--muted); }
+  .fnode.hl { border-color: var(--blue); background: var(--blue-soft); }
+  .farrow { color: var(--muted); padding: 0 8px; font-size: 14px; }
+
+  /* 步骤流 */
+  .steps { display: flex; flex-direction: column; gap: 0; }
+  .step { display: flex; gap: 12px; padding: 9px 0; border-left: 2px solid var(--border); padding-left: 14px;
+          margin-left: 6px; position: relative; cursor: pointer; }
+  .step:hover { border-left-color: var(--blue); }
+  .step.on { border-left-color: var(--blue); background: var(--blue-soft); border-radius: 0 6px 6px 0; }
+  .step::before {
+    content: attr(data-n); position: absolute; left: -13px; top: 9px;
+    width: 22px; height: 22px; border-radius: 50%; background: var(--panel);
+    border: 1px solid var(--border); font-size: 10px; display: flex; align-items: center;
+    justify-content: center; color: var(--text2);
+  }
+  .step.on::before { background: var(--blue); color: #fff; border-color: var(--blue); }
+  .step-t { font-size: 13px; font-weight: 600; }
+  .step-d { font-size: 12px; color: var(--text2); }
+  .step-meta { font-size: 11px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
+
+  /* Diff 块 */
+  .diff { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-bottom: 10px; }
+  .diff-h { padding: 6px 10px; background: var(--gray-soft); font-size: 11px; font-family: var(--mono);
+            color: var(--text2); display: flex; gap: 8px; align-items: center; }
+  pre.code { margin: 0; padding: 10px 0; background: var(--code-bg); color: var(--code-text);
+             font: 12px/1.55 var(--mono); overflow-x: auto; }
+  .ln { display: block; padding: 0 12px; white-space: pre; }
+  .ln.add { background: rgba(34,197,94,.13); }
+  .ln.del { background: rgba(239,68,68,.13); }
+  .ln.add::before { content: '+ '; color: #4ade80; }
+  .ln.del::before { content: '- '; color: #f87171; }
+  .ln.ctx::before { content: '  '; }
+
+  /* 风险 / 验证项 */
+  .risks { display: flex; flex-direction: column; gap: 8px; }
+  .rk { border: 1px solid var(--border); border-left: 3px solid var(--border); border-radius: 6px;
+        padding: 9px 12px; background: var(--panel); }
+  .rk.high { border-left-color: var(--red); }
+  .rk.mid { border-left-color: var(--amber); }
+  .rk-t { font-size: 13px; font-weight: 600; margin-bottom: 3px; display: flex; gap: 8px; align-items: center; }
+  .rk-d { font-size: 12px; color: var(--text2); }
+  .rk-e { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 4px; }
+
+  /* 证据栏 */
+  .ev-group { margin-bottom: 16px; }
+  .ev-item { font-size: 12px; padding: 6px 8px; border-radius: 6px; cursor: pointer;
+             display: flex; gap: 6px; align-items: flex-start; }
+  .ev-item:hover { background: var(--blue-soft); }
+  .ev-item .p { font-family: var(--mono); font-size: 11px; color: var(--text2); }
+  .ev-item .c { color: var(--muted); font-size: 11px; margin-left: auto; white-space: nowrap; }
+
+  /* 总览统计 */
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+  .stat { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--panel); }
+  .stat .n { font-size: 22px; font-weight: 700; line-height: 1.2; }
+  .stat .l { font-size: 11px; color: var(--muted); }
+
+  /* 缩放式模块地图（§7.5.2 几百到几千处改动不许长列表） */
+  .map { display: flex; flex-wrap: wrap; gap: 6px; }
+  .cell { border-radius: 6px; border: 1px solid var(--border); padding: 6px 9px; font-size: 11px;
+          cursor: pointer; background: var(--panel); display: flex; flex-direction: column; gap: 2px; }
+  .cell:hover { border-color: var(--blue); }
+  .cell .cn { font-weight: 600; font-size: 11px; }
+  .cell .cc { color: var(--muted); font-size: 10px; }
+  .cell.high { border-color: var(--red); background: var(--red-soft); }
+  .cell.mid { border-color: var(--amber); background: var(--amber-soft); }
+  .ballast { display: flex; align-items: baseline; gap: 6px; margin-top: 8px;
+             font-size: 11px; color: var(--muted); }
+
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--text2); margin-top: 10px; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; }
+  .btn { border: 1px solid var(--border); background: var(--panel); color: var(--text);
+         border-radius: 6px; padding: 5px 11px; font-size: 12px; cursor: pointer; font-family: inherit; }
+  .btn:hover { border-color: var(--blue); color: var(--blue); }
+  .btn.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
+  .btn.primary:hover { opacity: .9; color: #fff; }
+  .empty { padding: 40px 20px; text-align: center; color: var(--muted); font-size: 13px; }
+  /* ---------- 全局叙事层样式 ---------- */
+  .story { border-left: 3px solid var(--blue); padding-left: 14px; }
+  .story .lede { font-size: 15.5px; }
+  .ba { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .ba-col { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--panel); }
+  .ba-h { font-size: 12px; font-weight: 650; margin-bottom: 9px; }
+  .ba-h.bad { color: var(--red); }
+  .ba-h.good { color: var(--green); }
+  .ba-flow { display: flex; flex-wrap: wrap; align-items: center; row-gap: 8px; }
+  /* 改前/改后一律纵向：横向在窄容器里换行后箭头会落在行首，读起来像「→ 输出」跳到下一行的开头 */
+  .ba-flow.v { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; }
+  .ba-flow.v .fnode { text-align: left; }
+  .v-arrow { color: var(--muted); font-size: 12px; padding: 1px 0 1px 14px; line-height: 1.2; }
+  .fnode.bad { border-color: var(--red); background: var(--red-soft); }
+  .fnode.add { border-color: var(--green); background: var(--green-soft); }
+  .ba-note { font-size: 11.5px; color: var(--text2); margin-top: 9px; }
+  @media (max-width: 980px) { .ba { grid-template-columns: 1fr; } }
+
+  .chain { display: flex; flex-direction: column; align-items: stretch; }
+  .chain-node {
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px;
+    background: var(--panel); cursor: pointer; max-width: 420px;
+  }
+  .chain-node:hover { border-color: var(--blue); background: var(--blue-soft); }
+  .chain-node.hot { border-left: 3px solid var(--red); }
+  .chain-t { font-size: 13px; font-weight: 620; display: flex; gap: 8px; align-items: center; }
+  .chain-s { font-size: 12px; color: var(--text2); }
+  .chain-m { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .chain-arrow { color: var(--muted); padding: 3px 0 3px 18px; font-size: 13px; }
+  .chain-split { font-size: 11px; color: var(--muted); margin: 12px 0 8px; }
+  .chain-tail { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chain-node.tail { max-width: none; min-width: 118px; }
+
+  .role-group { margin-bottom: 18px; }
+  .role-h { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .role-tag { font-size: 11.5px; font-weight: 650; padding: 2px 9px; border-radius: 4px; }
+  .role-tag.core { background: var(--blue-soft); color: var(--blue); border: 1px solid var(--blue); }
+  .role-tag.support { background: var(--gray-soft); color: var(--text2); border: 1px solid var(--border); }
+  .role-tag.release { background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber); }
+  .role-tag.verify { background: var(--green-soft); color: var(--green); border: 1px solid var(--green); }
+  .role-c { font-size: 11px; color: var(--muted); }
+  .step-why { font-size: 11.5px; color: var(--purple); margin-top: 3px; }
+  .sub2 { font-size: 12px; color: var(--text2); margin: -4px 0 12px; }
+
+  .decisions { margin: 0; padding-left: 20px; }
+  .decisions li { font-size: 13px; margin-bottom: 6px; }
+  .impacts { display: flex; flex-direction: column; gap: 8px; }
+  .imp-dir { margin-left: auto; font-size: 10.5px; color: var(--muted); border: 1px solid var(--border);
+             border-radius: 3px; padding: 0 5px; }
+  .imp-dir.up { color: var(--red); border-color: var(--red); }
+  .imp-dir.change { color: var(--amber); border-color: var(--amber); }
+
+  @media (max-width: 1100px) { .evidence { display: none; } }
+  @media (max-width: 900px) { .nav { width: 180px; } .doc { padding: 16px; } }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="hdr-top">
+    <h1>大规模改动走读地图</h1>
+    <span class="hdr-meta" id="hdrMeta">—</span>
+    <span class="spacer"></span>
+    <button class="btn" id="btnTheme">深色</button>
+    <button class="btn" id="btnReset">回到总览</button>
+  </div>
+  <!-- §7.5.5 质量状态区：每个数字带单位和上下文 -->
+  <div class="quality" id="quality"></div>
+</header>
+
+<div class="shell">
+  <!-- 左：目录 / 模块导航 -->
+  <aside class="nav">
+    <div class="tabs" id="tabs">
+      <button class="tab on" data-tab="overview">总览</button>
+      <button class="tab" data-tab="modules">模块</button>
+      <button class="tab" data-tab="map">地图</button>
+    </div>
+    <div class="modes">
+      <label>阅读模式</label>
+      <div class="seg" id="modeSeg">
+        <button class="on" data-mode="quick">快速</button>
+        <button data-mode="standard">标准</button>
+        <button data-mode="exhaustive">穷尽</button>
+      </div>
+    </div>
+    <div class="navbody" id="navBody"></div>
+  </aside>
+
+  <!-- 中：主内容区 -->
+  <main class="center" id="center"></main>
+
+  <!-- 右：证据栏 -->
+  <aside class="evidence" id="evidence"></aside>
+</div>
+
+<script>
+/* ============================================================
+   模拟数据：一次「几千处改动」的真实形态
+   —— 26 个模块、1268 处 hunk，只有 3 个模块有完整展开内容
+   —— 其余用「惰性生成」模拟：点进去才产出，跟真实实现一致
+   ============================================================ */
+/* 模块数据：**唯一数据源**。
+   教训（用户 review 指出）：之前写死 TOTAL_HUNKS=1268，又给辅助模块 Math.round 分配，
+   导致「顶部 1268 / 模块加总 1278」口径不一致 —— 用户一旦发现数字对不上，整份报告的可信度就没了。
+   现在所有统计（总数、模块数、风险数、覆盖率）都从这一份数组算出来，永不可能对不上。 */
+const MODULES = [
+  // ---- 核心功能链路：这次改动的主线，必须按依赖顺序读 ----
+  { id: 'planner', name: '查询计划器', role: 'core', count: 88, risk: 'low', chain: 2, tests: 2,
+    src: 'model', desc: '把下推能力接进计划器，决定哪些过滤条件进入新读取路径。',
+    why: '它是整条链路的入口 —— 先看它才能知道后面为什么要有跳页。' },
+  { id: 'predicate', name: '谓词下推', role: 'core', count: 176, risk: 'mid', chain: 3, tests: 5,
+    src: 'model', desc: '新增下推规则，把过滤条件送到存储层，减少无效 IO。',
+    why: '它决定哪些过滤条件会真正进入新的读取路径。' },
+  { id: 'colread', name: '列读取 ColumnReader', role: 'core', count: 312, risk: 'high', chain: 5, tests: 8,
+    src: 'model', desc: '增加按段读取、跳页与空值集合处理，是本次改动的核心。',
+    why: '它定义新的按段读取接口，是 SegmentIterator 和 Scanner 改造的输入基础。' },
+  { id: 'segment', name: 'Segment 迭代器', role: 'core', count: 208, risk: 'high', chain: 4, tests: 6,
+    src: 'model', desc: '重写迭代逻辑，支持乱序与跳转。',
+    why: 'ColumnReader 的跳页能力依赖它提供稳定的定位与边界语义。' },
+  { id: 'storage', name: '存储层适配', role: 'core', count: 141, risk: 'mid', chain: 3, tests: 4,
+    src: 'model', desc: '适配新的读取接口，调整缓存键与批量大小。',
+    why: '核心链路改完后，这里是把新能力真正落到存储上的收口。' },
+
+  // ---- 配套支撑：不是主线，但主线跑不起来就缺它 ----
+  { id: 'meta', name: '表元数据模型', role: 'support', count: 96, risk: 'mid', chain: 2, tests: 3,
+    src: 'rule', desc: '元数据结构扩展。',
+    why: '新读取能力需要新的元数据字段描述段边界。' },
+  { id: 'cache', name: '缓存策略', role: 'support', count: 61, risk: 'mid', chain: 2, tests: 2,
+    src: 'model', desc: '调整缓存粒度与失效时机。',
+    why: '跳页会改变缓存命中模式，不调整会退化成全量读。' },
+  { id: 'config', name: '配置项变更', role: 'support', count: 44, risk: 'low', chain: 1, tests: 1,
+    src: 'rule', desc: '新增 12 个配置项（按代码顺序排列）。',
+    why: '按段大小、跳页阈值都是可配置的，评审时要确认默认值合理。' },
+  { id: 'metrics', name: '可观测性埋点', role: 'support', count: 28, risk: 'low', chain: 1, tests: 1,
+    src: 'rule', desc: '补充段级读取指标。',
+    why: '跳页会改变 scanned_rows 口径，监控阈值要跟着调。' },
+
+  // ---- 数据与发布：上线风险集中在这里 ----
+  { id: 'migration', name: '数据迁移脚本', role: 'release', count: 38, risk: 'high', chain: 2, tests: 0,
+    src: 'model', desc: '为新元数据做迁移，缺少回滚验证。',
+    why: '迁移是唯一不可逆的操作，没有回滚脚本，必须最先确认。' },
+  { id: 'api', name: '对外 API 兼容', role: 'release', count: 34, risk: 'mid', chain: 2, tests: 3,
+    src: 'model', desc: '新增字段，保持旧接口兼容。',
+    why: '旧客户端还在用一次性读取语义，兼容性必须验。' },
+
+  // ---- 验证保障 ----
+  { id: 'tests-unit', name: '单元测试', role: 'verify', count: 24, risk: 'low', chain: 1, tests: 24,
+    src: 'rule', desc: '新增与更新的单测集合。',
+    why: '看它才能判断上面那些风险有没有被覆盖。' }
+];
+// 长尾：真实评审里总有大量「顺手改」的小模块，但**数量由剩余量精确分配**，不四舍五入
+const AUX_COUNT = 14;
+const AUX_EACH = 6;   // 固定值，剩余量由此反推，保证总和自洽
+for (let i = 1; i <= AUX_COUNT; i++) {
+  MODULES.push({ id: 'aux' + i, name: '辅助改动 ' + i, role: 'support', count: AUX_EACH, risk: 'low',
+    chain: 1, tests: 0, src: 'rule', desc: '自动归类的辅助改动，按代码位置排序。',
+    why: '低风险长尾，快速模式下不展开。' });
+}
+
+// ---- 所有统计都从模块数据派生（唯一事实来源）----
+const sumBy = (f) => MODULES.reduce((a, m) => a + f(m), 0);
+const TOTAL_HUNKS = sumBy(m => m.count);
+const HIGH_RISK = MODULES.filter(m => m.risk === 'high');
+const ROLE_ORDER = ['core', 'support', 'release', 'verify'];
+const ROLE_LABEL = { core: '核心功能链路', support: '配套支撑', release: '数据与发布', verify: '验证保障' };
+
+// 修改：写死的常量全部改由数据派生
+const MODEL_ORDERED = sumBy(m => m.src === 'model' ? m.count : 0);
+const RULE_ORDERED = TOTAL_HUNKS - MODEL_ORDERED;
+
+// 节点说明要**分维度**，不能用一个数字概括（用户 review 第 2 点）
+const NODE_QUALITY = (() => {
+  const noted = sumBy(m => m.src === 'model' ? m.count : 0);          // 有完整逐处说明
+  const titled = TOTAL_HUNKS;                                          // 每处都有标题（可定位）
+  const summarized = sumBy(m => m.src === 'model' ? m.count : Math.round(m.count * 0.35));
+  return { titled, summarized, noted, total: TOTAL_HUNKS };
+})();
+
+const state = { tab: 'overview', mode: 'quick', moduleSel: null, stepSel: null, theme: 'light' };
+
+/* ============================================================
+   模块详情：3 个重点模块有真实内容，其余惰性生成
+   ============================================================ */
+const DETAILS = {
+  colread: {
+    goal: '让 ColumnReader 支持按段读取，并为上层谓词下推提供可跳转的读取游标。',
+    dataflow: [
+      { k: '输入', t: '查询谓词' }, { k: '规划', t: '下推规则' }, { k: '读取', t: 'ColumnReader', hl: true },
+      { k: '解码', t: 'Segment 迭代' }, { k: '输出', t: '行批 ResultBatch' }
+    ],
+    steps: [
+      { t: '新增按段读取入口', d: 'ColumnReader 增加 readRange 方法，按段边界切分请求。',
+        f: 'be/src/storage/column_reader.cpp', l: 412, why: '这是整条链路的起点，先看它才能看懂后面。' },
+      { t: '跳页与空值集合', d: '支持 readRange 跳过整页，并把空值集合透传给解码层。',
+        f: 'be/src/storage/column_reader.cpp', l: 468, why: '跳页逻辑决定了谓词下推能省多少 IO。' },
+      { t: '游标状态机', d: '引入 Cursor 结构维护当前段、页、行三层位置。',
+        f: 'be/src/storage/column_reader.h', l: 138, why: '状态机是并发安全的关键，要确认无共享可变状态。' },
+      { t: '上层调用改造', d: 'Scanner 改为按段拉取，去掉一次性全量读取。',
+        f: 'be/src/exec/scanner.cpp', l: 226, why: '调用方改变意味着旧的批量语义有回归风险。' },
+      { t: '错误处理与统计', d: '新增段级错误码与读取指标。',
+        f: 'be/src/storage/column_reader.cpp', l: 512, why: '失败路径最容易漏测。' }
+    ],
+    risks: [
+      { lv: 'high', t: '段边界越界未校验', d: 'readRange 的 end 参数未与段长度做断言，跳页时可能读到下一段数据。',
+        e: 'column_reader.cpp:431' },
+      { lv: 'high', t: '游标非线程安全', d: 'Cursor 被多个 Scanner 共享时没有加锁，并发读取可能错位。',
+        e: 'column_reader.h:152' },
+      { lv: 'mid', t: '跳页后统计口径变化', d: '跳过的页不计入 scanned_rows，与原指标不一致，告警阈值需重算。',
+        e: 'scanner.cpp:244' }
+    ],
+    evidence: [
+      { p: 'be/src/storage/column_reader.cpp', n: 84, c: 42 },
+      { p: 'be/src/storage/column_reader.h', n: 21, c: 6 },
+      { p: 'be/src/exec/scanner.cpp', n: 53, c: 9 },
+      { p: 'be/test/storage/column_reader_test.cpp', n: 46, c: 46 }
+    ]
+  },
+  segment: {
+    goal: '重写 Segment 迭代器以支持乱序与跳转，是下游所有读取路径的基础。',
+    dataflow: [
+      { k: '输入', t: '跳转目标' }, { k: '定位', t: '页索引', hl: true }, { k: '迭代', t: 'SegmentIterator', hl: true },
+      { k: '校验', t: '边界检查' }, { k: '输出', t: '数据块' }
+    ],
+    steps: [
+      { t: '页索引重建', d: '把线性扫描改为二分查找页索引。', f: 'be/src/storage/segment_iterator.cpp', l: 188, why: '性能收益主要来自这里。' },
+      { t: '乱序跳转支持', d: 'seekTo 允许向前向后跳，维护已解码页缓存。', f: 'be/src/storage/segment_iterator.cpp', l: 244, why: '乱序是最容易出错的部分。' },
+      { t: '边界与末页处理', d: '末页不足一页时的填充逻辑。', f: 'be/src/storage/segment_iterator.cpp', l: 301, why: '经典 off-by-one 高发区。' },
+      { t: '迭代器状态清理', d: '析构时释放页缓存，避免内存泄漏。', f: 'be/src/storage/segment_iterator.cpp', l: 356, why: '长查询下泄漏会被放大。' }
+    ],
+    risks: [
+      { lv: 'high', t: '末页填充未处理', d: '最后一页数据不足整页时，读取长度仍按整页计算，可能越界。',
+        e: 'segment_iterator.cpp:312' },
+      { lv: 'mid', t: '页缓存无上限', d: '乱序跳转累积的页缓存没有淘汰策略。', e: 'segment_iterator.cpp:268' }
+    ],
+    evidence: [
+      { p: 'be/src/storage/segment_iterator.cpp', n: 168, c: 31 },
+      { p: 'be/src/storage/segment_iterator.h', n: 24, c: 5 },
+      { p: 'be/test/storage/segment_iterator_test.cpp', n: 16, c: 16 }
+    ]
+  },
+  migration: {
+    goal: '为新的元数据结构做数据迁移，缺少回滚验证。',
+    dataflow: [
+      { k: '读取', t: '旧表结构' }, { k: '转换', t: '字段映射', hl: true }, { k: '写入', t: '新表结构' },
+      { k: '校验', t: '行数比对' }, { k: '切换', t: '版本标记' }
+    ],
+    steps: [
+      { t: '字段映射脚本', d: '把旧字段映射到新结构，含类型转换。', f: 'tools/migrate/meta_v3.py', l: 42, why: '映射错了会静默丢数据。' },
+      { t: '批量写入', d: '分批写入新表，每批 5000 行。', f: 'tools/migrate/meta_v3.py', l: 96, why: '批量大小影响锁竞争。' },
+      { t: '行数校验', d: '迁移后比对新旧表行数与校验和。', f: 'tools/migrate/meta_v3.py', l: 148, why: '这是唯一的数据完整性保障。' }
+    ],
+    risks: [
+      { lv: 'high', t: '没有回滚脚本', d: '迁移一旦执行无法回退，只能从备份恢复。', e: 'tools/migrate/meta_v3.py' },
+      { lv: 'high', t: '校验和不含新字段', d: '校验只比对旧字段，新字段映射错误检测不到。', e: 'meta_v3.py:162' }
+    ],
+    evidence: [
+      { p: 'tools/migrate/meta_v3.py', n: 38, c: 38 }
+    ]
+  }
+};
+
+/* 其余模块：惰性生成（体现「不是一次性全渲染」） */
+function detailOf(id) {
+  if (DETAILS[id]) return DETAILS[id];
+  const m = MODULES.find(x => x.id === id);
+  return {
+    goal: m.desc,
+    dataflow: [{ k: '输入', t: '上游调用' }, { k: '处理', t: m.name, hl: true }, { k: '输出', t: '下游消费' }],
+    steps: [{ t: m.name + ' 改动', d: '该模块的改动按代码位置自动归类，未生成逐处说明。',
+      f: '(按代码顺序)', l: 0, why: '此模块走规则兜底排序，说明为自动归类。' }],
+    risks: m.risk === 'low' ? [] : [{ lv: m.risk, t: '未生成详细风险项', d: '该模块未生成逐项风险分析。', e: '' }],
+    evidence: [{ p: '(按模块聚合)', n: m.count, c: 0 }]
+  };
+}
+
+/* ============================================================
+   渲染
+   ============================================================ */
+const $ = s => document.querySelector(s);
+const $id = s => document.getElementById(s);
+
+function riskText(lv) { return lv === 'high' ? '高风险' : lv === 'mid' ? '中风险' : '低风险'; }
+
+function renderQuality() {
+  // 分维度展示（用户 review：不能只用一个「节点说明」数字概括）
+  const nq = NODE_QUALITY;
+  const cells = [
+    { k: '覆盖率', v: `${TOTAL_HUNKS}/${TOTAL_HUNKS} 处`, cls: 'good', tip: '每处改动都归属某个模块' },
+    { k: '有标题', v: `${nq.titled}/${nq.total} 处`, cls: 'good', tip: '可以定位、可以在列表里看到' },
+    { k: '有摘要', v: `${nq.summarized}/${nq.total} 处`, cls: '', tip: '一句话说明这处改了什么' },
+    { k: '有完整说明', v: `${nq.noted}/${nq.total} 处`, cls: 'warn', tip: '四段式逐处说明，只有模型排序的模块有' },
+    { k: '全局主链路', v: '模型生成 + 代码关系校验', cls: 'good', tip: '跨模块顺序的可信度' },
+    { k: '模块内排序', v: `其中 ${RULE_ORDERED} 处仅按文件行号`, cls: 'warn', tip: '这 ' + RULE_ORDERED + ' 处没有可靠的逻辑顺序' }
+  ];
+  $id('quality').innerHTML = cells.map(c =>
+    `<div class="qcell" title="${c.tip}">
+       <div class="qk">${c.k}</div><div class="qv ${c.cls}">${c.v}</div></div>`).join('');
+}
+
+function renderHeader() {
+  $id('hdrMeta').textContent = `argusrepo · feature/col-reader → main · 26 个模块 · ${TOTAL_HUNKS} 处改动 · 生成于 12-03 21:48`;
+}
+
+function renderNav() {
+  const body = $id('navBody');
+  if (state.tab === 'overview') {
+    // 快速模式只列高风险 + 前几个；标准全列；穷尽加统计
+    const list = MODULES.filter(m => state.mode === 'quick' ? (m.risk === 'high' || ORDER_OF.get(m.id) <= 5) : true);
+    body.innerHTML = list.map(m => modCard(m)).join('') +
+      (state.mode === 'quick' && list.length < MODULES.length
+        ? `<div class="ballast">另有 ${MODULES.length - list.length} 个低风险模块未列出 · <button class="btn" data-tab-jump="standard" style="padding:0 6px">切到标准模式</button></div>`
+        : '');
+  } else if (state.tab === 'modules') {
+    body.innerHTML = MODULES.map(m => modCard(m)).join('');
+  } else {
+    // 缩放式模块地图：块大小 = 改动量，颜色 = 风险（§7.5.2 不许长列表）
+    const max = Math.max(...MODULES.map(m => m.count));
+    body.innerHTML = `<div class="map">` + MODULES.map(m => {
+      const w = 46 + Math.round((m.count / max) * 54);   // 46~100px：规模可视化
+      return `<div class="cell ${m.risk}" data-mod="${m.id}" style="min-width:${w}px">
+        <span class="cn">${m.name}</span><span class="cc">${m.count} 处</span></div>`;
+    }).join('') + `</div>
+    <div class="legend">
+      <span><i style="background:var(--red)"></i>高风险</span>
+      <span><i style="background:var(--amber)"></i>中风险</span>
+      <span><i style="background:var(--gray)"></i>低风险</span>
+      <span>块尺寸 = 改动量</span>
+    </div>`;
+  }
+  body.querySelectorAll('[data-mod]').forEach(el => {
+    el.addEventListener('click', () => { state.moduleSel = el.dataset.mod; state.stepSel = null; renderAll(); });
+  });
+  body.querySelectorAll('[data-tab-jump]').forEach(el => {
+    el.addEventListener('click', () => { setMode(el.dataset.tabJump); });
+  });
+}
+
+function modCard(m) {
+  return `<div class="mod ${state.moduleSel === m.id ? 'on' : ''}" data-mod="${m.id}">
+    <div class="mod-h">
+      <span class="mod-name" title="${m.name}">${ORDER_OF.get(m.id) || ''}. ${m.name}</span>
+      <span class="cnt">${m.count} 处</span>
+    </div>
+    <div class="mod-b">
+      <span class="risk ${m.risk}">${riskText(m.risk)}</span>
+      <span>主链路 ${m.chain} 步</span>
+      <span>测试 ${m.tests} 处</span>
+      <span class="src ${m.src}">${m.src === 'model' ? '模型排序' : '规则兜底'}</span>
+    </div>
+  </div>`;
+}
+
+function renderCenter() {
+  const c = $id('center');
+  if (!state.moduleSel) { c.innerHTML = overviewHtml(); bindOverview(); return; }
+  const m = MODULES.find(x => x.id === state.moduleSel);
+  const d = detailOf(m.id);
+  c.innerHTML = moduleHtml(m, d);
+  c.querySelectorAll('[data-step]').forEach(el => {
+    el.addEventListener('click', () => { state.stepSel = Number(el.dataset.step); renderAll(); });
+  });
+  if (state.stepSel != null) {
+    const el = c.querySelector(`[data-step="${state.stepSel}"]`);
+    if (el) el.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+/* ============================================================
+   总览 = 全局改动解释（不只是统计）
+   用户 review 的核心批评：之前只有「目录」，没有「叙事」。
+   所以这里补齐：① 一句话总览 ② 改动前→后 ③ 跨模块主链路图
+                ④ 模块角色分组 ⑤ 关键决策与影响
+   ============================================================ */
+
+// ① 一句话总览：不看代码也能知道主线
+const NARRATIVE = '本次改动围绕「让列式存储支持按段跳读」展开：先改造 ColumnReader 与 SegmentIterator 建立按段读取和乱序跳转能力，再把谓词下推接进读取链路，最后同步调整存储适配、元数据迁移、API 兼容和测试。';
+
+// ② 改动前 / 改动后：系统行为变化（比阅读顺序更重要）
+const BEFORE = [
+  { k: '计划器', t: '生成查询计划' }, { k: '扫描', t: 'Scanner' },
+  { k: '读取', t: '一次性读取全列', bad: true }, { k: '解码', t: 'Segment 顺序解码' },
+  { k: '输出', t: 'ResultBatch' }
+];
+const AFTER = [
+  { k: '计划器', t: '生成查询计划' }, { k: '下推', t: '谓词下推', add: true },
+  { k: '读取', t: 'ColumnReader 按段读 / 跳页', add: true }, { k: '解码', t: 'SegmentIterator 乱序跳转', add: true },
+  { k: '输出', t: 'ResultBatch' }
+];
+
+// ③ 跨模块主链路：整条链路，不是模块内部的
+const MAIN_CHAIN = [
+  { id: 'planner', t: '查询计划器', sub: '决定下推哪些条件' },
+  { id: 'predicate', t: '谓词下推', sub: '过滤条件进读取路径' },
+  { id: 'colread', t: 'ColumnReader', sub: '按段读取 / 跳页', hot: true },
+  { id: 'segment', t: 'SegmentIterator', sub: '乱序跳转 / 边界', hot: true },
+  { id: 'storage', t: '存储层适配', sub: '落到底层 IO' }
+];
+const TAIL_CHAIN = [
+  { id: 'api', t: '对外 API', sub: '兼容旧客户端' },
+  { id: 'metrics', t: '监控埋点', sub: '口径跟随变化' },
+  { id: 'tests-unit', t: '测试', sub: '覆盖上述风险' }
+];
+
+
+// 推荐阅读顺序：核心链路按「谁是谁的输入」排（MAIN_CHAIN 就是这个顺序），
+// 其余按角色（配套 → 发布 → 验证）+ 改动量。不再手写 prio —— 手写的顺序和角色分组对不上。
+const READ_ORDER = (() => {
+  const coreIds = MAIN_CHAIN.map(x => x.id);
+  const core = coreIds.map(id => MODULES.find(m => m.id === id)).filter(Boolean);
+  const rest = MODULES.filter(m => !coreIds.includes(m.id))
+    .sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role) || b.count - a.count);
+  return core.concat(rest);
+})();
+const ORDER_OF = new Map(READ_ORDER.map((m, i) => [m.id, i + 1]));
+
+
+// ⑤ 关键决策与影响
+const DECISIONS = [
+  '从一次性读取改为按段读取（接口层新增 readRange）',
+  '支持乱序跳转（SegmentIterator 引入页索引 + 已解码页缓存）',
+  '谓词下推到存储层（减少无效 IO，但改变 scanned_rows 口径）',
+  '保持旧 API 字段兼容（旧客户端仍走一次性读取语义）'
+];
+const IMPACTS = [
+  { t: '读取性能', d: '跳页可跳过整段，预计减少无效 IO', lv: 'mid', dir: 'up' },
+  { t: '内存占用', d: '乱序跳转累积已解码页缓存，需确认上限', lv: 'high', dir: 'up' },
+  { t: '并发安全', d: 'Cursor 状态机若被共享会错位', lv: 'high', dir: '-' },
+  { t: '旧客户端兼容', d: '旧 API 保持一次性读取语义', lv: 'mid', dir: '-' },
+  { t: '迁移回滚', d: '迁移脚本无回滚，只能从备份恢复', lv: 'high', dir: '-' },
+  { t: '监控指标口径', d: 'scanned_rows 不再包含跳过的页', lv: 'mid', dir: 'change' }
+];
+
+function overviewHtml() {
+  const coreN = MODULES.filter(m => m.role === 'core').length;
+  return `<div class="doc">
+    <h2>评审总览</h2>
+    <div class="sub">${MODULES.length} 个模块 · ${TOTAL_HUNKS} 处改动 · 先看全局思路，再决定从哪读。</div>
+
+    <!-- ① 一句话总览 -->
+    <div class="sec story">
+      <h3>这次改动要解决什么</h3>
+      <p class="lede">${NARRATIVE}</p>
+    </div>
+
+    <!-- ② 改动前 → 改动后 -->
+    <div class="sec">
+      <h3>系统行为：改动前 → 改动后</h3>
+      <div class="ba">
+        <div class="ba-col">
+          <div class="ba-h bad">改动前</div>
+          <div class="ba-flow v">
+            ${BEFORE.map((n, i) => `${i ? '<span class="v-arrow">↓</span>' : ''}
+              <div class="fnode ${n.bad ? 'bad' : ''}"><span class="fk">${n.k}</span>${n.t}</div>`).join('')}
+          </div>
+          <div class="ba-note">一次性把整列读上来，再用不到的行也占了 IO 和内存。</div>
+        </div>
+        <div class="ba-col">
+          <div class="ba-h good">改动后</div>
+          <div class="ba-flow v">
+            ${AFTER.map((n, i) => `${i ? '<span class="v-arrow">↓</span>' : ''}
+              <div class="fnode ${n.add ? 'add' : ''}"><span class="fk">${n.k}</span>${n.t}</div>`).join('')}
+          </div>
+          <div class="ba-note">过滤条件下推后只读需要的段，还能跳过整页。</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ③ 跨模块主链路 -->
+    <div class="sec">
+      <h3>全局主链路（点模块进入详情）</h3>
+      <div class="chain">
+        ${MAIN_CHAIN.map((n, i) => {
+          const m = MODULES.find(x => x.id === n.id);
+          return `${i ? '<div class="chain-arrow">↓</div>' : ''}
+            <div class="chain-node ${n.hot ? 'hot' : ''}" data-chain="${n.id}">
+              <div class="chain-t">${i + 1}. ${n.t} ${m ? `<span class="risk ${m.risk}">${riskText(m.risk)}</span>` : ''}</div>
+              <div class="chain-s">${n.sub}</div>
+              <div class="chain-m">${m ? m.count + ' 处 · 主链路 ' + m.chain + ' 步' : ''}</div>
+            </div>`;
+        }).join('')}
+        <div class="chain-split">以下为链路上的配套与验收</div>
+        <div class="chain-tail">
+          ${TAIL_CHAIN.map(n => {
+            const m = MODULES.find(x => x.id === n.id);
+            return `<div class="chain-node tail" data-chain="${n.id}">
+              <div class="chain-t">${n.t}</div><div class="chain-s">${n.sub}</div>
+              <div class="chain-m">${m ? m.count + ' 处' : ''}</div></div>`;
+          }).join('')}
+        </div>
+      </div>
+      <div class="legend"><span>主链路 ${MAIN_CHAIN.length} 个模块 · 核心 ${coreN} 个；其余为配套与验收</span></div>
+    </div>
+
+    <!-- ④ 模块角色分组（按优先级列出，带进入理由） -->
+    <div class="sec">
+      <h3>模块角色与阅读顺序</h3>
+      <p class="sub2">顺序不是按改动量排的，是按「谁是谁的输入」排的 —— 每个模块都写了为什么现在看它。</p>
+      ${ROLE_ORDER.map(role => {
+        const list = MODULES.filter(m => m.role === role)
+          .sort((a, b) => (ORDER_OF.get(a.id) || 999) - (ORDER_OF.get(b.id) || 999));
+        if (!list.length) return '';
+        const listShown = state.mode === 'quick' && role === 'support' ? list.slice(0, 3) : list;
+        return `<div class="role-group">
+          <div class="role-h"><span class="role-tag ${role}">${ROLE_LABEL[role]}</span>
+            <span class="role-c">${list.length} 个模块 · ${list.reduce((a, m) => a + m.count, 0)} 处</span></div>
+          ${listShown.map((m, i) => `<div class="step" data-role-link="${m.id}" data-n="${role === 'core' ? i + 1 : '·'}">
+            <div style="flex:1">
+              <div class="step-t">${m.name}
+                <span class="risk ${m.risk}">${riskText(m.risk)}</span>
+                <span class="cnt">${m.count} 处</span></div>
+              <div class="step-d">${m.desc}</div>
+              <div class="step-why">为什么现在看：${m.why}</div>
+            </div>
+          </div>`).join('')}
+          ${list.length > listShown.length
+            ? `<div class="ballast">另有 ${list.length - listShown.length} 个低风险模块 · 切到标准模式看全部</div>` : ''}
+        </div>`;
+      }).join('')}
+    </div>
+
+    <!-- ⑤ 关键决策与影响 -->
+    <div class="sec">
+      <h3>关键决策（${DECISIONS.length}）</h3>
+      <ol class="decisions">${DECISIONS.map(d => `<li>${d}</li>`).join('')}</ol>
+    </div>
+    <div class="sec">
+      <h3>主要影响面（${IMPACTS.length}）</h3>
+      <div class="impacts">
+        ${IMPACTS.map(x => `<div class="rk ${x.lv}">
+          <div class="rk-t"><span class="risk ${x.lv}">${riskText(x.lv)}</span>${x.t}
+            <span class="imp-dir ${x.dir}">${x.dir === 'up' ? '↑ 变差' : x.dir === 'change' ? '⇄ 口径变' : '— 需验证'}</span></div>
+          <div class="rk-d">${x.d}</div></div>`).join('')}
+      </div>
+    </div>
+
+    <div class="sec">
+      <button class="btn primary" data-start="${MAIN_CHAIN[0].id}">开始走读：${MAIN_CHAIN[0].t}</button>
+    </div>
+  </div>`;
+}
+
+function bindOverview() {
+  $id('center').querySelectorAll('[data-role-link], [data-chain]').forEach(el => {
+    el.addEventListener('click', () => {
+      state.moduleSel = el.dataset.roleLink || el.dataset.chain;
+      state.stepSel = null; renderAll();
+    });
+  });
+  const b = $id('center').querySelector('[data-start]');
+  if (b) b.addEventListener('click', () => { state.moduleSel = b.dataset.start; state.stepSel = 0; renderAll(); });
+}
+
+function moduleHtml(m, d) {
+  const ev = (d.evidence || []).reduce((a, x) => a + x.n, 0);
+  return `<div class="doc">
+    <h2>${m.name}</h2>
+    <div class="sub">
+      ${m.count} 处改动 · 主链路 ${d.steps.length} 步 · 证据 ${ev} 处 ·
+      <span class="risk ${m.risk}">${riskText(m.risk)}</span>
+      <span class="src ${m.src}">${m.src === 'model' ? '模型排序' : '规则兜底（按代码顺序）'}</span>
+    </div>
+
+    <div class="sec">
+      <h3>这个模块在做什么</h3>
+      <p class="lede">${d.goal}</p>
+    </div>
+
+    <div class="sec">
+      <h3>数据流（模型推断，非编译器级调用图）</h3>
+      <div class="flow">
+        ${d.dataflow.map((n, i) => `${i ? '<span class="farrow">→</span>' : ''}
+          <div class="fnode ${n.hl ? 'hl' : ''}"><span class="fk">${n.k}</span>${n.t}</div>`).join('')}
+      </div>
+    </div>
+
+    <div class="sec">
+      <h3>主链路（点击任一步定位到 Diff）</h3>
+      <div class="steps">
+        ${d.steps.map((s, i) => `
+          <div class="step ${state.stepSel === i ? 'on' : ''}" data-step="${i}" data-n="${i + 1}">
+            <div style="flex:1">
+              <div class="step-t">${s.t}</div>
+              <div class="step-d">${s.d}</div>
+              <div class="step-meta">${s.f}${s.l ? ':' + s.l : ''}${
+                state.mode !== 'quick' ? ' · 为什么先看：' + s.why : ''}</div>
+            </div>
+          </div>`).join('')}
+      </div>
+    </div>
+
+    ${state.stepSel != null ? diffHtml(m, d, d.steps[state.stepSel], state.stepSel) : `
+      <div class="sec"><div class="empty">选择上方任意一步，查看对应 Diff。</div></div>`}
+
+    ${d.risks.length ? `
+    <div class="sec">
+      <h3>风险与验证项（${d.risks.length}）</h3>
+      <div class="risks">
+        ${d.risks.map(r => `<div class="rk ${r.lv}">
+          <div class="rk-t"><span class="risk ${r.lv}">${riskText(r.lv)}</span>${r.t}</div>
+          <div class="rk-d">${r.d}</div>
+          <div class="rk-e">${r.e}</div>
+        </div>`).join('')}
+      </div>
+    </div>` : `<div class="sec"><h3>风险与验证项</h3><div class="empty">该模块未识别出需要处理的风险项。</div></div>`}
+  </div>`;
+}
+
+function diffHtml(m, d, s, idx) {
+  // 用一个稳定的伪随机保证同一处 Diff 内容不跳变
+  const seed = (m.id + idx).split('').reduce((a, c) => a + c.charCodeAt(0), 0);
+  const added = 3 + (seed % 4);
+  const lines = [];
+  lines.push(`<span class="ln ctx">  // ${s.t}</span>`);
+  lines.push(`<span class="ln ctx">  void ColumnReader::readRange(Range r) {</span>`);
+  for (let i = 0; i < added; i++) {
+    lines.push(`<span class="ln add">    // step ${idx + 1}.${i + 1} ${['按段切分', '跳过整页', '透传空值集合', '更新游标', '累计统计', '边界校验'][(seed + i) % 6]}</span>`);
+  }
+  lines.push(`<span class="ln del">-   // old: readAll();</span>`);
+  lines.push(`<span class="ln ctx">  }</span>`);
+  return `<div class="sec">
+    <h3>第 ${idx + 1} 步 · Diff</h3>
+    <div class="diff">
+      <div class="diff-h"><span>${s.f}${s.l ? ':' + s.l : ''}</span><span>+${added} −1</span></div>
+      <pre class="code">${lines.join('')}</pre>
+    </div>
+  </div>`;
+}
+
+function renderEvidence() {
+  const e = $id('evidence');
+  if (!state.moduleSel) {
+    e.innerHTML = `<h3>证据栏</h3><div class="empty">选择一个模块后，这里会列出关联文件、hunk 与发现。</div>`;
+    return;
+  }
+  const m = MODULES.find(x => x.id === state.moduleSel);
+  const d = detailOf(m.id);
+  const shown = state.mode === 'exhaustive' ? d.evidence : d.evidence.slice(0, 4);
+  e.innerHTML = `<h3>关联证据（${shown.length} 个文件 / ${d.evidence.reduce((a, x) => a + x.n, 0)} 处）</h3>
+    <div class="ev-group">
+      ${shown.map(x => `<div class="ev-item"><span class="p">${x.p}</span><span class="c">${x.n} 处</span></div>`).join('')}
+    </div>
+    ${state.mode !== 'exhaustive' && d.evidence.length > 4
+      ? `<div class="ballast">仅显示前 4 个 · 切到穷尽模式看全部</div>` : ''}
+    <h3 style="margin-top:18px">风险项</h3>
+    ${d.risks.length ? d.risks.map(r => `<div class="rk ${r.lv}" style="margin-bottom:6px;padding:6px 8px">
+      <div class="rk-t" style="font-size:12px"><span class="risk ${r.lv}">${riskText(r.lv)}</span>${r.t}</div></div>`).join('')
+      : '<div class="ballast">无</div>'}
+    <h3 style="margin-top:18px">返回</h3>
+    <button class="btn" id="evBack">回到模块顶部</button>`;
+  const b = $id('evBack');
+  if (b) b.addEventListener('click', () => $id('center').scrollTo({ top: 0, behavior: 'smooth' }));
+}
+
+function renderAll() {
+  renderQuality(); renderHeader();
+  document.querySelectorAll('#tabs .tab').forEach(t => t.classList.toggle('on', t.dataset.tab === state.tab));
+  document.querySelectorAll('#modeSeg button').forEach(b => b.classList.toggle('on', b.dataset.mode === state.mode));
+  renderNav(); renderCenter(); renderEvidence();
+}
+
+function setMode(m) {
+  state.mode = m;
+  // 穷尽模式关掉「只列高风险」的过滤
+  if (m === 'exhaustive') state.tab = 'modules';
+  renderAll();
+}
+
+/* ---------- 事件 ---------- */
+document.querySelectorAll('#tabs .tab').forEach(t => {
+  t.addEventListener('click', () => { state.tab = t.dataset.tab; renderAll(); });
+});
+document.querySelectorAll('#modeSeg button').forEach(b => {
+  b.addEventListener('click', () => setMode(b.dataset.mode));
+});
+$id('btnReset').addEventListener('click', () => {
+  state.moduleSel = null; state.stepSel = null; state.tab = 'overview'; renderAll();
+  $id('center').scrollTo({ top: 0 });
+});
+$id('btnTheme').addEventListener('click', () => {
+  state.theme = state.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = state.theme === 'dark' ? 'dark' : '';
+  $id('btnTheme').textContent = state.theme === 'dark' ? '浅色' : '深色';
+  draw();
+});
+function draw() { renderAll(); }
+
+renderAll();
+</script>
+</body>
+</html>
