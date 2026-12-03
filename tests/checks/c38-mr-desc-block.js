@@ -120,6 +120,21 @@ const BODY = '**【智鉴 Argus】AI 评审完成** ✅\n\n> 共 3 条发现\n\n
         'r=' + JSON.stringify(r).slice(0, 200));
     }
 
+    // ===== 接线审计：所有「同步结论」的分支都必须同时写评论和描述 =====
+    // 实测踩到：「diff 未变」分支只写了评论，描述永远是空的。
+    {
+      const src = fs.readFileSync(path.join(APP, 'src/http/api.js'), 'utf8');
+      const upserts = (src.match(/mrNoteStore\.upsert\s*\(/g) || []).length;
+      const descSyncs = (src.match(/syncMRDescription\s*\(/g) || []).length;
+      await R.checkAsync('M9 每个写评论的地方都配套写描述（否则某些分支的描述永远不同步）',
+        // syncMRDescription 有一处是自己的定义，所以调用次数 = upsert 次数
+        descSyncs - 1 >= upserts - 1,
+        `upsert=${upserts} syncMRDescription(含定义)=${descSyncs}`);
+      await R.checkAsync('M9b 收尾函数里两者都在（webhookReviewDone 是主路径）',
+        /const r = await mrNoteStore\.upsert[\s\S]{0,400}syncMRDescription/.test(src),
+        '');
+    }
+
     // ===== M8：讨论区评论仍然保留（时间流水） =====
     {
       const src = fs.readFileSync(path.join(APP, 'src/http/api.js'), 'utf8');

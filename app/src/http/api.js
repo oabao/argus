@@ -1713,7 +1713,9 @@ function createApi(deps) {
         const detail = parts.length
           ? `\n\n<details><summary>展开 ${parts.length} 条发现明细</summary>\n\n${parts.join('\n\n')}\n\n</details>`
           : '';
-        await mrNoteStore.upsert(store.mr.projectId, store.mr.iid, header + '\n\n> AI 发现仅辅助判断，采纳/驳回由评审人决定。' + detail);
+        const pushBody = header + '\n\n> AI 发现仅辅助判断，采纳/驳回由评审人决定。' + detail;
+        await mrNoteStore.upsert(store.mr.projectId, store.mr.iid, pushBody);
+        await syncMRDescription(store.mr.projectId, store.mr.iid, pushBody);   // v2.21.0：描述同步
         store.mr = store.mr || {};
         store.mr.pushedAt = new Date().toISOString();
         store.mr.pushedCount = (store.mr.pushedCount || 0) + pushed;
@@ -1823,11 +1825,14 @@ function createApi(deps) {
           try {
             const fs4 = findingsSummary(ensureStoreShape(store));
             const prog4 = await taskProgressOf(key);
-            await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
+            // v2.21.0：描述区块也要一起刷新（否则第一次之后的同步永远不写描述）
+            const body4 = backlink.noteBody({
               kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
               key, mr, findings: fs4 && fs4.total ? fs4 : null, progress: prog4
-            }));
-          } catch (e) { /* silent-ok: 评论刷新失败不影响「没变化」的结论 */ }
+            });
+            await mrNoteStore.upsert(mr.projectId, mr.iid, body4);
+            await syncMRDescription(mr.projectId, mr.iid, body4);
+          } catch (e) { /* silent-ok: 评论/描述刷新失败不影响「没变化」的结论 */ }
           await metaRepoPut('webhookSeen', {
             id: idem, at: new Date().toISOString(), key, state: 'done',
             note: 'diff 指纹未变（仅描述/标签变化），不重跑'
@@ -1930,10 +1935,12 @@ function createApi(deps) {
             // v2.20.8：带上两类任务的真实进度 —— 否则会一直显示「进行中」，
             // 即使它们其实早就 done 了（实测：评论卡在「第 5/5 个文件」不动）。
             const prog = await taskProgressOf(key);
-            await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
+            const body2 = backlink.noteBody({
               kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
               key, mr, findings: fs2 && fs2.total ? fs2 : null, progress: prog
-            }));
+            });
+            await mrNoteStore.upsert(mr.projectId, mr.iid, body2);
+            await syncMRDescription(mr.projectId, mr.iid, body2);   // v2.21.0：描述同步
           } catch (e) { /* silent-ok: 评论写不进去不影响评审本身 */ }
           await metaRepoPut('webhookSeen', {
             id: idem, at: new Date().toISOString(), key, noteId, base,
@@ -1955,10 +1962,12 @@ function createApi(deps) {
             }
             return out;
           })();
-          const kicked = await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
+          const startBody = backlink.noteBody({
             kind: 'started', base, key, mr, jobId: primary.id, progress
-          }));
+          });
+          const kicked = await mrNoteStore.upsert(mr.projectId, mr.iid, startBody);
           noteId = (kicked && kicked.noteId) || null;
+          await syncMRDescription(mr.projectId, mr.iid, startBody);   // v2.21.0：描述同步
         } catch (e) {
           // 评论写不进去不影响评审（平台上照常能看结果）
           try {
