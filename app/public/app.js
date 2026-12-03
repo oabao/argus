@@ -778,16 +778,43 @@
     // 此前 loadMr 只写 state，不回填输入框 —— 用户一旦展开配置区就看到三个空框（截图），
     // 还会以为「仓库没加载」。MR 模式下这些框是只读展示（分支由 MR 决定，不能改）。
     try {
-      $('repoPath').value = (r.mr && r.mr.projectPath) || repoShortName() || '';
+      // v2.20.7：MR 就是 git 仓库 —— 显示**真实 git 地址**，不是项目路径。
+      // 上一版把 `root/argusrepo`（GitLab 的项目路径）塞进「本地目录」框，导致
+      // 「浏览…」/「加载仓库」必然失败，用户看到的就是截图里那个黄框。
+      // 正确做法：切到「Git 地址」来源，填 http(s)/ssh 克隆地址，并隐藏只属于本地目录的按钮。
+      // 优先 SSH：HTTP 地址每次 clone 都要输账号密码，SSH 用已配置的 key 直接过。
+      // 顺序：ssh → http（取不到 ssh 才退回）→ projectPath（最后兜底，只做标识展示）
+      const gitUrl = (r.mr && (r.mr.sshUrlToRepo || r.mr.httpUrlToRepo || r.mr.gitUrl)) || '';
+      const projPath = (r.mr && r.mr.projectPath) || '';
+      if (gitUrl) {
+        if (typeof setSrc === 'function') setSrc('git', { persist: false });
+        $('gitUrl').value = gitUrl;
+        // 一眼能看出这是 SSH：占位提示不再沿用 GitHub 的通用示例
+        $('gitUrl').placeholder = 'git@<host>:<group>/<repo>.git（SSH，用已配置的 key 直接 clone）';
+        $('gitBranch').value = r.target || (r.mr && r.mr.sourceBranch) || '';
+        // 克隆地址那一格只读（MR 用哪个仓库不由这里决定），但内容是真的、可复制的
+        ['gitUrl', 'gitBranch', 'baseBranch', 'targetBranch'].forEach((id) => {
+          const el = $(id);
+          const tip = (id === 'gitUrl')
+            ? 'MR 的 git 仓库地址（SSH，用已配置的 ssh key 直接 clone；无需输入账号密码）。仓库与分支由 Merge Request 决定'
+            : 'MR 评审：仓库与分支由 Merge Request 决定';
+          if (el) { el.readOnly = true; el.title = tip; }
+        });
+      } else {
+        // 兜底：拿不到克隆地址时，至少把项目路径显示出来（并说清楚它只是项目标识）
+        if (typeof setSrc === 'function') setSrc('local', { persist: false });
+        $('repoPath').value = projPath || repoShortName() || '';
+        $('repoPath').readOnly = true;
+        $('repoPath').title = '未取到克隆地址；这只是 GitLab 项目路径（' + (projPath || '?') + '）';
+      }
       $('baseBranch').value = r.base || (r.mr && r.mr.targetBranch) || '';
       $('targetBranch').value = r.target || (r.mr && r.mr.sourceBranch) || '';
-      for (const id of ['repoPath', 'baseBranch', 'targetBranch', 'workspacePath', 'gitUrl']) {
+      // 这两颗按钮只在「本地目录」模式下有意义；MR 模式点了必然报错，直接藏掉
+      ['btnPickRepo', 'btnLoadRepo', 'btnFetch'].forEach((id) => {
         const el = $(id);
-        if (el) { el.readOnly = true; el.title = 'MR 评审：仓库与分支由 Merge Request 决定，不能在这里改'; }
-      }
-      const srcLocal = $('srcLocal'), srcGit = $('srcGit');
-      if (srcLocal) srcLocal.disabled = true;
-      if (srcGit) srcGit.disabled = true;
+        if (el) el.classList.add('hidden');
+      });
+      ['srcLocal', 'srcGit'].forEach((id) => { const el = $(id); if (el) el.disabled = true; });
     } catch (e) { /* silent-ok: 回填失败不影响评审浏览 */ }
     clearForeignJobBoxes();     // v2.15.2：同上（MR 模式也走同一条渲染链路）
     resetFindingsFailureState();  // v2.16.0：同 loadDiff —— 失败摘要只属于它那次评审

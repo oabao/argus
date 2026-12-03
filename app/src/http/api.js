@@ -1635,6 +1635,19 @@ function createApi(deps) {
       // 这里再兜一道：即使有人构造了 key，也只能落在「MR 产物」这条路径上。
       if (req._guest && !store.mr) return json(res, 403, { error: '只读预览仅限 MR 评审' });
       const { mr, diffText } = await gitlab.getMRDiff(store.mr.projectId, store.mr.iid).catch(() => ({ mr: store.mr, diffText: '' }));
+      // v2.20.7：MR 就是 git 仓库 —— 界面要显示**真实 git 克隆地址**（http/ssh），
+      // 而不是 `root/argusrepo` 这种项目路径（那个填进「本地目录」框里点什么都失败）。
+      // changes 接口不带克隆地址，这里补一次 project（失败不影响评审，只是退化成显示项目路径）。
+      try {
+        if (gitlab && typeof gitlab.getProject === 'function' && !(mr && mr.httpUrlToRepo)) {
+          const pj = await gitlab.getProject(mr.sourceProjectId || mr.projectId);
+          if (pj) {
+            mr.httpUrlToRepo = pj.httpUrlToRepo || '';
+            mr.sshUrlToRepo = pj.sshUrlToRepo || '';
+            if (!mr.projectPath && pj.pathWithNamespace) mr.projectPath = pj.pathWithNamespace;
+          }
+        }
+      } catch (e) { /* silent-ok: 取不到克隆地址不影响评审浏览，前端会退回显示项目路径 */ }
       const files = diffText ? decorateHunks(parseUnifiedDiff(diffText)) : [];
       if (files.length) {
         store.contexts = {};

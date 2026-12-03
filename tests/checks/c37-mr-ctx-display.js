@@ -125,11 +125,21 @@ function build() {
     }
 
     // D7：MR 模式下配置区输入框必须被回填（否则展开就是三个空框，用户以为仓库没加载）
-    await R.checkAsync('D7 loadMr 会把 MR 的仓库/分支回填到配置区输入框',
-      /\$\('repoPath'\)\.value = \(r\.mr && r\.mr\.projectPath\)/.test(appJs) &&
+    // v2.20.7：MR 是 git 仓库 → 显示**真实 git 地址**（优先 SSH），不再把项目路径塞进「本地目录」框
+    await R.checkAsync('D7 loadMr 把 MR 的 git 地址与分支回填到配置区（切到 Git 地址来源）',
+      /\$\('gitUrl'\)\.value = gitUrl/.test(appJs) &&
+      /setSrc\('git'/.test(appJs) &&
       /\$\('baseBranch'\)\.value = r\.base/.test(appJs) &&
       /\$\('targetBranch'\)\.value = r\.target/.test(appJs),
-      '未找到回填语句');
+      '未找到 Git 地址回填语句');
+
+    await R.checkAsync('D7b 优先用 SSH 地址（HTTP clone 每次要账号密码）',
+      /r\.mr\.sshUrlToRepo \|\| r\.mr\.httpUrlToRepo/.test(appJs),
+      '未找到 ssh 优先顺序');
+
+    await R.checkAsync('D7c MR 模式下「浏览…/加载仓库/拉取更新」被隐藏（本地目录专用，点了必然失败）',
+      /\['btnPickRepo', 'btnLoadRepo', 'btnFetch'\]\.forEach/.test(appJs),
+      '未找到隐藏语句');
 
     // D8：MR 模式下配置区强制收起（不能被上次手动展开的 localStorage 拖着一直展开）
     await R.checkAsync('D8 MR 模式下配置区一律收起（不跟随 fold.cfgManual）',
