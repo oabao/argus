@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.19.0">
+<link rel="stylesheet" href="/styles.css?v=2.20.0">
 </head>
 <body>
 <header>
@@ -109,7 +109,7 @@
   <!-- 第一行：状态（只读信息 + 展示偏好），视觉最轻 -->
   <div class="rb-row rb-status">
     <button id="rbRepoCtx" class="rb-repo-ctx" title="当前评审对象：点击展开配置区，换仓库 / 换分支">—</button>
-    <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request"></span>
+    <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request；点击回到 GitLab 那个 MR"></span>
     <span id="reviewMeta" class="rb-meta"></span>
     <!-- v2.18：当前评审组合（只读徽章）。正常态显示「组合：X · 并行×N」（说明/检查不同则两个都显示），
          异常态变红并直达修复/新建 —— 置灰按钮的原因必须出现在按钮旁边，不能只藏在没打开的弹窗里 -->
@@ -1245,6 +1245,12 @@
       <div id="glMrs" class="gl-list"></div>
     </div>
     <div id="gitlabMsg" class="msg"></div>
+    <!-- v2.20（回链）：GitLab → 平台的入口。徽章必须由用户在 GitLab 侧点一次「添加徽章」
+         （平台没有权限替他在 GitLab 项目里建设置），这里给出可直接复制的四个字段 + 深链说明 -->
+    <details id="glBacklink" class="gl-backlink">
+      <summary>在 GitLab 上点开这个平台（回链配置）</summary>
+      <div id="glBacklinkBody" class="gl-backlink-body"></div>
+    </details>
     <div class="modal-actions">
       <button id="btnGitlabClose" class="ghost">关闭</button>
     </div>
@@ -1291,7 +1297,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.19.0"></script>
-<script src="/app.js?v=2.19.0"></script>
+<script src="/preview.js?v=2.20.0"></script>
+<script src="/app.js?v=2.20.0"></script>
 </body>
 </html>

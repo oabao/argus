@@ -41,6 +41,8 @@ const explainpick = require('../engine/explainpick');
 const { createTriggerService, estimateCalls, estimateMinutes } = require('../trigger/trigger');
 // v2.18：评审组合（纯逻辑：校验 / 重名 / 可见性 / 引用失效 / DTO）；存储走 deps.presets
 const presetCore = require('../core/presets');
+// v2.20（回链）：GitLab ↔ 平台的深链拼装（纯函数；webhook 评论与徽章模板共用一套口径）
+const backlink = require('../gitlab/backlink');
 
 // 版本号：包根目录的 VERSION（app/ 的上一级）。前端据此分辨「页面是不是旧版」。
 const APP_VERSION = (() => {
@@ -795,6 +797,19 @@ function createApi(deps) {
     }
     await presets.remove(id);
     return { code: 200, body: { ok: true, id } };
+  }
+
+  // v2.20（回链）：按集合列全部记录（找「这次评审是哪条 webhook 记录的」）。
+  // 不同 meta 适配器方法名不一（json/sqlite/pg 的 list / all / values），三种都试；
+  // 读不到就当没有历史记录 —— 最坏退化成「完成时不编辑评论」，不能因此让评审失败。
+  async function metaRepoList(col) {
+    if (!deps.meta) return [];
+    try {
+      if (typeof deps.meta.list === 'function') return await deps.meta.list(col);
+      if (typeof deps.meta.all === 'function') return await deps.meta.all(col);
+      if (typeof deps.meta.values === 'function') return await deps.meta.values(col);
+    } catch (e) { /* silent-ok: 见上 */ }
+    return [];
   }
 
   // ---- v2.6.33（加固 2）：webhook 幂等并发安全 ----
@@ -1557,9 +1572,13 @@ function createApi(deps) {
 
     // ================= GitLab 集成（M2b） =================
     if (req.method === 'GET' && pathname === '/api/gitlab/status') {
+      const ar = (config.gitlab && config.gitlab.autoReview) || {};
       return json(res, 200, {
         configured: !!(gitlab && gitlab.configured()),
-        baseUrl: gitlab ? gitlab.baseUrl : ''
+        baseUrl: gitlab ? gitlab.baseUrl : '',
+        // v2.20（回链）：前端「GitLab 集成」面板要显示「回链是否可用 + 徽章怎么配」
+        publicBaseUrl: backlink.normalizeBase(config.gitlab && config.gitlab.publicBaseUrl),
+        autoReview: { explain: backlink.onOff(ar.explain, true), onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS, preset: ar.preset || '', mode: ar.mode || 'single' }
       });
     }
     if (req.method === 'GET' && pathname === '/api/gitlab/projects') {
@@ -1664,6 +1683,24 @@ function createApi(deps) {
     // ================= Webhook（MR 事件 → 幂等自动评审；merge → 自动归档报告） =================
     // v2.6.33（加固 2）：幂等改为「先 await 占位（state:'running'）→ 执行 → done」，
     // 并发到达的同一事件只有一个真正执行（webhookClaim 内含进程内互斥 + 落盘状态双保险）。
+
+    // v2.20（回链）：评审收尾内部回调。webhook 触发的任务跑完/失败时由 server.js 的收尾钩子打到这里，
+    // 把那一条「已开始评审」的评论编辑成结论（实现在 webhookReviewDone，见文件下方）。
+    if (req.method === 'POST' && pathname === '/api/webhook/gitlab/review-done') {
+      const r = await webhookReviewDone(body || {});
+      return json(res, 200, r);
+    }
+
+    // v2.20（回链）：给 GitLab 徽章用的配置模板（用户去 GitLab 点一次「添加徽章」）
+    if (req.method === 'GET' && pathname === '/api/gitlab/badge-template') {
+      const ar = (config.gitlab && config.gitlab.autoReview) || {};
+      const t = backlink.badgeTemplate(config.gitlab && config.gitlab.publicBaseUrl);
+      return json(res, 200, Object.assign({}, t, {
+        serviceUrl: (config.gitlab && config.gitlab.baseUrl) || '',
+        autoReview: { explain: backlink.onOff(ar.explain, true), onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS, preset: ar.preset || '', mode: ar.mode || 'single' }
+      }));
+    }
+
     if (req.method === 'POST' && pathname === '/api/webhook/gitlab') {
       const v = gitlab.verifyWebhook(req, body);
       if (!v.ok) return json(res, v.error ? 401 : 200, v.error ? { error: v.error } : { ok: true, ignored: true });
@@ -1694,6 +1731,12 @@ function createApi(deps) {
         }
       }
       if (!['open', 'update', 'reopen'].includes(ev.action)) return json(res, 200, { ok: true, ignored: true });
+      // v2.20（回链）：默认只认 open/reopen —— update 太吵（改描述、加标签都会发），
+      // 真改了代码会有新的 lastCommit，幂等键随之变化，所以「代码变了」不会漏评审。
+      const ar = (config.gitlab && config.gitlab.autoReview) || {};
+      if (!backlink.shouldTrigger(ev.action, ar.onActions)) {
+        return json(res, 200, { ok: true, ignored: true, reason: `action=${ev.action} 不在 autoReview.onActions 内` });
+      }
       const idem = gitlab.idempotencyKey(ev);
       const claim = await webhookClaim(idem);
       if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
@@ -1712,15 +1755,82 @@ function createApi(deps) {
         for (const f of files) for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
         store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: 0, at: new Date().toISOString() };
         await saveStore(key, store);
-        const mode = (config.gitlab && config.gitlab.autoReview && config.gitlab.autoReview.mode) === 'parallel' ? 'parallel' : 'single';
-        const job = queue.enqueue('findings', {
-          repo: null, base: mr.targetBranch, target: mr.sourceBranch, key,
-          paths: null, useKb: false, mode, diffText, mr, remaining: null, via: 'webhook'
-        }, `webhook 自动评审：MR !${mr.iid}`);
-        // v2.20（T06）：webhook 没有登录用户 —— 明确标成自动触发，避免「谁跑的」显示成误报的 local
-        stampOwner(job.id, 'gitlab-webhook');
-        await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), jobId: job.id, key, state: 'done' });
-        return json(res, 200, { ok: true, jobId: job.id, key });
+
+        // ---- 做什么：说明 + 检查（用户诉求「创建 MR 时自动生成 AI 说明 + 运行 AI 检查」） ----
+        // 用 trigger 而不是直插队列：组合（preset）展开、失效校验、MR 拉源码、runConfig 快照
+        // 都已经在那里做完了，webhook 不该长出第二套。两者都失败才不建评论（避免留一条空承诺）。
+        const presetRef = String(ar.preset || '').trim();
+        const wantExplain = backlink.onOff(ar.explain, true);
+
+        // 评论要「先发一条、完成后编辑成结论」：这里先占住 noteId，拿不到就照常评审（链接仍可用）
+        const base = (config.gitlab && config.gitlab.publicBaseUrl) || '';
+        let noteId = null;
+        try {
+          const posted = await gitlab.postMRNote(mr.projectId, mr.iid, backlink.noteBody({ kind: 'started', base, key, mr }));
+          noteId = (posted && (posted.id || (posted.note && posted.note.id))) || null;
+        } catch (e) {
+          // GitLab 不可写（token 只读 / 429）：评审照做，只是没有回链评论
+          try {
+            if (runlog && typeof runlog.write === 'function') {
+              runlog.write({ kind: 'api', level: 'warn', path: '/api/webhook/gitlab', status: 200, actor: 'gitlab-webhook', res: '回链评论写入失败：' + e.message });
+            }
+          } catch (e2) { /* silent-ok: 日志失败不影响评审 */ }
+        }
+
+        const jobs = [];
+        const failures = [];
+        const webhookCtx = { user: null, via: 'webhook', allowRepo: () => true };
+        const mrRef = { projectId: mr.projectId, iid: mr.iid };
+        const common = { mr: mrRef, confirmCost: true, via: 'webhook' };
+        if (presetRef) common.preset = presetRef;
+        else if (ar.mode === 'parallel') common.mode = 'parallel';
+
+        // 工具池为空（没配模型 / 没装配组合）时，trigger 会在「拉源码」以外的环节就拒掉，
+        // 而 MR diff 我们手上已经有了 —— 这种情况直接按最朴素的方式入队检查（v2.19 之前的行为），
+        // 不让「没配组合」演变成「webhook 完全不工作」。
+        const poolEmpty = (() => {
+          try {
+            const ms = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
+            const as = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : [];
+            return (ms || []).length + (as || []).length === 0;
+          } catch (e) { return true; }
+        })();
+
+        if (poolEmpty) {
+          const job = queue.enqueue('findings', {
+            repo: null, base: mr.targetBranch, target: mr.sourceBranch, key,
+            paths: null, useKb: false, mode: (ar.mode === 'parallel' ? 'parallel' : 'single'),
+            diffText, mr, remaining: null, via: 'webhook'
+          }, `webhook 自动评审：MR !${mr.iid}`);
+          stampOwner(job.id, 'gitlab-webhook');
+          jobs.push({ type: 'findings', id: job.id, key });
+        } else {
+          if (wantExplain) {
+            const r = await trigger.triggerExplain(Object.assign({}, common), webhookCtx);
+            if (r && r.ok && r.jobId) jobs.push({ type: 'generate', id: r.jobId, key: r.key || key });
+            else failures.push({ type: 'generate', error: (r && r.error) || '入队失败' });
+          }
+          {
+            const r = await trigger.triggerFindings(Object.assign({}, common), webhookCtx);
+            if (r && r.ok && r.jobId) jobs.push({ type: 'findings', id: r.jobId, key: r.key || key });
+            else failures.push({ type: 'findings', error: (r && r.error) || '入队失败' });
+          }
+        }
+        if (!jobs.length) {
+          // 「没能入队」的原因必须如实回传：要么组合失效、要么拉源码失败 —— 别都糊成一句话，
+          // 用户在 GitLab 侧只看到一条「未能完成」的评论，得知道去平台哪个地方修。
+          const why = failures.map(f => f.error).join('；').slice(0, 300) || '评审任务没能入队';
+          if (noteId) await gitlab.editMRNote(mr.projectId, mr.iid, noteId, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why })).catch(() => {});
+          await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
+          return json(res, 200, { ok: false, error: why, failures });
+        }
+        const primary = jobs[jobs.length - 1];
+        for (const j of jobs) stampOwner(j.id, 'gitlab-webhook');
+        await metaRepoPut('webhookSeen', {
+          id: idem, at: new Date().toISOString(), key: primary.key, jobId: primary.id,
+          jobs, noteId, base, projectId: mr.projectId, iid: mr.iid, state: 'done'
+        });
+        return json(res, 200, { ok: true, jobId: primary.id, key: primary.key, jobs: jobs.map(j => j.type), noteId });
       } catch (e) {
         await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试
         return json(res, 502, { error: e.message });
@@ -3329,7 +3439,48 @@ function createApi(deps) {
     catch (e) { /* 忽略：清理失败不影响主流程 */ }
   }
 
-  return { handleApi, readBody, json };
+  // =========================================================================
+  // v2.20（回链）：GitLab ↔ 平台的深链
+  // =========================================================================
+
+  // 评审跑完/失败后，把那条「已开始评审」的评论编辑成结论。
+  // 由 server.js 的任务收尾钩子调用（api 不订阅队列完成事件 —— 那是装配层的事）。
+  // 只在「这次 webhook 建过评论」时才写（noteId 为空 = 用户没配 publicBaseUrl 或 GitLab 不可写）。
+  async function webhookReviewDone(info) {
+    const x = info || {};
+    const key = String(x.key || '');
+    if (!/^[0-9a-f]{16}$/.test(key)) return { ok: false, error: 'key 不合法' };
+    // 找这次 webhook 触发时落的占位记录（含 noteId / base / projectId / iid）
+    let seen = null;
+    try {
+      // deps.meta.list() 可能返回「记录数组」或「{id: 记录} 映射」（不同适配器形状不一），
+      // 这里统一按值取，别让一个存储实现差异把回链功能悄悄关掉。
+      const all = await metaRepoList('webhookSeen');
+      const vals = Array.isArray(all) ? all : (all && typeof all === 'object' ? Object.values(all) : []);
+      const rows = vals.filter(r => r && String(r.key || '') === key && r.noteId);
+      seen = rows.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))[0] || null;
+    } catch (e) { seen = null; }
+    if (!seen) return { ok: true, skipped: true, reason: '这次评审不是 webhook 触发的（没有回链评论）' };
+    const store = await loadStore(key);
+    const fsum = store ? findingsSummary(ensureStoreShape(store)) : null;
+    const ar = (config.gitlab && config.gitlab.autoReview) || {};
+    const body = backlink.noteBody({
+      kind: x.ok === false ? 'failed' : 'done',
+      base: seen.base || (config.gitlab && config.gitlab.publicBaseUrl),
+      key, mr: { iid: seen.iid },
+      reason: x.reason,
+      findings: fsum && fsum.total ? fsum : null
+    });
+    try {
+      await gitlab.editMRNote(seen.projectId, seen.iid, seen.noteId, body);
+      await metaRepoPut('webhookSeen', Object.assign({}, seen, { noteDoneAt: new Date().toISOString(), noteState: x.ok === false ? 'failed' : 'done' }));
+      return { ok: true, edited: true };
+    } catch (e) {
+      return { ok: false, error: '编辑 MR 评论失败：' + e.message };
+    }
+  }
+
+  return { handleApi, readBody, json, webhookReviewDone };
 }
 
 module.exports = { createApi, isFuncLine, diffFilesCached, _diffCache: diffCache, _repoFileIdxCache: repoFileIdxCache };

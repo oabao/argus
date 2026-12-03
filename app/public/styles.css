@@ -1120,6 +1120,23 @@ body.split-dragging * { cursor: col-resize !important; }
   font-size: 12px; padding: 2px 10px; max-width: 320px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* v2.20（回链）：MR 徽章现在可点 —— 回到 GitLab 那个 MR。可点必须有可点的样子（下划线 + 手型）。 */
+.mr-badge[data-link] { cursor: pointer; }
+.mr-badge[data-link]:hover { text-decoration: underline; }
+.mr-badge[data-link]::after { content: ' ↗'; font-size: 10px; opacity: .75; }
+
+/* v2.20（回链）：GitLab 集成面板里的回链配置说明 */
+.gl-backlink { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.gl-backlink > summary { cursor: pointer; font-size: 13px; color: var(--text-2); }
+.gl-backlink-body { padding: 8px 0 0; }
+.bl-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.bl-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bl-k { min-width: 96px; font-size: 12px; color: var(--text-2); }
+.bl-v {
+  flex: 1; min-width: 200px; font-size: 12px; padding: 4px 8px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* 登录 / 注册（v2.3：本地模式也登录，未初始化时引导创建所有者账号） */
 #loginMask .modal label { margin-top: 10px; }

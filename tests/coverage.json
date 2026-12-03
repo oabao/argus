@@ -3434,6 +3434,54 @@
         "app/test/ui_preset.js"
       ],
       "note": "presetToolIds('explain') 超 TOOL_LIMITS.explain 时**不返回 error**，按用户勾选顺序取前 3，truncated={total,used,dropped:[{id,label,kind}]}；dropped 含 agent 时警示文案追加「本地 agent 不在前 3 个…（流程图不可用）」；检查侧返回全量不截断；触发响应 warnings[] 与 runConfig.presetTruncated 由 T03 补｜T05：已挂 c28（真 REST+payload）/ui_preset（界面）"
+    },
+    {
+      "id": "GL-07",
+      "area": "GitLab",
+      "title": "MR 回链：自动评审在 MR 留一条可点进平台的评论，跑完编辑成结论",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c33-mr-deeplink.js"
+      ],
+      "note": "验收点 A2/A3/A6：先 post 一条「已开始」带深链 <publicBaseUrl>/#/review/<key>，跑完 edit 同一条为结论（不新增评论）；未配 publicBaseUrl 时评审照跑、评论写明原因、不贴 127.0.0.1 假链接"
+    },
+    {
+      "id": "GL-08",
+      "area": "GitLab",
+      "title": "webhook 自动评审 = AI 说明 + AI 检查（可配 explain / onActions / preset）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c33-mr-deeplink.js"
+      ],
+      "note": "验收点 A9/A9b/A10/A11/A12：explain 默认开且尊重 false；onActions 默认 open/reopen（update 需显式开启）；preset 指定后说明与检查都按组合展开；同 MR 同头提交只评审一次"
+    },
+    {
+      "id": "GL-09",
+      "area": "GitLab",
+      "title": "配置口径：行内数组解析 + 开关布尔容错（explain:false / onActions 曾静默失效）",
+      "type": "健壮性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/config_parse_test.js"
+      ],
+      "note": "C1~C15：onActions: [open, reopen] 必须解析成数组；explain 无论布尔还是字符串都读对；回链拼装对非法 key / 未配基址 / 尾斜杠的处理"
+    },
+    {
+      "id": "GL-10",
+      "area": "GitLab",
+      "title": "GitLab 徽章模板：一键复制回链地址（用户去 GitLab 点一次添加徽章）",
+      "type": "功能",
+      "priority": "P2",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c33-mr-deeplink.js"
+      ],
+      "note": "验收点 A1/A1b：/api/gitlab/badge-template 返回可粘贴的链接/图片字段（含 %{project_path}），尾斜杠归一"
     }
   ]
 }

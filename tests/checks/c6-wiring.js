@@ -88,6 +88,7 @@ const POST_EXEMPT = {
   'POST /api/auth/register': '注册必须匿名可访问；真正的门槛是 allowSignup 开关 + 已有账号拒绝（c3-authz）',
   'POST /api/auth/logout': '登出必须匿名可访问且幂等（c3-authz）',
   'POST /api/webhook/gitlab': 'GitLab 服务器直接调用，无用户会话；真正的门槛是 verifyWebhook 令牌校验（hardening_test GL-06）',
+  'POST /api/webhook/gitlab/review-done': 'v2.20 回链：评审收尾内部回调，由本机 server.js 的收尾钩子调用，无用户会话；真正的门槛是「只处理自己落过 webhookSeen(noteId) 记录的评审」（c33 A3 覆盖：非 webhook 触发的评审会被 skipped）',
   'POST /api/repo': '只读（列分支），用 POST 只为带 body；门槛是 validateRepo + repoWhitelisted（security_test AUTH-03）',
   'POST /api/files': '只读（取文件内容）；门槛是 validateRepo + repoWhitelisted + isSafeRef（security_test）'
 };

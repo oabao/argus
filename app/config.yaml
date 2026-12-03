@@ -85,8 +85,20 @@ gate:
 #   baseUrl: https://gitlab.example.com
 #   token: glpat-xxxxxxxxxxxx
 #   webhookSecret: a-random-secret
+#   # 回链基址（v2.20）：自动评审会在 MR 讨论区留言，留言里带「在智鉴 Argus 中查看本次评审」的深链，
+#   # 拼链接用它。必须填**同事浏览器能打开的地址**（局域网 IP 或域名）；填 127.0.0.1 只有本机能开。
+#   # 不填也能自动评审，只是评论里写明「暂无回链」。
+#   publicBaseUrl: http://192.168.1.10:8799
 #   autoReview:
-#     mode: single        # single | parallel（多模型/多 agent 并行自动评审）
+#     mode: single        # single | parallel（多模型/多 agent 并行自动评审）；preset 指定时本项失效
+#     explain: true       # 自动评审同时生成 AI 说明（不填视同 true）
+#     onActions: [open, reopen]   # 触发动作。update 太吵（改描述/标签也会发）——真改代码会有新 lastCommit
+#     # preset: ps_1a2b3c4d   # 用某个评审组合跑自动评审（组合 ID 见「设置 → 评审组合」）
+#
+# 回链有两条方向，都是配一次就好：
+#   ① GitLab → 平台：项目「设置 → 徽章」里加一个徽章，链接填 <publicBaseUrl>/?repo=%{project_path}
+#      （平台「GitLab MR」面板里有一键复制的字段）。
+#   ② 平台 → GitLab：评审条上的「GitLab MR !N」徽章可点，回到那个 MR。
 
 agent:
   # 本地 code agent 桥接脚本绝对路径（gitlab-diff-explainer/local-agent/server.js）

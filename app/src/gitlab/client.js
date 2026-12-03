@@ -115,6 +115,13 @@ function createGitlab(cfg) {
       body: { body: String(body || '').slice(0, 1000000) }
     });
   }
+  // MR 回链：把「已开始评审」那条评论改写成结论（不新增评论，见 gitlab/backlink.js §③）
+  async function editMRNote(projectId, mrIid, noteId, body) {
+    return call(`/api/v4/projects/${encodeURIComponent(projectId)}/merge_requests/${encodeURIComponent(mrIid)}/notes/${encodeURIComponent(noteId)}`, {
+      method: 'PUT',
+      body: { body: String(body || '').slice(0, 1000000) }
+    });
+  }
 
   // ---- webhook ----
   // 校验 X-Gitlab-Token；解析 merge_request 事件 → {projectId, iid, action, lastCommit, title} 或 null
@@ -140,7 +147,7 @@ function createGitlab(cfg) {
   // 幂等键：同一 MR 的同一头提交只触发一次自动评审
   function idempotencyKey(ev) { return `mr-${ev.projectId}-${ev.iid}-${ev.lastCommit || 'na'}`; }
 
-  return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, getProject, postMRNote, verifyWebhook, idempotencyKey };
+  return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, getProject, postMRNote, editMRNote, verifyWebhook, idempotencyKey };
 }
 
 module.exports = { createGitlab, setGitlabTimeoutMs, getGitlabTimeoutMs };

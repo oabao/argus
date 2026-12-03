@@ -21,6 +21,19 @@ let currentDataDir = (siteInfo && siteInfo.dataDir) || defaultDataDir();
 const DATA_DIR = currentDataDir;
 
 // ---------- 极简 YAML 子集解析（缩进栈驱动，支持任意层级嵌套映射 + 标量，零依赖） ----------
+// v2.20：补了「行内数组 [a, b]」（gitlab.autoReview.onActions 要用）。
+// 为什么不引 yaml 库：这个项目零依赖是硬约束；而且此前所有配置项都是标量，
+// 只有新加的 onActions 是列表 —— 为它引一整个 YAML 解析器不划算。
+function parseTinyScalar(val) {
+  const v = String(val == null ? '' : val).replace(/^["']|["']$/g, '');
+  // 行内数组：[open, reopen] → ['open','reopen']（元素不再递归解析，配置里只会是简单标识符）
+  if (/^\[.*\]$/.test(v)) {
+    const body = v.slice(1, -1).trim();
+    if (!body) return [];
+    return body.split(',').map(s => s.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+  }
+  return v;
+}
 function parseTinyYaml(text) {
   const root = {};
   const stack = [{ indent: -1, obj: root }];
@@ -30,14 +43,14 @@ function parseTinyYaml(text) {
     const indent = line.length - line.replace(/^ */, '').length;
     const m = /^([\w.-]+):\s*(.*)$/.exec(line.trim());
     if (!m) continue;
-    const key = m[1], val = m[2].replace(/^["']|["']$/g, '');
+    const key = m[1], val = m[2];
     while (stack.length > 1 && indent <= stack[stack.length - 1].indent) stack.pop();
     const cur = stack[stack.length - 1].obj;
     if (val === '') {
       cur[key] = {};
       stack.push({ indent, obj: cur[key] });
     } else {
-      cur[key] = val;
+      cur[key] = parseTinyScalar(val);
     }
   }
   return root;
@@ -182,6 +195,46 @@ const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rule
   // v2.20（T06）：闸门实例注入 —— /api/version 与 /api/history 只读它们的数字（不给 endpoint/key）
   gates: { llm: llmGate, agent: agentGate } });
 
+// ---------- v2.20（回链）：webhook 触发的评审跑完后，把 GitLab 那条评论更新成结论 ----------
+// 为什么在这里包 handler：队列只会「跑 handler」，没有完成事件；装配层最清楚哪些类型属于一次 MR 评审。
+// 包在 handler 外层（而不是改 explainer/detector 内部）对既有链路零影响：它们拿到的 job/ctx 一模一样。
+// 同一个 MR 会入队 generate + findings 两条，只在最后一条跑完时更新一次（两条都跑完才算「评审完成」）。
+(function wireBacklinkOnJobDone() {
+  const MR_TYPES = ['generate', 'findings'];
+  const pending = new Map();      // key -> 还在跑的 MR 任务数
+  const failed = new Map();       // key -> 首个失败原因
+  // 队列实现必须暴露 handlers（InProcessQueue / RedisQueue 都继承它）；没有就安静跳过，
+  // 不能因为「拿不到已注册的 handler」让服务起不来。
+  const registry = queue && queue.handlers;
+  if (!registry || typeof registry.get !== 'function') return;
+  for (const type of MR_TYPES) {
+    const inner = registry.get(type);
+    if (typeof inner !== 'function') continue;
+    queue.on(type, async (job, ctx) => {
+      const key = String((job && job.payload && job.payload.key) || '');
+      const isMr = !!(job && job.payload && job.payload.mr);
+      if (!isMr || !/^[0-9a-f]{16}$/.test(key)) return inner(job, ctx);
+      pending.set(key, (pending.get(key) || 0) + 1);
+      try {
+        return await inner(job, ctx);
+      } catch (e) {
+        if (!failed.has(key)) failed.set(key, (e && e.message) || String(e));
+        throw e;
+      } finally {
+        const left = (pending.get(key) || 1) - 1;
+        if (left > 0) { pending.set(key, left); return; }
+        pending.delete(key);
+        const reason = failed.get(key);
+        failed.delete(key);
+        // 收尾失败绝不影响任务本身（任务已经跑完了）
+        try {
+          await api.webhookReviewDone({ key, jobId: job.id, ok: !reason, reason });
+        } catch (e) { /* silent-ok: 回链更新失败只影响 GitLab 侧的评论，不影响评审产物 */ }
+      }
+    });
+  }
+})();
+
 // ---------- 静态资源 ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -314,7 +367,12 @@ server.on('error', (e) => {
   process.exit(1);
 });
 
-server.listen(PORT, HOST, () => {
+// 测试可 require 这个模块拿解析器（设 CRV_NO_LISTEN=1 时不监听端口）
+module.exports = { parseTinyYaml, parseTinyScalar };
+
+if (process.env.CRV_NO_LISTEN === '1') {
+  // 只为了 require 解析器：不监听、也不跑 resume（避免测试碰到真实数据目录）
+} else server.listen(PORT, HOST, () => {
   // 断点续跑：重启时未完成任务重新入队（异步实现（Redis）同样适用）
   Promise.resolve(queue.resume()).then(resumed => {
     console.log(`${appTitle} v2 已启动：http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}` +

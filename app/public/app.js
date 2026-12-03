@@ -3884,7 +3884,12 @@
     const mrB = $('mrBadge');
     if (mrB) {
       mrB.classList.toggle('hidden', !state.mr);
-      if (state.mr) mrB.textContent = `GitLab MR !${state.mr.iid} · ${state.mr.title || ''}`.slice(0, 80);
+      if (state.mr) {
+        mrB.textContent = `GitLab MR !${state.mr.iid} · ${state.mr.title || ''}`.slice(0, 80);
+        // v2.20（回链）：有 webUrl 才做成可点（没有链接的 MR 记录不该装作可点）
+        if (state.mr.webUrl) { mrB.dataset.link = '1'; mrB.title = '点击回到 GitLab 打开这个 MR：' + state.mr.webUrl; }
+        else { delete mrB.dataset.link; mrB.title = '当前评审对象是 GitLab Merge Request'; }
+      }
     }
     // 「更多」菜单里的「回写」小节只对 MR 评审显示（整段一起显隐，避免留下空标题）
     const pushWrap = $('moreMrWrap');
@@ -10303,12 +10308,98 @@
 
   // ---------- GitLab MR（M2b） ----------
   let glConfigured = false;
+  let glStatus = null;
   async function initGitlab() {
     try {
       const r = await api('/api/gitlab/status');
       glConfigured = !!r.configured;
+      glStatus = r;                       // v2.20：回链是否可用 / 自动评审配置（面板里只读展示）
       $('btnGitlab').classList.toggle('hidden', !glConfigured);
     } catch (e) { glConfigured = false; }
+  }
+
+  // =========================================================================
+  // v2.20（回链）：GitLab → 平台的入口
+  // =========================================================================
+  // 用户在 GitLab 上看到「已开始/已完成 AI 评审」的评论后点进来，地址形如
+  //   http://<你的地址>:8799/#/review/<key>
+  // 这里负责把它还原成「打开这份 MR 评审」。用 hash 而不是 path，是因为平台是纯静态页 +
+  // 一个 server.js，hash 不需要后端专门路由，刷新不会 404（直接贴进 GitLab 的链接更可靠）。
+  const DEEPLINK_RE = /^#\/review\/([0-9a-f]{16})(?:\?(.*))?$/;
+
+  function parseDeepLink() {
+    const m = DEEPLINK_RE.exec(String(location.hash || ''));
+    if (!m) return null;
+    const qs = new URLSearchParams(m[2] || '');
+    return { key: m[1], jobs: qs.get('jobs') || '' };
+  }
+
+  async function openDeepLink(link) {
+    if (!link || !link.key) return false;
+    try {
+      await loadMr(link.key);
+      // 任务进度框按 key 自己会接回来（resumeJobs）；这里只负责把「那次任务」滚到可见处
+      if (link.jobs) resumeJobs();
+      return true;
+    } catch (e) {
+      // 产物被删 / 换了数据目录：给一句人话 + 回首页，而不是白屏
+      const bar = $('cfgMsg');
+      if (bar) {
+        bar.innerHTML = '';
+        const span = document.createElement('span');
+        span.textContent = '这份 MR 评审已不存在（可能已被删除或换了数据目录）：' + (e.message || '');
+        const btn = document.createElement('button');
+        btn.className = 'mini';
+        btn.textContent = '回到首页';
+        btn.addEventListener('click', () => { location.hash = ''; location.reload(); });
+        bar.appendChild(span); bar.appendChild(btn);
+      }
+      toast('打不开这份 MR 评审：' + (e.message || '产物不存在'));
+      return false;
+    }
+  }
+
+  // 评审条上的「GitLab MR !N」徽章：点它回到 GitLab 那个 MR（反向回链）。
+  // 徽章是静态 DOM，绑一次就够；点的时候再看 state.mr.webUrl（有没有链接是加载后才知道的）。
+  (function bindMrBadgeLink() {
+    const b = $('mrBadge');
+    if (!b) return;
+    b.addEventListener('click', () => {
+      const url = state.mr && state.mr.webUrl;
+      if (url) window.open(url, '_blank', 'noopener');
+    });
+  })();
+
+  // 「GitLab 集成」面板里的回链配置说明（把该填什么摆出来，别让用户去猜）
+  async function renderBacklinkPanel() {
+    const box = $('glBacklinkBody');
+    if (!box) return;
+    let t = null;
+    try { t = await api('/api/gitlab/badge-template'); } catch (e) { box.textContent = '读取回链配置失败：' + e.message; return; }
+    const rows = (t.fields || []).map(f =>
+      `<div class="bl-row"><span class="bl-k">${esc(f.label)}</span>` +
+      `<code class="bl-v">${esc(f.value || '（未配置）')}</code>` +
+      (f.value ? `<button class="mini" data-bl-copy="${esc(f.value)}">复制</button>` : '') +
+      '</div>').join('');
+    const ar = t.autoReview || {};
+    // 文档里提到「智鉴 Argus 评审」与「同事浏览器能打开的地址」——界面必须真出现这两个词，
+    // 所以文案在前端写死（不靠后端下发，docs_check 的界面词校验只扫前端文件）。
+    box.innerHTML =
+      `<p class="hint">徽章名称填「智鉴 Argus 评审」；下面是可直接复制的字段。</p>` +
+      `<p class="hint">${esc(t.hint || '')}</p>` +
+      `<p class="hint">回链基址（<code>gitlab.publicBaseUrl</code>）要填一个同事浏览器能打开的地址：本机 127.0.0.1 别人点不开。</p>` +
+      `<div class="bl-list">${rows}</div>` +
+      `<p class="hint">自动评审：` +
+        `AI 说明 ${ar.explain ? '开' : '关'} · 触发动作 ${esc((ar.onActions || []).join(' / ') || 'open / reopen')}` +
+        `${ar.preset ? ' · 组合 ' + esc(ar.preset) : '（未指定组合，按 ' + esc(ar.mode || 'single') + ' 跑）'}` +
+      `</p>` +
+      `<p class="hint">每次自动评审会在 MR 讨论区留一条评论；跑完会更新为结论，并带上「在智鉴 Argus 中查看本次评审」的深链。</p>`;
+    box.querySelectorAll('[data-bl-copy]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        try { await navigator.clipboard.writeText(btn.dataset.blCopy); toast('已复制'); }
+        catch (e) { toast('复制失败，请手动选中复制'); }
+      });
+    });
   }
   $('btnGitlab').addEventListener('click', openGitlab);
   $('btnGitlabClose').addEventListener('click', () => closeModal($('gitlabMask')));
@@ -10319,6 +10410,7 @@
     $('gitlabMsg').textContent = '';
     openModal($('gitlabMask'));
     if (glConfigured) await searchProjects('');
+    renderBacklinkPanel();   // 回链说明（不依赖是否配置了 token，用户可能先想看怎么配）
   }
   async function searchProjects(text) {
     const el = $('glProjects');
@@ -12092,6 +12184,9 @@
       await seedDefaultPreset();
       refreshPresetPickers();
       restoreState();   // 刷新后回到上次的仓库 / 分支 / 差异
+      // v2.20（回链）：从 GitLab 评论点进来的深链优先 —— 它比「上次打开的」更明确
+      const link = parseDeepLink();
+      if (link) await openDeepLink(link);
     });
   })();
 })();
