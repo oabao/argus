@@ -1907,18 +1907,6 @@ function createApi(deps) {
         // 有「已在跑/已复用」但没有任何新任务：稍等那一轮跑完会回调收尾，
         // 但若它其实是上一次的遗留（早已 done），就再也不会回调 —— 所以这里主动写一次结论。
         if (!jobs.length) {
-          try {
-            const st2 = await loadStore(key);
-            const fs3 = st2 ? findingsSummary(ensureStoreShape(st2)) : null;
-            if (fs3 && fs3.total) {
-              await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
-                kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
-                key, mr, findings: fs3
-              }));
-            }
-          } catch (e) { /* silent-ok: 评论写不进去不影响评审本身 */ }
-        }
-        if (!jobs.length) {
           // 全部是「复用 / 已在跑」：评审本身没问题，如实告诉调用方发生了什么。
           // v2.20.4：这种情况下**必须有收尾回调**才会把评论从「已开始」改成「结论」，
           // 而此刻没有新任务 → 没人回调 → 评论会永远停在「已开始」（实测踩到）。
@@ -1926,9 +1914,12 @@ function createApi(deps) {
           try {
             const st = await loadStore(key);
             const fs2 = st ? findingsSummary(ensureStoreShape(st)) : null;
+            // v2.20.8：带上两类任务的真实进度 —— 否则会一直显示「进行中」，
+            // 即使它们其实早就 done 了（实测：评论卡在「第 5/5 个文件」不动）。
+            const prog = await taskProgressOf(key);
             await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
               kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
-              key, mr, findings: fs2 && fs2.total ? fs2 : null
+              key, mr, findings: fs2 && fs2.total ? fs2 : null, progress: prog
             }));
           } catch (e) { /* silent-ok: 评论写不进去不影响评审本身 */ }
           await metaRepoPut('webhookSeen', {

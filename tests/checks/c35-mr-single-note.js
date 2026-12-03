@@ -314,6 +314,26 @@ function fake(gitlabOpts) {
         !/AI 说明|AI 检查/.test(bl.noteBody({ kind: 'done', base: 'http://h:1', key: '5c7413ddffa8d5e0', mr: { iid: 1 }, findings: { total: 0 } })), '');
     }
 
+    // ===== P9：任务其实已 done，评论不能还写「进行中」 =====
+    // 实测踩到：webhook 判定「已有任务在跑」→ 没新任务 → 走「写一次结论」分支，
+    // 但那个分支没带 progress，评论一直停在「第 5/5 个文件」。
+    {
+      const bl = require(path.join(APP, 'src/gitlab/backlink'));
+      const done = bl.taskView({ status: 'done', progress: ['(5/5) 检查 x.go …', '完成：新增 1 条发现'] });
+      const body = bl.noteBody({ kind: 'done', base: 'http://h:1', key: '5c7413ddffa8d5e0', mr: { iid: 1 },
+        findings: { total: 1 }, progress: { explain: { state: 'done' }, findings: done } });
+      await R.checkAsync('P9 两个任务都 done 时，标题是「完成 ✅」而不是「部分完成 🟡 / 进行中」',
+        /评审完成\*\* ✅/.test(body) && !/进行中/.test(body), body.split('\n')[0]);
+      await R.checkAsync('P9b 说明与检查都标成已完成',
+        (body.match(/已完成/g) || []).length === 2, body);
+      // 反过来：只要还剩一个 running，就必须是「部分完成」
+      const running = bl.taskView({ status: 'running', progress: ['(1/2) 检查 y.go …'] });
+      const mid = bl.noteBody({ kind: 'done', base: 'http://h:1', key: '5c7413ddffa8d5e0', mr: { iid: 1 },
+        findings: { total: 1 }, progress: { explain: { state: 'done' }, findings: running } });
+      await R.checkAsync('P9c 只要还有一个在跑，标题就是「部分完成 🟡」（不谎报全好）',
+        /部分完成/.test(mid) && /🟡/.test(mid), mid.split('\n')[0]);
+    }
+
     // ===== 接线审计：往 MR 写评论的地方必须走 mrNoteStore，不许再直接 postMRNote =====
     {
       const src = fs.readFileSync(path.join(APP, 'src/http/api.js'), 'utf8');
