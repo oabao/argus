@@ -205,8 +205,11 @@ const PWD = 'qa-pass-123456';
       '实测 ' + jReadV.status + ' ' + String(jReadV.text).slice(0, 120));
     const jReadD = await httpAs(port, 'GET', '/api/journey?key=' + JKEY, undefined, CK.developer);
     await R.checkAsync('旅程读：developer GET /api/journey → 200', jReadD.status === 200, '实测 ' + jReadD.status);
+    // v2.20.4：/api/journey 进了「访客只读」白名单（深链页要显示旅程），匿名不再是 401。
+    // 但边界不变：只能读自己手上那个 key，读不到别的东西（全站枚举见 3b 节）。
     const jAnon = await httpAs(port, 'GET', '/api/journey?key=' + JKEY, undefined, '');
-    await R.checkAsync('旅程读：匿名 GET /api/journey → 401', jAnon.status === 401, '实测 ' + jAnon.status);
+    await R.checkAsync('旅程读：匿名 GET /api/journey → 放行到业务层（访客只读，不是 401）',
+      jAnon.status !== 401, '实测 ' + jAnon.status + ' ' + String(jAnon.text).slice(0, 100));
 
     for (const sub of ['generate', 'order', 'progress']) {
       const v = await httpAs(port, 'POST', '/api/journey/' + sub, {}, CK.viewer);
@@ -228,7 +231,17 @@ const PWD = 'qa-pass-123456';
     closeSection('2 旅程权限');
 
     // ================= 3. 匿名（未登录）× 全部路由 = 401 =================
-    const matrixRoutes = ROUTES.filter(r => !PUBLIC_APIS.has(r.method + ' ' + r.path));
+    // v2.20.4：新增一类「访客只读」（从 GitLab 深链点进来的未登录用户）。
+    // 它们**故意**不再 401 —— 但边界必须更窄：只能读自己带 key 的那一份，
+    // 且不能写。所以这里从 401 矩阵里排除，另加一组「访客越界必须被拒」的断言（见 3b）。
+    const GUEST_READ = new Set([
+      'POST /api/gitlab/open', 'GET /api/store', 'GET /api/comments',
+      'GET /api/job', 'GET /api/jobs', 'GET /api/files', 'GET /api/code', 'GET /api/journey'
+    ]);
+    const matrixRoutes = ROUTES.filter(r => {
+      const k = r.method + ' ' + r.path;
+      return !PUBLIC_APIS.has(k) && !GUEST_READ.has(k);
+    });
     await R.checkAsync('清点到的路由数 ≥ 80（矩阵覆盖分母，防清点器失效导致空跑）', matrixRoutes.length >= 80,
       '实测 ' + matrixRoutes.length + ' 条');
     for (const route of matrixRoutes) {
@@ -237,6 +250,30 @@ const PWD = 'qa-pass-123456';
       await R.checkAsync('匿名 ' + k + ' → 401', r.status === 401, '实测 ' + r.status + ' ' + String(r.text).slice(0, 120));
     }
     closeSection('3 匿名 401');
+
+    // ================= 3b. 访客只读的边界：能读、不能写、读不到「全站」 =================
+    // 这一节的存在理由：把「放行」写成断言，否则以后谁都能以「反正是只读」为由继续放宽。
+    {
+      const anonOpen = await probe(port, 'POST', '/api/gitlab/open', { key: '0123456789abcdef' });
+      await R.checkAsync('访客-读：匿名开一份不存在的 MR 产物 → 不是 401（门禁放行，交给业务判 404）',
+        anonOpen.status !== 401, '实测 ' + anonOpen.status + ' ' + String(anonOpen.text).slice(0, 100));
+      const anonStore = await probe(port, 'GET', '/api/store?key=0123456789abcdef', undefined);
+      await R.checkAsync('访客-读：匿名读产物 → 不是 401', anonStore.status !== 401, '实测 ' + anonStore.status);
+      // 关键边界：全站级读接口仍然严格 401（访客只知道手上那个 key，不能枚举站点内容）
+      for (const p of ['/api/history', '/api/repos', '/api/settings', '/api/gitlab/projects', '/api/users/list', '/api/presets', '/api/reports']) {
+        const r = await probe(port, 'GET', p, undefined);
+        await R.checkAsync('访客-边界：匿名 GET ' + p + ' → 401（不能借只读枚举全站）', r.status === 401,
+          '实测 ' + r.status + ' ' + String(r.text).slice(0, 100));
+      }
+      // 关键边界：写接口一个都不能过
+      for (const [m, p] of [['POST', '/api/generate'], ['POST', '/api/findings/generate'], ['POST', '/api/findings/act'],
+        ['POST', '/api/comments/add'], ['POST', '/api/gitlab/push'], ['POST', '/api/store/clear'], ['POST', '/api/settings']]) {
+        const r = await probe(port, m, p, {});
+        await R.checkAsync('访客-边界：匿名 ' + m + ' ' + p + ' → 401（只读就是只读）', r.status === 401,
+          '实测 ' + r.status + ' ' + String(r.text).slice(0, 100));
+      }
+    }
+    closeSection('3b 访客只读边界');
 
     // ================= 4. 五级角色 × 全部路由（正推矩阵） =================
     if (missing.length) {

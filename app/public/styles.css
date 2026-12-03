@@ -2398,3 +2398,21 @@ details.fnd-suppressed > summary:hover { color: var(--text); }
   margin-top: 6px; height: 4px; border-radius: 999px; background: var(--bg); overflow: hidden;
 }
 .task-bar > span { display: block; height: 100%; background: var(--primary); border-radius: 999px; transition: width .3s ease; }
+
+/* v2.20.4：只读访客（从 GitLab 深链点进来的未登录用户）
+   用户诉求：只能看当前这个 MR，不能改；要动必须先登录。
+   视觉：一条明确的说明条 + 写入口全部隐藏，避免「点了没反应」的困惑。 */
+.readonly-bar {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 16px; margin: 0;
+  background: var(--primary-soft, #eef4ff);
+  border-bottom: 1px solid var(--border, #d8e0ee);
+  font-size: 13px; color: var(--text-2, #33415c);
+}
+.readonly-bar.hidden { display: none; }
+.readonly-bar .ro-icon { font-size: 14px; }
+.readonly-bar .ro-text { flex: 1; min-width: 0; }
+body.readonly-guest #cfgSection,
+body.readonly-guest .hdr-tools { display: none !important; }
+/* 只读时把「看着能改但其实是空操作」的按钮明确置灰（而不是靠藏，藏了反而让人找） */
+body.readonly-guest #reviewBar button[disabled] { opacity: .5; cursor: not-allowed; }

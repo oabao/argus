@@ -343,6 +343,7 @@ const F = [
       const postsBefore = gl.notes.filter(n => n.api === 'post');
       // 模拟评审跑完：通知 hook（真实链路是 run-all 结束时回调，这里直接调同一入口）
       const r = await call('POST', '/api/webhook/gitlab/review-done', { key, jobId: 'job-x', projectId: '7', iid: '3' });
+      if (process.env.C33_DEBUG) console.log('DBG A3 done=' + (r.body || '') + ' notes=' + JSON.stringify(gl.notes.map(n => n.api + ':' + (n.noteId || ''))));
       const edits = gl.notes.filter(n => n.api === 'edit');
       const tail = edits.length ? edits[edits.length - 1].body : '';
       // 「评论只留一条」= 中途不新增评论，且改的必须是开头那条（noteId 对得上）
@@ -408,9 +409,12 @@ const F = [
       const r = await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
       const j = r.json() || {};
       const edits = gl.notes.filter(n => n.api === 'edit');
-      await R.checkAsync('A13 说明被复用 / 检查已在跑时，不算失败（不把 MR 评论改成「未能完成」）',
-        r.status === 200 && j.ok === true && edits.length === 0,
-        'resp=' + JSON.stringify(j).slice(0, 220) + ' 编辑评论=' + edits.length);
+      // v2.20.4：这种情况仍会写一次评论 —— 但必须是「结论」，绝不能是「未能完成」。
+      // 为什么必须写：这一轮没有新任务 → 没有收尾回调 → 不写就永远停在「已开始」。
+      await R.checkAsync('A13 说明被复用 / 检查已在跑时，不算失败（评论不会写成「未能完成」）',
+        r.status === 200 && j.ok === true &&
+        edits.every(e => !/未能完成/.test(e.body)) && !edits.some(e => /未能完成/.test(e.body)),
+        'resp=' + JSON.stringify(j).slice(0, 220) + ' 编辑=' + JSON.stringify(edits.map(e => e.body.slice(0, 40))));
       await R.checkAsync('A13b 这种情况如实告诉调用方「已有结果 / 已在跑」，而不是默默返回 ok',
         Array.isArray(j.notes) && j.notes.length === 2, 'notes=' + JSON.stringify(j.notes));
     }

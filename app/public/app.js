@@ -9309,6 +9309,62 @@
     location.reload();
   });
 
+  // =========================================================================
+  // v2.20.4：只读访客（从 GitLab 深链点进来的未登录用户）
+  // 用户原话：「只能看当前项目的，不能更改，必须要登陆后才可以重新触发一些说明啥的」
+  // 实现要点：不是靠「藏按钮」敷衍 —— 服务端该拒的照样 401（见 authGate）；
+  //   这里负责让他**看得清、动不了、知道去哪登录**。
+  // =========================================================================
+  const READONLY_BAR_ID = 'readonlyBar';
+
+  function isReadonlyGuest() {
+    return !!state.authEnabled && !state.user;
+  }
+
+  function ensureReadonlyBar() {
+    let bar = document.getElementById(READONLY_BAR_ID);
+    if (bar) return bar;
+    bar = document.createElement('div');
+    bar.id = READONLY_BAR_ID;
+    bar.className = 'readonly-bar hidden';
+    bar.innerHTML = '<span class="ro-icon">🔒</span>' +
+      '<span class="ro-text">只读预览：你可以查看这次评审的全部内容，但不能修改或重新生成。</span>' +
+      '<button id="btnReadonlyLogin" class="mini primary">登录后操作</button>';
+    const header = document.querySelector('header');
+    if (header && header.parentNode) header.parentNode.insertBefore(bar, header.nextSibling);
+    else document.body.insertBefore(bar, document.body.firstChild);
+    const btn = bar.querySelector('#btnReadonlyLogin');
+    if (btn) btn.addEventListener('click', () => showLogin());
+    return bar;
+  }
+
+  // 只读时要藏起来的「会改东西」的入口（含配置区、GitLab 导入、历史、设置等）
+  const READONLY_HIDDEN = [
+    'cfgSection', 'btnGitlab', 'btnHistory', 'btnDocs', 'btnSettings', 'btnUsers',
+    'btnKb', 'btnRules', 'btnLogout', 'btnBench', 'btnFindingsPanel', 'btnComments',
+    'btnReports', 'btnArchive', 'btnReport', 'btnExport', 'reportMenu'
+  ];
+
+  function applyReadonlyGuest() {
+    const ro = isReadonlyGuest();
+    document.body.classList.toggle('readonly-guest', ro);
+    const bar = ensureReadonlyBar();
+    bar.classList.toggle('hidden', !ro);
+    for (const id of READONLY_HIDDEN) {
+      const el = $(id);
+      if (el) el.classList.toggle('hidden', ro);
+    }
+    // 评审工具条上的所有操作按钮/开关一并禁用（但保留滚动与查看）
+    if (ro) {
+      document.querySelectorAll('#reviewBar button, #reviewBar input, #reviewBar select')
+        .forEach((el) => {
+          if (el.id === 'btnBarFold' || el.id === 'vmUnified' || el.id === 'vmSplit' || el.id === 'rbRepoCtx') return; // 只影响视图，不改数据
+          el.disabled = true;
+          el.title = '只读预览：登录后才能操作';
+        });
+    }
+  }
+
   function applyAuthState(user) {
     state.user = user;
     const chip = $('userChip');
@@ -9332,6 +9388,8 @@
     syncBenchEntry(); // v2.8.0：登录态变化后评测台入口重判（owner 才可见）
     // v2.7.0：角色一变，所有写操作按钮的可用性都要跟着变（生成/检查/归档/知识库/设置…）
     syncActionAvailability();
+    // v2.20.4：未登录访客 → 只读（藏起配置区与所有写入口，顶部给一条说明）
+    applyReadonlyGuest();
   }
 
   // 成员列表（评论 @ 提示用）：已登录即可读（viewer 起）
@@ -12177,16 +12235,28 @@
     refreshModelCount();      // 多模型并行可用性
     if (!siteReady) return;   // 引导未完成：不要触发登录 / 恢复状态，选完会 reload
     initAuth().then(async (loggedIn) => {
-      if (loggedIn === false) return;
+      const link = parseDeepLink();
+      // v2.20.4：未登录 + 从 GitLab 深链进来 → **照样把这一份评审打开**（只读）。
+      // 用户原话：「通过 gitlab 深链点进平台的，只能看当前项目的」。
+      // 这里不 return：让他先看到内容，再决定要不要登录操作。
+      if (loggedIn === false) {
+        if (link) {
+          await openDeepLink(link);
+          applyReadonlyGuest();      // 只读：藏起写入口 + 顶部说明
+        }
+        return;
+      }
       // v2.18：组合要等登录态与设置就绪 —— 可见集合按账号算，种子要读主模型 id。
       // 顺序：加载 → （首次）自动种一个默认组合 → 重画两个入口与工具条徽章。
       await loadPresets();
       await seedDefaultPreset();
       refreshPresetPickers();
-      restoreState();   // 刷新后回到上次的仓库 / 分支 / 差异
-      // v2.20（回链）：从 GitLab 评论点进来的深链优先 —— 它比「上次打开的」更明确
-      const link = parseDeepLink();
-      if (link) await openDeepLink(link);
+      // 深链优先于「上次打开的」（它更明确）；没有深链才恢复上次状态
+      if (link) await openDeepLink(link); else restoreState();
+      if (loggedIn !== false && state.user && state.user.username !== 'local') {
+        // 已登录：深链打开的那份评审同样可以操作，不做只读限制
+        document.body.classList.remove('readonly-guest');
+      }
     });
   })();
 })();

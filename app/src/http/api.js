@@ -43,6 +43,8 @@ const { createTriggerService, estimateCalls, estimateMinutes } = require('../tri
 const presetCore = require('../core/presets');
 // v2.20（回链）：GitLab ↔ 平台的深链拼装（纯函数；webhook 评论与徽章模板共用一套口径）
 const backlink = require('../gitlab/backlink');
+// v2.20.4：一个 MR 只留一条智鉴评论（webhook / 手动回写 / 处置同步三处共用）
+const { createMrNoteStore } = require('../gitlab/mrnote');
 
 // 版本号：包根目录的 VERSION（app/ 的上一级）。前端据此分辨「页面是不是旧版」。
 const APP_VERSION = (() => {
@@ -502,6 +504,15 @@ function createApi(deps) {
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   // MR 产物定位器（api 与 trigger 共用同一实现，见 core/mrstores.js）
   const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
+  // v2.20.4：MR 评论「只留一条」的统一入口（有就 edit，没有才 post；noteId 落盘）
+  const mrNoteStore = createMrNoteStore({
+    meta: deps.meta,
+    gitlab,
+    log: (level, msg) => {
+      try { if (runlog && typeof runlog.write === 'function') runlog.write({ kind: 'api', level, path: 'mrnote', status: 200, actor: 'gitlab-sync', res: String(msg).slice(0, 400) }); }
+      catch (e) { /* silent-ok: 日志失败不影响同步本身 */ }
+    }
+  });
 
   // v2.15.6：会话 cookie 名跟随实例（默认带端口），避免同机多实例互相顶掉登录态
   function setSessionCookie(res, token) {
@@ -1620,6 +1631,9 @@ function createApi(deps) {
       // 打开已导入的 MR 产物：返回与 /api/diff 同构的载荷（前端复用同一渲染链路）
       const store = await loadStore(body.key);
       if (!store || !store.mr) return json(res, 404, { error: 'MR 产物不存在' });
+      // v2.20.4：访客（未登录）只能打开 MR 评审 —— 本地仓库的评审不对访客开放。
+      // 这里再兜一道：即使有人构造了 key，也只能落在「MR 产物」这条路径上。
+      if (req._guest && !store.mr) return json(res, 403, { error: '只读预览仅限 MR 评审' });
       const { mr, diffText } = await gitlab.getMRDiff(store.mr.projectId, store.mr.iid).catch(() => ({ mr: store.mr, diffText: '' }));
       const files = diffText ? decorateHunks(parseUnifiedDiff(diffText)) : [];
       if (files.length) {
@@ -1634,7 +1648,8 @@ function createApi(deps) {
       const runningMr = await activeJobOf(body.key);
       stale.running = !!runningMr;
       if (runningMr) stale.changed = false;
-      else { store.stats = store.stats || {}; await saveStore(body.key, store); }
+      // v2.20.4：访客是只读 —— 不写回产物（只读请求不该改磁盘）
+      else if (!req._guest) { store.stats = store.stats || {}; await saveStore(body.key, store); }
       const fsum = findingsSummary(store);
       const totalHunks = files.reduce((s, f) => s + f.hunks.length, 0);
       return json(res, 200, {
@@ -1662,16 +1677,22 @@ function createApi(deps) {
         `共 ${sum.total} 条发现：阻塞 ${sum.bySeverity.blocker} · 严重 ${sum.bySeverity.major} · 一般 ${sum.bySeverity.minor} · 提示 ${sum.bySeverity.info}` +
         `（待处理 ${sum.open} / 已采纳 ${sum.adopted} / 已驳回 ${sum.dismissed}）。本次回写范围：${fscope === 'all' ? '全部' : (fscope === 'open' ? '待处理' : '已采纳')}，共 ${list.length} 条。`;
       try {
-        await gitlab.postMRNote(store.mr.projectId, store.mr.iid, header + '\n\n> AI 发现仅辅助判断，采纳/驳回由评审人决定。');
+        // v2.20.4：整份回写只更新**一条**评论（原来每条发现都 post 一次，一个 MR 能刷出十几条）。
+        // 发现逐条列在同一份正文里，Markdown 折叠块收起来，不占屏。
         let pushed = 0;
+        const parts = [];
         for (const f of list) {
           const ctx = store.contexts && store.contexts[f.hunkId];
-          const bodyNote = `**[${SEV_CN[f.severity] || f.severity}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${f.detectedBy}）` +
-            `\n\n${f.description || ''}${f.suggestion ? '\n\n建议：' + f.suggestion : ''}` +
-            `\n\n位置：${ctx ? ctx.file : ''} ${ctx ? ctx.header : ''}`;
-          await gitlab.postMRNote(store.mr.projectId, store.mr.iid, bodyNote);
+          parts.push(`- **[${SEV_CN[f.severity] || f.severity}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${f.detectedBy}）` +
+            `${f.description ? '\n  ' + String(f.description).replace(/\n/g, '\n  ') : ''}` +
+            `${f.suggestion ? '\n  建议：' + f.suggestion : ''}` +
+            `\n  位置：${ctx ? ctx.file : ''} ${ctx ? ctx.header : ''}`);
           pushed++;
         }
+        const detail = parts.length
+          ? `\n\n<details><summary>展开 ${parts.length} 条发现明细</summary>\n\n${parts.join('\n\n')}\n\n</details>`
+          : '';
+        await mrNoteStore.upsert(store.mr.projectId, store.mr.iid, header + '\n\n> AI 发现仅辅助判断，采纳/驳回由评审人决定。' + detail);
         store.mr = store.mr || {};
         store.mr.pushedAt = new Date().toISOString();
         store.mr.pushedCount = (store.mr.pushedCount || 0) + pushed;
@@ -1803,18 +1824,10 @@ function createApi(deps) {
 
         // 评论要「先发一条、完成后编辑成结论」：这里先占住 noteId，拿不到就照常评审（链接仍可用）
         const base = (config.gitlab && config.gitlab.publicBaseUrl) || '';
-        let noteId = null;
-        try {
-          const posted = await gitlab.postMRNote(mr.projectId, mr.iid, backlink.noteBody({ kind: 'started', base, key, mr }));
-          noteId = (posted && (posted.id || (posted.note && posted.note.id))) || null;
-        } catch (e) {
-          // GitLab 不可写（token 只读 / 429）：评审照做，只是没有回链评论
-          try {
-            if (runlog && typeof runlog.write === 'function') {
-              runlog.write({ kind: 'api', level: 'warn', path: '/api/webhook/gitlab', status: 200, actor: 'gitlab-webhook', res: '回链评论写入失败：' + e.message });
-            }
-          } catch (e2) { /* silent-ok: 日志失败不影响评审 */ }
-        }
+        // v2.20.4：「只留一条」—— upsert 会复用该 MR 已有的那条评论（有则 edit、无则 post）。
+        // 失败不阻断评审（GitLab 不可写时平台上照常能看结果），upsert 内部已吞异常并记日志。
+        const kicked = await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({ kind: 'started', base, key, mr }));
+        const noteId = (kicked && kicked.noteId) || null;
 
         const jobs = [];
         const failures = [];
@@ -1852,10 +1865,12 @@ function createApi(deps) {
           //   · { activeJob: {...} }    —— 同一份评审已有任务在跑，不叠跑
           // 把这两种当失败会得到「入队失败」这种假错误（实测踩过：说明被复用 + 检查正在跑，
           // 结果 MR 评论被改成「评审未能完成」，而实际上两边都正常）。
+          // 「已在跑 / 已复用」不是失败 —— 它们说明这次不用重做，评论仍应写成当前结论
+          let anyActive = false;
           const take = (type, r) => {
             if (r && r.ok && r.jobId) { jobs.push({ type, id: r.jobId, key: r.key || key }); return; }
-            if (r && r.ok && r.reused) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有结果，本次复用`); return; }
-            if (r && r.ok && r.activeJob) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有任务在跑（${r.activeJob.id}）`); return; }
+            if (r && r.ok && r.reused) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有结果，本次复用`); anyActive = true; return; }
+            if (r && r.ok && r.activeJob) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有任务在跑（${r.activeJob.id}）`); anyActive = true; return; }
             failures.push({ type, error: (r && r.error) || '入队失败' });
           };
           // 增量且没有新增改动 → 说明侧不必跑（检查仍要跑：代码可能只是「改内容」而非「加改动」）
@@ -1865,14 +1880,39 @@ function createApi(deps) {
         }
         // 判定失败的标准是「**确实失败了**」（failures 非空），而不是「没有新任务」：
         // 说明被复用、检查已在跑都会得到 0 个新任务，但那是正常结果，不该报错、更不该改评论。
-        if (failures.length) {
+        if (failures.length && !jobs.length && !anyActive) {
           const why = failures.map(f => f.error).join('；').slice(0, 300) || '评审任务没能入队';
           if (noteId) await gitlab.editMRNote(mr.projectId, mr.iid, noteId, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why })).catch(() => {});
           await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
           return json(res, 200, { ok: false, error: why, failures });
         }
+        // 有「已在跑/已复用」但没有任何新任务：稍等那一轮跑完会回调收尾，
+        // 但若它其实是上一次的遗留（早已 done），就再也不会回调 —— 所以这里主动写一次结论。
         if (!jobs.length) {
-          // 全部是「复用 / 已在跑」：评审本身没问题，如实告诉调用方发生了什么
+          try {
+            const st2 = await loadStore(key);
+            const fs3 = st2 ? findingsSummary(ensureStoreShape(st2)) : null;
+            if (fs3 && fs3.total) {
+              await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
+                kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
+                key, mr, findings: fs3
+              }));
+            }
+          } catch (e) { /* silent-ok: 评论写不进去不影响评审本身 */ }
+        }
+        if (!jobs.length) {
+          // 全部是「复用 / 已在跑」：评审本身没问题，如实告诉调用方发生了什么。
+          // v2.20.4：这种情况下**必须有收尾回调**才会把评论从「已开始」改成「结论」，
+          // 而此刻没有新任务 → 没人回调 → 评论会永远停在「已开始」（实测踩到）。
+          // 所以这里直接把评论写成「按当前产物算出的结论」。
+          try {
+            const st = await loadStore(key);
+            const fs2 = st ? findingsSummary(ensureStoreShape(st)) : null;
+            await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
+              kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
+              key, mr, findings: fs2 && fs2.total ? fs2 : null
+            }));
+          } catch (e) { /* silent-ok: 评论写不进去不影响评审本身 */ }
           await metaRepoPut('webhookSeen', {
             id: idem, at: new Date().toISOString(), key, noteId, base,
             projectId: mr.projectId, iid: mr.iid, state: 'done', notes
@@ -2628,7 +2668,9 @@ function createApi(deps) {
       }
       await saveStore(key, store);
       const sum = findingsSummary(store);
-      return json(res, 200, { ok: true, finding: f, summary: { total: sum.total, bySeverity: sum.bySeverity, open: sum.open } });
+      // v2.20.4：处置结果自动同步回 GitLab 那一条评论（不阻断本地操作，失败只记日志）
+      const noteSync = await syncMrNote(key);
+      return json(res, 200, { ok: true, finding: f, summary: { total: sum.total, bySeverity: sum.bySeverity, open: sum.open }, noteSync });
     }
 
     // ================= v2.15.22：对抗验证（质疑 → 取证 → 判定） =================
@@ -3508,34 +3550,38 @@ function createApi(deps) {
     const x = info || {};
     const key = String(x.key || '');
     if (!/^[0-9a-f]{16}$/.test(key)) return { ok: false, error: 'key 不合法' };
-    // 找这次 webhook 触发时落的占位记录（含 noteId / base / projectId / iid）
-    let seen = null;
-    try {
-      // deps.meta.list() 可能返回「记录数组」或「{id: 记录} 映射」（不同适配器形状不一），
-      // 这里统一按值取，别让一个存储实现差异把回链功能悄悄关掉。
-      const all = await metaRepoList('webhookSeen');
-      const vals = Array.isArray(all) ? all : (all && typeof all === 'object' ? Object.values(all) : []);
-      const rows = vals.filter(r => r && String(r.key || '') === key && r.noteId);
-      seen = rows.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')))[0] || null;
-    } catch (e) { seen = null; }
-    if (!seen) return { ok: true, skipped: true, reason: '这次评审不是 webhook 触发的（没有回链评论）' };
     const store = await loadStore(key);
-    const fsum = store ? findingsSummary(ensureStoreShape(store)) : null;
+    if (!store) return { ok: true, skipped: true, reason: '产物不存在，无需同步' };
+    // v2.20.4：不再要求「这次必须是 webhook 触发」—— 只要这份 MR 评审有变化，
+    // 评论就该跟着最新结论走（手动重新生成 / 处置后同样要同步回 GitLab）。
+    const mrOf = store.mr;
+    if (!mrOf || !mrOf.projectId || mrOf.iid == null) {
+      return { ok: true, skipped: true, reason: '这份产物不是 MR 评审，无需同步' };
+    }
+    const fsum = findingsSummary(ensureStoreShape(store));
     const ar = (config.gitlab && config.gitlab.autoReview) || {};
     const body = backlink.noteBody({
       kind: x.ok === false ? 'failed' : 'done',
-      base: seen.base || (config.gitlab && config.gitlab.publicBaseUrl),
-      key, mr: { iid: seen.iid },
+      base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
+      key, mr: { iid: mrOf.iid },
       reason: x.reason,
       findings: fsum && fsum.total ? fsum : null
     });
-    try {
-      await gitlab.editMRNote(seen.projectId, seen.iid, seen.noteId, body);
-      await metaRepoPut('webhookSeen', Object.assign({}, seen, { noteDoneAt: new Date().toISOString(), noteState: x.ok === false ? 'failed' : 'done' }));
-      return { ok: true, edited: true };
-    } catch (e) {
-      return { ok: false, error: '编辑 MR 评论失败：' + e.message };
-    }
+    const r = await mrNoteStore.upsert(mrOf.projectId, mrOf.iid, body);
+    return r.ok
+      ? { ok: true, edited: !r.created, noteId: r.noteId }
+      : { ok: false, error: r.error };
+  }
+
+  /**
+   * v2.20.4：平台上任何「改动评审结果」的动作之后，把结果同步回 GitLab 那一条评论。
+   * 调用点：发现处置（采纳/驳回）、重新生成说明、重新运行检查。
+   * 失败只记日志 —— 用户在平台上的操作已经成功了，不能因为 GitLab 挂了就回滚。
+   */
+  async function syncMrNote(key, opts) {
+    if (!key) return null;
+    try { return await webhookReviewDone(Object.assign({ key }, opts || {})); }
+    catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
   }
 
   return { handleApi, readBody, json, webhookReviewDone };

@@ -3506,6 +3506,42 @@
         "tests/checks/c34-mr-incremental.js"
       ],
       "note": "验收点 C1~C8：update 也触发但由 diff 指纹/missing 把关——推新代码只补 missing 的 hunkIds（与页面「重建这 N 处」同一套 staleInfo 判定）、孤儿说明被清、改描述零成本跳过、同头提交幂等、评论照常更新、检查同步触发"
+    },
+    {
+      "id": "GL-12",
+      "area": "GitLab",
+      "title": "一个 MR 只留一条智鉴评论（有则更新、无则新建，重启后仍复用）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c35-mr-single-note.js"
+      ],
+      "note": "验收点 N1~N7：webhook 触发多次只 post 一次；noteId 落盘重启仍复用；评论被删自动重建；GitLab 不可写不阻断；正文带「第 N 次 · 时间」且不叠加尾注；N8/N8b 接线审计（api.js 不许再直接 postMRNote）；N9 收尾必然把「已开始」改写为「结论」"
+    },
+    {
+      "id": "GL-13",
+      "area": "GitLab",
+      "title": "深链未登录只读：只能看手上这一份，写接口一律 401",
+      "type": "安全",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c36-deeplink-readonly.js"
+      ],
+      "note": "验收点 R1~R5：访客放行 getlab/open、store、comments 等只读接口但拿不到 history/repos/settings/gitlab-projects；写接口 401；登录后恢复"
+    },
+    {
+      "id": "GL-14",
+      "area": "GitLab",
+      "title": "平台处置/重新生成后自动同步回 GitLab 那一条评论",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c35-mr-single-note.js"
+      ],
+      "note": "验收点 S1/S3：findings/act 后自动 upsert，连续处置只 edit 不新增；GitLab 故障不影响平台操作"
     }
   ]
 }

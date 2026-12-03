@@ -267,6 +267,27 @@ const PUBLIC_APIS = new Set([
   '/api/version'   // 版本自报：未登录也要能看，用于排查「页面是不是旧版」
 ]);
 
+// v2.20.4：只读访客（从 GitLab 深链点进来的未登录用户）能调的接口。
+// 用户原话：「通过 gitlab 深链点进平台的，只能看当前项目的，不能更改，必须要登陆后才可以重新触发」。
+// 口径只有一条硬约束：**这里列的全是只读**（不落盘、不调模型、不写 GitLab）。
+//   · /api/gitlab/open 是 POST 只是为了带 body，语义是「打开这一份产物」——
+//     但它内部会 saveStore（更新 stale/stats），所以只允许访客用，且下面有额外限制：只能开 MR 产物。
+//   · 其它写接口一律不放行（401），与「登录后才能操作」对齐。
+const GUEST_READ_APIS = new Set([
+  'POST /api/gitlab/open',
+  'GET /api/store',
+  'GET /api/comments',
+  'GET /api/job',
+  'GET /api/jobs',
+  'GET /api/files',
+  'GET /api/code',
+  'GET /api/journey'
+]);
+
+function isGuestReadAllowed(method, pathname) {
+  return GUEST_READ_APIS.has(method + ' ' + pathname);
+}
+
 function authGate(req, pathname) {
   if (!auth.enabled) return { ok: true, user: { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' } };
   // 安全（v2.6.30）：/api/site/init 只在「站点尚未配置」时免登录放行（引导必须发生在建账号之前）；
@@ -276,6 +297,11 @@ function authGate(req, pathname) {
     return { ok: true, user: null };
   }
   const user = auth.userOf(req);
+  // v2.20.4：未登录 + 只读白名单 → 放行，但**明确标成访客**（下游据此只给 MR 产物、不给写）。
+  // 不标成 viewer：viewer 在权限矩阵里是能读全站仓库的，访客只能读他手上那一条深链。
+  if (!user && isGuestReadAllowed(req.method, pathname)) {
+    return { ok: true, user: null, guest: true };
+  }
   if (!user) return { ok: false, code: 401, error: '未登录', needLogin: true };
   const perm = routePerm(req.method, pathname);
   if (!atLeast(user.role, perm)) {
@@ -319,6 +345,8 @@ const server = http.createServer(async (req, res) => {
       if (gate.ok && gate.user) req._runlogUser = gate.user.username || '';
       if (!gate.ok) return api.json(res, gate.code, { error: gate.error, needLogin: !!gate.needLogin });
       const body = req.method === 'POST' ? await api.readBody(req) : {};
+      // v2.20.4：访客标记透传给接口层（只读访问者：只能开 MR 产物、不能写）
+      if (gate.guest) req._guest = true;
       return await api.handleApi(req, res, u.pathname, body, gate.user);
     }
     // v2.16.0：MCP over HTTP/SSE（复用 authGate 鉴权，工具级角色门禁在 mcp/server.js）
