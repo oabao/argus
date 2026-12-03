@@ -2536,6 +2536,9 @@
           state.pinned = true;
           clearTimeout(hideTimer);
           showCard(ctx.file, ctx.hunk, id, tr);
+          // v2.21.1（阶段八 §11.2）：点击改动行 = 我要专心读这张卡 → 收起旅程。
+          // 这里是**用户动作驱动**的收起，不是定时器猜出来的。
+          if (jr.open) { overlaySet('card-pinned'); jr.closeByUser = true; jrClose('card'); }
         }
       });
     });
@@ -11929,28 +11932,56 @@
     }
   }
 
-  // ---------- 说明卡互斥（打开说明卡 → 抽屉收起；关掉 → 回到原位置） ----------
-  function jrOnCardShown() {
-    if (!jr.open) return;
-    clearTimeout(jrCardTimer);
-    // 悬停扫过 diff 也会短暂弹卡：等一会儿还开着才算「用户真在读说明」，避免抽屉跟着闪
-    jrCardTimer = setTimeout(() => {
-      const cardEl = $('card');
-      if (!cardEl || cardEl.classList.contains('hidden') || !jr.open) return;
-      jr.reopenOnCardHide = true;
-      jrClose('card');
-    }, state.pinned ? 0 : 350);
+  // ---------- v2.21.1（阶段八）：说明卡 × 旅程 的统一浮层状态机 ----------
+  //
+  // 改之前是哪三个定时器在互相触发（设计文档 §11.1 指的就是这段）：
+  //   ① 卡出现 350ms 后 → 自动收起旅程（jrCardTimer）
+  //   ② 卡离开 250ms 后 → 自动隐藏卡（hideTimer，在 scheduleHide 里）
+  //   ③ 卡隐藏 120ms 后 → 自动恢复旅程
+  // 结果是：悬停一行 → 卡出现 → 350ms 收旅程 → 卡隐藏 → 120ms 开旅程 → 卡又出现…
+  // 用户看到的就是「卡和抽屉一起抖」。
+  //
+  // 现在的规则（对应设计文档 §11.2）：**只由用户动作驱动，定时器不再互相猜**。
+  //   · 悬停改动行      → 只显示卡（card-preview），旅程**不动**
+  //   · 点击改动行      → 钉住卡（card-pinned）+ 收起旅程（这是用户的明确意图）
+  //   · 关闭钉住的卡    → 旅程**不自动恢复**（避免循环）
+  //   · 旅程节点跳转    → 保持卡关闭
+  //   · 重新打开旅程    → 只能由用户点「走读旅程」按钮
+  const OVERLAY = { state: 'none' };   // none | card-preview | card-pinned | journey-open
+
+  function overlaySet(next) {
+    const prev = OVERLAY.state;
+    if (prev === next) return;
+    OVERLAY.state = next;
   }
+
+  // 卡出现时调用：**不再**安排「350ms 后收旅程」
+  function jrOnCardShown() {
+    // 只有「用户明确钉住了卡」才收起旅程；悬停预览一律不动旅程
+    if (state.pinned && jr.open) {
+      overlaySet('card-pinned');
+      jr.reopenOnCardHide = false;    // 钉住语义下，卡关掉也不恢复旅程
+      jrClose('card');
+      return;
+    }
+    overlaySet('card-preview');
+  }
+
+  // 卡隐藏时调用：**不再**自动恢复旅程
   function jrOnCardHidden() {
     clearTimeout(jrCardTimer);
-    if (!jr.reopenOnCardHide) return;
-    setTimeout(() => {
-      const cardEl = $('card');
-      if (cardEl && !cardEl.classList.contains('hidden')) return;   // 又打开了：保持互斥状态
-      jr.reopenOnCardHide = false;
-      if (!jr.open) jrOpen({ silent: true });
-    }, 120);
+    // 这里刻意什么都不做（旧行为是 120ms 后 jrOpen）。
+    // 用户关掉卡之后想要的通常是「继续看代码」，不是「抽屉自己跳回来」。
+    jr.reopenOnCardHide = false;
+    overlaySet(jr.open ? 'journey-open' : 'none');
   }
+
+  // 用户点开旅程时调用（取代「由卡状态推导」）
+  function jrUserOpened() {
+    overlaySet('journey-open');
+    jr.reopenOnCardHide = false;
+  }
+
   function jrWatchCard() {
     const cardEl = $('card');
     if (!cardEl || typeof MutationObserver !== 'function') return;
@@ -12051,7 +12082,9 @@
     if (!$('jrDrawer')) return;
 
     // 入口标签 / 收起 / 上一步下一步 / 缩放
-    $('jrTab').addEventListener('click', () => jrOpen());
+    // v2.21.1：用户点开旅程是**明确的用户意图** —— 进入 journey-open，
+    // 之后卡的出现/消失都不再影响它（旧逻辑会 350ms 后把它收掉）。
+    $('jrTab').addEventListener('click', () => { jrUserOpened(); jrOpen(); });
     $('jrClose').addEventListener('click', () => jrClose());
     $('jrPrev').addEventListener('click', () => jrStep(-1));
     $('jrNext').addEventListener('click', () => jrStep(1));
