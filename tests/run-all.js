@@ -46,7 +46,9 @@ const LEGACY = [
   // 设置重构（T01）：统一工具池 —— 迁移幂等 / 老组合 id 不变 / 工具指纹不含 timeoutMs / 并发度 clamp
   't01-pool-migration.js',
   // v2.20（回链）：配置解析（行内数组）与开关布尔口径 —— explain:false / onActions 曾静默失效
-  'config_parse_test.js'
+  'config_parse_test.js',
+  // v2.20.2：说明正文清洗 —— agent 的 DSML 工具轨迹曾被当成说明渲染给用户
+  'explain_clean_trace_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

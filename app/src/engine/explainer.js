@@ -39,6 +39,58 @@ const SYSTEM_PROMPT =
 // v2.6.1：解析器兼容 agent 实际输出的多种写法（严格按「### [id]」解析会大量漏检）：
 //   ### [5360409d] path @@ …   /  ### 5360409d path @@ …（无方括号，claude 常见）
 //   ## `5360409d`  /  ### **[5360409d]**  /  HUNK_ID: 5360409d
+// v2.20.2（用户截图）：说明正文里混进了 agent 的工具调用轨迹。
+// 现场长这样（右侧抽屉直接渲染给用户看）：
+//   < | | DSL | | calls>
+//   < | | DSL | | invoke name="bash">
+//   < | | DSL | | parameter name="command" string="true">cd /repo 2>/dev/null || cd .; pwd; ls; cat go.mod...
+// 根因：这一轮 agent 没给出结构化正文，fallbackBody 把**整段原始输出**兜底成了正文。
+// 为什么在写产物之前清（而不是在界面渲染时清）：同一份 body 会在说明卡、抽屉、放大态、
+// 导出 HTML / AI_REVIEW.md 四个地方渲染 —— 只在前端补一处，另外三处继续脏。
+//
+// 清洗规则（宁少切不多切：正文是给人看的，删错了比留一点痕迹更糟）：
+//   ① 整行工具调用标记（含 DSL / invoke name= / parameter name=）→ 删行；
+//   ② 只在「代码块之外」动手，``` 里的命令是用户内容，绝不能删；
+//   ③ 纯轨迹 → 返回空串，让上层判「这一处没生成」，而不是写一条垃圾进产物。
+// 现场实际标记是 `<||DSML||invoke name="bash">`（截图放大确认），也兼容 DSML/DSL 缩写与零散竖线写法
+const TRACE_LINE_RE = new RegExp([
+  '\\bDSML?\\b',                                  // DSML / DSL 字样（含 <||DSML|| 形式）
+  '^\\s*<\\s*[/|]?\\s*\\|?\\s*(invoke|parameter|calls)\\b',   // 行首的容器标签
+  'string="(true|false)"\\s*>'                      // 参数结束标签（工具调用专有）
+].join('|'), 'i');
+// agent 的典型探查命令：cd /repo、pwd; ls、cat go.mod、grep -n ... --include=*.go
+const PROBE_CMD_RE = /(^|[\s;|&])(cd\s+\/repo|pwd\s*;|cat\s+go\.mod|ls\s+\*\.go|grep\s+-n\s+["'][^"']*["'])/;
+
+function stripTraceLines(text) {
+  const lines = String(text || '').split('\n');
+  const out = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) { inFence = !inFence; out.push(line); continue; }
+    if (inFence) { out.push(line); continue; }                       // 代码块内原样保留
+    if (TRACE_LINE_RE.test(line)) continue;                          // ① 工具调用标记行
+    if (PROBE_CMD_RE.test(line) && /<[^>]*>|string="true"/.test(line)) continue;  // ② 带标记的探查命令行
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+/**
+ * 把 agent 原始输出收拾成「能给人看的说明正文」。
+ * @param {string} raw
+ * @returns {string} 清洗后的正文；只剩轨迹时返回 ''。
+ */
+function cleanAgentTrace(raw) {
+  let s = stripTraceLines(raw);
+  // 标记行删完常留下成串空行和残缺的尖括号碎片，收一下
+  s = s.replace(/^\s*<[^>\n]{0,60}>\s*$/gm, '');
+  s = s.replace(/\n{3,}/g, '\n\n').trim();
+  // 只剩标点/空白（例如 `</| |DSL| |calls>` 被拆碎后的余渣）→ 视为没有正文
+  const meaningful = s.replace(/[<>\|\/\s\-_*:;,.`~=+·—]/g, '');
+  if (!meaningful) return '';
+  return s;
+}
+
 function parseHunkSections(content) {
   const s = String(content || '');
   const pats = [
@@ -65,7 +117,8 @@ function parseHunkSections(content) {
   const out = {};
   for (let i = 0; i < uniq.length; i++) {
     const end = i + 1 < uniq.length ? uniq[i + 1].start : s.length;
-    const body = s.slice(uniq[i].bodyStart, end).trim();
+    // v2.20.2：结构化段落里同样可能混进 agent 轨迹（不是只有兜底路径会中招）
+    const body = cleanAgentTrace(s.slice(uniq[i].bodyStart, end));
     if (body) out[uniq[i].id] = body;
   }
   return out;
@@ -84,13 +137,14 @@ const hunkBlock = (hs) => hs.map(h => {
 // 多 hunk 必然后段丢失）。按「≤3 处 且 ≤6000 字符」切批，让每批输出都能完整返回。
 const AGENT_MAX_HUNKS_PER_CALL = 3;
 const AGENT_MAX_CHARS_PER_CALL = 6000;
+
 // 单 hunk 调用时 agent 可能只回四段正文、不写 HUNK_ID 标题（桥接单 hunk 提示词导致）：
 // 这种输出本身是合格的说明，直接整段采纳，并从「**改动逻辑**」起截掉前面的过程叙述。
 function fallbackBody(answer) {
-  const s = String(answer || '').trim();
+  const s = cleanAgentTrace(answer);
   if (!s) return '';
   const i = s.indexOf('**改动逻辑**');
-  return i >= 0 ? s.slice(i) : s;
+  return i >= 0 ? s.slice(i).trim() : s;
 }
 
 // maxHunks 可按场景收紧：说明生成实测「3 处一批 = 稳定 0 解析（模型输出没写完就结束）」，
@@ -1074,4 +1128,4 @@ function createExplainer(deps) {
   return { handler, SYSTEM_PROMPT, parseHunkSections, hunkBlock, deriveFiles, splitHunkBatches };
 }
 
-module.exports = { createExplainer, mergeSave, parseHunkSections, hunkBlock, SYSTEM_PROMPT, splitHunkBatches };
+module.exports = { createExplainer, mergeSave, parseHunkSections, hunkBlock, SYSTEM_PROMPT, splitHunkBatches, cleanAgentTrace, fallbackBody };

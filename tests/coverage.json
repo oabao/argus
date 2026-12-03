@@ -3482,6 +3482,18 @@
         "tests/checks/c33-mr-deeplink.js"
       ],
       "note": "验收点 A1/A1b：/api/gitlab/badge-template 返回可粘贴的链接/图片字段（含 %{project_path}），尾斜杠归一"
+    },
+    {
+      "id": "AI-EXPLAIN-TRACE",
+      "area": "AI 说明",
+      "title": "说明正文不得混入 agent 工具轨迹（DSML / invoke / cd /repo 探查命令）",
+      "type": "正确性",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/explain_clean_trace_test.js"
+      ],
+      "note": "验收点 B1~B6：DSML 标记行与探查命令行被剔除；代码块/行内代码里的命令保留；只剩轨迹时正文为空（不写脏正文，任务按「未产出」报可重试）；同一份 body 在说明卡/抽屉/导出三处共用同一份清洗结果"
     }
   ]
 }
