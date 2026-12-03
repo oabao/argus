@@ -1,0 +1,1576 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>设置界面重构 · 静态样张 v2（统一工具池）</title>
+<!--
+  docs/ui-sample-settings-v2.html —— 设置界面重构的**静态样张**（双击即开，零依赖，非产品页面）
+
+  设计目标（用户拍板的四条）：
+    1. 每一个模型、每一个 Agent 都是**独立完整的配置**，不再有「主 / 副」之分，不共用凭证。
+    2. 工具池是**唯一一份清单**；「评审组合」从池子里挑几个。
+    3. 顺序：先管模型和 Agent，再管组合。
+    4. 「实时解读 / 追问 / 划词 / 修正」这类能力的选择，移到**使用现场**就近选，不做成设置里的全局总闸。
+
+  样式来源：app/public/styles.css 的既有 token 与构件（.sec-title / .modal / .tools-list / .tool-row /
+  .tool-kind / .kb-toggle / .preset-pick / .mini 等）。下方 <style> 是等价子集 + 新增的 .pool-* / .pe-* /
+  .edit-* / .banner / .seg / .ask-mode，**不引入任何新色板**。
+
+  新增 class 一览（实现时可直接照抄）：
+    .pool-head / .pool-acts / .pool-count / .pool-foot   工具池标题栏与页脚
+    .pool-empty / .pe-*                                  空池首次使用引导
+    .edit-card                                           就地编辑卡（替代嵌套弹窗）
+    .banner / .banner-acts                               一次性迁移提示
+    .ask-mode                                            追问输入框旁的「模型 / Agent」小切换
+-->
+<style>
+/* ============ 1) 主题 token（与 app/public/styles.css 完全一致，未新增变量） ============ */
+:root {
+  --bg:#F8F9FA; --panel:#FFFFFF; --panel-2:#FBFBF9; --border:#E5E3DC; --border-2:#D4D0C8;
+  --text:#212529; --muted:#5F5E5A; --faint:#6E6C66;
+  --primary:#3B5BDB; --primary-dark:#364FC7; --primary-soft:#EDF2FF; --on-primary:#fff;
+  --ai:#7048E8; --ai-dark:#5F3DC4; --ai-soft:#F4F0FE;
+  --sev-blocker:#C92A2A; --sev-blocker-text:#C92A2A; --sev-major:#D9480F; --sev-minor:#B08900; --sev-info:#1971C2;
+  --sev-blocker-soft:#FCEBEB; --sev-major-soft:#FDEEE5; --sev-minor-soft:#FBF3DD; --sev-info-soft:#E7F0FB;
+  --ok:#2F9E44; --ok-soft:#E6FCF5; --ok-text:#08744D;
+  --code-bg:#F6F8FA;
+  --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:20px;
+  --mask:rgba(0,0,0,0.38);
+  --shadow:0 8px 28px rgba(20,24,40,0.18);
+}
+html[data-theme="dark"] {
+  --bg:#1B1D22; --panel:#24262C; --panel-2:#202228; --border:#363941; --border-2:#45484F;
+  --text:#E9ECEF; --muted:#A8ABB0; --faint:#9A9DA4;
+  --primary:#748FFC; --primary-dark:#91A0FF; --primary-soft:#2A2F45; --on-primary:#10131C;
+  --ai:#9775FA; --ai-dark:#B197FC; --ai-soft:#302A47;
+  --sev-blocker:#F03E3E; --sev-blocker-text:#FF8787; --sev-major:#F76707; --sev-minor:#F1B73F; --sev-info:#4DABF7;
+  --sev-blocker-soft:#3A2325; --sev-major-soft:#3A2A20; --sev-minor-soft:#37301E; --sev-info-soft:#1F2B3C;
+  --ok:#51CF66; --ok-soft:#1A2E28; --ok-text:#96E0C3;
+  --code-bg:#16181D;
+  --mask:rgba(0,0,0,0.55);
+  --shadow:0 8px 28px rgba(0,0,0,0.5);
+}
+
+/* ============ 2) 基础层（等价子集） ============ */
+* { box-sizing:border-box; }
+body {
+  font-family:-apple-system,"PingFang SC","Segoe UI",sans-serif; margin:0;
+  background:var(--bg); color:var(--text); font-size:13px; line-height:1.6;
+}
+h1,h2,h3,h4,h5 { margin:0; }
+code { background:var(--code-bg); padding:1px 5px; border-radius:4px;
+       font-family:Menlo,Consolas,monospace; font-size:12px; }
+.hidden { display:none !important; }
+.spacer { flex:1; }
+
+button { background:var(--panel); color:var(--text); border:1px solid var(--border-2); border-radius:6px;
+         padding:6px 14px; font-size:13px; cursor:pointer; font-family:inherit; }
+button:hover { border-color:var(--primary); color:var(--primary); }
+button.primary { background:var(--primary); color:var(--on-primary); border-color:transparent; font-weight:600; }
+button.primary:hover { background:var(--primary-dark); color:var(--on-primary); }
+button.ghost { background:transparent; color:var(--primary); border:1px solid var(--border-2); }
+button.ghost:hover { border-color:var(--primary); background:var(--primary-soft); }
+button.ghost.danger { color:var(--sev-blocker-text); }
+button.mini { padding:2px 8px; font-size:12px; border-radius:4px;
+              background:var(--primary-soft); color:var(--primary); border:1px solid var(--border); }
+button.mini.danger { color:var(--sev-blocker-text); background:var(--sev-blocker-soft); }
+button:disabled { opacity:.45; cursor:not-allowed; }
+
+input,select,textarea { padding:6px 8px; border:1px solid var(--border-2); border-radius:6px;
+                        font-size:13px; outline:none; background:var(--panel); color:var(--text);
+                        font-family:inherit; }
+input:focus,select:focus,textarea:focus { border-color:var(--primary); }
+input[type="checkbox"] { width:auto; margin:0; }
+textarea { width:100%; resize:vertical; }
+.hint { color:var(--muted); font-size:12px; margin:6px 0; }
+.msg { color:var(--sev-blocker-text); min-height:18px; font-size:12px; }
+.empty { color:var(--faint); padding:14px 10px; text-align:center; }
+
+/* ============ 3) 文档外壳（仅样张用，产品里没有） ============ */
+.doc-head { position:sticky; top:0; z-index:100; background:var(--panel);
+            border-bottom:1px solid var(--border); padding:10px 20px;
+            display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+.doc-head h1 { font-size:14px; font-weight:700; }
+.doc-head .sub { color:var(--muted); font-size:12px; }
+.doc-head nav { display:flex; gap:6px; flex-wrap:wrap; margin-left:auto; }
+.doc-head nav a { font-size:12px; color:var(--muted); text-decoration:none;
+                  border:1px solid var(--border); border-radius:999px; padding:2px 10px; }
+.doc-head nav a:hover { color:var(--primary); border-color:var(--primary); }
+.tgl { display:inline-flex; border:1px solid var(--border-2); border-radius:6px; overflow:hidden; }
+.tgl button { border:0; border-radius:0; padding:4px 12px; font-size:12px; background:var(--panel); color:var(--muted); }
+.tgl button + button { border-left:1px solid var(--border-2); }
+.tgl button.on { background:var(--primary); color:var(--on-primary); font-weight:600; }
+
+.doc { max-width:1080px; margin:0 auto; padding:24px 20px 120px; }
+.scene { margin:0 0 44px; }
+.scene-h { font-size:15px; font-weight:700; margin:0 0 2px; scroll-margin-top:70px; }
+.scene-h .no { color:var(--primary); font-weight:800; margin-right:6px; }
+.scene-sub { color:var(--muted); font-size:12.5px; margin:0 0 12px; }
+.cap { background:var(--panel-2); border-left:3px solid var(--ai); border-radius:0 8px 8px 0;
+       padding:10px 14px; margin:0 0 14px; font-size:12.5px; color:var(--text); }
+.cap b { color:var(--ai); }
+.cap ul { margin:6px 0 0; padding-left:18px; }
+.cap li { margin:2px 0; }
+.stage { border:1px solid var(--border); border-radius:12px; padding:18px; background:var(--panel-2); }
+.stage.masked { background:linear-gradient(180deg, rgba(0,0,0,.055), rgba(0,0,0,.10)); padding:22px 18px; }
+html[data-theme="dark"] .stage.masked { background:linear-gradient(180deg, rgba(0,0,0,.30), rgba(0,0,0,.45)); }
+
+/* ============ 4) 弹窗（#settingsMask .modal 等价） ============ */
+.modal { background:var(--panel); border-radius:12px; box-shadow:var(--shadow);
+         padding:22px 28px; max-width:880px; margin:0 auto; color:var(--text); }
+.modal h3 { font-size:17px; margin:0 0 4px; }
+.modal.narrow { max-width:520px; }
+.modal-actions { display:flex; gap:10px; margin-top:18px; align-items:center;
+                 border-top:1px solid var(--border); padding-top:14px; }
+
+/* ============ 5) 分节标题（.sec-title 增强：带序号 + 右侧计数） ============ */
+.sec-title { font-size:12px; letter-spacing:.04em; color:var(--muted);
+             margin:20px 0 8px; padding-top:14px; border-top:1px solid var(--border);
+             display:flex; align-items:center; gap:8px; font-weight:600; }
+.sec-title.first { margin-top:2px; padding-top:0; border-top:0; }
+.sec-title .no { color:var(--primary); font-weight:800; font-size:12px; }
+.sec-title .cnt { margin-left:auto; font-size:11.5px; color:var(--faint); font-weight:400; letter-spacing:0; }
+.sec-title .tag { font-size:11px; color:var(--faint); font-weight:400; border:1px solid var(--border);
+                  border-radius:999px; padding:0 8px; }
+
+/* ============ 6) 表单（.set-grid 等价；两列 label+input） ============ */
+.form { display:grid; grid-template-columns:max-content minmax(180px,1fr) max-content minmax(180px,1fr);
+        gap:7px 14px; align-items:center; }
+.form .fl { font-weight:500; font-size:12.5px; white-space:nowrap; }
+.form .fl .req { color:var(--sev-major); margin-left:2px; }
+.form .fw { grid-column:1 / -1; }
+.form > input, .form > select, .form > textarea { width:100%; margin:0; }
+@media (max-width:820px) { .form { grid-template-columns:max-content minmax(0,1fr); } }
+
+/* ============ 7) 工具池（.tools-list / .tool-row 等价，四列 grid） ============ */
+.tools-list { border:1px solid var(--border); border-radius:8px; overflow:hidden; background:var(--panel); }
+.tool-row { display:grid; grid-template-columns:52px minmax(104px,168px) minmax(0,1fr) auto auto;
+            gap:10px; align-items:center; padding:9px 12px; border-bottom:1px solid var(--border); }
+.tool-row:last-child { border-bottom:0; }
+.tool-row.off { background:var(--panel-2); }
+.tool-row.off .tool-name b, .tool-row.off .tool-sub { opacity:.6; }
+.tool-kind { flex:0 0 auto; font-size:11px; line-height:18px; padding:0 6px; border-radius:4px;
+             background:var(--panel-2); color:var(--muted); border:1px solid var(--border-2);
+             white-space:nowrap; text-align:center; }
+.tool-kind.agent { background:var(--ai-soft); color:var(--ai); border-color:transparent; }
+/* 组合不是工具，但为了列对齐共用同一张表，所以给它一个第三色（主色系，不用 AI 紫） */
+.tool-kind.preset { background:var(--primary-soft); color:var(--primary); border-color:transparent; }
+/* 组合引用失效（工具被删/停用）：整行标红，跟工具行 .dup 同一套语义 */
+.tool-row.bad { border-left:3px solid var(--sev-blocker); background:var(--sev-blocker-soft); }
+.tool-name { display:flex; align-items:center; gap:6px; min-width:0; }
+.tool-name b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px; }
+.tool-sub { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin:0; }
+.tool-acts { display:flex; align-items:center; gap:6px; justify-self:end; white-space:nowrap; }
+.tool-en { display:inline-flex; align-items:center; height:24px; padding:0 8px; font-size:11.5px;
+           box-sizing:border-box; border-radius:4px; }
+/* 检测状态芯片：同时是「这一行能不能用」的结论和「点一下单独检测」的入口。
+   三态：idle（未测，中性描边）/ busy（检测中，主色淡底）/ ok（绿）/ bad（红，带原因在 title） */
+.tool-probe { display:inline-flex; align-items:center; justify-content:center; gap:4px;
+              height:24px; padding:0 9px; box-sizing:border-box; font-size:11.5px;
+              border-radius:999px; border:1px solid var(--border-2);
+              background:var(--panel); color:var(--faint); cursor:pointer; white-space:nowrap; }
+.tool-probe:hover { border-color:var(--primary); color:var(--primary); }
+.tool-probe.idle { border-style:dashed; }
+.tool-probe.busy { border-color:var(--primary); color:var(--primary); background:var(--primary-soft); }
+.tool-probe.ok { border-color:transparent; background:var(--ok-soft); color:var(--ok-text); font-weight:600; }
+.tool-probe.bad { border-color:var(--sev-blocker); background:var(--sev-blocker-soft);
+                  color:var(--sev-blocker-text); font-weight:600; }
+.tool-probe:disabled { opacity:.7; cursor:progress; }
+/* 池子顶部：统计 + 全部检测 */
+.pool-stats { display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
+.pool-stats b { color:var(--ok-text); }
+.pool-stats .n-bad { color:var(--sev-blocker-text); font-weight:600; }
+.pool-stats .n-idle { color:var(--faint); }
+.tool-en.ok { background:var(--ok-soft); color:var(--ok-text); }
+.tool-en.bad { background:var(--sev-blocker-soft); color:var(--sev-blocker-text); border:1px solid var(--sev-blocker); }
+.tool-en.off2 { background:var(--panel-2); color:var(--faint); border:1px solid var(--border); }
+.kb-toggle { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted);
+             cursor:pointer; white-space:nowrap; height:24px; }
+/* 子选项：挂在父勾选下面（左边缩进 + 竖线），父子关系不看文字也能懂 */
+.kb-toggle.sub { margin-left:22px; padding-left:10px; border-left:2px solid var(--border-2);
+                 font-size:12px; color:var(--text); }
+/* 长说明型勾选：必须允许换行 —— .kb-toggle 默认 nowrap，窄弹窗（560px 的组合编辑器）里会顶出右边框 */
+.kb-toggle.long { white-space:normal; align-items:flex-start; height:auto; }
+.kb-toggle.long > span { min-width:0; }
+@media (max-width:820px) {
+  .tool-row { grid-template-columns:auto minmax(0,1fr) auto; }
+  .tool-row .tool-sub { grid-column:1 / -1; }
+  .tool-row .tool-acts { grid-column:1 / -1; justify-self:start; flex-wrap:wrap; }
+}
+
+/* 工具池标题栏 */
+.pool-head { display:flex; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:9px; }
+.pool-head .hint { flex:1 1 340px; margin:0; }
+.pool-acts { display:flex; gap:8px; flex:0 0 auto; }
+.pool-foot { margin:8px 0 0; }
+.pool-count { font-size:11.5px; color:var(--faint); }
+
+/* ============ 8) 空池引导 ============ */
+.pool-empty { text-align:center; padding:26px 20px 22px; border:1px dashed var(--border-2);
+              border-radius:10px; background:var(--panel); }
+.pe-icon { font-size:26px; line-height:1; color:var(--faint); margin-bottom:8px; }
+.pe-title { font-weight:700; font-size:14px; margin-bottom:4px; }
+.pe-body { color:var(--muted); font-size:12.5px; }
+.pe-cards { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:16px 0 12px; text-align:left; }
+@media (max-width:700px) { .pe-cards { grid-template-columns:1fr; } }
+.pe-card { border:1px solid var(--border); border-radius:8px; padding:13px 15px; background:var(--panel-2); }
+.pe-card.a { border-color:var(--primary); background:var(--primary-soft); }
+.pe-card.b { border-color:var(--ai); background:var(--ai-soft); }
+.pe-card h5 { font-size:13px; margin:0 0 4px; }
+.pe-card.a h5 { color:var(--primary); }
+.pe-card.b h5 { color:var(--ai); }
+.pe-card p { margin:0 0 9px; font-size:12px; color:var(--muted); }
+.pe-card .pe-acts { display:flex; gap:8px; flex-wrap:wrap; }
+.pe-foot { margin:0; }
+
+/* ============ 9) 就地编辑卡 ============ */
+.edit-card { border:1px solid var(--primary); border-radius:10px; padding:14px 16px;
+             background:var(--panel); margin:10px 0; box-shadow:0 0 0 3px var(--primary-soft); }
+.edit-head { display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+.edit-head h5 { font-size:13px; }
+.edit-head .spacer { flex:1; }
+.edit-acts { display:flex; gap:8px; align-items:center; margin-top:12px; padding-top:10px;
+             border-top:1px dashed var(--border-2); }
+.agent-box { margin-top:10px; padding:10px 12px; background:var(--panel-2);
+             border:1px solid var(--border); border-radius:8px; }
+.agent-box textarea { font-family:Menlo,Consolas,monospace; font-size:12px; }
+.chip { display:inline-block; font-size:11.5px; line-height:18px; padding:0 8px; border-radius:999px;
+        background:var(--panel-2); color:var(--muted); border:1px solid var(--border-2); }
+.chip.ok { background:var(--ok-soft); color:var(--ok-text); border-color:transparent; }
+.chip.no { background:var(--sev-major-soft); color:var(--sev-major); border-color:transparent; }
+
+/* ============ 10) 组合（.preset-pick / .preset-row / .tool-pick 等价） ============ */
+.preset-pick { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+               padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:var(--panel); }
+.preset-pick .pp-body { flex:1 1 300px; min-width:0; }
+.preset-pick .pp-t { font-weight:600; font-size:12.5px; }
+.preset-pick .pp-s { color:var(--muted); font-size:12px; }
+.preset-list { display:flex; flex-direction:column; gap:8px; margin:10px 0; }
+.preset-row { display:flex; flex-direction:column; gap:3px; padding:9px 11px;
+              border:1px solid var(--border); border-radius:8px; background:var(--panel); }
+.preset-row .hd { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.preset-row .nm { font-weight:600; }
+.preset-row .sum { font-size:12px; color:var(--muted); }
+.preset-row .acts { margin-left:auto; display:inline-flex; gap:6px; }
+.preset-row.sel { border-color:var(--primary); background:var(--primary-soft); }
+.preset-row.bad { border-color:var(--sev-blocker); background:var(--sev-blocker-soft); }
+.preset-row.bad .sum { color:var(--sev-blocker-text); }
+
+.tool-picks { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0 4px; }
+.tool-pick { display:inline-flex; align-items:center; gap:6px; padding:5px 11px;
+             border:1px solid var(--border-2); border-radius:999px; background:var(--panel);
+             font-size:12.5px; cursor:pointer; color:var(--text); }
+.tool-pick .ord { font-weight:800; color:var(--faint); font-size:11.5px; }
+.tool-pick .kind { font-size:11px; color:var(--faint); }
+.tool-pick.on { border-color:var(--primary); color:var(--primary); background:var(--primary-soft); font-weight:600; }
+.tool-pick.on .ord { color:var(--primary); }
+.tool-pick.on .kind { color:var(--primary); opacity:.8; }
+.tool-pick.agent.on { border-color:var(--ai); color:var(--ai); background:var(--ai-soft); }
+.tool-pick.agent.on .ord, .tool-pick.agent.on .kind { color:var(--ai); }
+.pick-note { width:100%; font-size:11.5px; color:var(--faint); border-top:1px dashed var(--border-2);
+             padding-top:7px; margin-top:2px; }
+
+/* ============ 11) 分段控（.seg 等价） ============ */
+.seg { display:inline-flex; border:1px solid var(--border-2); border-radius:6px; overflow:hidden; }
+.seg button { border:0; border-radius:0; padding:4px 12px; font-size:12px;
+              background:var(--panel); color:var(--muted); }
+.seg button + button { border-left:1px solid var(--border-2); }
+.seg button.active { background:var(--primary); color:var(--on-primary); font-weight:600; }
+.seg.seg-sm button { padding:2px 9px; font-size:11.5px; }
+
+/* ============ 12) 一次性提示条 ============ */
+.banner { display:flex; gap:12px; align-items:flex-start; padding:12px 14px;
+          border:1px solid var(--ai); border-radius:10px; background:var(--ai-soft); margin:0 0 14px; }
+.banner .bi { flex:0 0 auto; font-size:15px; line-height:1.3; color:var(--ai); }
+.banner .bb { flex:1 1 auto; min-width:0; font-size:12.5px; }
+.banner .bb b { color:var(--ai); }
+.banner .bb ul { margin:5px 0 0; padding-left:18px; color:var(--muted); }
+.banner-acts { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+.toast { display:inline-flex; align-items:center; gap:8px; background:var(--text); color:var(--bg);
+         border-radius:8px; padding:8px 14px; font-size:12.5px; box-shadow:var(--shadow); }
+
+/* 成本量级提示（组合编辑页）：三档色，只表达风险不表达精确金额 */
+.cost-hint { border:1px solid var(--border); border-radius:9px; padding:11px 13px; background:var(--panel-2); }
+.cost-hint .ch-row { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:10px;
+                     padding:3px 0; font-size:12.5px; }
+.cost-hint .ch-k { color:var(--muted); white-space:nowrap; }
+.cost-hint .ch-v { min-width:0; }
+.cost-hint .ch-note { margin:8px 0 0; padding-top:8px; border-top:1px dashed var(--border-2);
+                      font-size:12px; color:var(--muted); }
+.cost-hint.ok { border-color:var(--ok); background:var(--ok-soft); }
+.cost-hint.warn { border-color:var(--sev-minor); background:var(--sev-minor-soft); }
+.cost-hint.bad { border-color:var(--sev-blocker); background:var(--sev-blocker-soft); }
+.cost-hint.bad .ch-note { color:var(--sev-blocker-text); }
+
+/* 软提示条（勾到第 5 个时出现）：告诉事实、不拦人。与 .banner 区分 —— banner 是"必须知道的通知" */
+.soft-note { display:flex; gap:9px; align-items:flex-start; margin:10px 0 0;
+             padding:9px 12px; border:1px solid var(--sev-minor); border-radius:8px;
+             background:var(--sev-minor-soft); font-size:12px; }
+.soft-note .sn-ico { flex:0 0 auto; width:16px; height:16px; border-radius:50%; margin-top:1px;
+                     background:var(--sev-minor); color:var(--panel); font-size:11px; font-weight:700;
+                     line-height:16px; text-align:center; }
+.soft-note .sn-body { min-width:0; }
+/* 就地二次确认（不弹新窗）：保存按钮之前先看一眼量级 */
+.confirm-bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap;
+               margin:14px 0 0; padding:11px 13px; border-radius:9px;
+               border:1px solid var(--sev-minor); background:var(--sev-minor-soft); }
+.confirm-bar .cb-body { flex:1 1 280px; min-width:0; font-size:12.5px; }
+.confirm-bar .cb-acts { flex:0 0 auto; display:flex; gap:8px; }
+
+/* 并发度（设置 → 高级）：三档数字 + 一句人话 */
+.conc-grid { display:grid; grid-template-columns:max-content 92px minmax(0,1fr); gap:7px 12px;
+             align-items:center; }
+.conc-grid .cg-l { font-size:12.5px; white-space:nowrap; }
+.conc-grid .cg-h { font-size:12px; color:var(--muted); }
+.conc-grid input { width:92px; margin:0; }
+
+/* 追问输入框旁的能力切换（.ask-mode） */
+.ask-bar { display:flex; align-items:center; gap:6px; border:1px solid var(--border-2);
+           border-radius:8px; padding:5px 6px 5px 10px; background:var(--panel); }
+.ask-bar input { flex:1; border:0; background:transparent; padding:2px 0; }
+.ask-bar input:focus { border:0; }
+
+/* ============ 13) 表格（术语对照 / 数据落点） ============ */
+table.tb { width:100%; border-collapse:collapse; font-size:12.5px; background:var(--panel);
+           border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+.tb th, .tb td { border-bottom:1px solid var(--border); padding:8px 11px; text-align:left; vertical-align:top; }
+.tb tr:last-child td { border-bottom:0; }
+.tb th { color:var(--muted); font-weight:600; background:var(--panel-2); white-space:nowrap; }
+/* 字段名很长（settings.agentName / agentPreset / …），auto 布局会让第一列吃掉整张表，
+   第三列被压成一个字宽。所以固定列宽 + 允许 code 折行。 */
+.tb.fixed { table-layout:fixed; }
+.tb.fixed th, .tb.fixed td { overflow-wrap:anywhere; }
+.tb td.o { color:var(--sev-blocker-text); }
+.tb td.n { color:var(--ok-text); font-weight:600; }
+.tb.fixed code { white-space:normal; overflow-wrap:anywhere; }
+</style>
+</head>
+<body>
+
+<div class="doc-head">
+  <h1>设置界面重构 · 静态样张 v2</h1>
+  <span class="sub">统一工具池 · 无主副之分</span>
+  <div class="tgl">
+    <button id="btnLight" class="on" type="button">明亮</button>
+    <button id="btnDark" type="button">深色</button>
+  </div>
+  <nav>
+    <a href="#s0">§0 完整设置</a>
+    <a href="#s1">§1 空池</a>
+    <a href="#s2">§2 工具池</a>
+    <a href="#s3">§3 模型表单</a>
+    <a href="#s4">§4 Agent 表单</a>
+    <a href="#s5">§5 组合</a><a href="#s5b">§5b 纯 Agent</a>
+    <a href="#s6">§6 迁移</a>
+    <a href="#s7">§7 能力就近选</a>
+    <a href="#s8">§8 术语与数据</a>
+  </nav>
+</div>
+
+<main class="doc">
+
+<!-- ============================================================ §0 -->
+<section class="scene" id="s0">
+  <h2 class="scene-h"><span class="no">§0</span>重构后的设置页（完整一屏）</h2>
+  <p class="scene-sub">三块。工具和组合是<b>同一种形态</b>（一行一条，左边状态列 + 右边同样三个动作），从上到下就是「配工具 → 打包成组合 → 剩下的都在高级里」。这是真实弹窗的样子（880px，遮罩居中）。</p>
+
+  <div class="cap">
+    <b>为什么这么排：</b>
+    <ul>
+      <li><b>① 工具池在最上面</b> —— 它是唯一需要动手配的东西。以前「模型」「主 Agent」「其它工具」三节各配一部分，同一个 agent 的凭证被劈成两半（桥接/CLI 在一个地方、环境变量/超时在另一个地方），用户当然会问「下边又是添加模型和 agent 是干啥的」。</li>
+      <li><b>② 组合紧随其后，且形态与工具池完全同构</b> —— 上一版这里是「一张卡片 + 一个『管理评审组合』按钮」，和上面两排列表长得不一样，用户一眼就问「这里为啥不跟 agent 和模型保持一致，不就是测试、新增和删除吗」。现在就是同一张表、同一个位置放按钮、同样的动作列。</li>
+      <li><b>工具行与组合行都有一列「状态」，这是它们形态一致的支点</b>：工具行是<b>检测结果</b>（可用 / 不可用 / 未测，点一下单独检测）；组合行是<b>引用健康度</b>（可用 / 缺失 N 个，服务端 <code>preset.issues</code> 已算好，纯展示）。一列名字相同的状态位，比"工具行有测试按钮、组合行没有"干净得多。</li>
+      <li><b>原来独立的「③ 评审行为」消失了，拆成两半</b> —— ① 「LLM 仲裁去重」搬进组合（它本来就是「这组评审员之间怎么合并」的事，而且现在还能选由谁终审）；② 「默认跳过目录 / 跳过非代码文档」整块删掉 —— 它跟具体代码仓库挂钩，属于「这一次比对」的口径，本来就不该是平台级设置（详见 §2 说明）。</li>
+      <li><b>③ 高级</b> —— 桥接脚本路径、默认超时、日志这些「一般不用碰」的，收起在最后，不再挤在前两屏。<b>「会话复用」也下放了</b>，但它是落在<b>评审组合</b>里的（见 §5）。</li>
+    </ul>
+  </div>
+
+  <div class="stage masked">
+    <div class="modal">
+      <h3>设置</h3>
+      <p class="hint" style="margin-top:0">配工具 → 打包成组合 → 评审时选组合。三步，从上到下。</p>
+
+      <!-- ---------- ① 模型与 Agent ---------- -->
+      <h4 class="sec-title first"><span class="no">①</span>模型与 Agent<span class="cnt">3 个模型 · 2 个 Agent</span></h4>
+      <div class="pool-head">
+        <p class="hint">每一项都是一个<b>独立的完整配置</b>：自己的服务商、自己的 Key、自己的超时。没有「主 / 副」之分，也不共用任何凭证。</p>
+        <div class="pool-acts">
+          <button class="ghost" type="button">+ 添加模型</button>
+          <button class="ghost" type="button">+ 添加 Agent</button>
+        </div>
+      </div>
+      <div class="pool-stats" style="margin-bottom:8px">
+        <button class="mini" type="button" title="并发检测全部模型与 Agent（模型各发一次最小请求，Agent 只探本机桥接）">⚡ 全部检测</button>
+        <span><b>3 可用</b> · <span class="n-idle">2 未测</span> · 刚检测于 10:42</span>
+      </div>
+      <div class="tools-list">
+        <div class="tool-row">
+          <span class="tool-kind">模型</span>
+          <span class="tool-name"><b>deepseek-v3</b></span>
+          <span class="hint tool-sub">deepseek · deepseek-chat · Key ••••3f9a · 超时 120s</span>
+          <button class="tool-probe ok" type="button" title="3 秒前检测 · 点一下重新检测">✓ 可用</button>
+          <span class="tool-acts">
+            <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+        <div class="tool-row">
+          <span class="tool-kind">模型</span>
+          <span class="tool-name"><b>glm-4.6</b></span>
+          <span class="hint tool-sub">glm · glm-4.6 · Key ••••7b21 · 超时 120s</span>
+          <button class="tool-probe ok" type="button" title="3 秒前检测 · 点一下重新检测">✓ 可用</button>
+          <span class="tool-acts">
+            <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+        <div class="tool-row off">
+          <span class="tool-kind">模型</span>
+          <span class="tool-name"><b>内网网关 qwen</b></span>
+          <span class="hint tool-sub">custom · qwen2.5-72b · llm-gw.corp/v1 · Key ••••d4e5</span>
+          <button class="tool-probe idle" type="button" title="未检测 · 点一下单独检测">· 未测</button>
+          <span class="tool-acts">
+            <label class="kb-toggle"><input type="checkbox"><span>启用</span></label>
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+        <div class="tool-row">
+          <span class="tool-kind agent">Agent</span>
+          <span class="tool-name"><b>claude 深读</b></span>
+          <span class="hint tool-sub">claude · 桥接 127.0.0.1:8790 · 环境变量 2 项 · 超时 240s</span>
+          <button class="tool-probe ok" type="button" title="5 秒前检测 · 点一下重新检测">✓ 可用</button>
+          <span class="tool-acts">
+            <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+        <div class="tool-row">
+          <span class="tool-kind agent">Agent</span>
+          <span class="tool-name"><b>codex</b></span>
+          <span class="hint tool-sub">codex · 桥接 127.0.0.1:8790 · 环境变量 1 项 · 超时 240s</span>
+          <button class="tool-probe idle" type="button" title="未检测 · 点一下单独检测">· 未测</button>
+          <span class="tool-acts">
+            <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+      </div>
+      <p class="hint pool-foot">同一份配置不能存两条（服务商 / 模型 / Key 全一样会被判重复）。<b>评审跑的就是这里勾了「启用」的项</b>，具体用哪几个由下面的组合决定。</p>
+
+      <!-- ---------- ② 评审组合（与工具池同构：一样的一行一条 + 测试/编辑/删除） ---------- -->
+      <h4 class="sec-title"><span class="no">②</span>评审组合<span class="cnt">3 个组合</span></h4>
+      <div class="pool-head">
+        <p class="hint">组合 = 从上面挑几个工具去评审。<b>生成说明与运行检查都只选组合</b>，不再逐个勾模型 / Agent。</p>
+        <div class="pool-acts">
+          <button class="ghost" type="button">+ 新建组合</button>
+        </div>
+      </div>
+      <div class="tools-list">
+        <div class="tool-row">
+          <span class="tool-kind preset">组合</span>
+          <span class="tool-name"><b>默认组合</b></span>
+          <span class="hint tool-sub">2 模型 · 1 Agent · 并行 ×3 · 仲裁由 glm-4.6 终审</span>
+          <span class="tool-en ok">可用</span>
+          <span class="tool-acts">
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+        <div class="tool-row">
+          <span class="tool-kind preset">组合</span>
+          <span class="tool-name"><b>严格评审</b></span>
+          <span class="hint tool-sub">团队组合 · 2 模型 · 1 Agent · 并行 ×3 · 仲裁由 deepseek-v3 终审</span>
+          <span class="tool-en ok">可用</span>
+          <span class="tool-acts">
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+        <div class="tool-row bad">
+          <span class="tool-kind preset">组合</span>
+          <span class="tool-name"><b>轻量说明</b></span>
+          <span class="hint tool-sub" style="color:var(--sev-blocker-text)">1 模型 · 缺失 1 个工具（内网网关 qwen 已停用）</span>
+          <span class="tool-en bad">缺失 1 个</span>
+          <span class="tool-acts">
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+      </div>
+      <p class="hint pool-foot">组合没有「连接」可测 —— 它的健康度就是<b>引用的工具还在不在</b>，所以状态徽章自动算（服务端已在 <code>preset.issues</code> 里算好），不用点「测试」。<b>「仲裁去重」是组合自己的属性</b>，用哪个工具终审也在组合里选。</p>
+
+      <!-- ---------- ③ 高级（原 ③ 评审行为已拆走：仲裁进组合、跳过目录删掉） ---------- -->
+      <h4 class="sec-title"><span class="no">③</span>高级 <span class="tag">一般不用动</span></h4>
+      <div class="agent-box">
+        <div class="edit-head" style="margin-bottom:6px">
+          <h5>本地 Agent 桥接</h5>
+          <span class="chip ok">已连通 · 127.0.0.1:8790</span>
+        </div>
+        <p class="hint" style="margin-top:0">桥接由程序代你启动，通常不用管。桥接是「一个服务供多个 Agent 用」，所以放这里，不放进每个 Agent 的配置里。</p>
+        <div class="form" style="margin-top:6px">
+          <span class="fl">桥接脚本路径</span>
+          <input type="text" placeholder="留空 = 自动探测（local-agent/server.js）">
+          <span class="fl">桥接地址</span>
+          <input type="text" value="http://127.0.0.1:8790">
+        </div>
+      </div>
+      <div class="agent-box">
+        <div class="edit-head" style="margin-bottom:6px"><h5>默认值</h5></div>
+        <div class="form">
+          <span class="fl">模型请求超时（秒）</span>
+          <input type="number" value="120">
+          <span class="fl">Agent 执行超时（秒）</span>
+          <input type="number" value="240">
+        </div>
+
+        <p class="hint">这两个只是<b>新建工具时填进去的预填值</b>。每一项自己填了超时就用自己那个 —— 这解决了「一个全局超时管住所有工具、深读大仓库必然超时」的老问题 —— 内网网关慢的时候不用把所有模型一起调慢。<br>
+          「复用本地 Agent 会话」和「文档改动要不要生成流程图」都不在这里：前者属于<b>评审组合</b>（见 §5「运行方式」），后者跟具体仓库挂钩、放在生成确认窗（见 §7）。</p>
+      </div>
+      <div class="agent-box">
+        <div class="edit-head" style="margin-bottom:6px">
+          <h5>同时跑几个</h5>
+          <span class="hint" style="margin:0">默认值对绝大多数人合适，不用改</span>
+        </div>
+        <p class="hint" style="margin-top:0">一次评审里有很多互相独立的请求，同时发几个能明显缩短等待。调大了会更快，但更容易被模型网关限流、或让本机同时跑太多个 CLI 变卡。</p>
+        <div class="conc-grid">
+          <span class="cg-l">同时请求几个<b>模型</b></span>
+          <input type="number" value="3" min="1" max="10" step="1">
+          <span class="cg-h">1~10，默认 3。调高更快；网关限流（429）多半就是这里太大了</span>
+
+          <span class="cg-l">同时起几个<b>本地 Agent</b></span>
+          <input type="number" value="2" min="1" max="4" step="1">
+          <span class="cg-h">1~4，默认 2。桥接是单个进程，再大只会在本机排队，不会更快</span>
+
+          <span class="cg-l">同时打几个<b>分</b></span>
+          <input type="number" value="4" min="1" max="10" step="1">
+          <span class="cg-h">1~10，默认 4。择优时每份候选要各打一次分，这里调大收益最明显</span>
+        </div>
+        <div style="margin-top:8px"><button class="mini" type="button">恢复默认（3 / 2 / 4）</button></div>
+        <p class="hint" style="margin-bottom:0">这是<b>全局设置</b>（一次评审里所有 Agent / 模型共用一套），外部触发与 MCP 也走这套 —— 不单次覆盖，避免"同一次评审里两个并发度"。<br>
+          <b>全系统总上限由部署配置决定（当前 8 路），这里调得再大也不会超过它。</b>平台会同时跑多个评审任务，若不加这一道总闸，任务数 × 这里调的并发会相乘失控。</p>
+      </div>
+      <div class="agent-box">
+        <div class="edit-head" style="margin-bottom:6px"><h5>运维（仅所有者）</h5></div>
+        <div style="display:flex;gap:18px;flex-wrap:wrap">
+          <label class="kb-toggle"><input type="checkbox"><span>评测台（测试模式）</span></label>
+          <label class="kb-toggle"><input type="checkbox"><span>后台运行日志</span></label>
+        </div>
+        <p class="hint" style="margin-bottom:0">数据目录：<code>/Users/…/.argus-data</code>（只读展示；要改请改 config.yaml 后重启）</p>
+      </div>
+
+      <div class="modal-actions">
+        <span class="msg" style="flex:1"></span>
+        <button class="primary" type="button">保存</button>
+        <button class="ghost" type="button">取消</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ §1 -->
+<section class="scene" id="s1">
+  <h2 class="scene-h"><span class="no">§1</span>空池首次使用（全新用户第一屏）</h2>
+  <p class="scene-sub">这是最关键的一屏：以前新用户会看到「主模型」的 4 个空格 + 一个「主 Agent」开关 + 一个空清单，完全不知道从哪下手。</p>
+
+  <div class="cap">
+    <b>为什么这么设计：</b>
+    <ul>
+      <li>不再是「先填一个主模型的表单」，而是给<b>两条都能走通的路</b>：买不买 Key 是用户的现实选择，界面必须两条都给。</li>
+      <li><b>右边那条卡是本机 agent 的杀手锏</b> —— 不需要 Key、不需要充值，只要本机装了 claude / codex 就能评审。以前这条路藏在「主 Agent」开关后面，还要先配通桥接，新用户根本走不到。</li>
+      <li><b>「扫描本机」是真的能做的</b>：桥接的 <code>GET /status</code> 已经返回每个 agent 的 <code>available</code>（<code>engine/agent.js</code> 的 <code>agentStatus</code>）。扫出来直接一键加入工具池，比让用户手选 CLI 名可靠得多。</li>
+      <li>空态文案承诺「配好任一项会自动建一个默认组合」——这正是现在 <code>seedDefaultPreset()</code> 的行为，只是以前因为「必须先配主模型」，这条路径对纯 agent 用户是断的。</li>
+    </ul>
+  </div>
+
+  <div class="stage masked">
+    <div class="modal">
+      <h3>设置</h3>
+      <p class="hint" style="margin-top:0">配工具 → 打包成组合 → 评审时选组合。三步，从上到下。</p>
+
+      <h4 class="sec-title first"><span class="no">①</span>模型与 Agent<span class="cnt">空</span></h4>
+
+      <div class="pool-empty">
+        <div class="pe-icon">◇</div>
+        <div class="pe-title">还没有任何模型或 Agent</div>
+        <div class="pe-body">评审至少要有一个「谁来看代码」。两条路，任选一条就能开始：</div>
+
+        <div class="pe-cards">
+          <div class="pe-card a">
+            <h5>A · 用云模型（1 分钟）</h5>
+            <p>有 API Key 就走这条。填服务商 + Key + 模型名即可，其余留空用默认。</p>
+            <div class="pe-acts">
+              <button class="primary" type="button">+ 添加模型</button>
+            </div>
+          </div>
+          <div class="pe-card b">
+            <h5>B · 用本机 code agent（不用买 Key）</h5>
+            <p>本机装了 <code>claude</code> / <code>codex</code> / <code>opencode</code> 等就能用，按本机 CLI 计费。它能读整个仓库，不止 diff。</p>
+            <div class="pe-acts">
+              <button class="ghost" type="button">扫描本机已装的 Agent</button>
+              <button class="ghost" type="button">+ 手动添加</button>
+            </div>
+          </div>
+        </div>
+
+        <p class="hint pe-foot">配好任一项后，会自动帮你建一个「默认组合」，不用再手工去组合页折腾。</p>
+      </div>
+
+      <p class="hint" style="margin-top:10px">扫描结果（点「扫描本机」后出现在这里）：</p>
+      <div class="tools-list">
+        <div class="tool-row">
+          <span class="tool-kind agent">Agent</span>
+          <span class="tool-name"><b>claude</b></span>
+          <span class="hint tool-sub">已安装 · Claude Code · 可直接加入</span>
+          <span class="tool-acts"><button class="mini" type="button">+ 加入工具池</button></span>
+        </div>
+        <div class="tool-row">
+          <span class="tool-kind agent">Agent</span>
+          <span class="tool-name"><b>codex</b></span>
+          <span class="hint tool-sub">已安装 · OpenAI Codex CLI · 可直接加入</span>
+          <span class="tool-acts"><button class="mini" type="button">+ 加入工具池</button></span>
+        </div>
+        <div class="tool-row off">
+          <span class="tool-kind agent">Agent</span>
+          <span class="tool-name"><b>costrict</b></span>
+          <span class="hint tool-sub">未安装 · 装了之后重新扫描就能用</span>
+          <span class="tool-acts"><span class="tool-en off2">未安装</span></span>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <span class="msg" style="flex:1"></span>
+        <button class="primary" type="button" disabled>保存</button>
+        <button class="ghost" type="button">取消</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ §2 -->
+<section class="scene" id="s2">
+  <h2 class="scene-h"><span class="no">§2</span>工具池清单的形态</h2>
+  <p class="scene-sub">重点：<b>两行模型各自带自己的 Key 和自己的地址</b>，不存在「共用一个 Key」的暗示；也不再有「主」这个标记。</p>
+
+  <div class="cap">
+    <b>和现在的差别（逐条对着旧界面看）：</b>
+    <ul>
+      <li><b>没有「主」徽章</b>：旧清单顶部两行固定是「主模型 / 主 agent」，带 <code>.tool-main</code> 徽章、不能删、启用状态还是只读的（<code>主模型始终参与</code>）。新设计里它们就是普通两行，能删能停用。</li>
+      <li><b>没有第二套凭证</b>：旧界面「主 Agent」区的桥接 / CLI / 预设 / 环境变量 / 超时，和「其它工具 → 添加 Agent」的 <code>toolAgent*</code> 系列填的是同一类东西。现在只有一处。</li>
+      <li><b>模型行显示到「Key 状态」</b>：<code>••••3f9a</code> 是后端已脱敏后的值（<code>api.js</code> GET /api/settings 只回前 6 位 + ***）。两个模型两把不同的 Key，一眼能看出是两份独立配置。</li>
+      <li><b>Agent 行的桥接地址是「继承全局」</b>：数据上 <code>reviewAgents[]</code> 本来就支持每条自己的 <code>bridgeUrl</code>（<code>engine/agent.js:344</code>），但 99% 的用户只有一个桥接。所以默认显示全局值，只有真的要用第二个桥接时才在编辑卡里覆盖。</li>
+      <li><b>每行多了一个「检测状态」列，它同时是结论和入口</b>：原来的「测试」按钮只是个动作，点完结果是一小段会消失的文字（<code>.rm-test-msg</code>），5 行跑完根本记不住哪行是坏的。现在状态<b>常驻</b>在一列里，五行的健康度一眼扫完；<b>点它就是单独检测这一行</b>。顶部再有一个「⚡ 全部检测」并发跑一遍 + 一句统计。</li>
+      <li><b>检测失败要能说人话</b>：红色芯片的 <code>title</code> 放具体原因（<code>HTTP 401</code> / <code>超时 20s</code> / <code>缺 API Key</code>），点开还能看到现成的诊断包（请求 URL / 脱敏头 / 请求体 + 响应片段）。这套后端已经在返回了（<code>/api/llm/test</code> 的 <code>stage + request + response</code>），只是以前没地方放。</li>
+      <li><b>操作收到三个</b>：启用（最常用，做成开关）→ 编辑 → 删除。删除是唯一危险动作，所以是 <code>.mini.danger</code>。「测试」并入状态列后，一行不再挤 5 个控件。</li>
+      <li><b>「跳过目录 / 跳过非代码文档」从设置里整块删掉了</b>：它跟具体代码仓库挂钩（<code>docs/</code> 在 A 项目该跳过、在 B 项目可能正是重点），不属于平台级设置。现在只在「生成 / 检查的确认窗」里出现，口径是<b>本次比对</b>，并且按仓库记忆（<code>app.js:3907 readSkipMem(repo)</code> 已经在做）。见 §7。</li>
+    </ul>
+  </div>
+
+  <div class="stage">
+    <div class="pool-head">
+      <p class="hint">每一项都是独立完整配置。<b>评审跑的就是勾了「启用」的项</b>，具体用哪几个由组合决定。</p>
+      <div class="pool-acts">
+        <button class="ghost" type="button">+ 添加模型</button>
+        <button class="ghost" type="button">+ 添加 Agent</button>
+      </div>
+    </div>
+    <div class="pool-stats" style="margin-bottom:8px">
+      <button class="mini" type="button" disabled title="正在检测 2 个…">⚡ 检测中…（2/4）</button>
+      <span><b>1 可用</b> · <span class="n-bad">1 不可用</span> · <span class="n-idle">2 检测中</span></span>
+    </div>
+    <div class="tools-list">
+      <div class="tool-row">
+        <span class="tool-kind">模型</span>
+        <span class="tool-name"><b>deepseek-v3</b></span>
+        <span class="hint tool-sub">deepseek · deepseek-chat · Key ••••3f9a · 超时 120s</span>
+        <button class="tool-probe ok" type="button" title="点一下重新检测">✓ 412ms</button>
+          <span class="tool-acts">
+          <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+          <button class="mini" type="button">编辑</button>
+          <button class="mini danger" type="button">删除</button>
+        </span>
+      </div>
+      <div class="tool-row">
+        <span class="tool-kind">模型</span>
+        <span class="tool-name"><b>glm-4.6</b></span>
+        <span class="hint tool-sub">glm · glm-4.6 · Key ••••7b21 · 超时 120s</span>
+        <button class="tool-probe bad" type="button" title="HTTP 401 · 点一下重新检测">✗ 401</button>
+          <span class="tool-acts">
+          <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+          <button class="mini" type="button">编辑</button>
+          <button class="mini danger" type="button">删除</button>
+        </span>
+      </div>
+      <div class="tool-row">
+        <span class="tool-kind agent">Agent</span>
+        <span class="tool-name"><b>claude 深读</b></span>
+        <span class="hint tool-sub">claude · 桥接 127.0.0.1:8790 · 环境变量 2 项 · 超时 240s</span>
+        <button class="tool-probe idle" type="button" title="未检测 · 点一下单独检测">· 未测</button>
+          <span class="tool-acts">
+          <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+          <button class="mini" type="button">编辑</button>
+          <button class="mini danger" type="button">删除</button>
+        </span>
+      </div>
+      <div class="tool-row">
+        <span class="tool-kind">模型</span>
+        <span class="tool-name"><b>内网网关 qwen</b></span>
+        <span class="hint tool-sub">custom · qwen2.5-72b · llm-gw.corp/v1 · Key ••••d4e5</span>
+        <button class="tool-probe busy" type="button" disabled title="检测中…">⋯ 检测中</button>
+          <span class="tool-acts">
+          <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+          <button class="mini" type="button">编辑</button>
+          <button class="mini danger" type="button">删除</button>
+        </span>
+      </div>
+    </div>
+    <p class="hint pool-foot">同一份配置不能存两条（服务商 / 模型 / Key 全一样会被判重复）。这条保留 —— 否则同一个模型会被并行跑两遍、双倍计费。<br>
+      <b>检测结论只在本会话内有效</b>（可用性随网络/VPN 变化，落盘会让人看到过期结论）；关掉设置再打开显示「未测」，点「全部检测」重新跑一遍即可。</p>
+  </div>
+</section>
+
+<!-- ============================================================ §3 -->
+<section class="scene" id="s3">
+  <h2 class="scene-h"><span class="no">§3</span>添加 / 编辑模型（就地展开，不弹第二层弹窗）</h2>
+  <p class="scene-sub">编辑 = 把该行原地换成这张表单；保存后换回一行摘要。不跳窗、不丢上下文。</p>
+
+  <div class="cap">
+    <b>为什么就地展开而不是嵌套弹窗：</b>
+    <ul>
+      <li>设置本身已经在遮罩弹窗里，再弹一层会叠成三层遮罩（现在「管理评审组合」就是这个问题）。就地展开只多占一行高度。</li>
+      <li><b>超时下放到每一项</b>：旧设计只有 <code>settings.llmTimeoutMs</code> 一个全局值，且 <code>llmChatWith(cfg)</code> 明确写着「副模型配置里没有超时字段，统一走 settings.llmTimeoutMs」（<code>llm.js:183</code>）。内网网关慢的时候只能全局调大，所有模型一起变慢。</li>
+      <li><b>「测试连接」用未保存的值实测</b>，结果留在原地 —— 这是现在 <code>btnModelTest</code> 的能力，保留，但移进每一项自己的表单和行内按钮。</li>
+      <li>Key 显示的是后端脱敏值；用户不改就不覆盖（<code>api.js:949</code> 已经按 <code>/\*{3,}/</code> 还原）。</li>
+    </ul>
+  </div>
+
+  <div class="stage">
+    <div class="edit-card">
+      <div class="edit-head">
+        <h5>编辑模型</h5>
+        <span class="chip">tool id: <code>m_9c3f2a1e</code></span>
+        <span class="spacer"></span>
+        <span class="hint" style="margin:0">保存后这一行变回摘要</span>
+      </div>
+      <div class="form">
+        <span class="fl">名称<span class="req">*</span></span>
+        <input type="text" value="deepseek-v3">
+        <span class="fl">服务商</span>
+        <select>
+          <option selected>DeepSeek</option>
+          <option>GLM（智谱开放平台）</option>
+          <option>自定义 OpenAI 兼容端点</option>
+        </select>
+
+        <span class="fl">模型名</span>
+        <input type="text" value="deepseek-chat">
+        <span class="fl">Base URL</span>
+        <input type="text" placeholder="留空用服务商默认地址">
+        <span class="fl">API Key<span class="req">*</span></span>
+        <input type="password" value="sk-3f9a••••••••">
+        <span class="fl">请求超时（秒）</span>
+        <input type="number" value="120" placeholder="留空用默认 120">
+      </div>
+      <div class="edit-acts">
+        <button class="ghost" type="button">检测连接</button>
+        <span class="hint" style="margin:0"><span class="chip ok">✓ 连通 · 412ms · deepseek-chat</span></span>
+        <span class="spacer"></span>
+        <button class="primary" type="button">保存</button>
+        <button class="ghost" type="button">取消</button>
+      </div>
+    </div>
+    <p class="hint"><b>检测不通过也允许保存</b>，但要分两级标：<span class="chip">未配置完整</span>（缺 Base URL / 缺 Key，<code>stage:'config'</code>）与 <span class="chip no">连接失败</span>（网络 / 401 / 超时，<code>stage:'network'|'http'</code>）。<br>
+      硬拦会把「先配好、联网后再验」的场景变成不可能（内网网关常常要在 VPN 里才通），所以只警告不阻断。失败时这里给可复制的诊断包（请求 URL / 脱敏头 / 请求体 + 响应状态与正文片段）—— 保留现有 <code>renderLlmTestDiag</code> 的行为。</p>
+  </div>
+</section>
+
+<!-- ============================================================ §4 -->
+<section class="scene" id="s4">
+  <h2 class="scene-h"><span class="no">§4</span>添加 / 编辑 Agent</h2>
+  <p class="scene-sub">字段来源：<code>engine/agent.js</code> 的 <code>agentRunnerOf()</code> —— 一条 agent 配置真正需要的就是这些。</p>
+
+  <div class="cap">
+    <b>关键取舍：</b>
+    <ul>
+      <li><b>桥接地址 / 脚本路径不在每个 Agent 里</b>，收进「③ 高级 · 本地 Agent 桥接」。理由：桥接是<b>一个进程供多个 CLI 用</b>（<code>/explain</code> 通过 <code>agentOptions.agent</code> 选具体是哪个 CLI），不是每个 Agent 一套。放在每个 agent 里会让人以为要给 claude、codex 各起一个桥接。</li>
+      <li>但数据上<b>仍支持</b>每条自己的 <code>bridgeUrl</code>（<code>reviewAgents[].bridgeUrl</code> 已存在且 <code>agentRunnerOf</code> 会读）。所以表单里给它一个「桥接：跟随全局 / 自定义」的折叠 —— 默认跟随，特殊场景才展开。这样既不误导，也不砍掉能力。</li>
+      <li><b>环境变量按选中的 CLI 动态渲染</b>：这是 v2.15.47 已经做对的事（<code>setAgentEnvFields</code> + <code>/agent-env-specs.json</code>）。选 dsh 就只要求 dsh 真需要的变量，不再用一个写着 <code>ANTHROPIC_API_KEY</code> 的空框骗人。</li>
+      <li><b>超时也有逐项值</b>（<code>agentRunnerOf</code> 已支持 <code>a.timeoutMs</code>）。深读大仓库的那个 agent 可以单独调到 900s。</li>
+    </ul>
+  </div>
+
+  <div class="stage">
+    <div class="edit-card">
+      <div class="edit-head">
+        <h5>编辑 Agent</h5>
+        <span class="chip">tool id: <code>a_7d1b40c9</code></span>
+        <span class="spacer"></span>
+        <span class="hint" style="margin:0">保存后这一行变回摘要</span>
+      </div>
+      <div class="form">
+        <span class="fl">名称<span class="req">*</span></span>
+        <input type="text" value="claude 深读">
+        <span class="fl">使用哪个 CLI<span class="req">*</span></span>
+        <select>
+          <option selected>claude（Claude Code）</option>
+          <option>costrict（CoStrict）</option>
+          <option>opencode</option>
+          <option>codex</option>
+          <option>dsh（DeepSeek Harness）</option>
+          <option>auto（自动挑一个已安装的）</option>
+          <option>custom（桥接里配置的自定义命令）</option>
+        </select>
+
+        <span class="fl">模型端点预设</span>
+        <select>
+          <option selected>跟随桥接配置文件</option>
+          <option>deepseek（默认 deepseek-chat）</option>
+          <option>glm（默认 glm-4.6）</option>
+        </select>
+        <span class="fl">模型名</span>
+        <input type="text" placeholder="留空用预设默认值">
+
+        <span class="fl">执行超时（秒）</span>
+        <input type="number" value="240" placeholder="留空用默认 240">
+        <span class="fl">桥接</span>
+        <select>
+          <option selected>跟随全局（127.0.0.1:8790）</option>
+          <option>自定义地址…</option>
+        </select>
+      </div>
+      <p class="hint" style="margin:2px 0 0">「要不要复用会话」不在这里 —— 它是<b>评审组合</b>的决定（同一组合跑一次评审时要不要省时间），不是这个 CLI 的固有属性。见 §5。</p>
+
+      <div class="agent-box">
+        <div class="edit-head" style="margin-bottom:6px">
+          <h5 style="font-size:12.5px">环境变量（claude 需要的）</h5>
+          <span class="chip">2 项</span>
+        </div>
+        <div class="form" style="grid-template-columns:max-content minmax(0,1fr) max-content minmax(0,1fr)">
+          <span class="fl">ANTHROPIC_API_KEY</span>
+          <input type="password" value="sk-ant-••••••">
+          <span class="fl">ANTHROPIC_BASE_URL</span>
+          <input type="text" placeholder="留空用官方地址">
+        </div>
+        <p class="hint" style="margin-bottom:4px">下面的框是同一份数据的文本视图，可整段粘贴 <code>export KEY=VALUE</code>：</p>
+        <textarea rows="3">ANTHROPIC_API_KEY=sk-ant-xxxx
+ANTHROPIC_BASE_URL=</textarea>
+      </div>
+
+      <div class="edit-acts">
+        <button class="ghost" type="button">检测连接</button>
+        <span class="hint" style="margin:0"><span class="chip ok">✓ 桥接已连通 · claude 已安装</span></span>
+        <span class="spacer"></span>
+        <button class="primary" type="button">保存</button>
+        <button class="ghost" type="button">取消</button>
+      </div>
+    </div>
+
+    <div class="agent-box" style="margin-top:12px">
+      <div class="edit-head" style="margin-bottom:6px"><h5 style="font-size:12.5px">测试结果明细（沿用现有 <code>renderAgentStatus</code>）</h5></div>
+      <div class="hint" style="margin:0">✓ 桥接已连通 · v1.4.2（本次已自动启动）<br>
+        生效 agent：<b>claude</b> · 模型 deepseek-chat · 预设 deepseek<br>
+        环境变量：ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL<br>
+        <span class="chip ok">claude 已安装</span> <span class="chip ok">codex 已安装</span> <span class="chip no">costrict 未安装</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ §5 -->
+<section class="scene" id="s5">
+  <h2 class="scene-h"><span class="no">§5</span>评审组合编辑（配合统一工具池）</h2>
+  <p class="scene-sub">从一份平铺清单里挑，不再分「模型区 / Agent 区」两段、也不再「主模型固定在最前」。</p>
+
+  <div class="cap">
+    <b>改了什么：</b>
+    <ul>
+      <li><b>勾了就全参与，不再有「前 3 顺位」</b>：用户推翻了原来「说明侧最多 3 个」的限制 —— 勾 5 个就是 5 个都写，逐处各写一份、再按事实核查择优。代价是调用量按<b>生成器数线性放大</b>（见下面「这次评审要花多少」），所以真正的防线不是限制数量，而是<b>把成本摊开给用户看，让他自己决定</b>。</li>
+      <li><b>但仍然保留一个防呆上限（20）</b>：不是能力限制，是防手滑 —— 20 × 100 处 = 2000 次调用，这已经超出「有意为之」的范围。真需要更多就分批跑。</li>
+      <li><b>模型和 Agent 混排</b>：它们本来就是同一类东西（「谁来评审」），只是能力不同。混排后「我要 1 个模型 + 1 个 agent」的意图一眼可见。类型用 <code>.tool-kind</code> 小标区分，不靠分区。</li>
+      <li><b>不再有「主模型固定参与」</b>：谁能进组合完全由用户勾。所谓「默认」只是<b>第一条</b>，删掉它组合就换一个默认，不会出现「想删删不掉」。</li>
+      <li><b>「说明方式」是组合的属性</b>：旧设计这是设置页的一个全局开关（<code>#setAgentOn</code>）。现在它是组合的一部分 —— 因为「严格组合走 agent 深读、轻量组合走模型直连」是非常合理的两种用法，用一个全局开关根本表达不了。</li>
+      <li><b>仲裁用哪个工具也要选，而且必须能选 Agent</b>：旧设计仲裁硬编码走「主模型」（<code>detector.js:560</code> 直接调 <code>llm.llmChat()</code>，进度提示还写着「由主模型终审合并」）。没有主模型之后必须显式指定，否则「主模型」这个概念会从后门回来。</li>
+      <li><b>顺带修掉一个现存的判定缺陷</b>：<code>arbitratorOn = effectiveMode === 'parallel' &amp;&amp; …</code>，而 <code>deriveMode()</code> 的公式是 <code>模型数 &amp;&amp; agent数 ? 'parallel' : (模型数 ? 'single' : 'agent')</code>。于是「2 个模型、0 个 agent」的组合被判成 <code>single</code> → <b>仲裁永远不会触发</b>，但界面上 <code>presetModeText</code> 又显示「并行 ×2」。两个真相。门槛应改为<b>本轮实际参与的工具数 ≥ 2</b>，与「有没有 agent」无关（<code>arbitrate()</code> 内部本来就有 <code>merged.length &lt; 2</code> 的早退保护）。</li>
+    </ul>
+  </div>
+
+  <div class="stage masked">
+    <div class="modal narrow" style="max-width:560px">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+        <button class="mini" type="button">← 返回列表</button>
+        <span class="spacer"></span>
+        <span class="chip">团队组合 · 保存后全员生效</span>
+      </div>
+
+      <div class="form">
+        <span class="fl">名称<span class="req">*</span></span>
+        <input type="text" value="严格评审">
+        <span class="fl">可见范围</span>
+        <select>
+          <option selected>个人（仅自己可见）</option>
+          <option>团队（全员可用，仅管理员可修改）</option>
+        </select>
+      </div>
+
+      <h4 class="sec-title">评审工具<span class="cnt">已选 5 个 · 全部参与说明与检查</span></h4>
+      <div class="tool-picks">
+        <span class="tool-pick on"><span class="ord">①</span>deepseek-v3<span class="kind">模型</span></span>
+        <span class="tool-pick on agent"><span class="ord">②</span>claude 深读<span class="kind">Agent</span></span>
+        <span class="tool-pick on"><span class="ord">③</span>glm-4.6<span class="kind">模型</span></span>
+        <span class="tool-pick on agent"><span class="ord">④</span>codex<span class="kind">Agent</span></span>
+        <span class="tool-pick on"><span class="ord">⑤</span>内网网关 qwen<span class="kind">模型</span></span>
+      </div>
+      <p class="hint">点一下勾选，再点取消。序号只是勾选顺序的记录，不再决定任何事 —— <b>勾了几个就是几个都参与</b>。</p>
+
+      <!-- 勾到第 5 个时出现：软提示，不拦 -->
+      <div class="soft-note">
+        <span class="sn-ico">!</span>
+        <div class="sn-body">
+          <b>已经超过 4 个生成器了。</b>再往下加，调用量和耗时基本按数量线性涨（详见下面的量级参考）。
+          <b>4 个以内</b>多数场景已经够用；要加就加，保存时会再跟你确认一次。
+        </div>
+      </div>
+
+      <h4 class="sec-title">说明方式</h4>
+      <div class="seg">
+        <button type="button">模型直连</button>
+        <button type="button" class="active">本地 Agent 深读</button>
+      </div>
+      <p class="hint">「深读」= 让 Agent 自己 Read / Grep / git log 读整个仓库，能指到 <code>文件:行</code>。选它就要求上面至少勾了一个 Agent；否则这里只能是「模型直连」。</p>
+
+      <h4 class="sec-title">这次评审要花多少<span class="cnt">量级参考 · 精确金额在发起前的确认窗</span></h4>
+      <div class="cost-hint warn">
+        <div class="ch-row">
+          <span class="ch-k">生成器</span>
+          <span class="ch-v"><b>5 个</b>（3 模型 + 2 Agent）</span>
+        </div>
+        <div class="ch-row">
+          <span class="ch-k">调用量</span>
+          <span class="ch-v">约为单生成器的 <b>×5</b>（生成）+ <b>×5</b>（逐处择优，每份候选各打一次分；只有 1 份候选时不打分）</span>
+        </div>
+        <div class="ch-row">
+          <span class="ch-k">墙钟时长</span>
+          <span class="ch-v">受 Agent 拖累最明显 —— 每个 Agent 生成器要<b>逐处</b>起一次 CLI，100 处 ≈ 100 次</span>
+        </div>
+        <p class="ch-note">组合编辑页不知道你这次的 diff 有多少处，所以这里只给<b>结构乘数</b>，不给假精确的金额。真实数字在发起前的确认窗（它会按当前分支的处数算）。<br>
+          两档提示：<b>&gt;4 个</b>琥珀色（就是现在这个状态，保存时要你再确认一次）；<b>&gt;20 个</b>直接拒绝保存（防手滑，不是能力限制）。</p>
+      </div>
+
+      <h4 class="sec-title">运行方式</h4>
+      <label class="kb-toggle long" style="gap:8px">
+        <input type="checkbox" style="margin-top:4px">
+        <span><b style="color:var(--ai)">复用本地 Agent 会话</b>（本组合内的多次 Agent 调用复用同一会话上下文，少重复读代码；换分支 / 24h / 复用 10 次后自动重开，复用失败自动退回新会话）</span>
+      </label>
+      <p class="hint" style="margin-bottom:0"><b>只影响本组合的评审。</b>追问 / 划词分析也沿用本组合的设置（从这次评审的产物里反查是哪个组合跑的）。<br>
+        默认关闭：复用会把上一个任务的上下文带进来 —— 同一仓库连续评不同分支时，容易拿 A 分支的理解去评 B 分支，而这属于「看起来正常、结论可能偏」的失败，不建议默认开。</p>
+
+      <h4 class="sec-title">去重与仲裁<span class="cnt">属于本组合，不是全局</span></h4>
+      <label class="kb-toggle long" style="gap:8px">
+        <input type="checkbox" checked style="margin-top:4px">
+        <span>评审后做一次 <b style="color:var(--ai)">LLM 仲裁</b>（合并近似重复、校准严重度、剔除明显误报）</span>
+      </label>
+      <div class="form" style="margin-top:8px;grid-template-columns:max-content minmax(0,1fr)">
+        <span class="fl">用哪个工具终审</span>
+        <select>
+          <option selected>glm-4.6（模型 · 也在评审）</option>
+          <option>deepseek-v3（模型 · 也在评审）</option>
+          <option>claude 深读（Agent · 也在评审 · 会读仓库，更慢更准）</option>
+          <option>codex（Agent · 也在评审 · 会读仓库，更慢更准）</option>
+        </select>
+      </div>
+      <p class="hint">下拉里只有<b>本组合已勾选</b>的工具 —— 不允许引用组合外的，否则「组合」就不是完整描述了。<br>
+        仲裁者通常也在评审，所以标注「也在评审」：它可能给自己的发现打高分，这是已知取舍（要彻底避免就得为仲裁单独加一个工具，代价更大）。<br>
+        工具数 <b>&lt; 2</b> 时整个区块禁用并变灰：只有一个评审器时没有可合并的对象，跑了也是白花钱。仲裁失败自动回退确定性结果，不会丢发现。</p>
+
+      <div class="confirm-bar">
+        <div class="cb-body">
+          <b>这个组合有 5 个生成器（上限 20）。</b>
+          按 100 处改动估：约 <b>536 次调用</b> / <b>¥18 左右</b> / <b>40 分钟以上</b>。
+        </div>
+        <div class="cb-acts">
+          <button class="ghost" type="button">取消</button>
+          <button class="primary" type="button">确认保存（5 个）</button>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <span class="msg" style="flex:1"></span>
+        <button class="primary" type="button" disabled title="先在上面的确认条里确认">保存组合</button>
+        <button class="ghost" type="button">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ---------- §5b：组合里一个模型都没有时的仲裁区块 ---------- -->
+  <h3 class="scene-h" id="s5b" style="font-size:13.5px;margin-top:26px;scroll-margin-top:70px"><span class="no">§5b</span>同一区块：组合里一个模型都没有（纯 Agent 组合）</h3>
+  <p class="scene-sub">用户原话：「本组合没有模型默认指定第一个 agent」。这是下面这个下拉的<b>兜底规则</b>，不需要用户自己记得去选。</p>
+
+  <div class="cap">
+    <b>规则定死（保存时归一，不是渲染时猜）：</b>
+    <ul>
+      <li>组合里<b>有模型</b> → 默认仲裁者 = <code>models[0]</code>（第一个模型）。</li>
+      <li>组合里<b>没有模型、只有 Agent</b> → 默认仲裁者 = <code>agents[0]</code>（第一个 Agent）。</li>
+      <li>用户显式选了别的 → 以用户为准，不再改。</li>
+      <li>工具数 <b>&lt; 2</b> → 仲裁仍然不成立（没有可合并的对象），门槛不变。</li>
+      <li>默认值要<b>落盘成一个真实的工具 id</b>（不是"运行时再猜"）：否则第一个 Agent 被删掉后，仲裁会静默换成另一个工具，用户不知道是谁在终审。落盘之后它会走组合已有的「引用失效」检查。</li>
+    </ul>
+  </div>
+
+  <div class="stage masked">
+    <div class="modal narrow" style="max-width:560px">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+        <button class="mini" type="button">← 返回列表</button>
+        <span class="spacer"></span>
+        <span class="chip">个人组合</span>
+      </div>
+
+      <div class="form">
+        <span class="fl">名称<span class="req">*</span></span>
+        <input type="text" value="纯 Agent 深读">
+        <span class="fl">可见范围</span>
+        <select><option selected>个人（仅自己可见）</option><option>团队（全员可用，仅管理员可修改）</option></select>
+      </div>
+
+      <h4 class="sec-title">评审工具<span class="cnt">已选 2 个 · 全部是 Agent</span></h4>
+      <div class="tool-picks">
+        <span class="tool-pick on agent"><span class="ord">①</span>claude 深读<span class="kind">Agent</span></span>
+        <span class="tool-pick on agent"><span class="ord">②</span>codex<span class="kind">Agent</span></span>
+        <span class="tool-pick">deepseek-v3<span class="kind">模型 · 未勾选</span></span>
+      </div>
+      <p class="hint">一个模型都没勾 → 评审形态是「Agent only」，<b>仲裁照样能开</b>（两个 Agent 对同一问题会给出措辞不同的发现）。</p>
+
+      <h4 class="sec-title">去重与仲裁<span class="cnt">属于本组合，不是全局</span></h4>
+      <label class="kb-toggle long" style="gap:8px">
+        <input type="checkbox" checked style="margin-top:4px">
+        <span>评审后做一次 <b style="color:var(--ai)">LLM 仲裁</b>（合并近似重复、校准严重度、剔除明显误报）</span>
+      </label>
+      <div class="form" style="margin-top:8px;grid-template-columns:max-content minmax(0,1fr)">
+        <span class="fl">用哪个工具终审</span>
+        <select>
+          <option selected>claude 深读（Agent · 自动选：本组合第一个）</option>
+          <option>codex（Agent · 也在评审）</option>
+        </select>
+      </div>
+      <p class="hint" style="color:var(--ai)">本组合没有模型，已自动用第一个 Agent「claude 深读」做终审。换成别的也可以，但只能在上面勾选的两个 Agent 里选。</p>
+      <p class="hint">⚠ Agent 当仲裁者要跑一次完整的 CLI（会 Read / Grep），比模型慢一个量级；失败自动回退确定性结果，不会丢发现。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ §6 -->
+<section class="scene" id="s6">
+  <h2 class="scene-h"><span class="no">§6</span>老用户升级：一次性迁移提示</h2>
+  <p class="scene-sub">升级后第一次打开设置，顶部出现一次这条。点「知道了」永久消失（localStorage 标记）。</p>
+
+  <div class="cap">
+    <b>为什么必须提示：</b>
+    <ul>
+      <li>老用户打开设置会发现「主模型」那 4 个空框没了、清单里多出两行 —— 不说清楚会以为配置丢了。</li>
+      <li>提示要<b>点名具体的值和去向</b>，而不是「配置已迁移」这种空话。「deepseek-flash」「claude」是用户自己起过的名字，看到就信。</li>
+      <li>更要紧的是<b>承诺组合不受影响</b>：已发版（v2.17.0）的组合里存的是工具 id（<code>main-model</code> / <code>main-agent</code>），迁移时这两个 id 原样保留，所以组合引用不会失效。这是这次重构最重要的兼容点。</li>
+    </ul>
+  </div>
+
+  <div class="stage masked">
+    <div class="modal">
+      <h3>设置</h3>
+
+      <div class="banner">
+        <div class="bi">◆</div>
+        <div class="bb">
+          <b>已按新结构整理你的配置（只做了一次）</b>
+          <ul>
+            <li>原来的<b>模型</b>（deepseek-flash / deepseek）已并入工具池，Key 与地址原样保留。</li>
+            <li>原来的<b>本地 Agent</b>（claude，桥接 127.0.0.1:8790）已并入工具池，环境变量原样保留。</li>
+            <li>你原有的 <b>2 个评审组合照常可用</b> —— 它们指向的还是这两项，不需要重配。</li>
+            <li>「用本地 Agent 解读」不再是全局开关：现在由每个组合自己决定说明方式。</li>
+          </ul>
+          <div class="banner-acts">
+            <button class="mini" type="button">知道了</button>
+            <button class="mini" type="button">看看我的组合</button>
+          </div>
+        </div>
+      </div>
+
+      <h4 class="sec-title first"><span class="no">①</span>模型与 Agent<span class="cnt">2 个模型 · 1 个 Agent</span></h4>
+      <div class="tools-list">
+        <div class="tool-row">
+          <span class="tool-kind">模型</span>
+          <span class="tool-name"><b>deepseek-flash</b> <span class="chip">原主模型</span></span>
+          <span class="hint tool-sub">deepseek · deepseek-chat · Key ••••a1c2 · 超时 120s</span>
+          <button class="tool-probe idle" type="button" title="未检测 · 点一下单独检测">· 未测</button>
+          <span class="tool-acts">
+            <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+        <div class="tool-row">
+          <span class="tool-kind agent">Agent</span>
+          <span class="tool-name"><b>claude</b> <span class="chip">原主 Agent</span></span>
+          <span class="hint tool-sub">claude · 桥接 127.0.0.1:8790 · 环境变量 2 项 · 超时 240s</span>
+          <button class="tool-probe idle" type="button" title="未检测 · 点一下单独检测">· 未测</button>
+          <span class="tool-acts">
+            <label class="kb-toggle"><input type="checkbox" checked><span>启用</span></label>
+            <button class="mini" type="button">编辑</button>
+            <button class="mini danger" type="button">删除</button>
+          </span>
+        </div>
+      </div>
+      <p class="hint">「原主模型 / 原主 Agent」两个小标只在这里出现一次，用来对账；用户点「知道了」之后也不再显示。</p>
+    </div>
+    <div style="text-align:center;margin-top:14px">
+      <span class="toast">✓ 配置已按新结构整理，2 个组合照常可用</span>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ §7 -->
+<section class="scene" id="s7">
+  <h2 class="scene-h"><span class="no">§7</span>能力选择搬到使用现场（设置里不再有总闸）</h2>
+  <p class="scene-sub">「实时解读 / 追问 / 划词分析 / 修正」用模型还是用 Agent —— 在用到的地方就近选，不在设置里。</p>
+
+  <div class="cap">
+    <b>为什么：</b>
+    <ul>
+      <li>旧设计 <code>#setAgentOn</code> 一个开关同时决定 8 处行为：说明是否深读、追问走谁、划词走谁、修正的可选项、AI 检查的默认评委、徽章显隐、种子组合带不带 agent……用户为了「这次追问想用 agent」得去设置里改一个全局值再改回来。这是典型的<b>总闸设计错误</b>。</li>
+      <li>现在改为：<b>组合决定「谁参与评审」</b>，「说明方式」是组合的属性；而<b>追问 / 划词 / 修正这种单次交互</b>在输入框旁边给一个小切换，并记住上次选择（<code>localStorage</code>）。</li>
+      <li>默认值不丢：第一次进来默认 = 池里第一个可用 Agent（有）→ Agent；没有 → 模型。这样配置了 agent 的用户不用每次手动切。</li>
+      <li><b>「本次文件过滤」也搬到这里</b> —— 跳过目录 / 跳过非代码文档是「这一次比对」的口径，按仓库记忆。设置页不再有全局默认（用户原话：「这些都是和代码仓库挂钩的」）。</li>
+      <li><b>按仓库记住 ≠ 记在浏览器里</b> —— 用户明确要求「别下次重启就没有了」。这些偏好现在落在服务端 <code>data/projects/&lt;repoHash&gt;.json</code>（复用已有的 <code>/api/project-defaults</code>，原子写 + 路径穿越防护都已就绪），<code>localStorage</code> 只当离线兜底。同一个仓库，换浏览器、换机器、重启服务，勾选都还在。</li>
+    </ul>
+  </div>
+
+  <div class="stage">
+    <p class="hint" style="margin-top:0"><b>a) 追问输入框</b> —— 右边一个小切换，记住上次选择：</p>
+    <div class="ask-bar">
+      <input type="text" placeholder="追问这一处：为什么这里要加锁？">
+      <div class="seg seg-sm">
+        <button type="button" class="active">Agent</button>
+        <button type="button">模型</button>
+      </div>
+      <button class="mini" type="button">问</button>
+    </div>
+    <p class="hint">Agent 能自己 Read / Grep 取证，答得准但慢；模型快但不看仓库。切到「模型」时若选了具体模型，用那一项的配置（不再借用「主模型」的 Key）。</p>
+
+    <hr style="border:0;border-top:1px dashed var(--border-2);margin:18px 0">
+
+    <p class="hint"><b>b) 生成说明确认窗</b> —— 说明方式由组合预选，本次可改（只影响本次）：</p>
+    <div class="agent-box" style="max-width:560px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="fl" style="font-size:12.5px">当前组合</span>
+        <span class="chip" style="border-color:var(--primary);color:var(--primary)">严格评审</span>
+        <span class="hint" style="margin:0">2 模型 · 1 agent · 并行 ×3 · 仲裁</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <span class="fl" style="font-size:12.5px">本次说明方式</span>
+        <div class="seg">
+          <button type="button">模型直连</button>
+          <button type="button" class="active">本地 Agent 深读</button>
+        </div>
+        <span class="hint" style="margin:0">仅本次有效</span>
+      </div>
+      <label class="kb-toggle long" style="gap:8px;margin-top:10px">
+        <input type="checkbox" checked style="margin-top:4px">
+        <span>同时生成流程图（需要走 Agent 深读）</span>
+      </label>
+      <!-- 子选项：缩进挂在父勾选下面，父子关系一眼可见；父项关掉时整行置灰 -->
+      <label class="kb-toggle sub" style="height:auto;align-items:flex-start;gap:8px">
+        <input type="checkbox" checked style="margin-top:4px">
+        <span>文档改动也生成流程图（<code>.md</code> / <code>.mdx</code> 画的是「这份文档指向的代码链路」，可核对文档改了但代码没改的错位）</span>
+      </label>
+
+      <hr style="border:0;border-top:1px dashed var(--border-2);margin:10px 0">
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="fl" style="font-size:12.5px">本次文件过滤</span>
+        <label class="kb-toggle"><input type="checkbox"><span>跳过非代码文档</span></label>
+        <span class="chip">已记住本仓库上次的选择 · 存服务端</span>
+      </div>
+      <div class="form" style="margin-top:6px;grid-template-columns:max-content minmax(0,1fr)">
+        <span class="fl">跳过目录</span>
+        <input type="text" value="docs, vendor">
+      </div>
+      <p class="hint">这几项原来都在设置里做<b>全局默认</b>，现在只属于<b>本次比对</b>，并且<b>按仓库记在服务端</b>（<code>data/projects/&lt;repoHash&gt;.json</code>）：换仓库换一套，<b>重启服务、换浏览器、换机器都还在</b>。<br>
+        「文档改动要不要生成流程图」尤其明显 —— A 项目文档是交付物（该画），B 项目文档只是 README（画了没用还花钱）。</p>
+
+      <hr style="border:0;border-top:1px dashed var(--border-2);margin:12px 0">
+
+      <!-- 成本摊开给用户自己决定：这是取消数量上限的前提 -->
+      <div class="cost-hint bad">
+        <div class="ch-row"><span class="ch-k">评审工具</span>
+          <span class="ch-v"><b>4 个生成器</b> · 本次改动 <b>37 处 / 12 个文件</b></span></div>
+        <div class="ch-row"><span class="ch-k">请求次数</span>
+          <span class="ch-v">生成 <b>148</b> 次（4 × 37）+ 择优打分 <b>111</b> 次 ≈ <b>259 次</b></span></div>
+        <div class="ch-row"><span class="ch-k">预计费用</span>
+          <span class="ch-v"><b>¥12.48</b> <span class="chip">含 1 个本地 Agent（不计费）</span></span></div>
+        <div class="ch-row"><span class="ch-k">预计时长</span>
+          <span class="ch-v"><b>约 25~40 分钟</b><span class="chip no">Agent 要逐处起 CLI，是主要耗时</span></span></div>
+        <p class="ch-note">估算按当前分支的处数算，<b>实际会有出入</b>（模型输出长度、失败重试、Agent 返回的快慢都会影响）。
+          金额与请求数会随勾选的生成器变化 —— 减少一个模型生成器，费用大约降 1/4。</p>
+        <div class="modal-actions" style="border:0;padding:0;margin-top:10px">
+          <span class="msg" style="flex:1"></span>
+          <button class="ghost" type="button">取消</button>
+          <button class="primary" type="button">确认生成（约 ¥12.5 · 259 次请求）</button>
+        </div>
+      </div>
+    </div>
+
+    <hr style="border:0;border-top:1px dashed var(--border-2);margin:18px 0">
+
+    <p class="hint"><b>c) 按审稿意见修正</b> —— 旧版靠 <code>state.agentEnabled</code> 把 agent 单选置灰（<code>app.js:7196-7198</code>）；现在改为「池里没有可用 Agent 才置灰」：</p>
+    <div class="agent-box" style="max-width:560px">
+      <div class="hint" style="margin-top:0">共 6 处说明被审稿判为「建议改进」，将按意见逐条重写。</div>
+      <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:6px">
+        <label class="kb-toggle"><input type="radio" name="fx" checked><span>由模型重写（快）</span></label>
+        <label class="kb-toggle"><input type="radio" name="fx"><span>由本地 Agent 重写（会去读代码）</span></label>
+      </div>
+      <div class="form" style="margin-top:10px;grid-template-columns:max-content minmax(0,1fr) max-content minmax(0,1fr)">
+        <span class="fl">用哪个工具</span>
+        <select><option selected>deepseek-v3</option><option>glm-4.6</option></select>
+        <span class="fl">轮数</span>
+        <select><option selected>1</option><option>2</option></select>
+      </div>
+    </div>
+    <p class="hint">「用哪个工具」= 从工具池里选，不再隐式用「主模型」。</p>
+  </div>
+</section>
+
+<!-- ============================================================ §8 -->
+<section class="scene" id="s8">
+  <h2 class="scene-h"><span class="no">§8</span>术语对照与数据落点</h2>
+  <p class="scene-sub">术语统一是这次的一部分 —— 用户明确说过「不要出现三种叫法混用」。</p>
+
+  <div class="cap">
+    <b>一张表定死：</b>凡是对外的中文文案、按钮、提示、错误信息，只允许用「右列」这套词。
+  </div>
+
+  <table class="tb fixed">
+    <thead>
+      <tr><th style="width:32%">旧词（要删掉）</th><th style="width:20%">新词（唯一叫法）</th><th>说明</th></tr>
+    </thead>
+    <tbody>
+      <tr><td class="o">主模型 / 副模型</td><td class="n">模型</td><td>清单里的一项。没有主副。</td></tr>
+      <tr><td class="o">主 Agent / 副 Agent / 本地 code agent / 本地 agent / code agent</td><td class="n">Agent</td><td>清单里的一项。指标题与按钮文案；正文需要解释时用「本地 Agent（能读整个仓库）」一次，之后统一「Agent」。</td></tr>
+      <tr><td class="o">其它工具 / 工具池 / 清单</td><td class="n">工具池</td><td>区块标题就叫「模型与 Agent」，内部提示可以叫「工具池」。</td></tr>
+      <tr><td class="o">用本地 code agent 解读（全局开关）</td><td class="n">说明方式：模型直连 / Agent 深读</td><td>变成组合的属性 + 发起时可就地改。</td></tr>
+      <tr><td class="o">评审组合 / 组合 / 预设（preset）</td><td class="n">评审组合</td><td>界面文案一律「评审组合」；代码里 <code>preset</code> 保留不动。</td></tr>
+      <tr><td class="o">评委 / 评审器 / runner / 生成器</td><td class="n">评审工具</td><td>组合里勾中的那些项。</td></tr>
+      <tr><td class="o">桥接服务 / bridge / local-agent</td><td class="n">本地 Agent 桥接</td><td>只在「③ 高级」出现。</td></tr>
+      <tr><td class="o">主模型终审合并（仲裁文案）</td><td class="n">由「<i>某个工具名</i>」终审合并</td><td><code>detector.js:684</code> 的进度播报要把工具名念出来，不再写死「主模型」。</td></tr>
+      <tr><td class="o">默认跳过目录（设置项）</td><td class="n">本次跳过目录（确认窗内）</td><td>口径从「平台」改成「这一次比对」，按仓库记忆。</td></tr>
+      <tr><td class="o">文档改动也生成流程图（设置项）</td><td class="n">本次行为 · 文档改动也生成流程图（确认窗内，缩进挂在「同时生成流程图」下）</td><td>同上；它是流程图的子选项，不是独立开关。</td></tr>
+      <tr><td class="o">仲裁用主模型</td><td class="n">用哪个工具终审（默认 <code>models[0]</code> / 无模型时 <code>agents[0]</code>）</td><td>组合自己的属性，随组合保存。</td></tr>
+    </tbody>
+  </table>
+
+  <h4 class="sec-title" style="border-top:1px solid var(--border);margin-top:22px">数据落点：新旧字段映射</h4>
+  <table class="tb fixed">
+    <thead>
+      <tr><th style="width:36%">现在的落点</th><th style="width:36%">重构后</th><th>风险</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>settings.provider / model / baseUrl / apiKey</code>（主模型单例）</td>
+        <td class="n">迁移成 <code>reviewModels[]</code> 的一项，<code>id</code> 固定为 <code>main-model</code></td>
+        <td>组合兼容靠它。<b>保留 id 不变</b>。</td>
+      </tr>
+      <tr>
+        <td><code>settings.agentName / agentPreset / agentModel / agentEnv / agentToken / agentBridgeUrl / agentTimeoutMs</code></td>
+        <td class="n">迁移成 <code>reviewAgents[]</code> 的一项，<code>id</code> 固定为 <code>main-agent</code></td>
+        <td>同上。这几个字段本身<b>就是</b>一条 agent 配置，字段名不变即可直接搬。</td>
+      </tr>
+      <tr>
+        <td><code>settings.agentEnabled</code>（8 处依赖）</td>
+        <td class="n"><code>settings.defaultAgentId</code>（指向池里某项；空 = 不用 Agent）+ 组合的 <code>viaAgent</code></td>
+        <td>见下方「最小风险路径」。</td>
+      </tr>
+      <tr>
+        <td><code>settings.llmTimeoutMs / agentTimeoutMs</code>（全局）</td>
+        <td class="n">降级为「新建时预填值」；<code>reviewModels[].timeoutMs</code> 与 <code>reviewAgents[].timeoutMs</code> 各自生效</td>
+        <td>读侧保留（<code>resolveTimeoutMs</code> 不动），优先级变成 <b>项 &gt; 全局</b>。<code>llmChatWith(cfg)</code> 现在忽略 cfg 的超时（<code>llm.js:183</code> 注释写明），要改成读 <code>cfg.timeoutMs</code>。</td>
+      </tr>
+      <tr>
+        <td><b>无</b>（新增）</td>
+        <td class="n"><code>settings.concurrency = { model: 3, agent: 2, score: 4 }</code>（全局）</td>
+        <td>见下方「并发度为什么是全局而不是每次覆盖」。</td>
+      </tr>
+      <tr>
+        <td><code>settings.agentScript</code>（桥接脚本路径）</td>
+        <td class="n">原样保留（桥接级，一个桥接供多个 Agent 用）</td>
+        <td>无。</td>
+      </tr>
+      <tr>
+        <td><code>settings.agentSessionReuse</code>（全局会话复用）</td>
+        <td class="n">搬进<b>评审组合</b>：<code>preset.sessionReuse</code>（默认 false）；全局字段<b>降级为「新建组合时的预填值」</b></td>
+        <td>见下方「会话复用放组合之后，老值怎么办」。</td>
+      </tr>
+      <tr>
+        <td><b>localStorage</b>：<code>skipMem:&lt;repo&gt;</code> / <code>dw_fc</code> / <code>crv_preset_*</code></td>
+        <td class="n">搬进 <code>/api/project-defaults</code> 的 <code>prefs</code>（服务端 <code>data/projects/&lt;repoHash&gt;.json</code>）；localStorage 保留作离线兜底</td>
+        <td>见下方「按仓库偏好落哪里」。</td>
+      </tr>
+      <tr>
+        <td><code>settings.flowchartForDocs</code>（文档改动是否生成流程图）</td>
+        <td class="n"><b>搬进生成确认窗的「本次行为」</b>（按仓库记忆）；字段保留，只作外部触发的兜底默认</td>
+        <td>见下方「flowchartForDocs 清空还是保留」。</td>
+      </tr>
+      <tr>
+        <td><code>settings.reviewModels[] / reviewAgents[]</code></td>
+        <td class="n">原样复用，只是不再有「主项不在数组里」的例外</td>
+        <td>无结构变化。</td>
+      </tr>
+      <tr>
+        <td><code>settings.arbitratorEnabled</code>（全局开关）</td>
+        <td class="n"><b>搬进组合</b>：<code>preset.arbitrator</code>（已有）+ <b>新增 <code>preset.arbitratorTool</code></b>（= 组合内某个模型/agent 的工具 id）</td>
+        <td>全局字段降级为「老客户端兜底」，UI 不再暴露。缺 <code>arbitratorTool</code> 的旧组合回落到 <code>defaultModelId</code>，行为与现在一致。</td>
+      </tr>
+      <tr>
+        <td><code>settings.genSkipDirs / genSkipNonCode</code>（全局默认过滤）</td>
+        <td class="n"><b>从设置里删掉</b>：只保留「本次比对」口径（确认窗 + <code>readSkipMem(repo)</code> 按仓库记忆）</td>
+        <td>见下方「跳过目录删了会怎样」。</td>
+      </tr>
+      <tr>
+        <td><code>presets[].models[] / agents[] / viaAgent / arbitrator</code></td>
+        <td class="n">结构不变；新增 <code>arbitratorTool</code>（组合内工具 id）与 <code>sessionReuse</code>（布尔）</td>
+        <td>新增字段有默认值即可，老组合不受影响。</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h4 class="sec-title" style="border-top:1px solid var(--border);margin-top:22px">七条判定结论</h4>
+  <table class="tb fixed">
+    <thead>
+      <tr><th style="width:22%">问题</th><th style="width:30%">结论</th><th>理由（都是读代码得出的，不是猜的）</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>仲裁的触发门槛用「工具数」还是「模型数」？</b></td>
+        <td class="n">工具数 ≥ 2（本轮实际参与、按指纹去重后）</td>
+        <td>
+          <b>不是模型数</b>：1 模型 + 1 Agent 会对同一问题给出措辞不同的发现，<code>mergeFindings</code> 用 <code>detectedBy</code> 的 <code>+</code> 连接正是为跨评审器重复准备的，同样需要合并。<br>
+          <b>也不是现在这个 <code>mode === 'parallel'</code></b>：<code>deriveMode()</code> 要求「模型数 &amp;&amp; agent数」才算 parallel，于是 <b>2 个模型 + 0 个 agent 被判成 single → 仲裁永不触发</b>，而界面 <code>presetModeText</code> 又显示「并行 ×2」。这是现存的两个真相。<br>
+          <b>安全性</b>：<code>arbitrate()</code> 开头就有 <code>merged.length &lt; 2 → return</code> 和 <code>detectors.size &lt; 1 &amp;&amp; merged.length &lt; 3 → return</code> 两道早退，放宽门槛不会空烧钱。
+        </td>
+      </tr>
+      <tr>
+        <td><b>跳过目录删了会怎样？</b></td>
+        <td class="n">Web 端零影响；只影响「不带参数调 API/MCP」的外部触发</td>
+        <td>
+          前端的 <code>skipParams()</code>（<code>app.js:3963</code>）<b>永远显式发</b> <code>skipDirs</code> / <code>skipNonCode</code> 两个键（连空值都发），而后端 <code>api.js:449-453</code> 是「带了就用带的、没带才回落 <code>genSkipDirs</code>」。所以这两个全局默认<b>对 Web 端是死代码</b>。<br>
+          删掉后唯一变化：外部触发（<code>trigger.js:201-202</code>、MCP <code>tools.js</code>）不传这两个参数时，从「用设置里的全局默认」变成「不过滤」。要么在发布说明里写清，要么给 MCP 工具描述补默认值。<br>
+          「按仓库记忆」的逻辑完整可用：<code>readSkipMem(state.repo)</code> + <code>localStorage</code>，与设置毫无关系。
+        </td>
+      </tr>
+      <tr>
+        <td><b><code>flowchartForDocs</code> 迁移时清空还是保留？</b><br><span style="color:var(--faint)">（和上一条方向相反）</span></td>
+        <td class="n"><b>保留字段</b>、UI 不再暴露、只作外部触发的兜底默认。<br>新装用户不写这个字段（等价 <code>true</code> = 现有默认）</td>
+        <td>
+          <b>为什么和 <code>genSkipDirs</code> 的处理相反</b>：两者的「保留」失败模式不同。<br>
+          · <code>genSkipDirs</code> 保留 = 隐形地<b>少做事</b>（静默漏检查几个目录）→ 用户永远发现不了 → 必须清空。<br>
+          · <code>flowchartForDocs</code> 保留 = 隐形地<b>多做一个可选项</b>，且它的默认值 <code>true</code> 本来就是现状；清空会反过来让设过 <code>false</code> 的老用户（为了省钱关掉的）在外部触发时<b>多花钱</b>。<br>
+          而且它只在 <code>wantFc</code> 为真时才有意义（<code>explainer.js:512</code>：流程图需要「勾选 + 走 Agent 深读」两个前提），本身就是一次显式选择，不存在"悄悄改变主流程"的风险。<br>
+          实现：<code>explainer.js:513</code> → <code>payload.flowchartForDocs !== undefined ? payload.flowchartForDocs : settings.flowchartForDocs !== false</code>。
+        </td>
+      </tr>
+      <tr>
+        <td><b><code>agentSessionReuse</code> 放组合之后，老值怎么办？</b></td>
+        <td class="n"><b>不搬进组合、不清空</b>：降级为「新建组合时的预填默认值」，老组合一律归一成 <code>false</code>，配一条一次性提示</td>
+        <td>
+          <b>为什么不搬进老组合</b>：组合是「这次评审怎么跑」的完整描述，<b>不该被后台悄悄改</b> —— 尤其"复用会话"会改变输出可信度（把上一个任务的上下文带进来）。改了用户还会以为是他自己设的。<br>
+          <b>为什么不清空</b>：它现在的语义从「运行时开关」变成「新建组合的默认值」，与 <code>llmTimeoutMs</code> 同一模式 —— <b>这个值在组合编辑页里看得见</b>，不属于"隐形生效"，所以按失效方向原则可以保留。<br>
+          <b>代价要明说</b>：老用户如果原来开着全局复用，他的组合会从「复用」变「不复用」（变慢、但结论更干净）。迁移提示里必须写一句：「会话复用改为每个组合自己决定，你原来的组合默认不复用，需要的话去组合里打开」。<br>
+          <b>实现</b>：<code>normalizePreset</code> 里 <code>sessionReuse: !!src.sessionReuse</code>（缺字段 = false，天然兼容老组合）；新建组合的表单初值取 <code>settings.agentSessionReuse</code>。
+        </td>
+      </tr>
+      <tr>
+        <td><b>并发度为什么是全局、而不是每次覆盖？</b></td>
+        <td class="n"><code>settings.concurrency = { model, agent, score }</code>，默认 <code>3 / 2 / 4</code>；<b>外部触发与 MCP 不能覆盖</b></td>
+        <td>
+          <b>不放组合</b>：并发度不是「这次评审怎么评」，而是「这台机器 / 这个网关能承受多少」—— 它跟部署环境（网关限流、CPU、VPN）绑定，跟评审口径无关。放进组合会让「换个组合就突然 429」，是最难排查的一类问题。<br>
+          <b>不放 payload（不单次覆盖）</b>：同一次评审里会同时跑模型、Agent、打分三条通道，如果允许单次覆盖，就会出现「这条通道 3、那条通道 8」的半套配置，收益为零、心智负担翻倍。<br>
+          <b>agent 上限只到 4</b>：桥接是<b>单个 Node 进程</b>且 <code>ensureBridge</code> 有 <code>bridgeStarting</code> 单飞锁（<code>agent.js:132</code>），并发再大也只是在本机排队，反而多吃内存。<b>model 上限 10</b>：再高基本必被网关 429（重试风暴比慢更糟）。
+        </td>
+      </tr>
+      <tr>
+        <td><b>检测结果要不要落盘？</b></td>
+        <td class="n"><b>不落盘</b>：只在本次会话内存里；重开设置显示「未测」</td>
+        <td>
+          可用性随网络 / VPN / 网关状态变化，落盘的结论会过期，而过期的绿色勾比没有勾更危险（用户会跳过检测直接开跑）。<br>
+          折中：显示「刚检测于 10:42」，让用户自己判断新不新；不做页面级的静默刷新（那会在用户没操作时悄悄发 N 个付费请求）。
+        </td>
+      </tr>
+      <tr>
+        <td><b>按仓库的偏好（跳过目录 / 流程图 / 上次的组合）落哪里？</b></td>
+        <td class="n"><b>服务端</b>：复用已有的 <code>/api/project-defaults</code>，扩展一个 <code>prefs</code> 段。<b>不另造一套</b></td>
+        <td>
+          用户原话「这些配置默认都是落盘的吧，别下次重启就没有了」。现在这三类都在 <code>localStorage</code>：换浏览器/换机器就丢，而这恰恰是他每天在用的东西。<br>
+          <b>这个接口其实早就建好了</b>：<code>api.js:2774</code> 起 <code>data/projects/&lt;repoHash&gt;.json</code>，原子写（tmp+rename）、<code>^[0-9a-f]{12}$</code> 文件名白名单 + <code>path.resolve</code> 越界校验、服务端重算 <code>repoHash</code> 防伪造、MR 逻辑标识兼容 —— 全都做完了，<b>而且有测试守着</b>（<code>u14</code> TOOL-D13/D15/D16、<code>c16</code> TOOL-01）。<br>
+          <b>但前端一行都没调用它</b>（<code>app/public/</code> 里搜 <code>project-defaults</code> 零命中）—— 所以这次是「把一个已建好、有测试、从未接线的能力接上」，不是造新基建。
+        </td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h4 class="sec-title" style="border-top:1px solid var(--border);margin-top:22px">一键检测：后端已就绪，几乎零接口改动</h4>
+  <table class="tb fixed">
+    <thead><tr><th style="width:26%">要检测的对象</th><th style="width:30%">现成接口</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>工具池里<b>任意一个模型</b>（含未保存的新条目）</td>
+        <td class="n"><code>POST /api/llm/test</code><br><code>{ testTarget:'reviewModel', reviewModelId, provider, baseUrl, model, apiKey }</code></td>
+        <td>v2.15.15 就已经支持按 <code>reviewModelId</code> 测副模型（<code>api.js:1169-1181</code>），缺失字段才用已保存值兜底。前端显式传全字段 → <b>未保存的条目也能测</b>。返回 <code>{ok, stage, ms, error, request, response}</code>，<code>stage</code> 直接对应「未配置完整 / 网络 / HTTP / 解析」四类原因。</td>
+      </tr>
+      <tr>
+        <td>工具池里<b>任意一个 Agent</b></td>
+        <td class="n"><code>POST /api/agent/status</code><br><code>{ repo, bridgeUrl, agentOptions:{agent,preset,model,envText} }</code></td>
+        <td>本来就是「按传入配置探一次」，不需要 id（<code>api.js:2605-2622</code>）。返回每个 CLI 的 <code>available</code>，所以一键检测还能顺带发现「这个 agent 名字填了但本机没装」。</td>
+      </tr>
+      <tr>
+        <td>组合</td>
+        <td class="n">不需要检测</td>
+        <td>组合没有连接可测，它的健康度 = 引用的工具还在不在，服务端已算好 <code>preset.issues</code> → 状态徽章。保持上一轮的结论。</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="cap" style="margin-top:12px">
+    <b>所以「一键检测」= 纯前端工作量</b>：一个限流并发器 + 一列状态 + 一句统计，<b>后端零改动</b>。
+    <ul>
+      <li><b>并发</b>：模型 3 路、Agent 2 路（桥接是单进程，<code>ensureBridge</code> 已有 <code>bridgeStarting</code> 单飞锁，压太狠会互相排队）；整体同时在跑不超过 4 个。</li>
+      <li><b>成本要诚实说</b>：模型检测会各发一次最小请求（约几十 token，会计费）；Agent 检测只探 <code>/status</code>，不花钱也不消耗 CLI 额度。按钮 title 里写明。</li>
+      <li><b>失败不阻断</b>：模型的 <code>stage:'config'</code>（缺地址/缺 Key）标「未配置完整」（黄），<code>network/http</code> 标「连接失败」（红）。两者都允许保存 —— 内网网关常常要在 VPN 里才通，硬拦会让「先配后验」变成不可能。</li>
+      <li><b>已知小缺口</b>：<code>/api/agent/status</code> 出于安全<b>忽略</b> <code>body.token</code>，一律用服务端已保存的 token。所以「一条带自己 token、还没保存的 Agent」在保存前检测用的是全局 token。桥接 token 通常全局一把，影响极小，但要在注释里写清。</li>
+    </ul>
+  </div>
+
+  <h4 class="sec-title" style="border-top:1px solid var(--border);margin-top:22px">数量闸门：两个数字，两个时机，不打架</h4>
+  <table class="tb fixed">
+    <thead><tr><th style="width:16%">阈值</th><th style="width:22%">性质</th><th>发生什么</th></tr></thead>
+    <tbody>
+      <tr>
+        <td class="n">≤ 4</td><td>正常</td>
+        <td>编辑页无提示、保存直接成功。这是<b>绝大多数组合</b>的位置（多模型择优通常 3~4 个）。</td>
+      </tr>
+      <tr>
+        <td><b>5 ~ 20</b></td><td>软提示<br><span style="color:var(--faint)">（不拦）</span></td>
+        <td>① 编辑页出现琥珀色提示「已经超过 4 个了」，并给结构乘数；<br>
+        ② 点保存时<b>就地</b>出现确认条（不弹新窗）：「5 个生成器，按 100 处估约 536 次调用 / ¥18 / 40 分钟以上」，按钮变成「确认保存（5 个）」；<br>
+        ③ 确认后保存成功，无第二次打扰。</td>
+      </tr>
+      <tr>
+        <td class="o"><b>&gt; 20</b></td><td>硬拒绝</td>
+        <td>保存直接 400：「一个组合最多 20 个评审工具（当前 N 个）」。<b>不是能力限制，是防手滑</b> —— 20×100 处 ≈ 2000 次调用、数小时。</td>
+      </tr>
+      <tr>
+        <td><b>生成时</b></td><td>不再提示</td>
+        <td><b>保存时已经确认过，生成时不再弹窗</b>（否则同一个决定问两次）。<br>
+        但确认窗里的<b>成本块是常驻的</b>（请求数 / 金额 / 时长 / 按钮带金额）—— 它本身就是"再知情一次"，而且比弹窗信息更全。<br>
+        <b>老组合</b>（v2.17 存的、从没提示过）也不需要特殊处理：以前上限 6，不可能存在 &gt;20 的老数据；5~6 个的老组合在生成时会看到成本块里的真实数字。</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="cap" style="margin-top:12px">
+    <b>一句话说清两个数字的关系：</b>4 是<b>建议线</b>（告诉你"这里开始变贵了"），20 是<b>物理上限</b>（手滑的止损）。
+    两者作用在同一个时机（保存），所以不存在"先过 4 又被 20 拦"的两道门 —— <b>4 只提示、20 才拒绝</b>。
+  </div>
+
+  <h4 class="sec-title" style="border-top:1px solid var(--border);margin-top:22px">按仓库偏好落盘：复用 <code>/api/project-defaults</code></h4>
+  <table class="tb fixed">
+    <thead><tr><th style="width:30%">片段</th><th>形状 / 规则</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>文件</td>
+        <td><code>&lt;dataDir&gt;/projects/&lt;repoHash&gt;.json</code>（<code>repoHash</code> 由服务端 <code>artifacts.repoHash(repo)</code> 重算，不信客户端传值）</td>
+      </tr>
+      <tr>
+        <td>扩展后的 <code>prefs</code></td>
+        <td><code>{ skipDirs:'', skipNonCode:false, flowchart:false, flowchartForDocs:true, presetExplain:'', presetCheck:'' }</code><br>
+        <span style="color:var(--faint)">命名说明：<code>flowchart</code> = 上次「同时生成流程图」的勾选（原 <code>dw_fc</code>）；<code>flowchartForDocs</code> = 「文档改动也生成流程图」（原 <code>settings.flowchartForDocs</code>）。<b>别把这两个名字搞混</b>，它们是父子两个开关。</span></td>
+      </tr>
+      <tr>
+        <td><b>POST 必须改成「部分更新」</b></td>
+        <td>现在 <code>api.js:2836</code> 是<b>整体覆盖</b>：<code>writeOne(hash, {repo, repoHash, tools, updatedAt})</code>。直接加 <code>prefs</code> 会让「只存 prefs」的请求把 <code>tools</code> 清空、反之亦然。<br>
+        → 改成：先 <code>readOne(hash)</code>，<b>只有 <code>body</code> 里出现过的键</b>（<code>hasOwnProperty</code>）才覆盖，其余原样保留。<b>这一条不做，就是一个静默数据丢失 bug。</b></td>
+      </tr>
+      <tr>
+        <td>GET 的「没有记录」要分段 null</td>
+        <td>现在是 <code>{ tools: null }</code>；改成 <code>{ tools: null, prefs: null }</code> <b>各自独立</b> —— 某仓库可能只存过 tools 没存过 prefs，反之亦然。前端据此决定用哪一份回落。</td>
+      </tr>
+      <tr>
+        <td>服务端校验（allowlist，不 trust 客户端）</td>
+        <td><code>skipDirs</code> 字符串 trim + 长度 ≤ 1000；三个布尔 <code>!!v</code>；<code>presetExplain/presetCheck</code> 必须匹配 <code>PRESET_ID_RE</code> 否则丢弃（<b>不校验组合是否存在</b> —— 组合可能被删，前端 <code>pickPresetFallback</code> 已有三级回落）；<b>未知键一律丢弃</b>（这个文件会被客户端输入写、再读回来，必须白名单）。</td>
+      </tr>
+      <tr>
+        <td>前端读法（关键取舍）</td>
+        <td><code>readSkipMem(repo)</code> 现在是<b>同步</b>函数，被 <code>openCostModal</code> 同步调用。改成 async 会牵动一串调用点，还会让确认窗标题闪一下。<br>
+        → <b>预取</b>：切仓库 / 出 diff 成功后 <code>await ensurePrefs(repo)</code> 把整份 prefs 放进 <code>state.prefs</code>；之后 <code>readSkipMem</code> 保持同步读内存。改动最小、无闪烁。</td>
+      </tr>
+      <tr>
+        <td>迁移（localStorage → 服务端）</td>
+        <td>幂等：<code>GET</code> 回来 <code>prefs === null</code> 时，读旧 <code>localStorage</code> 值并 POST 上去；<b>不删 localStorage</b>（既当服务端不可达时的兜底，也留回滚余地）。</td>
+      </tr>
+      <tr>
+        <td>降级</td>
+        <td>服务端不可达 → 用 <code>localStorage</code>，<b>UI 不报警</b>。这是体验优化，不是核心功能，弹一条红字反而让人以为评审坏了。</td>
+      </tr>
+    </tbody>
+  </table>
+    </tbody>
+  </table>
+</section>
+
+</main>
+
+<script>
+/* ---------- 仅样张用的交互：明暗切换 ---------- */
+(function () {
+  var L = document.getElementById('btnLight'), D = document.getElementById('btnDark');
+  function set(t) {
+    document.documentElement.dataset.theme = t;
+    L.classList.toggle('on', t === 'light');
+    D.classList.toggle('on', t === 'dark');
+  }
+  L.addEventListener('click', function () { set('light'); });
+  D.addEventListener('click', function () { set('dark'); });
+  if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) set('dark');
+})();
+
+/* ---------- 仅样张用的交互：组合 chips 勾选（演示序号会重排） ---------- */
+(function () {
+  var picks = Array.prototype.slice.call(document.querySelectorAll('#s5 .tool-pick:not([data-disabled])'));
+  var ORD = ['①', '②', '③'];
+  function renumber() {
+    var i = 0;
+    picks.forEach(function (p) {
+      var ord = p.querySelector('.ord');
+      if (!ord) return;
+      if (p.classList.contains('on')) { ord.textContent = ORD[i] || '·'; i++; }
+    });
+  }
+  picks.forEach(function (p) {
+    p.style.cursor = 'pointer';
+    p.addEventListener('click', function () {
+      if (p.title) return; // 已停用的项不响应
+      p.classList.toggle('on');
+      renumber();
+    });
+  });
+})();
+
+/* ---------- 仅样张用的交互：分段控 ---------- */
+(function () {
+  document.querySelectorAll('.seg').forEach(function (seg) {
+    seg.addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (!b || b.parentNode !== seg) return;
+      seg.querySelectorAll('button').forEach(function (x) { x.classList.remove('active'); });
+      b.classList.add('active');
+    });
+  });
+})();
+</script>
+</body>
+</html>
