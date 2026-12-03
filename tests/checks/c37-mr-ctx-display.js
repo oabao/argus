@@ -124,6 +124,18 @@ function build() {
         'pick(root/argusrepo!1)=' + pick('root/argusrepo!1') + ' 源码含 lastIndexOf=' + /lastIndexOf\('!'\)/.test(src));
     }
 
+    // D7：MR 模式下配置区输入框必须被回填（否则展开就是三个空框，用户以为仓库没加载）
+    await R.checkAsync('D7 loadMr 会把 MR 的仓库/分支回填到配置区输入框',
+      /\$\('repoPath'\)\.value = \(r\.mr && r\.mr\.projectPath\)/.test(appJs) &&
+      /\$\('baseBranch'\)\.value = r\.base/.test(appJs) &&
+      /\$\('targetBranch'\)\.value = r\.target/.test(appJs),
+      '未找到回填语句');
+
+    // D8：MR 模式下配置区强制收起（不能被上次手动展开的 localStorage 拖着一直展开）
+    await R.checkAsync('D8 MR 模式下配置区一律收起（不跟随 fold.cfgManual）',
+      /const isMr = \/\^gitlab-mr:\//.test(appJs) && /if \(isMr\) \{ if \(!fold\.cfg\) setFold\('cfg', true\); \}/.test(appJs),
+      '未找到 MR 模式的折叠分支');
+
     await R.checkAsync('D5 前端读 state.base/target 的赋值点存在（接口补了字段要真被用上）',
       /state\.repo = r\.repo; state\.base = r\.base; state\.target = r\.target;/.test(appJs),
       '赋值语句缺失');

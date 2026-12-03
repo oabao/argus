@@ -282,7 +282,12 @@
   // - 工具条只在「已有 AI 产物」时收（还没生成时保留「生成 AI 说明 / AI 评审发现」主按钮可见）
   // 用户手动展开/收起过一次就不再自动干预（用户选择优先）
   function autoFoldConfig() {
-    if (!fold.cfgManual && !fold.cfg) setFold('cfg', true);
+    // v2.20.6：MR 模式下配置区没有意义（不能换仓库/分支，全由 MR 决定），
+    // 之前只要用户手动展开过一次（fold.cfgManual 存进 localStorage），之后每次进来都是展开的空表单
+    // —— 用户看到的就是「仓库路径空、两个分支空」（截图）。MR 模式一律收起。
+    const isMr = /^gitlab-mr:/.test(String(state.repo || ''));
+    if (isMr) { if (!fold.cfg) setFold('cfg', true); }
+    else if (!fold.cfgManual && !fold.cfg) setFold('cfg', true);
     if (!fold.barManual && !fold.bar && state.store && state.store.meta) setFold('bar', true);
   }
   // 配置区收起时报错也要看得见：写提示并展开
@@ -769,6 +774,21 @@
     const r = await api('/api/gitlab/open', { key });
     state.repo = r.repo; state.base = r.base; state.target = r.target;
     state.key = r.key; state.files = r.files; state.mr = r.mr;
+    // v2.20.6：把 MR 的仓库 / 分支回填到配置区。
+    // 此前 loadMr 只写 state，不回填输入框 —— 用户一旦展开配置区就看到三个空框（截图），
+    // 还会以为「仓库没加载」。MR 模式下这些框是只读展示（分支由 MR 决定，不能改）。
+    try {
+      $('repoPath').value = (r.mr && r.mr.projectPath) || repoShortName() || '';
+      $('baseBranch').value = r.base || (r.mr && r.mr.targetBranch) || '';
+      $('targetBranch').value = r.target || (r.mr && r.mr.sourceBranch) || '';
+      for (const id of ['repoPath', 'baseBranch', 'targetBranch', 'workspacePath', 'gitUrl']) {
+        const el = $(id);
+        if (el) { el.readOnly = true; el.title = 'MR 评审：仓库与分支由 Merge Request 决定，不能在这里改'; }
+      }
+      const srcLocal = $('srcLocal'), srcGit = $('srcGit');
+      if (srcLocal) srcLocal.disabled = true;
+      if (srcGit) srcGit.disabled = true;
+    } catch (e) { /* silent-ok: 回填失败不影响评审浏览 */ }
     clearForeignJobBoxes();     // v2.15.2：同上（MR 模式也走同一条渲染链路）
     resetFindingsFailureState();  // v2.16.0：同 loadDiff —— 失败摘要只属于它那次评审
     state.branches = [];
