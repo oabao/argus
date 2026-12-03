@@ -45,6 +45,8 @@ const presetCore = require('../core/presets');
 const backlink = require('../gitlab/backlink');
 // v2.20.4：一个 MR 只留一条智鉴评论（webhook / 手动回写 / 处置同步三处共用）
 const { createMrNoteStore } = require('../gitlab/mrnote');
+// v2.21.0：结论写进 MR 描述顶部（评论会被后续提交记录压到最下，描述不会）
+const mrdesc = require('../gitlab/mrdesc');
 
 // 版本号：包根目录的 VERSION（app/ 的上一级）。前端据此分辨「页面是不是旧版」。
 const APP_VERSION = (() => {
@@ -3616,9 +3618,12 @@ function createApi(deps) {
       progress
     });
     const r = await mrNoteStore.upsert(mrOf.projectId, mrOf.iid, body);
+    // v2.21.0：同时写进 MR 描述顶部的固定区块 —— 那里不会被后续提交记录挤走。
+    // 失败只记在返回值里，不影响评论与平台上的评审。
+    const descSync = await syncMRDescription(mrOf.projectId, mrOf.iid, body);
     return r.ok
-      ? { ok: true, edited: !r.created, noteId: r.noteId }
-      : { ok: false, error: r.error };
+      ? { ok: true, edited: !r.created, noteId: r.noteId, desc: descSync }
+      : { ok: false, error: r.error, desc: descSync };
   }
 
   /**
@@ -3644,6 +3649,30 @@ function createApi(deps) {
       if (t2) out.findings = t2;
     } catch (e) { /* silent-ok: 进度取不到不影响结论同步 */ }
     return out;
+  }
+
+  /**
+   * v2.21.0：把同一份结论写进 MR 描述顶部的固定区块。
+   *
+   * 为什么不用评论：GitLab MR 的讨论区是**时间正序**（旧在上、新在下），
+   * 每推一次代码就会把我们的评论往下推一格；CE 版也没有评论置顶能力。
+   * 描述区在页面最上方，且只改我们自己标记之间的内容 —— 用户正文一个字都不动。
+   */
+  async function syncMRDescription(projectId, iid, body) {
+    if (!gitlab || typeof gitlab.updateMRDescription !== 'function') {
+      return { ok: false, skipped: true, reason: '当前 GitLab 客户端不支持改描述' };
+    }
+    try {
+      const cur = await gitlab.getMR(projectId, iid);
+      const before = String((cur && cur.description) || '');
+      const after = mrdesc.applyBlock(before, body);
+      if (after === before) return { ok: true, unchanged: true };
+      await gitlab.updateMRDescription(projectId, iid, after);
+      return { ok: true, unchanged: false, hadBlock: mrdesc.hasBlock(before) };
+    } catch (e) {
+      // 权限不足 / 网络 / 描述被锁：都不影响平台上的评审结果
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
   }
 
   /**

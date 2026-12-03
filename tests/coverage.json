@@ -3554,6 +3554,18 @@
         "tests/checks/c37-mr-ctx-display.js"
       ],
       "note": "验收点 D1~D6：open 返回 base/target（老产物用 MR 分支兜底）；projectPath 从 references.full 取 `!` 前段、从 webUrl 兜底；前端不再按路径切分逻辑标识"
+    },
+    {
+      "id": "GL-16",
+      "area": "GitLab",
+      "title": "评审结论写进 MR 描述顶部固定区块（不被提交记录刷走）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c38-mr-desc-block.js"
+      ],
+      "note": "验收点 M1~M8：不动用户正文、幂等单区块、删除后可恢复、挪位置原位替换、更新失败不影响评审、评论区保留为时间流水。背景：GitLab MR 讨论区是时间正序且 CE 无置顶，评论一定会沉"
     }
   ]
 }
