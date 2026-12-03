@@ -2549,6 +2549,39 @@ function createApi(deps) {
       stampOwner(job.id);                        // v2.20（T06）
       return json(res, 200, { jobId: job.id, key: jkey });
     }
+    // v2.22.0（旅程优化 §7.5.1）：独立总览页的数据接口 —— 一次返回四段叙事、主链路、
+    // 角色分组、影响面与质量状态，全部由 journeyView 的纯函数从真实产物推导。
+    // 与 /api/journey 同权限（viewer 可读）；只读访客在 server.js 的 GUEST_READ 里放行。
+    if (req.method === 'GET' && pathname === '/api/journey/view') {
+      const key = String(q.get('key') || '');
+      if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: 'key 不合法' });
+      const store = await loadStore(key);
+      // 总览页必须自己说清「还没有内容 / 读不到东西」——
+      // 直接抛 404 的话页面只能显示一串英文，用户不知道下一步该干什么（§7.5.1 空态要求）。
+      if (!store) {
+        return json(res, 200, {
+          view: require('../engine/journeyView').buildView(null),
+          missing: true,
+          repo: '', base: '', target: '', mr: null,
+          progress: { visited: [], confirmed: [], at: null }
+        });
+      }
+      const j = store.journey || null;
+      const view = require('../engine/journeyView').buildView(j);
+      const p = store.journeyProgress || {};
+      return json(res, 200, {
+        view,
+        repo: store.repo || '',
+        base: store.base || '',
+        target: store.target || '',
+        mr: store.mr || null,
+        progress: {
+          visited: Array.isArray(p.visited) ? p.visited : [],
+          confirmed: Array.isArray(p.confirmed) ? p.confirmed : [],
+          at: p.at || null
+        }
+      });
+    }
     // 读取：journey 不存在时给 {journey:null}（前端据此显示「还没有旅程，点这里生成」）
     if (req.method === 'GET' && pathname === '/api/journey') {
       const key = String(q.get('key') || '');

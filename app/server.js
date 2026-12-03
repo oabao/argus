@@ -281,7 +281,9 @@ const GUEST_READ_APIS = new Set([
   'GET /api/jobs',
   'GET /api/files',
   'GET /api/code',
-  'GET /api/journey'
+  'GET /api/journey',
+  // v2.22.0（§7.5.1）：独立总览页的数据 —— 与 GET /api/journey 同级别的只读内容
+  'GET /api/journey/view'
 ]);
 
 function isGuestReadAllowed(method, pathname) {

@@ -196,6 +196,8 @@
           <span id="jrPatchChip" class="jr-chip warn hidden" title="模型输出漏了节点，服务端按文件与行号补齐并标为未归类">已补齐 0 处</span>
           <span id="jrManualChip" class="jr-chip warn hidden" title="你拖动过节点顺序，重新生成时会先问是否覆盖">顺序已手动调整</span>
           <span class="jr-head-acts">
+            <!-- v2.21.2（旅程优化 §7.5.1）：总览/主链路/地图必须用独立大画布，抽屉只做导航 -->
+            <button id="jrOpenFull" class="mini" type="button" title="在独立页面查看完整总览：改动思路、主链路、模块地图">完整总览</button>
             <button id="jrRegen" class="mini" type="button" title="重新生成走读旅程（已有人工顺序时会先问是否覆盖）">重新生成</button>
             <button id="jrClose" class="mini" type="button" title="收起抽屉（Esc）">收起</button>
           </span>

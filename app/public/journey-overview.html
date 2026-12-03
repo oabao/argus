@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>代码走读总览 · 智鉴 Argus</title>
+<!--
+  独立旅程总览页（设计 §7.5.1：总览 / 主链路 / 地图必须用独立 HTML 大画布，不塞进 440px 抽屉）
+
+  视觉与交互完全对齐 docs/demo-large-diff-journey.html：
+    · 顶部质量状态区（§7.5.5，每个数字带单位与上下文）
+    · 四段叙事：问题 → 办法 → 牵连 → 结果 + 复述句（§3.1）
+    · 跨模块主链路：每个节点回答 做了什么 / 解决前一步 / 给出下一步（§7.5.2）
+    · 模块卡片主文案是「改了什么」，模块名只是定位
+    · 角色分组 / 影响面 / 三种阅读模式 / 缩放式模块地图
+    · 三栏：左目录（导航）/ 中内容 / 右证据；窄屏证据栏收起
+
+  数据：GET /api/journey/view?key=... —— 服务端 journeyView.js 用纯函数从**真实产物**推导，
+  页面本身不做业务判断、不编造（§9.2 事实边界）。空态/错误态必须给出可操作指引（§7.5.1）。
+-->
+<style>
+  :root {
+    --bg:#f7f8fa; --panel:#fff; --border:#e3e6ec; --text:#1c2330; --text2:#5a6478; --muted:#8b95a8;
+    --blue:#2563eb; --blue-soft:#eef3ff; --green:#15803d; --green-soft:#ecfdf3;
+    --amber:#b45309; --amber-soft:#fff8eb; --red:#b91c1c; --red-soft:#fef2f2;
+    --purple:#7c3aed; --purple-soft:#f5f0ff; --gray:#6b7280; --gray-soft:#f3f4f6;
+    --code-bg:#0f172a; --code-text:#d6deeb;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  [data-theme="dark"] {
+    --bg:#0d1117; --panel:#161b22; --border:#263041; --text:#e6edf5; --text2:#9aa7b8; --muted:#6e7b8d;
+    --blue-soft:#14243f; --green-soft:#10281c; --amber-soft:#2c2110; --red-soft:#2d1414;
+    --purple-soft:#221636; --gray-soft:#1b2129; --code-bg:#0b0f16; --code-text:#cbd5e1;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);height:100vh;display:flex;flex-direction:column;overflow:hidden;
+       font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  header{background:var(--panel);border-bottom:1px solid var(--border);padding:12px 20px;flex-shrink:0}
+  .hdr-top{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .hdr-top h1{font-size:16px;margin:0;font-weight:650}
+  .hdr-meta{font-size:12px;color:var(--muted)}
+  .spacer{flex:1}
+  .quality{display:flex;margin-top:10px;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--bg);flex-wrap:wrap}
+  .qcell{padding:7px 14px;border-right:1px solid var(--border);min-width:0}
+  .qcell:last-child{border-right:0}
+  .qcell .qk{font-size:11px;color:var(--muted);white-space:nowrap}
+  .qcell .qv{font-size:13px;font-weight:620;white-space:nowrap}
+  .qv.good{color:var(--green)}.qv.warn{color:var(--amber)}.qv.bad{color:var(--red)}
+  .shell{flex:1;display:flex;min-height:0}
+  .nav{width:250px;background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column;flex-shrink:0;min-height:0}
+  .tabs{display:flex;border-bottom:1px solid var(--border)}
+  .tab{flex:1;padding:9px 4px;font-size:12px;text-align:center;cursor:pointer;border:0;background:transparent;
+       color:var(--text2);border-bottom:2px solid transparent;font-family:inherit}
+  .tab.on{color:var(--blue);border-bottom-color:var(--blue);font-weight:600}
+  .modes{padding:8px 10px;border-bottom:1px solid var(--border)}
+  .modes label{font-size:11px;color:var(--muted);display:block;margin-bottom:5px}
+  .seg{display:flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
+  .seg button{flex:1;padding:5px 2px;font-size:11px;border:0;background:transparent;color:var(--text2);cursor:pointer;font-family:inherit}
+  .seg button.on{background:var(--blue);color:#fff}
+  .navbody{flex:1;overflow:auto;padding:8px}
+  .center{flex:1;overflow:auto;min-width:0}
+  .evidence{width:300px;background:var(--panel);border-left:1px solid var(--border);overflow:auto;flex-shrink:0;padding:12px}
+  .evidence h3{font-size:12px;color:var(--muted);margin:0 0 8px}
+  .doc{max-width:880px;margin:0 auto;padding:22px 28px 60px}
+  .doc h2{font-size:20px;margin:0 0 6px}
+  .doc .sub{color:var(--text2);font-size:12px;margin-bottom:18px}
+  .sec{margin-bottom:26px}
+  .sec h3{font-size:13px;margin:0 0 10px;color:var(--text2);font-weight:600;letter-spacing:.04em}
+  .lede{font-size:15px;line-height:1.75}
+  .narr{position:relative;padding-left:40px}
+  .narr-h{font-size:15px;font-weight:650;margin-bottom:10px;display:flex;align-items:center;gap:10px}
+  .narr-n{width:24px;height:24px;border-radius:50%;background:var(--blue);color:#fff;font-size:12px;
+          display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;position:absolute;left:0;top:0}
+  .narr-p{font-size:13.5px;color:var(--text2);margin:8px 0}
+  .narr-goal{font-size:14px;margin:10px 0;padding:10px 14px;background:var(--blue-soft);
+             border-left:3px solid var(--blue);border-radius:0 6px 6px 0}
+  .metrics{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+  .metric{border:1px solid var(--border);border-radius:6px;padding:8px 12px;background:var(--panel);flex:1;min-width:180px}
+  .metric .mk{font-size:12px;font-weight:620;color:var(--red)}
+  .metric .md{font-size:12px;color:var(--text2)}
+  .approach{display:flex;flex-direction:column;gap:12px}
+  .ap{display:flex;gap:12px;align-items:flex-start}
+  .ap-n{width:26px;height:26px;border-radius:50%;border:1.5px solid var(--blue);color:var(--blue);
+        display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex-shrink:0}
+  .ap-t{font-size:14px;font-weight:620;margin-bottom:3px}
+  .ap-d{font-size:12.5px;color:var(--text2)}
+  .ap-links{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+  .chip{border:1px solid var(--border);background:var(--panel);color:var(--text2);border-radius:12px;
+        padding:2px 9px;font-size:11.5px;cursor:pointer;font-family:inherit;display:inline-flex;gap:5px;align-items:center}
+  .chip:hover{border-color:var(--blue);color:var(--blue)}
+  .chip.small{padding:1px 7px;font-size:11px}
+  .chip-c{color:var(--muted);font-size:10.5px}
+  .spill{display:flex;flex-direction:column;gap:9px}
+  .sp{border-left:2px solid var(--border);padding-left:12px}
+  .sp-t{font-size:13px;font-weight:600}
+  .sp-w{font-size:12.5px;color:var(--text2)}
+  .sp-links{margin-top:3px;display:flex;gap:5px;flex-wrap:wrap}
+  .ba{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .ba-col{border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--panel)}
+  .ba-h{font-size:12px;font-weight:650;margin-bottom:9px}
+  .ba-h.bad{color:var(--red)}.ba-h.good{color:var(--green)}
+  .ba-sum{font-size:12.5px;font-weight:600;margin-bottom:9px}
+  .ba-sum.bad{color:var(--red)}.ba-sum.good{color:var(--green)}
+  .ba-flow{display:flex;flex-direction:column;gap:0;align-items:stretch}
+  .ba-note{font-size:11.5px;color:var(--text2);margin-top:9px}
+  .fnode{border:1px solid var(--border);background:var(--panel);border-radius:8px;padding:8px 12px;font-size:12px;text-align:left}
+  .fnode .fk{display:block;font-size:10px;color:var(--muted)}
+  .fnode.bad{border-color:var(--red);background:var(--red-soft)}
+  .fnode.add{border-color:var(--green);background:var(--green-soft)}
+  .fnode.hl{border-color:var(--blue);background:var(--blue-soft)}
+  .v-arrow{color:var(--muted);font-size:12px;padding:1px 0 1px 14px;line-height:1.2}
+  .recap{border:1px dashed var(--purple);background:var(--purple-soft);border-radius:8px;padding:14px 16px}
+  .recap-h{font-size:11.5px;color:var(--purple);font-weight:650;margin-bottom:6px}
+  .recap-t{font-size:14px;line-height:1.7}
+  .chain{display:flex;flex-direction:column}
+  .chain-node{border:1px solid var(--border);border-radius:8px;padding:9px 12px;background:var(--panel);
+              cursor:pointer;max-width:640px}
+  .chain-node:hover{border-color:var(--blue);background:var(--blue-soft)}
+  .chain-node.hot{border-left:3px solid var(--red)}
+  .chain-hd{display:flex;align-items:center;gap:8px;margin-bottom:5px;flex-wrap:wrap}
+  .chain-i{width:20px;height:20px;border-radius:50%;background:var(--blue);color:#fff;font-size:11px;
+           display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+  .chain-t{font-size:13px;font-weight:620}
+  .chain-s{font-size:12px;color:var(--text2)}
+  .chain-m{font-size:11px;color:var(--muted);font-family:var(--mono)}
+  .chain-line{font-size:12px;color:var(--text2);margin:3px 0;padding-left:28px}
+  .cl-k{display:inline-block;font-size:10.5px;color:var(--muted);background:var(--gray-soft);
+        border-radius:3px;padding:0 5px;margin-right:6px}
+  .chain-arrow{color:var(--muted);padding:3px 0 3px 18px;font-size:13px}
+  .chain-split{font-size:11px;color:var(--muted);margin:12px 0 8px}
+  .chain-tail{display:flex;gap:8px;flex-wrap:wrap}
+  .chain-node.tail{max-width:none;min-width:118px}
+  .src-tag{font-size:10px;padding:1px 6px;border-radius:3px;border:1px solid var(--border);color:var(--muted)}
+  .src-tag.model{background:var(--purple-soft);color:var(--purple);border-color:var(--purple)}
+  .src-tag.rule{background:var(--gray-soft);color:var(--gray)}
+  .role-group{margin-bottom:18px}
+  .role-h{display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap}
+  .role-tag{font-size:11.5px;font-weight:650;padding:2px 9px;border-radius:4px}
+  .role-tag.core{background:var(--blue-soft);color:var(--blue);border:1px solid var(--blue)}
+  .role-tag.support{background:var(--gray-soft);color:var(--text2);border:1px solid var(--border)}
+  .role-tag.release{background:var(--amber-soft);color:var(--amber);border:1px solid var(--amber)}
+  .role-tag.verify{background:var(--green-soft);color:var(--green);border:1px solid var(--green)}
+  .role-c{font-size:11px;color:var(--muted)}
+  .sub2{font-size:12px;color:var(--text2);margin:-4px 0 12px}
+  .modcard{border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;
+           background:var(--panel);cursor:pointer}
+  .modcard:hover{border-color:var(--blue)}
+  .modcard.on{border-color:var(--blue);box-shadow:0 0 0 2px var(--blue-soft)}
+  .mc-hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .mc-n{font-size:12px;color:var(--muted);font-weight:700;min-width:14px}
+  .mc-title{font-size:13.5px;font-weight:650;flex:1;min-width:180px}
+  .mc-sub{font-size:11px;color:var(--muted);margin:3px 0 5px 22px}
+  .mc-row{font-size:12px;color:var(--text2);margin-top:3px}
+  .mc-k{font-size:10.5px;color:var(--muted);background:var(--gray-soft);border-radius:3px;padding:0 5px;margin-right:6px}
+  .risk{font-size:11px;padding:1px 7px;border-radius:4px;font-weight:600;white-space:nowrap}
+  .risk.high{background:var(--red-soft);color:var(--red);border:1px solid var(--red)}
+  .risk.mid{background:var(--amber-soft);color:var(--amber);border:1px solid var(--amber)}
+  .risk.low{background:var(--gray-soft);color:var(--gray);border:1px solid var(--border)}
+  .cnt{font-size:11px;color:var(--text2);background:var(--gray-soft);border-radius:10px;padding:1px 7px}
+  .risks{display:flex;flex-direction:column;gap:8px}
+  .impacts{display:flex;flex-direction:column;gap:8px}
+  .rk{border:1px solid var(--border);border-left:3px solid var(--border);border-radius:6px;padding:9px 12px;background:var(--panel)}
+  .rk.high{border-left-color:var(--red)}.rk.mid{border-left-color:var(--amber)}.rk.low{border-left-color:var(--gray)}
+  .rk-t{font-size:13px;font-weight:600;margin-bottom:3px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .rk-d{font-size:12px;color:var(--text2)}
+  .imp-dir{margin-left:auto;font-size:10.5px;color:var(--muted);border:1px solid var(--border);border-radius:3px;padding:0 5px}
+  .imp-dir.up,.imp-dir.change{color:var(--red);border-color:var(--red)}
+  .imp-dir.need{color:var(--amber);border-color:var(--amber)}
+  .imp-dir.degraded{color:var(--purple);border-color:var(--purple)}
+  .btn{border:1px solid var(--border);background:var(--panel);color:var(--text);border-radius:6px;
+       padding:5px 11px;font-size:12px;cursor:pointer;font-family:inherit}
+  .btn:hover{border-color:var(--blue);color:var(--blue)}
+  .btn.primary{background:var(--blue);color:#fff;border-color:var(--blue)}
+  .btn.primary:hover{opacity:.9;color:#fff}
+  .map{display:flex;flex-wrap:wrap;gap:6px}
+  .cell{border-radius:6px;border:1px solid var(--border);padding:6px 9px;font-size:11px;cursor:pointer;
+        background:var(--panel);display:flex;flex-direction:column;gap:2px}
+  .cell:hover{border-color:var(--blue)}
+  .cell .cn{font-weight:600;font-size:11px}
+  .cell .cc{color:var(--muted);font-size:10px}
+  .cell.high{border-color:var(--red);background:var(--red-soft)}
+  .cell.mid{border-color:var(--amber);background:var(--amber-soft)}
+  .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--text2);margin-top:10px}
+  .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px}
+  .empty{padding:40px 20px;text-align:center;color:var(--muted);font-size:13px}
+  .empty h4{font-size:15px;color:var(--text);margin:0 0 8px}
+  .empty-acts{margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  .ballast{font-size:11px;color:var(--muted);margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .ev-item{font-size:12px;padding:6px 8px;border-radius:6px;cursor:pointer;display:flex;gap:6px;align-items:flex-start}
+  .ev-item:hover{background:var(--blue-soft)}
+  .ev-item .p{font-family:var(--mono);font-size:11px;color:var(--text2);word-break:break-all}
+  .ev-item .c{color:var(--muted);font-size:11px;margin-left:auto;white-space:nowrap}
+  .steps{display:flex;flex-direction:column}
+  .step{display:flex;gap:12px;padding:9px 0 9px 14px;border-left:2px solid var(--border);
+        margin-left:6px;position:relative;cursor:pointer}
+  .step:hover{border-left-color:var(--blue)}
+  .step.on{border-left-color:var(--blue);background:var(--blue-soft);border-radius:0 6px 6px 0}
+  .step::before{content:attr(data-n);position:absolute;left:-13px;top:9px;width:22px;height:22px;border-radius:50%;
+                background:var(--panel);border:1px solid var(--border);font-size:10px;display:flex;
+                align-items:center;justify-content:center;color:var(--text2)}
+  .step.on::before{background:var(--blue);color:#fff;border-color:var(--blue)}
+  .step-t{font-size:13px;font-weight:600}
+  .step-d{font-size:12px;color:var(--text2)}
+  .step-meta{font-size:11px;color:var(--muted);margin-top:2px;font-family:var(--mono)}
+  .step-why{font-size:11.5px;color:var(--purple);margin-top:3px}
+  .diff{border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-bottom:10px}
+  .diff-h{padding:6px 10px;background:var(--gray-soft);font-size:11px;font-family:var(--mono);color:var(--text2);display:flex;gap:8px}
+  pre.code{margin:0;padding:10px 0;background:var(--code-bg);color:var(--code-text);font:12px/1.55 var(--mono);overflow-x:auto}
+  .ln{display:block;padding:0 12px;white-space:pre}
+  .ln.add{background:rgba(34,197,94,.13)}.ln.del{background:rgba(239,68,68,.13)}
+  .ln.add::before{content:'+ ';color:#4ade80}.ln.del::before{content:'- ';color:#f87171}
+  .ln.ctx::before{content:'  '}
+  .note{font-size:11.5px;color:var(--muted);margin-top:8px}
+  @media (max-width:1100px){.evidence{display:none}}
+  @media (max-width:980px){.ba{grid-template-columns:1fr}}
+  @media (max-width:900px){.nav{width:190px}.doc{padding:16px}}
+  @media (max-width:600px){
+    .shell{flex-direction:column}
+    .nav{width:100%;border-right:0;border-bottom:1px solid var(--border);max-height:230px}
+    .quality .qcell{padding:6px 9px}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="hdr-top">
+    <h1>代码走读总览</h1>
+    <span class="hdr-meta" id="hdrMeta">加载中…</span>
+    <span class="spacer"></span>
+    <button class="btn" id="btnTheme" type="button">深色</button>
+    <button class="btn" id="btnBack" type="button">回到 Diff 视图</button>
+  </div>
+  <div class="quality" id="quality"></div>
+</header>
+
+<div class="shell">
+  <aside class="nav">
+    <div class="tabs" id="tabs">
+      <button class="tab on" data-tab="overview" type="button">总览</button>
+      <button class="tab" data-tab="modules" type="button">模块</button>
+      <button class="tab" data-tab="map" type="button">地图</button>
+    </div>
+    <div class="modes">
+      <label for="modeSeg">阅读模式</label>
+      <div class="seg" id="modeSeg">
+        <button class="on" data-mode="quick" type="button">快速</button>
+        <button data-mode="standard" type="button">标准</button>
+        <button data-mode="exhaustive" type="button">穷尽</button>
+      </div>
+    </div>
+    <div class="navbody" id="navBody"></div>
+  </aside>
+  <main class="center" id="center"><div class="empty">加载中…</div></main>
+  <aside class="evidence" id="evidence"></aside>
+</div>
+
+<script>
+'use strict';
+/* ============================================================
+   页面只做排版：所有判断（叙事、主链路、角色、风险、质量）都在服务端
+   app/src/engine/journeyView.js 里算好 —— 这样总览/抽屉/导出三处口径一致，
+   也不可能出现「前端自己编一句」的情况（设计 §9.2）。
+   ============================================================ */
+const state = { tab: 'overview', mode: 'quick', moduleSel: null, theme: 'light' };
+let V = null;
+const $ = s => document.querySelector(s);
+const $id = s => document.getElementById(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const key = new URLSearchParams(location.search).get('key') || '';
+const RISK_TEXT = { high: '高风险', mid: '中风险', low: '低风险' };
+
+/* ---------- 加载 ---------- */
+async function load() {
+  if (!key) { renderFatal('缺少 key 参数', '这个页面需要从平台或 GitLab 深链打开。'); return; }
+  try {
+    const r = await fetch('/api/journey/view?key=' + encodeURIComponent(key), { credentials: 'same-origin' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { renderFatal('读取失败（' + r.status + '）', d && d.error ? d.error : '接口返回异常，请稍后重试。'); return; }
+    V = d.view || null;
+    if (!V || V.empty) {
+      renderFatal('这份评审还没有生成走读旅程',
+        d.missing ? '平台里找不到这份评审的产物：可能已被删除，或者链接过期。' : '先在平台上打开这次评审，点「走读旅程」生成一次，再回到这里。',
+        true);
+      return;
+    }
+    renderAll();
+  } catch (e) {
+    renderFatal('读取失败', e && e.message ? e.message : '网络异常，请检查平台是否在运行。');
+  }
+}
+
+function renderFatal(title, desc, isWarn) {
+  const c = $id('center');
+  c.innerHTML = `<div class="empty">
+    <h4>${esc(title)}</h4><div>${esc(desc)}</div>
+    <div class="empty-acts">
+      <button class="btn primary" id="fatalBack" type="button">回到 Diff 视图</button>
+      ${isWarn ? '' : '<button class="btn" id="fatalRetry" type="button">重试</button>'}
+    </div></div>`;
+  const b = $id('fatalBack'); if (b) b.onclick = backToDiff;
+  const r2 = $id('fatalRetry'); if (r2) r2.onclick = load;
+  $id('quality').innerHTML = '';
+  $id('hdrMeta').textContent = '—';
+  $id('evidence').innerHTML = '<h3>证据栏</h3><div class="empty">暂无可展示内容</div>';
+}
+
+function backToDiff() {
+  location.href = '/#' + (key ? '/review/' + key : '');
+}
+
+/* ---------- 质量状态区（§7.5.5，数字必须带单位与上下文）---------- */
+function renderQuality() {
+  const q = V.quality;
+  const cells = [
+    { k: '覆盖率', v: q.coverText, cls: q.coverOk ? 'good' : 'warn', tip: '每处改动都归属某个模块' },
+    { k: '有标题', v: q.namedText, cls: q.named === q.total ? 'good' : 'warn', tip: '可以定位、可以在列表里看到' },
+    { k: '有导语', v: q.whyText, cls: q.why === q.total ? 'good' : '', tip: '一句话说明「为什么先看这里」' },
+    { k: '排序来源', v: q.modeText, cls: q.mode === 'rule' ? 'warn' : 'good', tip: '顺序由谁产生' },
+    { k: '规则兜底', v: q.ruleText, cls: q.ruleCount > 0 ? 'warn' : 'good', tip: '这些处按目录与文件位置排序' },
+    { k: '降级', v: q.degradedText, cls: q.degraded ? 'warn' : 'good', tip: '降级原因（有值说明某个阶段退化）' },
+    { k: '模块', v: q.modulesText, cls: '', tip: '按模型划分或目录自动聚合' }
+  ];
+  $id('quality').innerHTML = cells.map(c =>
+    `<div class="qcell" title="${esc(c.tip)}"><div class="qk">${esc(c.k)}</div><div class="qv ${c.cls}">${esc(c.v)}</div></div>`).join('');
+  const mt = (V.at || '').replace('T', ' ').slice(0, 16);
+  $id('hdrMeta').textContent = `${V.total} 处改动 · ${V.modules.length} 个模块${mt ? ' · 生成于 ' + mt : ''}`;
+}
+
+/* ---------- 左侧导航 ---------- */
+function renderNav() {
+  const body = $id('navBody');
+  if (state.tab === 'map') {
+    body.innerHTML = mapHtml();
+  } else {
+    const list = navList();
+    body.innerHTML = list.map(m => modCard(m)).join('') +
+      (list.length < V.reading.length
+        ? `<div class="ballast">另有 ${V.reading.length - list.length} 个模块未列出
+            <button class="btn" type="button" data-mode-jump="standard" style="padding:0 6px">切到标准模式</button></div>`
+        : '');
+  }
+  body.querySelectorAll('[data-mod]').forEach(el => el.onclick = () => {
+    state.moduleSel = el.dataset.mod; renderAll();
+  });
+  body.querySelectorAll('[data-mode-jump]').forEach(el => el.onclick = () => setMode(el.dataset.modeJump));
+}
+
+function navList() {
+  if (state.tab === 'modules' || state.mode !== 'quick') return V.reading;
+  // 快速模式：高风险 + 阅读顺序前 5
+  return V.reading.filter(m => m.risk === 'high' || m.readNo <= 5);
+}
+
+// 缩放式模块地图（§7.5.2：块尺寸 = 改动量，颜色 = 风险；不许渲染成一条长列表）
+function mapHtml() {
+  const max = Math.max(...V.reading.map(m => m.count), 1);
+  return `<div class="map">` + V.reading.map(m => {
+    const w = 46 + Math.round((m.count / max) * 54);
+    return `<div class="cell ${m.risk}" data-mod="${esc(m.id)}" style="min-width:${w}px" title="${esc(m.name)}">
+      <span class="cn">${esc(m.name)}</span><span class="cc">${m.count} 处</span></div>`;
+  }).join('') + `</div>
+  <div class="legend">
+    <span><i style="background:var(--red)"></i>高风险</span>
+    <span><i style="background:var(--amber)"></i>中风险</span>
+    <span><i style="background:var(--gray)"></i>低风险</span>
+    <span>块尺寸 = 改动量</span>
+  </div>`;
+}
+
+function modCard(m) {
+  return `<div class="modcard ${state.moduleSel === m.id ? 'on' : ''}" data-mod="${esc(m.id)}">
+    <div class="mc-hd">
+      <span class="mc-n">${m.readNo}.</span>
+      <span class="mc-title">${esc(changeText(m))}</span>
+      <span class="risk ${m.risk}">${RISK_TEXT[m.risk] || m.risk}</span>
+      <span class="cnt">${m.count} 处</span>
+    </div>
+    <div class="mc-sub">${esc(m.name)} · ${m.source === 'rule' ? (m.auto ? '按目录聚合' : '规则兜底') : '模型划分'}</div>
+  </div>`;
+}
+
+// 卡片主文案（§7.5.4）：说「改了什么」，不是模块名
+function changeText(m) {
+  const s = String(m.summary || '').trim();
+  if (s && !m.auto && !m.collapsed) return s.split(/(?<=[。！？])/)[0].replace(/[。！？]$/, '');
+  return `涉及 ${m.count} 处改动，分布在 ${m.files.length || 0} 个文件`;
+}
+
+/* ---------- 中央区 ---------- */
+function renderCenter() {
+  const c = $id('center');
+  if (state.moduleSel) {
+    const m = V.modules.find(x => x.id === state.moduleSel);
+    if (m) { c.innerHTML = moduleHtml(m); return; }
+  }
+  c.innerHTML = overviewHtml();
+  bindOverview();
+}
+
+function overviewHtml() {
+  const N = V.narrative;
+  const q = V.quality;
+  const coreN = V.chain.core.length;
+  return `<div class="doc">
+    <h2>评审总览</h2>
+    <div class="sub">${V.modules.length} 个模块 · ${V.total} 处改动 · 先读思路，再看代码。</div>
+
+    <!-- ===== 第一屏：四段叙事（§3.1 L0）===== -->
+    <div class="sec narr" id="sec-problem">
+      <div class="narr-h"><span class="narr-n">1</span>这次改动解决什么问题</div>
+      <p class="lede">${esc(N.problem.head)}</p>
+      <p class="narr-p">${esc(N.problem.body)}</p>
+      <p class="narr-goal">${esc(N.problem.goal)}</p>
+      <div class="metrics">
+        ${N.problem.metrics.map(x => `<div class="metric"><div class="mk">${esc(x.k)}</div><div class="md">${esc(x.d)}</div></div>`).join('')}
+      </div>
+      ${q.degraded ? `<div class="note">本次为降级生成（${esc(q.degraded)}），受影响模块：${esc(q.affectedText)}。</div>` : ''}
+    </div>
+
+    <div class="sec narr" id="sec-approach">
+      <div class="narr-h"><span class="narr-n">2</span>这次改动采用什么办法</div>
+      ${N.approach.length ? `<div class="approach">
+        ${N.approach.map(a => `<div class="ap">
+          <div class="ap-n">${a.n}</div>
+          <div class="ap-body">
+            <div class="ap-t">${esc(a.t)}</div>
+            <div class="ap-d">${esc(a.d)}</div>
+            <div class="ap-links">${a.links.map(id => {
+              const m = V.modules.find(x => x.id === id);
+              return m ? `<button class="chip" type="button" data-chain="${esc(id)}">${esc(m.name)}<span class="chip-c">${m.count} 处</span></button>` : '';
+            }).join('')}<span class="src-tag ${a.inferred ? 'model' : 'rule'}">按改动归属推导</span></div>
+          </div>
+        </div>`).join('')}
+      </div>` : '<div class="ballast">本次没有识别出核心功能链路（模块划分可能只落在配套与验证类）。按下文的角色分组逐块确认即可。</div>'}
+    </div>
+
+    <div class="sec narr" id="sec-spillover">
+      <div class="narr-h"><span class="narr-n">3</span>为什么还改了其他地方</div>
+      ${N.spillover.length ? `<p class="narr-p">它们不是顺手改的，是被第 2 步牵连出来的：</p>
+      <div class="spill">
+        ${N.spillover.map(x => `<div class="sp">
+          <div class="sp-t">${esc(x.t)}</div>
+          <div class="sp-w">${esc(x.why)}</div>
+          <div class="sp-links">${x.links.map(id => {
+            const m = V.modules.find(y => y.id === id);
+            return m ? `<button class="chip small" type="button" data-chain="${esc(id)}">${m.count} 处</button>` : '';
+          }).join('')}</div>
+        </div>`).join('')}
+      </div>` : '<div class="ballast">本次改动没有配套模块 —— 核心链路之外没有牵连文件。</div>'}
+    </div>
+
+    <div class="sec narr" id="sec-behavior">
+      <div class="narr-h"><span class="narr-n">4</span>最终系统行为怎么变化</div>
+      <div class="ba">
+        <div class="ba-col">
+          <div class="ba-h bad">改动前</div>
+          <div class="ba-sum bad">${esc(N.behavior.before.sum)}</div>
+          <div class="ba-flow">
+            ${N.behavior.before.steps.map((n, i) => `${i ? '<span class="v-arrow">↓</span>' : ''}
+              <div class="fnode bad"><span class="fk">${esc(n.k)}</span>${esc(n.t)}</div>`).join('')}
+          </div>
+        </div>
+        <div class="ba-col">
+          <div class="ba-h good">改动后</div>
+          <div class="ba-sum good">${esc(N.behavior.after.sum)}</div>
+          <div class="ba-flow">
+            ${N.behavior.after.steps.map((n, i) => `${i ? '<span class="v-arrow">↓</span>' : ''}
+              <div class="fnode add"><span class="fk">${esc(n.k)}</span>${esc(n.t)}</div>`).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="ba-note">${esc(N.behavior.note)}</div>
+    </div>
+
+    <div class="sec recap" id="sec-recap">
+      <div class="recap-h">读完这段，你应该能复述：</div>
+      <div class="recap-t">${esc(N.recap)}</div>
+    </div>
+
+    <!-- ===== 第二屏：跨模块主链路 ===== -->
+    <div class="sec" id="sec-chain">
+      <h3>全局主链路 · 每个节点回答「做了什么 / 解决什么 / 给出什么」</h3>
+      ${V.chain.core.length ? `<div class="chain">
+        ${V.chain.core.map((n, i) => {
+          const m = V.modules.find(x => x.id === n.id);
+          return `${i ? '<div class="chain-arrow">↓</div>' : ''}
+          <div class="chain-node ${m && m.risk === 'high' ? 'hot' : ''}" data-chain="${esc(n.id)}">
+            <div class="chain-hd">
+              <span class="chain-i">${i + 1}</span>
+              <span class="chain-t">${esc(n.name)}</span>
+              ${m ? `<span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span><span class="cnt">${m.count} 处</span>` : ''}
+              <span class="src-tag ${n.whatSrc === 'model' ? 'model' : 'rule'}">${n.whatSrc === 'model' ? '模型说明' : '规则补齐'}</span>
+            </div>
+            <div class="chain-line"><span class="cl-k">做了什么</span>${esc(n.what)}</div>
+            <div class="chain-line"><span class="cl-k">解决前一步</span>${esc(n.solves)}</div>
+            <div class="chain-line"><span class="cl-k">给出下一步</span>${esc(n.gives)}</div>
+          </div>`;
+        }).join('')}
+        ${V.chain.tail.length ? `<div class="chain-split">链路上的配套与验收（不参与主流程，但缺了会出问题）</div>
+        <div class="chain-tail">${V.chain.tail.map(n => `<div class="chain-node tail" data-chain="${esc(n.id)}">
+          <div class="chain-t">${esc(n.name)}</div><div class="chain-s">${esc(n.sub)}</div>
+          <div class="chain-m">${n.count} 处</div></div>`).join('')}</div>` : ''}
+      </div>
+      <div class="legend"><span>核心 ${coreN} 个模块 · 按「谁是谁的输入」排序，不是按改动量</span>
+        <span>链路关系为按改动归属的推断，不等于编译器级调用图</span></div>`
+      : '<div class="ballast">本次没有核心功能链路模块，主链路为空 —— 请按角色分组逐块确认。</div>'}
+    </div>
+
+    <!-- ===== 第三屏：按顺序读这些模块 ===== -->
+    <div class="sec" id="sec-modules">
+      <h3>按顺序读这些模块 · 卡片写的是「改了什么」，模块名只是定位</h3>
+      <p class="sub2">顺序由依赖决定：先看谁的改动是后面改动的输入。</p>
+      ${V.roles.map(g => {
+        const shown = state.mode === 'quick' && g.role === 'support' ? g.modules.slice(0, 3) : g.modules;
+        return `<div class="role-group">
+          <div class="role-h"><span class="role-tag ${g.role}">${esc(g.label)}</span>
+            <span class="role-c">${g.count} 个模块 · ${g.hunks} 处</span></div>
+          ${shown.map((m, i) => `<div class="modcard" data-mod="${esc(m.id)}">
+            <div class="mc-hd"><span class="mc-n">${g.role === 'core' ? esc(String(m.readNo || (i + 1))) + '.' : '·'}</span>
+              <span class="mc-title">${esc(changeText(m))}</span>
+              <span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span><span class="cnt">${m.count} 处</span></div>
+            <div class="mc-sub">${esc(m.name)} · 风险依据：${esc(m.riskWhy)}</div>
+            ${m.summary ? `<div class="mc-row">${esc(m.summary)}</div>` : ''}
+          </div>`).join('')}
+          ${g.modules.length > shown.length ? `<div class="ballast">另有 ${g.modules.length - shown.length} 个 · 切到标准模式看全部</div>` : ''}
+        </div>`;
+      }).join('')}
+    </div>
+
+    <!-- ===== 第四屏：影响面 ===== -->
+    <div class="sec" id="sec-impacts">
+      <h3>主要影响面（${V.impacts.length}）· 测试与评审重点在这里</h3>
+      <div class="impacts">
+        ${V.impacts.map(x => `<div class="rk ${x.lv}">
+          <div class="rk-t"><span class="risk ${x.lv}">${RISK_TEXT[x.lv]}</span>${esc(x.t)}
+            <span class="imp-dir ${x.dir}">${esc(x.dirText)}</span></div>
+          <div class="rk-d">${esc(x.d)}</div></div>`).join('')}
+      </div>
+    </div>
+
+    <div class="sec">
+      <button class="btn primary" type="button" data-start="${esc(V.start || '')}">开始走读：${esc(startName())}</button>
+    </div>
+  </div>`;
+}
+
+function startName() {
+  const m = V.modules.find(x => x.id === V.start);
+  return m ? m.name : '第一个模块';
+}
+
+function bindOverview() {
+  const c = $id('center');
+  c.querySelectorAll('[data-chain],[data-mod]').forEach(el => el.onclick = () => {
+    const id = el.dataset.chain || el.dataset.mod;
+    if (!id) return;
+    state.moduleSel = id; renderAll();
+    c.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  c.querySelectorAll('[data-start]').forEach(el => el.onclick = () => {
+    if (!el.dataset.start) return;
+    state.moduleSel = el.dataset.start; renderAll();
+  });
+}
+
+function moduleHtml(m) {
+  const nodes = (V.nodes || {});
+  return `<div class="doc">
+    <h2>${esc(changeText(m))}</h2>
+    <div class="sub">
+      ${esc(m.name)} · ${m.count} 处改动 · ${m.files.length} 个文件 ·
+      <span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span>
+      <span class="src-tag ${m.source === 'model' ? 'model' : 'rule'}">${m.source === 'model' ? '模型划分' : (m.auto ? '按目录聚合' : '规则兜底')}</span>
+    </div>
+
+    <div class="sec">
+      <h3>这个模块在做什么</h3>
+      ${m.summary ? `<p class="lede">${esc(m.summary)}</p>` : `<div class="ballast">该模块没有生成说明（模型未覆盖），只按文件位置列出改动。</div>`}
+    </div>
+
+    <div class="sec">
+      <h3>风险与验证（为什么是「${RISK_TEXT[m.risk]}」）</h3>
+      <div class="risks"><div class="rk ${m.risk}">
+        <div class="rk-t"><span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span>风险等级判定依据</div>
+        <div class="rk-d">${esc(m.riskWhy)}</div></div></div>
+    </div>
+
+    <div class="sec">
+      <h3>走读步骤（点击定位到 Diff）</h3>
+      <div class="steps" id="stepList">
+        ${m.hunks.map((id, i) => {
+          const n = nodes[id] || {};
+          return `<div class="step" data-hunk="${esc(id)}" data-n="${i + 1}">
+            <div style="flex:1">
+              <div class="step-t">${esc(n.t || '（无标题，按文件位置排列）')}</div>
+              ${n.why ? `<div class="step-why">为什么现在看：${esc(n.why)}</div>` : ''}
+              <div class="step-meta">${esc(n.f || '')}${n.at ? ':' + esc(n.at) : ''}</div>
+            </div></div>`;
+        }).join('')}
+      </div>
+      ${m.hunks.length > 200 ? `<div class="ballast">该模块共 ${m.hunks.length} 处，已全部列出；用右侧筛选或 Ctrl+F 定位。</div>` : ''}
+    </div>
+
+    <div class="sec">
+      <button class="btn" type="button" data-back>← 回到总览</button>
+    </div>
+  </div>`;
+}
+
+/* ---------- 证据栏 ---------- */
+function renderEvidence() {
+  const e = $id('evidence');
+  if (!state.moduleSel) {
+    e.innerHTML = `<h3>证据栏</h3><div class="empty">选择一个模块后，这里列出关联文件与影响项。</div>`;
+    return;
+  }
+  const m = V.modules.find(x => x.id === state.moduleSel);
+  if (!m) { e.innerHTML = `<h3>证据栏</h3><div class="empty">未找到该模块</div>`; return; }
+  const files = m.files.slice(0, state.mode === 'exhaustive' ? 40 : 8);
+  e.innerHTML = `<h3>关联文件（${m.files.length} 个 / ${m.count} 处）</h3>
+    ${files.length ? files.map(f => `<div class="ev-item"><span class="p">${esc(f)}</span></div>`).join('')
+      : '<div class="ballast">该模块的节点没有文件位置信息</div>'}
+    ${m.files.length > files.length ? `<div class="ballast">仅显示前 ${files.length} 个 · 切到穷尽模式看全部</div>` : ''}
+    <h3 style="margin-top:18px">风险</h3>
+    <div class="rk ${m.risk}" style="padding:6px 8px">
+      <div class="rk-t" style="font-size:12px"><span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span>${esc(m.riskWhy)}</div>
+    </div>
+    <h3 style="margin-top:18px">返回</h3>
+    <button class="btn" type="button" id="evBack">回到总览</button>`;
+  const b = $id('evBack');
+  if (b) b.onclick = () => { state.moduleSel = null; renderAll(); };
+}
+
+/* ---------- 渲染总入口 ---------- */
+function renderAll() {
+  renderQuality();
+  document.querySelectorAll('#tabs .tab').forEach(t => t.classList.toggle('on', t.dataset.tab === state.tab));
+  document.querySelectorAll('#modeSeg button').forEach(b => b.classList.toggle('on', b.dataset.mode === state.mode));
+  renderNav();
+  renderCenter();
+  renderEvidence();
+  const back = $id('center').querySelector('[data-back]');
+  if (back) back.onclick = () => { state.moduleSel = null; renderAll(); };
+}
+
+function setMode(m) {
+  state.mode = m;
+  if (m === 'exhaustive') state.tab = 'modules';
+  renderAll();
+}
+
+/* ---------- 事件 ---------- */
+document.querySelectorAll('#tabs .tab').forEach(t => t.onclick = () => { state.tab = t.dataset.tab; renderAll(); });
+document.querySelectorAll('#modeSeg button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+$id('btnTheme').onclick = () => {
+  state.theme = state.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = state.theme === 'dark' ? 'dark' : '';
+  $id('btnTheme').textContent = state.theme === 'dark' ? '浅色' : '深色';
+};
+$id('btnBack').onclick = backToDiff;
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && state.moduleSel) { state.moduleSel = null; renderAll(); }
+});
+
+load();
+</script>
+</body>
+</html>

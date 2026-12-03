@@ -12085,6 +12085,12 @@
     // v2.21.1：用户点开旅程是**明确的用户意图** —— 进入 journey-open，
     // 之后卡的出现/消失都不再影响它（旧逻辑会 350ms 后把它收掉）。
     $('jrTab').addEventListener('click', () => { jrUserOpened(); jrOpen(); });
+    // v2.21.2：打开独立总览页（设计 §7.5.1 —— 大画布承载完整讲解，抽屉只做导航）
+    const fullBtn = $('jrOpenFull');
+    if (fullBtn) fullBtn.addEventListener('click', () => {
+      if (!state.key) { toast('先打开一份评审'); return; }
+      window.open('/journey-overview.html?key=' + encodeURIComponent(state.key), '_blank');
+    });
     $('jrClose').addEventListener('click', () => jrClose());
     $('jrPrev').addEventListener('click', () => jrStep(-1));
     $('jrNext').addEventListener('click', () => jrStep(1));
