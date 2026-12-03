@@ -2188,3 +2188,196 @@ details.fnd-suppressed > summary:hover { color: var(--text); }
 }
 .tool-pick.bad .tool-kind, .tool-pick.bad .preset-seq { color:var(--sev-blocker-text); }
 [data-theme="dark"] .tool-pick.bad, [data-theme="dark"] .tool-pick.on.bad { color:var(--sev-blocker-text); }
+
+/* ================= v2.20：工具池「检测状态」列 =================
+   起因（用户要求）：① 一键检测所有模型 / agent，一眼看出哪些不可用；② 添加时也能当场检测。
+   设计要点：
+   1) 检测结果**常驻**成一列 —— 原来是点完就消失的一小段文字（.rm-test-msg），5 行跑完根本
+      记不住哪行是坏的；
+   2) 芯片本身就是入口（点它 = 单独检测这一行）—— 结论和入口合成一个东西，不用记按钮在哪；
+   3) 状态是**独立 grid 列**（不塞进 .tool-acts）—— 每行是独立 grid，只有列宽写死，多行才能
+      严格纵向对齐（给 116px 固定宽，芯片 width:100% 撑满）；
+   4) 四级配色 + 一个补充级：
+        idle  未测    灰色虚线描边（虚线 = 「还没有结论」，视觉上不抢眼）
+        busy  检测中  主色淡底
+        ok    可用    绿
+        bad   不可用  红
+        warn  未配置完整 黄 —— 缺 Key 与连不上是**两类**问题，混成一种红会把排查方向带偏
+                                （与 toolUsable() 的两级口径一致）。 */
+#settingsMask .tool-row {
+  /* 最后一列（动作区）给一个**最小宽**：主行只有「始终参与」，副行是「启用 + 删除」，宽度不同 ——
+     不钉住它，1fr 的副标题列会被挤出不同宽度，状态芯片就跟着左右错开（实测差 55px）。 */
+  grid-template-columns: 56px minmax(120px, 200px) minmax(0, 1fr) 116px minmax(132px, auto);
+}
+.tool-probe {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  width: 100%; height: 26px; padding: 0 8px; box-sizing: border-box;
+  font-size: 11.5px; line-height: 1; border-radius: 999px;
+  border: 1px solid var(--border-2); background: var(--panel); color: var(--faint);
+  cursor: pointer; white-space: nowrap; overflow: hidden;
+}
+.tool-probe:hover { border-color: var(--primary); color: var(--primary); }
+.tool-probe.idle { border-style: dashed; }
+.tool-probe.busy { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
+.tool-probe.ok { border-color: transparent; background: var(--ok-soft); color: var(--ok-text); font-weight: 600; }
+.tool-probe.bad { border-color: var(--sev-blocker); background: var(--sev-blocker-soft); color: var(--sev-blocker-text); font-weight: 600; }
+.tool-probe.warn { border-color: transparent; background: var(--sev-major-soft); color: var(--sev-major); font-weight: 600; }
+.tool-probe:disabled { cursor: progress; opacity: .8; }
+.tool-probe-ms { font-weight: 400; font-size: 10.5px; opacity: .85; }
+
+/* 池子顶部：⚡ 全部检测 + 一句实时统计 */
+.pool-stats {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 2px 0 8px; font-size: 12px; color: var(--muted);
+}
+.pool-stats button.mini { margin: 0; white-space: nowrap; }
+.pool-stats .pool-stats-text { min-width: 0; }
+.pool-stats .pool-stats-text b { color: var(--ok-text); }
+.pool-stats .n-bad { color: var(--sev-blocker-text); font-weight: 600; }
+.pool-stats .n-warn { color: var(--sev-major); font-weight: 600; }
+.pool-stats .n-idle { color: var(--faint); }
+
+/* 添加表单里的「检测连接」：左边验、右边存，结论挤在中间一行（两级失败用黄 / 红区分） */
+.pool-probe-row { align-items: center; gap: 10px; }
+.pool-probe-row button.ghost { margin: 0; white-space: nowrap; }
+.pool-probe-row .pool-add-btn { margin-left: auto !important; }
+.pool-probe-msg { flex: 1 1 auto; min-width: 0; margin: 0 !important; }
+.pool-probe-msg.probe-msg-ok { color: var(--ok-text); }
+.pool-probe-msg.probe-msg-warn { color: var(--sev-major); }
+.pool-probe-msg.probe-msg-bad { color: var(--sev-blocker-text); }
+
+/* 窄屏：状态芯片独占一行（跟副标题、动作区一样整行铺开），不挤成一条 */
+@media (max-width: 760px) {
+  #settingsMask .tool-row { grid-template-columns: auto minmax(0, 1fr); }
+  #settingsMask .tool-row .tool-probe {
+    grid-column: 1 / -1; justify-self: start; width: auto; min-width: 96px;
+  }
+}
+
+/* ================= v2.19（T03b）：设置页三块重构 =================
+   ① 模型与 Agent（工具池） ② 评审组合 ③ 高级
+   为什么要新增这些类：旧样式只有「四块」时代的 .set-grid / .agent-sec，
+   新的工具池头部（+ 添加模型 / + 添加 Agent）、就地编辑卡、并发度三行格都没有样式。 */
+
+/* 区块标题里的序号 / 计数 / 角标 */
+.sec-title .no { color: var(--faint); margin-right: 4px; font-variant-numeric: tabular-nums; }
+.sec-title .cnt { color: var(--faint); font-weight: 400; margin-left: 8px; letter-spacing: 0; }
+.sec-title .tag {
+  font-size: 11px; font-weight: 400; letter-spacing: 0;
+  border: 1px solid var(--border-2); border-radius: 999px; padding: 1px 8px; margin-left: 8px;
+  color: var(--faint);
+}
+
+/* 工具池头部：左说明、右两个主操作 */
+.pool-head { display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap; margin: 2px 0 6px; }
+.pool-head > .hint { flex: 1 1 280px; min-width: 0; margin: 0; }
+.pool-acts { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.pool-acts button { margin: 0 !important; white-space: nowrap; }
+.pool-foot { margin: 6px 0 2px; }
+
+/* 就地编辑卡：设置本身已在遮罩弹窗里，再弹一层会叠成三层遮罩 */
+.edit-card {
+  margin: 10px 0 2px; padding: 10px 12px 8px;
+  border: 1px solid var(--primary); border-radius: 8px; background: var(--panel-2);
+}
+.edit-card .edit-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.edit-card .edit-head h5 { margin: 0; font-size: 12.5px; }
+.edit-card .form {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
+  gap: 6px 12px; align-items: center;
+}
+.edit-card .form .fl { white-space: nowrap; font-size: 12.5px; color: var(--muted); }
+.edit-card .form input, .edit-card .form select { margin: 0; min-width: 0; }
+.edit-card .form-2col { grid-template-columns: max-content minmax(120px, 220px); }
+@media (max-width: 760px) {
+  .edit-card .form { grid-template-columns: max-content minmax(0, 1fr); }
+}
+
+/* 子选项：缩进 + 竖线，父子关系一眼可见（父项关掉时整行置灰） */
+.kb-toggle.sub {
+  display: flex; align-items: flex-start; gap: 8px;
+  height: auto; white-space: normal; text-align: left; line-height: 1.5;
+  margin: 4px 0 0 22px; padding: 6px 10px 6px 10px;
+  border-left: 2px solid var(--border-2); border-radius: 0 6px 6px 0; background: transparent;
+}
+.kb-toggle.sub input { margin-top: 2px; }
+.kb-toggle.sub.disabled, .kb-toggle.sub:has(input:disabled) { opacity: .55; }
+
+/* 并发度三行格：左标签 / 中数字 / 右一句人话 */
+.conc-grid {
+  display: grid; grid-template-columns: max-content 92px minmax(0, 1fr);
+  gap: 8px 12px; align-items: center; margin-top: 6px;
+}
+.conc-grid .cg-l { font-size: 12.5px; color: var(--text); white-space: nowrap; }
+.conc-grid .cg-h { font-size: 12px; color: var(--faint); line-height: 1.5; }
+.conc-grid input { margin: 0; width: 100%; }
+@media (max-width: 760px) {
+  .conc-grid { grid-template-columns: max-content minmax(0, 1fr); }
+  .conc-grid .cg-h { grid-column: 1 / -1; }
+}
+
+/* 高级区小标题 */
+.adv-h { margin: 0 0 4px; font-size: 12.5px; color: var(--text); }
+
+/* 工具行 / 组合行共用的「状态」文字（组合没有可点的检测，只做纯展示） */
+.tool-en.ok { color: var(--ok-text); font-weight: 600; }
+.tool-en.bad { color: var(--sev-blocker-text); font-weight: 600; }
+.tool-kind.preset { background: var(--primary-soft); color: var(--primary); border-color: transparent; }
+
+/* 动作区现在多一个「编辑」，132px 塞不下三个控件 */
+#settingsMask .tool-row { grid-template-columns: 52px minmax(104px, 200px) minmax(0, 1fr) 96px minmax(184px, auto); }
+#settingsMask .tools-list .pool-empty { text-align: center; padding: 18px 12px; }
+#settingsMask .tools-list .pool-empty .pe-title { font-weight: 600; margin-bottom: 4px; }
+
+/* 停用 / 正在编辑的工具行：一个变淡（停用），一个加主色描边（编辑中，和下面的编辑卡呼应） */
+#settingsMask .tool-row.off .tool-name,
+#settingsMask .tool-row.off .tool-sub { opacity: .55; }
+#settingsMask .tool-row.editing { border-color: var(--primary); box-shadow: inset 3px 0 0 var(--primary); }
+#settingsMask .tool-row.bad { border-color: var(--sev-blocker); background: var(--sev-blocker-soft); }
+
+/* ================= v2.20（T06）：任务记录 —— 「进行中」小节 =================
+   为什么要独立一套类名（.task-item），不复用 .hist-item：
+   u3-history 的断言是「.hist-sub 里第一个 .hist-badge 是覆盖率」，进行中的行若也写成
+   .hist-item，状态徽章会把那条断言劫持 —— 用例不报错，只是从此测错东西（静默错判）。
+   另外两者语义本来就不同：hist-item 是「产物」（可点开恢复），task-item 是「任务」（只能看/停）。 */
+.hist-gate {
+  margin: 8px 0 4px; padding: 7px 10px; border-radius: 6px; font-size: 12.5px;
+  background: var(--sev-major-soft); color: var(--sev-major);
+  border: 1px solid var(--sev-major);
+}
+.task-sec {
+  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+  margin: 14px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border);
+}
+.task-sec:first-child { margin-top: 4px; }
+.task-sec-title { font-size: 12.5px; font-weight: 600; color: var(--text); letter-spacing: .02em; }
+.task-sec-hint { font-size: 11.5px; color: var(--faint); }
+.task-item {
+  border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+  padding: 8px 10px; margin-bottom: 8px;
+}
+.task-item.running { border-left: 3px solid var(--primary); }
+.task-item.queued { border-left: 3px solid var(--border-2); background: var(--panel-2); }
+.task-top { display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
+.task-repo { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.task-branch { color: var(--muted); font-size: 12px; }
+.task-by { color: var(--faint); font-size: 11.5px; }
+.task-time { margin-left: auto; color: var(--faint); font-size: 12px; flex-shrink: 0; }
+.task-sub { color: var(--muted); font-size: 12px; margin-top: 3px; }
+.task-item .task-stop { flex-shrink: 0; }
+/* 状态徽章 5 态：排队中（灰）/ 运行中（紫 = --ai-soft，与「AI 在做」同一套语义）/ 已完成（绿）/ 失败（红）/ 已停止（灰） */
+.task-state {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 8px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  box-sizing: border-box;
+}
+.task-state.running { background: var(--ai-soft); color: var(--ai); }
+.task-state.queued { background: var(--bg); color: var(--muted); border: 1px solid var(--border-2); }
+.task-state.done { background: var(--ok-soft); color: var(--ok-text); }
+.task-state.failed { background: var(--sev-blocker-soft); color: var(--sev-blocker-text); }
+.task-state.canceled { background: var(--bg); color: var(--faint); border: 1px solid var(--border); }
+/* 进度条：只在「能算出百分比」时出现（算不出就只写「运行中」，不编数字） */
+.task-bar {
+  margin-top: 6px; height: 4px; border-radius: 999px; background: var(--bg); overflow: hidden;
+}
+.task-bar > span { display: block; height: 100%; background: var(--primary); border-radius: 999px; transition: width .3s ease; }

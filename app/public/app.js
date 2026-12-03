@@ -54,6 +54,7 @@
     findNav: null,             // 从评审发现跳转后的导航上下文 {ids:[hunkId], i}
     src: 'local',              // v2.4：仓库来源 local（本地目录）/ git（git 地址拉到工作目录）
     wsState: null,             // v2.4：工作目录探针结果 missing/file/empty/nonempty/repo
+    prefs: null,                 // v2.19（T03b）：当前仓库的「本次偏好」（服务端 /api/project-defaults）
     reviewModelCount: 1,         // 参与并行评审的模型数（含主模型）
     reviewAgentCount: 0,         // v2.2：参与并行评审的本地 agent 数
     threads: {}, pinned: false, currentHunkId: null, currentFile: null,
@@ -85,7 +86,14 @@
     activePath: null,      // 当前选中的文件，重渲染后恢复高亮
     treeFocusKey: null,    // v2.13.0：文件树键盘焦点所在行（'file:路径' / 'dir:前缀'），重渲染后恢复
     pendingScroll: null,   // 从文件树点进来、等待加载完成后对齐的文件
-    site: null             // v2.5：/api/site/config 的快照（dataDir / defaultCodeDir 等）
+    site: null,            // v2.5：/api/site/config 的快照（dataDir / defaultCodeDir 等）
+    // v2.20：工具检测结果 —— **只在内存，绝不落盘**。
+    // key = 工具的稳定检测 id：'main-model' / 'm_xxxxxxxx' / 'main-agent' / 'a_xxxxxxxx'；
+    //   还没保存的草案用本地 key（m_new_1 / a_new_1，见 probeKey()），添加后会自动带过去。
+    // value 形如 { status:'ok'|'fail'|'running'|'idle', stage?:'config'|'network'|'http'|'parse',
+    //              ms?: number, error?: string, at?: ISO 时间, note?: string, diag?: object }
+    // 为什么不落盘：可用性随 VPN / 网关 / 本机 CLI 变化，过期的绿色勾比没有勾更危险。
+    probe: {}
   };
 
   const SEV_ORDER = ['blocker', 'major', 'minor', 'info'];
@@ -740,6 +748,9 @@
       }
       for (const k of keys) state.openFolders.add(k);
     }
+    // v2.19（T03b）：先把这个仓库的「本次偏好」拉进内存，再渲染 —— 否则首屏会按兜底值
+    // 画一遍再跳成服务端的值（排除目录的文件会先出现再消失，看着像抖动）。
+    await ensurePrefs(state.repo);
     // v2.6.30：没有差异不再只闪一条 toast —— renderDiff 会在差异区渲染完整空状态与「换个 base/target」入口
     await refreshStore();
     renderAll();
@@ -777,6 +788,7 @@
       }
       for (const k of keys) state.openFolders.add(k);
     }
+    await ensurePrefs(state.repo);
     await refreshStore();
     renderAll();
     updateReviewBar(r);
@@ -824,6 +836,8 @@
 
   function applyRepo(r) {
     state.repo = r.repo; state.branches = r.branches;
+    // v2.19（T03b）：选完仓库就预取这个仓库的偏好（不 await —— 分支下拉不该等它）
+    ensurePrefs(r.repo);
     // v2.15.53：base 默认 = 这个仓库的主分支（由服务端按 origin/HEAD → main/master → 当前分支推断），
     // 不再写死 'main'：主分支叫 master/develop 时会退化成「最近活跃分支」，而那通常正是要评的 feature。
     fillBranches($('baseBranch'), $('baseBranchOpts'), r, r.defaultBranch || 'main');
@@ -887,81 +901,220 @@
     const ok = await copyText(wx);
     toast(ok ? `微信号已复制：${wx}` : `微信号：${wx}（复制失败，请手动记录）`);
   });
-  $('btnHistClose').addEventListener('click', () => closeModal($('histMask')));
+  $('btnHistClose').addEventListener('click', () => { stopHistPoll(); closeModal($('histMask')); });
 
-  async function openHistory() {
+  // ================= v2.20（T06）：任务记录（进行中 + 已完成） =================
+  // 为什么两段共用一张列表、不用 tab：tab 会把「有个任务卡着」藏起来 —— 用户点开「任务记录」
+  // 时最想知道的就是「现在到底在跑什么、我的任务为什么还没开始」。分段标题 + 单列表，从上读到下。
+  //
+  // 【「进行中」必须用 .task-item，不能用 .hist-item】u3-history 断言「.hist-sub 里第一个
+  // .hist-badge 是覆盖率」；进行中的行若也用 .hist-item，状态徽章会劫持那条断言 ——
+  // 这是**静默错判**（用例不报错，只是从此测错东西）。所以给进行中一套独立类名。
+  let histTimer = null;
+  let histLast = null;                 // 最近一次 /api/history 的响应（行点击按 key 定位，不用下标）
+  function stopHistPoll() {
+    if (histTimer) { clearInterval(histTimer); histTimer = null; }
+  }
+  // 任务状态徽章：5 态。**「未开始」不显示**（pending 但队列里没位置 = 刚入队的一瞬，闪一下反而吓人）。
+  // 排队行**不给时间预估** —— 「约 3 分钟」会被反复打脸，只写「等前面的任务跑完就自动开始」。
+  function histTaskState(job) {
+    const st = String((job && job.status) || '');
+    if (st === 'queued' || st === 'pending') {
+      const pos = job && job.position ? ` · 第 ${job.position} 位` : '';
+      return { cls: 'queued', text: '排队中' + pos };
+    }
+    if (st === 'running') return { cls: 'running', text: '运行中' + (job && job.pct != null ? ' ' + job.pct + '%' : '') };
+    if (st === 'done') return { cls: 'done', text: '已完成' };
+    if (st === 'failed') return { cls: 'failed', text: '失败' };
+    if (st === 'canceled') return { cls: 'canceled', text: '已停止' };
+    return null;
+  }
+  // 进度百分比：从进度播报里已知的「(已处理/总数)」算 —— 算不出来就**不写数字**（不编）。
+  // 运行中最多显示 99%：最后一步还在跑时显示 100% 会让人以为卡住了。
+  function histProgressPct(progress, running) {
+    const lines = Array.isArray(progress) ? progress : [];
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = /\((\d+)\s*\/\s*(\d+)\)/.exec(String(lines[i] || ''));
+      if (!m) continue;
+      const done = Number(m[1]), total = Number(m[2]);
+      if (!total || !Number.isFinite(done)) continue;
+      const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+      // 运行中算出 100% 反而要**藏起来**：进度播报的「(1/1)」意思是「正在做第 1 个（共 1 个）」，
+      // 显示「运行中 100%」会让人以为卡住了。宁可只写「运行中」。
+      if (running && pct >= 100) return null;
+      return pct;
+    }
+    return null;
+  }
+  // 谁触发的：webhook 没有登录用户，服务端标成 gitlab-webhook —— 这里必须说人话，不能显示成用户名
+  function histByText(by) {
+    const v = String(by || '');
+    if (!v) return '';
+    if (v === 'gitlab-webhook') return 'GitLab 自动触发';
+    if (v === 'local') return '本地';
+    return v;
+  }
+  function taskItemHtml(t) {
+    const name = t.repo ? String(t.repo).split(/[/\\]/).filter(Boolean).pop() : '(未知仓库)';
+    const isMr = /^gitlab-mr:/.test(String(t.key || ''));
+    const pct = histProgressPct(t.progress, t.status !== 'queued');
+    const st = histTaskState(Object.assign({}, t, { pct: pct }));
+    const time = t.status === 'running'
+      ? (t.startedAt ? '开始于 ' + esc(fmtTime(t.startedAt)) : '')
+      : (t.createdAt ? esc(kbRelTime(t.createdAt)) : '');
+    const lastLine = t.progress && t.progress.length ? String(t.progress[t.progress.length - 1] || '') : '';
+    // 排队行不给「还有多久」的预估：说一次就错一次，只写它真正知道的事
+    const sub = t.status === 'queued'
+      ? '等前面的任务跑完就自动开始'
+      : (lastLine || '正在处理…');
+    return '<div class="task-item ' + st.cls + '" data-job="' + esc(t.jobId) + '">' +
+      '<div class="task-top">' +
+        '<span class="task-state ' + st.cls + '">' + esc(st.text) + '</span>' +
+        '<span class="task-repo" title="' + esc(t.repo) + '">' + esc(name) + '</span>' +
+        '<span class="task-branch">' + esc(t.base) + ' → ' + esc(t.target) + '</span>' +
+        (histByText(t.by) ? '<span class="task-by">' + esc(histByText(t.by)) + '</span>' : '') +
+        '<span class="task-time">' + time + '</span>' +
+        '<button class="mini task-stop" type="button" title="停止这个任务（运行中的会在当前文件处理完后停下）">停止</button>' +
+      '</div>' +
+      '<div class="task-sub">' + esc(String(sub).slice(0, 160)) + (isMr ? ' · MR 产物' : '') + '</div>' +
+      (t.status === 'running' && pct != null
+        ? '<div class="task-bar"><span style="width:' + pct + '%"></span></div>'
+        : '') +
+      '</div>';
+  }
+  // 一条已完成的产物（字段与 v2.15.x 完全一致，只多了一个状态徽章）
+  function histItemHtml(it, i) {
+    const name = it.repo ? it.repo.split(/[/\\]/).filter(Boolean).pop() : '(未知仓库)';
+    const cover = it.hunks ? `${it.covered}/${it.hunks} 处有说明` : '未记录改动数';
+    const badge = it.covered ? '' : 'none';
+    const src = (it.source && it.source.src === 'git') ? 'git' : 'local';
+    // BugFix：MR 触发产物的 repo 是「逻辑标识」而不是磁盘路径（格式 gitlab-mr:<projectId>!<iid>，
+    // 见服务端 mrRepoId），所以既不能当「本地」展示，也不能参与「路径是否存在」的判定 ——
+    // /api/history 的 repoExists 是 fs.existsSync(repo)，对这种伪路径必然 false（误报「仓库路径不存在」）。
+    const isMrRepo = /^gitlab-mr:/.test(String(it.repo || ''));
+    // v2.5：来源徽章 —— git 显示「Git · 仓库名（或 gitUrl 简写）」，本地显示「本地」，MR 显示「MR !iid」
+    const gitLabel = (name && name !== '(未知仓库)') ? name : (gitUrlShort(it.source && it.source.gitUrl) || '仓库');
+    const mrIid = (it.mr && it.mr.iid) ? String(it.mr.iid) : '';
+    const srcBadge = isMrRepo
+      ? `<span class="src-badge mr" title="${esc(it.repo)}">MR${mrIid ? ' !' + esc(mrIid) : ''}</span>`
+      : (src === 'git'
+        ? `<span class="src-badge git" title="${esc((it.source && it.source.gitUrl) || '')}">Git · ${esc(gitLabel)}</span>`
+        : '<span class="src-badge local">本地</span>');
+    // git 来源即使目录被删了也能按原地址重新克隆，所以不算 disabled；本地来源则必须路径还在；
+    // MR 产物没有本地路径，恢复时走 /api/gitlab/open（按产物 key 重新拉 diff），永远可点
+    const canRestore = isMrRepo || !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
+    // T02：MR 触发任务在历史里展示 MR 标题 / 负责人 / 打开链接；悬停展示注入背景
+    const mr = it.mr || null;
+    const isMr = !!(mr && (mr.title || mr.webUrl));
+    const mrTitle = mr ? String(mr.title || '') : '';
+    const mrAuthor = mr && mr.author ? String(mr.author).replace(/^@/, '') : '';
+    const mrWebUrl = mr && mr.webUrl ? String(mr.webUrl) : '';
+    // 背景优先展示 T01 落库的 mr.background，其次回退作者 intent（旧产物），都没有则不展示
+    const hoverBg = (((mr && mr.background) ? String(mr.background).trim() : '') || String(it.intent || '').trim()).slice(0, 500);
+    const mrBlock = isMr
+      ? '<span class="hist-mr-badge">' +
+          `<span class="mr-title">${esc(mrTitle)}</span>` +
+          (mrAuthor ? `<span class="mr-author">@${esc(mrAuthor)}</span>` : '') +
+        '</span>' +
+        (mrWebUrl ? `<a class="mr-link" href="${esc(mrWebUrl)}" target="_blank" rel="noopener noreferrer">打开 MR</a>` : '')
+      : '';
+    // v2.20：最近一条任务的状态徽章放在 .hist-top（**不能放 .hist-sub** ——
+    // 那里第一个 .hist-badge 必须是覆盖率，u3-history 按这个口径断言）
+    // 已完成小节里只标「失败 / 已停止」——「运行中 / 排队中」在上面那一节已经说过了，
+    // 这里再标一遍会让同一条比对在两处各出现一次（用户会以为有两条）。
+    const jst = histTaskState(it.job);
+    const stateBadge = jst && (jst.cls === 'failed' || jst.cls === 'canceled')
+      ? `<span class="task-state ${jst.cls}">${esc(jst.text)}</span>` : '';
+    const failWhy = it.job && it.job.status === 'failed' && it.job.error ? String(it.job.error) : '';
+    // v2.15.52：data-key 供删除定位；行尾给一个「删除」入口（用户实测：历史只能增不能删）
+    return '<div class="hist-item' + (canRestore ? '' : ' disabled') + '" data-idx="' + i + '" data-key="' + esc(it.key || '') + '"' +
+      (isMr && hoverBg ? ` title="${esc(hoverBg)}"` : '') + '>' +
+      '<div class="hist-top">' +
+        stateBadge +
+        srcBadge +
+        mrBlock +
+        `<span class="hist-repo" title="${esc(it.repo)}">${esc(name)}</span>` +
+        `<span class="hist-branch">${esc(it.base)} → ${esc(it.target)}</span>` +
+        `<span class="hist-time">${esc(fmtTime(it.openedAt) || '')}</span>` +
+        '<button class="mini hist-del" type="button" title="删除这条历史（含说明、检查发现、评论与流程图），不影响其它历史">删除</button>' +
+      '</div>' +
+      '<div class="hist-sub">' +
+        `<span class="hist-badge ${badge}">${esc(cover)}</span>` +
+        (it.generatedAt ? `<span>生成于 ${esc(fmtTime(it.generatedAt))}</span>` : '<span>尚未生成说明</span>') +
+        (it.files !== null && it.files !== undefined ? `<span>${it.files} 个文件</span>` : '') +
+        (failWhy ? `<span class="hist-badge warn">上次失败：${esc(failWhy.slice(0, 120))}</span>` : '') +
+        // MR 产物的 repo 不是磁盘路径，任何「路径不存在」的提示对它都是误报 → 一律不显示
+        (it.repoExists || isMrRepo ? '' : (src === 'git'
+          ? '<span class="hist-badge warn">仓库目录已不存在，将重新拉取</span>'
+          : '<span class="hist-badge warn">仓库路径不存在</span>')) +
+      '</div></div>';
+  }
+  // 页头一行：网关繁忙度。只在**真在排队**或接近上限时出现 —— 平时不占地方，也不制造焦虑。
+  function renderHistGate(gate) {
+    const el = $('histGate');
+    if (!el) return;
+    const parts = [];
+    const one = (label, g) => {
+      if (!g) return;
+      if (!g.waiting && !(g.max && g.inflight >= g.max)) return;
+      parts.push(`${esc(label)}：${g.inflight}/${g.max} 在跑` + (g.waiting ? `，${g.waiting} 个在排队` : ''));
+    };
+    one('模型网关', gate && gate.llm);
+    one('本机 Agent', gate && gate.agent);
+    if (!parts.length) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    el.classList.remove('hidden');
+    // 队列本身的排队也要说（任务级排队与请求级排队是两件事，用户经常混）
+    el.innerHTML = '⚠ 系统正忙 —— ' + parts.join('；') +
+      '。排队是正常的，不会丢任务；等太久可以先去处理别的事。';
+  }
+  function renderHistoryModal(r) {
+    histLast = r || null;
     const list = $('histList');
-    list.innerHTML = '<div class="empty">读取中…</div>';
-    openModal($('histMask'));
-    let r;
-    try { r = await api('/api/history'); }
-    catch (e) { list.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`; return; }
-    if (!r.items.length) {
-      list.innerHTML = '<div class="empty">还没有历史记录。加载仓库并查看差异后，这里会自动出现。</div>';
+    const items = (r && r.items) || [];
+    const active = (r && r.active) || [];
+    renderHistGate(r && r.gate);
+    if (!items.length && !active.length) {
+      list.innerHTML = '<div class="empty">还没有任务记录。加载仓库并查看差异后，这里会自动出现。</div>';
       return;
     }
-    list.innerHTML = r.items.map((it, i) => {
-      const name = it.repo ? it.repo.split(/[/\\]/).filter(Boolean).pop() : '(未知仓库)';
-      const cover = it.hunks ? `${it.covered}/${it.hunks} 处有说明` : '未记录改动数';
-      const badge = it.covered ? '' : 'none';
-      const src = (it.source && it.source.src === 'git') ? 'git' : 'local';
-      // BugFix：MR 触发产物的 repo 是「逻辑标识」而不是磁盘路径（格式 gitlab-mr:<projectId>!<iid>，
-      // 见服务端 mrRepoId），所以既不能当「本地」展示，也不能参与「路径是否存在」的判定 ——
-      // /api/history 的 repoExists 是 fs.existsSync(repo)，对这种伪路径必然 false（误报「仓库路径不存在」）。
-      const isMrRepo = /^gitlab-mr:/.test(String(it.repo || ''));
-      // v2.5：来源徽章 —— git 显示「Git · 仓库名（或 gitUrl 简写）」，本地显示「本地」，MR 显示「MR !iid」
-      const gitLabel = (name && name !== '(未知仓库)') ? name : (gitUrlShort(it.source && it.source.gitUrl) || '仓库');
-      const mrIid = (it.mr && it.mr.iid) ? String(it.mr.iid) : '';
-      const srcBadge = isMrRepo
-        ? `<span class="src-badge mr" title="${esc(it.repo)}">MR${mrIid ? ' !' + esc(mrIid) : ''}</span>`
-        : (src === 'git'
-          ? `<span class="src-badge git" title="${esc((it.source && it.source.gitUrl) || '')}">Git · ${esc(gitLabel)}</span>`
-          : '<span class="src-badge local">本地</span>');
-      // git 来源即使目录被删了也能按原地址重新克隆，所以不算 disabled；本地来源则必须路径还在；
-      // MR 产物没有本地路径，恢复时走 /api/gitlab/open（按产物 key 重新拉 diff），永远可点
-      const canRestore = isMrRepo || !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
-      // T02：MR 触发任务在历史里展示 MR 标题 / 负责人 / 打开链接；悬停展示注入背景
-      const mr = it.mr || null;
-      const isMr = !!(mr && (mr.title || mr.webUrl));
-      const mrTitle = mr ? String(mr.title || '') : '';
-      const mrAuthor = mr && mr.author ? String(mr.author).replace(/^@/, '') : '';
-      const mrWebUrl = mr && mr.webUrl ? String(mr.webUrl) : '';
-      // 背景优先展示 T01 落库的 mr.background，其次回退作者 intent（旧产物），都没有则不展示
-      const hoverBg = (((mr && mr.background) ? String(mr.background).trim() : '') || String(it.intent || '').trim()).slice(0, 500);
-      const mrBlock = isMr
-        ? '<span class="hist-mr-badge">' +
-            `<span class="mr-title">${esc(mrTitle)}</span>` +
-            (mrAuthor ? `<span class="mr-author">@${esc(mrAuthor)}</span>` : '') +
-          '</span>' +
-          (mrWebUrl ? `<a class="mr-link" href="${esc(mrWebUrl)}" target="_blank" rel="noopener noreferrer">打开 MR</a>` : '')
-        : '';
-      // v2.15.52：data-key 供删除定位；行尾给一个「删除」入口（用户实测：历史只能增不能删）
-      return '<div class="hist-item' + (canRestore ? '' : ' disabled') + '" data-idx="' + i + '" data-key="' + esc(it.key || '') + '"' +
-        (isMr && hoverBg ? ` title="${esc(hoverBg)}"` : '') + '>' +
-        '<div class="hist-top">' +
-          srcBadge +
-          mrBlock +
-          `<span class="hist-repo" title="${esc(it.repo)}">${esc(name)}</span>` +
-          `<span class="hist-branch">${esc(it.base)} → ${esc(it.target)}</span>` +
-          `<span class="hist-time">${esc(fmtTime(it.openedAt) || '')}</span>` +
-          '<button class="mini hist-del" type="button" title="删除这条历史（含说明、检查发现、评论与流程图），不影响其它历史">删除</button>' +
-        '</div>' +
-        '<div class="hist-sub">' +
-          `<span class="hist-badge ${badge}">${esc(cover)}</span>` +
-          (it.generatedAt ? `<span>生成于 ${esc(fmtTime(it.generatedAt))}</span>` : '<span>尚未生成说明</span>') +
-          (it.files !== null && it.files !== undefined ? `<span>${it.files} 个文件</span>` : '') +
-          // MR 产物的 repo 不是磁盘路径，任何「路径不存在」的提示对它都是误报 → 一律不显示
-          (it.repoExists || isMrRepo ? '' : (src === 'git'
-            ? '<span class="hist-badge warn">仓库目录已不存在，将重新拉取</span>'
-            : '<span class="hist-badge warn">仓库路径不存在</span>')) +
-        '</div></div>';
-    }).join('');
+    const html = [];
+    if (active.length) {
+      // 提示只在真有排队时才写：一个都没有却讲「位置会前进」，等于废话占地方
+      const hasQueued = active.some(t => t.status === 'queued');
+      html.push(`<div class="task-sec"><span class="task-sec-title">进行中 · ${active.length}</span>` +
+        (hasQueued ? '<span class="task-sec-hint">排队中的位置会随前面的任务完成自动前进</span>' : '') + '</div>');
+      active.forEach(t => html.push(taskItemHtml(t)));
+    }
+    if (items.length) {
+      html.push(`<div class="task-sec"><span class="task-sec-title">已完成 · ${items.length}</span></div>`);
+      html.push(items.map((it, i) => histItemHtml(it, i)).join(''));
+    }
+    list.innerHTML = html.join('');
+    // 停止任务：走既有的 /api/job/cancel（运行中的会在文件间优雅停下，不留半截产物）
+    list.querySelectorAll('.task-stop').forEach(btn => {
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const item = btn.closest('.task-item');
+        const jobId = item ? item.getAttribute('data-job') : '';
+        if (!jobId) return;
+        btn.disabled = true;
+        try {
+          // 契约是 {id}（不是 jobId）—— 照 /api/job/cancel 的既有形状发，别自造字段
+          await api('/api/job/cancel', { id: jobId });
+          toast('已请求停止：在当前文件处理完后停下（已生成的部分保留）');
+          await refreshHistory();
+        } catch (e) {
+          btn.disabled = false;
+          toast('停止失败：' + (e.message || e));
+        }
+      });
+    });
     // v2.15.52：删除一条历史 —— 先问一句（说清删什么），再调既有 /api/store/clear
     list.querySelectorAll('.hist-del').forEach(btn => {
       btn.addEventListener('click', async (ev) => {
         ev.stopPropagation();                     // 不要顺带触发整行的「恢复」
         const item = btn.closest('.hist-item');
-        const it = item ? r.items[Number(item.getAttribute('data-idx'))] : null;
+        const it = item ? items[Number(item.getAttribute('data-idx'))] : null;
         if (!it) return;
         const name = it.repo ? it.repo.split(/[/\\]/).filter(Boolean).pop() : '(未知仓库)';
         const okDel = confirm('删除这条历史？\n\n' + name + '：' + (it.base || '?') + ' → ' + (it.target || '?') +
@@ -972,8 +1125,8 @@
           await api('/api/store/clear', { key: it.key });
           item.remove();
           toast('已删除这条历史');
-          if (!list.querySelector('.hist-item')) {
-            list.innerHTML = '<div class="empty">还没有历史记录。加载仓库并查看差异后，这里会自动出现。</div>';
+          if (!list.querySelector('.hist-item') && !list.querySelector('.task-item')) {
+            list.innerHTML = '<div class="empty">还没有任务记录。加载仓库并查看差异后，这里会自动出现。</div>';
           }
         } catch (e) {
           btn.disabled = false;
@@ -987,16 +1140,41 @@
     });
     list.querySelectorAll('.hist-item').forEach(el => {
       el.addEventListener('click', () => {
-        const it = r.items[+el.dataset.idx];
+        const it = items[+el.dataset.idx];
         const src = (it && it.source && it.source.src === 'git') ? 'git' : 'local';
         // BugFix：MR 产物没有本地 repo 路径，不能只看 repoExists（恒 false 会让整行永远不可点）
         const isMrRepo = /^gitlab-mr:/.test(String((it && it.repo) || ''));
         const canRestore = it && (isMrRepo || it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl)));
         if (!canRestore) return;
+        stopHistPoll();
         closeModal($('histMask'));
         restoreFromHistory(it);
       });
     });
+  }
+  async function refreshHistory() {
+    const list = $('histList');
+    let r;
+    try { r = await api('/api/history'); }
+    catch (e) { list.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`; return; }
+    renderHistoryModal(r);
+    // 有任务在跑/排队时每 3 秒刷一次：进度与排队位置要能自己往前走（用户不该反复重开窗口）
+    const busy = ((r && r.active) || []).length > 0;
+    if (busy && !histTimer) {
+      histTimer = setInterval(() => {
+        if ($('histMask').classList.contains('hidden')) { stopHistPoll(); return; }
+        refreshHistory();
+      }, 3000);
+    } else if (!busy) {
+      stopHistPoll();
+    }
+  }
+  async function openHistory() {
+    const list = $('histList');
+    stopHistPoll();
+    list.innerHTML = '<div class="empty">读取中…</div>';
+    openModal($('histMask'));
+    await refreshHistory();
   }
 
   // 分支下拉回填 + 重新看差异（历史恢复的最后一步，git/local 共用）
@@ -1267,18 +1445,17 @@
     return { hit, total };
   }
 
-  // v2.9.8：当前生效的排除清单 = 仓库记忆 ∪ 设置默认（与生成/检查确认窗同口径）
+  // v2.9.8：当前生效的排除清单 = 本仓库记住的清单（服务端 prefs，localStorage 兜底）
   // v2.14.3：条目既可以是目录（前缀匹配）也可以是单个文件（精确匹配，如仓库根下的 CLAUDE.md）。
   //          加一层按「原始字符串」索引的缓存 —— diff 渲染时每个文件都要判一次，几千文件下
   //          逐次读 localStorage + split 会明显拖慢首屏。
+  // v2.19（T03b）：不再并上 settings.genSkipDirs（全局默认已废，口径改为「本次比对」）。
   let skipListCache = { sig: null, list: [] };
   function skipDirList() {
-    let raw = '';
-    try { raw = localStorage.getItem(skipMemKey(state.repo)) || ''; } catch (e) { raw = ''; }
-    const defRaw = String((settingsCache && settingsCache.genSkipDirs) || '');
-    const sig = String(state.repo || '') + '\u0000' + raw + '\u0000' + defRaw;
+    const list0 = readSkipMem(state.repo);
+    const sig = String(state.repo || '') + '\u0000' + list0.join(',');
     if (skipListCache.sig === sig) return skipListCache.list;
-    const list = [...new Set([...parseDirText(raw), ...parseDirText(defRaw)])];
+    const list = [...new Set(list0)];
     skipListCache = { sig, list };
     return list;
   }
@@ -3869,9 +4046,11 @@
   // 规则：设置里开了本地 agent 就默认 agent 深读；流程图默认跟上次勾选，本评审已有流程图产物时默认重建。
   function fcDefaultOn() {
     const hasFc = !!(state.store && state.store.flowcharts && Object.keys(state.store.flowcharts).length);
-    let on = hasFc;
-    try { const saved = localStorage.getItem('dw_fc'); if (saved !== null) on = saved === '1'; } catch (e) { /* 隐私模式忽略 */ }
-    return on;
+    // v2.19（T03b）：按仓库记（服务端 prefs，localStorage 兜底）。本评审已有流程图产物时默认重建。
+    const saved = prefsLsGet(fcLsKey(prefsRepoNow())) !== null
+      ? prefsLsGet(fcLsKey(prefsRepoNow())) : prefsLsGet(LEGACY_FC_KEY);
+    if (saved !== null && !prefsLive()) return saved === '1';
+    return prefsLive() ? !!prefsState.data.flowchart : hasFc;
   }
   function genPrefs() {
     const viaAgent = !!state.agentEnabled;
@@ -3902,9 +4081,11 @@
     $('scopeGroup').classList.toggle('hidden', fixedOnly);
     // v2.9.0：过滤对「用户已显式圈定文件」无意义，隐藏；否则预填设置默认值
     $('skipGroup').classList.toggle('hidden', fixedOnly);
-    $('chkSkipNonCode').checked = !!(settingsCache && settingsCache.genSkipNonCode);
-    // v2.9.7：优先用「这个仓库上次的排除目录」（重跑不用重选），其次才是设置默认
-    $('txtSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
+    // v2.19（T03b）：这一次比对的过滤项按仓库记在服务端（prefs），localStorage 只做离线兜底。
+    // 全局默认（settings.genSkipNonCode / genSkipDirs）已废 —— 它会让 A 项目该跳的目录在 B 项目静默生效。
+    $('chkSkipNonCode').checked = fcPrefsBool('skipNonCode');
+    $('txtSkipDirs').value = readSkipMem(state.repo).join(', ');
+    syncSkipMemChip('skipMemChip');
     $('skipNote').textContent = '';
     // v2.10.0：预填上次填过的「本次改动背景」（本评审产物里的优先，其次按仓库记的草稿）
     $('genIntent').value = String((state.store && state.store.meta && state.store.meta.intent)
@@ -3923,7 +4104,7 @@
       renderPresetPicker('explain');
       renderPresetSummary('explain');
       renderPresetWarn();
-      const memId = lsReadStr(PRESET_LS.explain);
+      const memId = presetMemRead('explain');
       const cur = presetById(state.genPresetId);
       $('genDefaultChip').classList.toggle('hidden', !(memId && cur && cur.id === memId));
       // 说明侧没有组合 / 组合失效 → 弹窗内也要有一句「去哪修」，不能只靠工具条徽章
@@ -3938,7 +4119,10 @@
     lastPriceNote = '';
     syncFcRow(); // v2.6：流程图只在勾了本地 Agent 时可用
     // v2.6.31：流程图勾选记忆上次选择；本评审已有流程图产物时默认重建（保持覆盖语义）
+    // v2.19（T03b）：文档流程图是它的子选项，跟着这个仓库上次的选择走
+    if ($('chkFcDocs')) $('chkFcDocs').checked = fcDocsMemRead();
     if (hasAgentPick()) { $('chkFlowchart').checked = fcDefaultOn(); updateFcNote(); }
+    syncFcDocsRow();
     syncScopeNote();
     // v2.15.0：有 git 知识库来源时提示「会先同步到目标分支」（异步补上，不阻塞确认窗打开）
     syncKbGitHint();
@@ -3963,7 +4147,19 @@
     if ($('skipGroup').classList.contains('hidden')) return { skipDirs: [], skipNonCode: false };
     return { skipDirs: $('txtSkipDirs').value.trim(), skipNonCode: $('chkSkipNonCode').checked };
   }
-  $('chkSkipNonCode').addEventListener('change', () => { refreshCostEstimate(); updateFcNote(); });
+  // 「已记住本仓库上次的选择 · 存服务端」这句在离线时不能撒谎：服务端不可达就如实说只记在本机。
+  function syncSkipMemChip(id) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = prefsLive()
+      ? '已记住本仓库上次的选择 · 存服务端'
+      : '本机记住上次的选择（服务端暂不可达）';
+  }
+  $('chkSkipNonCode').addEventListener('change', () => {
+    // v2.19（T03b）：按仓库记住（服务端 prefs）—— 「这个仓库跳过非代码文档」是这一次比对的口径
+    if (prefsState.repo) postPrefs({ skipNonCode: !!$('chkSkipNonCode').checked });
+    refreshCostEstimate(); updateFcNote();
+  });
   $('txtSkipDirs').addEventListener('change', () => {
     // v2.9.7：手输也记住（下次同仓库自动带出）
     writeSkipMem(state.repo, parseDirText($('txtSkipDirs').value));
@@ -3972,6 +4168,7 @@
   });
 
   // 估价区渲染（正常 / 组合失效 / 其它失败 三种形态各说各的话）
+  let lastCostBrief = null;   // { calls, cost, mins }：确认窗最近一次估价摘要（按钮文案用）
   function paintCost(est, err) {
     if (err) {
       const d = (err && err.data) || {};
@@ -3989,11 +4186,23 @@
       return;
     }
     const e = est;
+    // v2.19（T05）：成本摊开成「调用次数 / 费用 / 时长（区间）」三行 ——
+    // 用户真正能感知的是"跑多久、点几次、多少钱"，只说 token 他没法判断要不要继续。
+    const calls = e && e.estCalls;
+    const mins = e && e.estMinutes;
+    const minsText = mins
+      ? (mins.max >= 60 ? `${Math.floor(mins.min / 60)}~${Math.ceil(mins.max / 60)} 小时` : `${mins.min}~${mins.max} 分钟`)
+      : '';
+    lastCostBrief = calls ? { calls: calls.total, cost: e.estCost, mins: minsText } : null;
     $('costBody').innerHTML = e && e.fileCount ? (
-      `<div>文件数：<b>${e.fileCount}</b> · 改动处：<b>${e.totalHunks}</b></div>` +
+      `<div>文件数：<b>${e.fileCount}</b> · 改动处：<b>${e.totalHunks}</b>`
+        + (e.generatorCount ? ` · 生成器：<b>${e.generatorCount}</b> 个` : '') + '</div>' +
       `<div>预估输入：<b>${fmtTok(e.totalIn)}</b> token · 预估输出：<b>${fmtTok(e.totalOut)}</b> token</div>` +
-      `<div>预估费用：<b>≈ ¥${e.estCost}</b>${state.useKb ? '（已含知识库检索片段）' : ''}</div>`
+      `<div>预估费用：<b>≈ ¥${e.estCost}</b>${state.useKb ? '（已含知识库检索片段）' : ''}</div>` +
+      (calls ? `<div>请求次数：生成 <b>${calls.generate}</b> + 打分/核查 <b>${calls.score}</b> = <b>${calls.total}</b> 次</div>` : '') +
+      (minsText ? `<div>预计时长：<b>${minsText}</b><span class="hint" style="margin-left:6px">（区间，不是承诺：单次 Agent 调用 5s~3min 都正常）</span></div>` : '')
     ) : '<div>暂无差异，无法估算。</div>';
+    syncCostGoLabel();
     $('skipNote').textContent = (e && e.skipNote) || '';
     lastPriceNote = e ? e.priceNote : '';
     $('costNote').textContent = costNoteText();
@@ -4030,19 +4239,20 @@
 
     if (fixedHunks && fixedHunks.length) {
       api('/api/estimate', {
-        repo: state.repo, base: state.base, target: state.target, useKb: state.useKb,
+        repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, kind: 'explain',
         paths: fixed && fixed.length ? fixed : null, hunkIds: fixedHunks, ...presetP, ...mrParm
       }).then(draw).catch(err => draw(null, err));
       return;
     }
     if (fixed && fixed.length) {
       api('/api/estimate', {
-        repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: fixed, ...presetP, ...mrParm
+        repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, kind: 'explain',
+        paths: fixed, ...presetP, ...mrParm
       }).then(draw).catch(err => draw(null, err));
       return;
     }
     if (scope === 'all') {
-      api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, ...skip, ...presetP, ...mrParm })
+      api('/api/estimate', { repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, kind: 'explain', ...skip, ...presetP, ...mrParm })
         .then(draw).catch(err => draw(null, err));
       return;
     }
@@ -4053,7 +4263,8 @@
       return;
     }
     api('/api/estimate', {
-      repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, paths: missing, ...skip, ...presetP, ...mrParm
+      repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, kind: 'explain',
+      paths: missing, ...skip, ...presetP, ...mrParm
     }).then(draw).catch(err => draw(null, err));
   }
 
@@ -4096,19 +4307,25 @@
   // 纯文档文件默认生成（v2.6.2，可按设置关闭）
   const FC_TEST_RE = /(^|\/)(__tests__|tests?|specs?|fixtures?|mocks?)\/|\.(test|spec)\.[cm]?[jt]sx?$|(?:^|\/)(test|spec)_|_(test|spec)\.[a-z0-9]+$/i;
   const FC_DOC_RE = /\.(md|mdx|markdown|mkd|rst|adoc|asciidoc|txt)$/i;
-  function fcDocsOn() { return !settingsCache || settingsCache.flowchartForDocs !== false; }
+  // v2.19（T03b）：**读当前控件值**，不再读 settings。
+  // 关键：读 settings 的话，用户在这里勾掉「文档改动也生成流程图」之后成本估算不会变，
+  // 他会看着一个不变的估算被实际账单打脸。下面的 change 监听负责触发重估。
+  function fcDocsOn() { return !!($('chkFcDocs') && $('chkFcDocs').checked); }
+  // prefs 的布尔项：当前仓库有服务端偏好就用它，否则回落旧 localStorage / 默认值
+  function fcPrefsBool(key) {
+    if (prefsLive()) return !!prefsState.data[key];
+    return false;
+  }
   // v2.15.40：不再是「整窗按 agent 模式」—— 只要勾选里有本地 Agent 就能生成流程图。
   // 一个都没有时置灰并说明原因（而不是把整块藏起来，用户会以为功能没了）。
-  // I7：流程图为什么不可用，三种原因要分开说（原来一律写「流程图需要本地 Agent」，
-  // 而真实原因常常是「agent 在第 4 顺位」或「组合没开深读」），而且必须**可见**（不只 title）。
+  // I7：流程图为什么不可用，三种原因要分开说，而且必须**可见**（不只 title）。
+  // v2.19（T05）：删掉「本地 Agent 不在前 3 顺位」这条 —— 说明侧不再截断，这个原因不存在了。
+  // 只剩三种：没选组合 / 组合里没有 agent / 组合没开深读。
   function fcDisabledReason() {
     const p = presetById(state.genPresetId);
     if (!p) return '还没有选评审组合';
     if (!presetAgents(p).length) return '所选组合里没有本地 Agent';
     if (!p.viaAgent) return '所选组合没开「用本地 agent 深读」';
-    if (!presetExplainIds(p).some(id => (toolById(id) || {}).kind === 'agent')) {
-      return '本地 Agent 不在前 3 顺位（AI 说明只取前 3 个）';
-    }
     return '';
   }
   function syncFcRow() {
@@ -4120,6 +4337,7 @@
     $('lblGenFc').title = why || '';
     $('lblGenFc').setAttribute('aria-disabled', on ? 'false' : 'true');
     if (!on) box.checked = false;
+    syncFcDocsRow();
     if (!on) {
       // 可见原因（放进 #fcNote，和额度预估同一块位置）
       $('fcNote').textContent = '本次不生成流程图：' + why + '。';
@@ -4159,7 +4377,26 @@
       : `当前范围内没有需要生成流程图的非测试改动。${docTag}`;
   }
   $('chkFlowchart').addEventListener('change', () => {
-    try { localStorage.setItem('dw_fc', $('chkFlowchart').checked ? '1' : '0'); } catch (e) { /* 隐私模式忽略 */ }
+    // v2.19（T03b）：按仓库记住（服务端 prefs + localStorage 兜底），并同步子选项的可用性
+    fcMemWrite($('chkFlowchart').checked);
+    syncFcDocsRow();
+    refreshCostEstimate();
+    updateFcNote();
+  });
+  // 子选项：不生成流程图时「文档改动也生成」没有意义 → 置灰（但保留勾选值，用户再勾回来时还在）
+  function syncFcDocsRow() {
+    const on = !!($('chkFlowchart') && $('chkFlowchart').checked && !$('chkFlowchart').disabled);
+    const box = $('chkFcDocs');
+    const lbl = $('lblFcDocs');
+    if (!box) return;
+    box.disabled = !on;
+    if (lbl) { lbl.classList.toggle('disabled', !on); lbl.title = on ? '' : '先勾上「同时生成流程图」——文档流程图是它的子选项'; }
+  }
+  // **关键接线**：用户勾掉「文档改动也生成流程图」→ 成本估算与额度预估必须当场变
+  // （否则他看着不变的估算被实际账单打脸）。这也是原来这个开关在设置里做不到的事。
+  $('chkFcDocs').addEventListener('change', () => {
+    fcDocsMemWrite($('chkFcDocs').checked);
+    refreshCostEstimate();
     updateFcNote();
   });
 
@@ -4211,7 +4448,9 @@
       const intent = ($('genIntent').value || '').trim();
       writeIntentMem(state.repo, state.base, state.target, intent);
       // v2.18：记住这次选的组合（说明侧与检查侧各自记忆；写失败不阻断生成）
-      if ($('chkGenRemember').checked && state.genPresetId) lsWriteStr(PRESET_LS.explain, state.genPresetId);
+      if ($('chkGenRemember').checked && state.genPresetId) presetMemWrite('explain', state.genPresetId);
+      // v2.19（T03b）：本次行为（流程图 / 文档流程图）也按仓库记在服务端
+      postPrefs({ flowchart: !!wantFc, flowchartForDocs: fcDocsOn() });
       closeModal($('costMask'));
       if (fixedHunks && fixedHunks !== 'undefined' && fixedHunks !== '') {
         doGenerate(fixed && fixed !== 'undefined' && fixed !== '' ? JSON.parse(fixed) : null,
@@ -4259,6 +4498,9 @@
       // 流程图仍是本次参数，但前置条件是「组合里真的会走 agent 深读」（viaAgent 开 且 agent 在前 3 位）
       ...(state.genPresetId ? {} : { viaAgent: !!viaAgent }),
       flowchart: !!(flowchart && (state.genPresetId ? hasAgentPick() : viaAgent)),
+      // v2.19（T03b）：文档改动要不要生成流程图，现在是**这一次**的选择（原来读 settings 全局值）。
+      // 服务端当前版本仍读 settings.flowchartForDocs，多传这个键对它无害；T06 接线后即可逐次生效。
+      flowchartForDocs: fcDocsOn(),
       intent: intentText,
       // v2.14.0：成本确认窗里的「同时生成代码走读旅程」（说明任务完成后服务端串行入队同 key 的 journey 任务）
       journey: !!(($('chkJourney') || {}).checked),
@@ -4481,20 +4723,22 @@
     await submitFindingsRun(findingsRunBody({ paths }), currentFindingsMode());
   }
 
-  // 「去设置里测试模型」= 复用现有入口：打开设置窗（它会拉设置并把字段填好）→ 滚到模型测试区并高亮
+  // 「去设置里检测模型」= 打开设置窗（它会拉设置并把工具池填好）→ 滚到工具池并高亮「全部检测」。
+  // v2.19（T03b）：原来指向设置里的「测试模型」按钮，那个按钮随「模型」区一起删了；
+  // 现在检测入口是工具池每行的状态芯片 + 顶部「⚡ 全部检测」，所以高亮后者。
   function gotoModelTest() {
     const mask = $('settingsMask');
     if (!mask) return;
     if (mask.classList.contains('hidden')) $('btnSettings').click();
     let tries = 0;
     const focusTest = () => {
-      const btn = $('btnModelTest');
-      const box = $('modelTestMsg') || btn;
+      const btn = $('btnProbeAll');
+      const box = $('toolsList') || btn;
       if (box && box.scrollIntoView) box.scrollIntoView({ block: 'center' });
       if (btn) {
         btn.style.outline = '2px solid var(--primary)';
         setTimeout(() => { btn.style.outline = ''; }, 2400);
-        try { btn.focus(); } catch (e) { /* 忽略 */ }
+        try { btn.focus(); } catch (e) { /* silent-ok: 键盘焦点在个别浏览器会被拒绝，高亮已经足够提示 */ }
       }
     };
     const tick = () => {
@@ -5076,16 +5320,198 @@
   function parseDirText(v) {
     return String(v || '').split(/[,;\s\n]+/).map(x => x.replace(/^\/+|\/+$/g, '')).filter(Boolean);
   }
-  // 目录记忆：同一仓库上次排除了哪些目录（换任务重跑也能沿用）
+  // ---------- v2.19（T03b）：按仓库的「本次偏好」----------
+  //
+  // 口径变更：跳过目录 / 跳过非代码文档 / 是否生成流程图（含文档） / 上次选的组合，
+  // 原来一半在设置里当**全局默认**、一半在 localStorage 里按仓库记。问题有两个：
+  //   ① 全局默认会「隐形少做事」（A 项目该跳 docs，B 项目 docs 正是重点）；
+  //   ② localStorage 换浏览器 / 换机器 / 清缓存就没了，用户反复重配。
+  // 现在统一落到服务端 data/projects/<repoHash>.json（/api/project-defaults 的 prefs 段），
+  // localStorage 只当**离线兜底**：服务端不可达时界面照常能改、不报警。
+  //
+  // 关键取舍（不做 async 化）：readSkipMem / writeSkipMem 保持**同步签名** —— 它们有十几处
+  // 同步调用点（渲染过滤、文件树、确认窗预填），改成 Promise 会牵动一大片。所以这里做「预取」：
+  // 切仓库时 ensurePrefs(repo) 先把 prefs 拉进内存，读的时候就是同步的。
+  const PREFS_KEYS = ['skipDirs', 'skipNonCode', 'flowchart', 'flowchartForDocs', 'presetExplain', 'presetCheck'];
+  // 当前仓库的服务端偏好（null = 还没取到 / 取失败 → 读 localStorage 兜底）
+  const prefsState = { repo: '', data: null, ready: null, reached: false, postTimer: null };
+  // 「本次行为」的两项按仓库记：服务端 prefs 是权威，localStorage 按仓库 key 做离线兜底。
+  // 旧的全局 key（dw_fc / dw_fc_docs）只在迁移时读一次 —— 留着全局 key 会让 A 项目的选择
+  // 在 B 项目静默生效（和「跳过目录」当年的问题一模一样）。
+  const LEGACY_FC_KEY = 'dw_fc';                       // 旧：是否生成流程图（不分仓库，仅迁移用）
+  const LEGACY_FC_DOCS_KEY = 'dw_fc_docs';             // 旧：是否给文档也生成流程图（不分仓库，仅迁移用）
+  function fcLsKey(repo) { return 'dw_fc:' + String(repo || ''); }
+  function fcDocsLsKey(repo) { return 'dw_fc_docs:' + String(repo || ''); }
+
+  function prefsRepoNow() { return String(state.repo || ''); }
+  // 只有在「内存里的 prefs 确实属于当前仓库」时才用它 —— 否则切仓库的瞬间会读到上一个仓库的值
+  function prefsLive() { return !!(prefsState.data && prefsState.repo === prefsRepoNow()); }
   function skipMemKey(repo) { return 'crv_skipdirs:' + String(repo || ''); }
+  // 注意：文件顶部（231 行）已有一对 lsGet/lsSet，但那是**布尔**语义（'1' / '0'）。
+  // prefs 里要存字符串（组合 id / 跳过目录），所以这里另起一对，避免改写老调用点的语义。
+  function prefsLsGet(k) { try { return localStorage.getItem(k); } catch (e) { /* silent-ok: 隐私模式读不到 localStorage，按「没记过」处理 */ return null; } }
+  function prefsLsSet(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* silent-ok: 隐私模式写不进去只是记忆失效，不影响主流程 */ } }
+  // 旧 localStorage 里的按仓库偏好（迁移来源 + 离线兜底）。绝不删除这些 key：
+  // 迁移是幂等的「补一次」，用户回滚到旧版本时配置还在。
+  function legacyPrefs(repo) {
+    const r = String(repo || '');
+    // 先读按仓库的 key（新），再退回旧的全局 key（迁移来源）
+    const fcMine = prefsLsGet(fcLsKey(r));
+    const fcRaw = fcMine !== null ? fcMine : prefsLsGet(LEGACY_FC_KEY);
+    const fcDocsMine = prefsLsGet(fcDocsLsKey(r));
+    const fcDocRaw = fcDocsMine !== null ? fcDocsMine : prefsLsGet(LEGACY_FC_DOCS_KEY);
+    let sk = '';
+    try { sk = localStorage.getItem(skipMemKey(r)) || ''; } catch (e) { /* silent-ok: 同上 */ }
+    return {
+      skipDirs: sk,
+      skipNonCode: false,
+      flowchart: fcRaw === '1',
+      flowchartForDocs: fcDocRaw === null ? true : fcDocRaw === '1',
+      presetExplain: prefsLsGet(PRESET_LS.explain) || '',
+      presetCheck: prefsLsGet(PRESET_LS.check) || ''
+    };
+  }
+  // 服务端回来的 prefs 只认白名单里的键，且做一次类型归一（别把 'false' 当 true）
+  function normalizePrefs(p, fallback) {
+    const base = Object.assign(legacyPrefs(prefsRepoNow()), fallback || {});
+    if (!p || typeof p !== 'object') return base;
+    const out = Object.assign({}, base);
+    if (p.skipDirs !== undefined) out.skipDirs = String(p.skipDirs || '');
+    if (p.skipNonCode !== undefined) out.skipNonCode = !!p.skipNonCode;
+    if (p.flowchart !== undefined) out.flowchart = !!p.flowchart;
+    if (p.flowchartForDocs !== undefined) out.flowchartForDocs = !!p.flowchartForDocs;
+    if (p.presetExplain !== undefined) out.presetExplain = String(p.presetExplain || '');
+    if (p.presetCheck !== undefined) out.presetCheck = String(p.presetCheck || '');
+    return out;
+  }
+  // 预取（不改任何读函数的签名）：切仓库时调一次，之后 readSkipMem / presetMemRead 都是同步的。
+  // GET 回来 prefs === null → 说明这个仓库还没存过：用旧 localStorage 的值 POST 上去补一次
+  // （幂等；不删 localStorage，所以回滚旧版本配置还在）。服务端不可达 → 只回落 localStorage，不报警。
+  function ensurePrefs(repo) {
+    const r = String(repo || '');
+    if (!r) return Promise.resolve(null);
+    if (prefsState.repo === r && prefsState.ready) return prefsState.ready;
+    prefsState.repo = r;
+    prefsState.data = null;
+    state.prefs = null;             // 换了仓库 → 上一个仓库的记忆立刻作废（避免串味）
+    prefsState.reached = false;
+    prefsState.ready = (async () => {
+      let prefs = null;
+      try {
+        const got = await api('/api/project-defaults?repo=' + encodeURIComponent(r));
+        prefsState.reached = true;
+        prefs = (got && got.prefs) || null;
+      } catch (e) {
+        // silent-ok: 服务端不可达（离线 / 未登录 / MR 逻辑标识）→ 回落 localStorage，界面不报警：
+        // 用户此刻要的是「改过滤项然后跑评审」，不是一条红色横幅。
+        prefsState.reached = false;
+      }
+      if (prefsState.repo !== r) return prefsState.data;   // 期间又切了仓库 → 这次结果作废
+      if (prefs) {
+        prefsState.data = normalizePrefs(prefs);
+        state.prefs = prefsState.data;
+        mirrorSkipToLs(r, prefsState.data);
+        return prefsState.data;
+      }
+      const legacy = legacyPrefs(r);
+      prefsState.data = legacy;
+      state.prefs = legacy;
+      mirrorSkipToLs(r, legacy);
+      // 迁移：只把「确实记过东西」的仓库补到服务端，避免给每个打开过的仓库建空文件
+      const hasSomething = !!(legacy.skipDirs || legacy.flowchart || legacy.presetExplain
+        || legacy.presetCheck || legacy.flowchartForDocs === false);
+      if (prefsState.reached && hasSomething) postPrefs(legacy);
+      return legacy;
+    })();
+    return prefsState.ready;
+  }
+  // 写：先更新内存（界面立刻一致），再异步落服务端。节流 400ms —— 用户连点几个勾选不应发 4 个请求。
+  function postPrefs(patch) {
+    const r = prefsState.repo || prefsRepoNow();
+    if (!r) return;
+    const cur = prefsState.data || legacyPrefs(r);
+    prefsState.data = Object.assign({}, cur, patch || {});
+    state.prefs = prefsState.data;   // 与 state 里的登记保持同一份（便于排查「当前仓库记了什么」）
+    if (prefsState.postTimer) clearTimeout(prefsState.postTimer);
+    prefsState.postTimer = setTimeout(() => {
+      prefsState.postTimer = null;
+      const body = { repo: r, prefs: {} };
+      PREFS_KEYS.forEach((k) => { body.prefs[k] = prefsState.data[k]; });
+      api('/api/project-defaults', body).catch(() => {
+        // silent-ok: 落盘失败不回滚内存、也不报警 —— 这一次评审仍按界面上的选择跑，
+        // 只是下次打开会回到上次成功保存的值（比弹一个「保存偏好失败」打断评审好）。
+      });
+    }, 400);
+  }
+  // 把服务端记的跳过目录镜像进 localStorage。
+  // 为什么两个都留：localStorage 是同步读的（diff 渲染时每个文件都要判一次，不能等 Promise），
+  // 服务端是权威落点（换浏览器 / 换机器 / 重启都还在）。每次 ensurePrefs 都以服务端为准刷新这份缓存。
+  function mirrorSkipToLs(repo, prefs) {
+    const r = String(repo || '');
+    const text = String((prefs && prefs.skipDirs) || '');
+    try {
+      if (text) localStorage.setItem(skipMemKey(r), text);
+      else localStorage.removeItem(skipMemKey(r));
+    } catch (e) { /* silent-ok: 隐私模式写不进去，服务端仍然记得 */ }
+  }
+  // 目录记忆：同一仓库上次排除了哪些目录（换任务重跑也能沿用）。
+  // 读顺序：localStorage（最新缓存，同步）→ 内存里的服务端 prefs（缓存还没写上时）。
   function readSkipMem(repo) {
-    try { return parseDirText(localStorage.getItem(skipMemKey(repo)) || ''); } catch (e) { return []; }
+    const r = String(repo || '');
+    let raw = '';
+    try { raw = localStorage.getItem(skipMemKey(r)) || ''; } catch (e) { /* silent-ok: 隐私模式读不到，回落到内存里的服务端值 */ }
+    if (raw) return parseDirText(raw);
+    if (prefsState.data && prefsState.repo === r) return parseDirText(prefsState.data.skipDirs || '');
+    return [];
   }
   function writeSkipMem(repo, list) {
+    const r = String(repo || '');
+    const text = (list && list.length) ? list.join(', ') : '';
+    // localStorage 仍写：它是离线兜底（服务端不可达时下次打开还能带出上次的选择）
     try {
-      if (list && list.length) localStorage.setItem(skipMemKey(repo), list.join(', '));
-      else localStorage.removeItem(skipMemKey(repo));
-    } catch (e) { /* 隐私模式忽略 */ }
+      if (text) localStorage.setItem(skipMemKey(r), text);
+      else localStorage.removeItem(skipMemKey(r));
+    } catch (e) { /* silent-ok: 隐私模式忽略，服务端才是权威落点 */ }
+    if (prefsState.repo !== r) return;   // 不是当前仓库（极少见）：只记本地，别写错仓库的服务端文件
+    postPrefs({ skipDirs: text });
+  }
+  // 「上次选的组合」也搬进 prefs（localStorage 继续写，供离线回落）
+  function presetMemRead(which) {
+    const k = which === 'check' ? 'check' : 'explain';
+    const key = which === 'check' ? 'presetCheck' : 'presetExplain';
+    if (prefsLive()) {
+      const v = String(prefsState.data[key] || '');
+      if (v) return v;
+    }
+    return lsReadStr(PRESET_LS[k]);
+  }
+  function presetMemWrite(which, id) {
+    const k = which === 'check' ? 'check' : 'explain';
+    lsWriteStr(PRESET_LS[k], id);
+    if (prefsState.repo) postPrefs({ [k === 'check' ? 'presetCheck' : 'presetExplain']: String(id || '') });
+  }
+  // 本次流程图 / 文档流程图：读 prefs（没有则回落旧 localStorage 与「本评审已有产物」）
+  function fcMemRead() {
+    if (prefsLive() && prefsState.data.flowchart !== undefined) return !!prefsState.data.flowchart;
+    const mine = prefsLsGet(fcLsKey(prefsRepoNow()));
+    if (mine !== null) return mine === '1';
+    return prefsLsGet(LEGACY_FC_KEY) === '1';   // 还没迁移过的老用户
+  }
+  function fcMemWrite(on) {
+    prefsLsSet(fcLsKey(prefsRepoNow()), on ? '1' : '0');
+    if (prefsState.repo) postPrefs({ flowchart: !!on });
+  }
+  function fcDocsMemRead() {
+    if (prefsLive() && prefsState.data.flowchartForDocs !== undefined) return prefsState.data.flowchartForDocs !== false;
+    const mine = prefsLsGet(fcDocsLsKey(prefsRepoNow()));
+    if (mine !== null) return mine === '1';
+    const raw = prefsLsGet(LEGACY_FC_DOCS_KEY);
+    if (raw !== null) return raw === '1';
+    return !settingsCache || settingsCache.flowchartForDocs !== false;
+  }
+  function fcDocsMemWrite(on) {
+    prefsLsSet(fcDocsLsKey(prefsRepoNow()), on ? '1' : '0');
+    if (prefsState.repo) postPrefs({ flowchartForDocs: !!on });
   }
   // v2.10.0：本次改动背景（意图）——记住草稿；生成后还会存进产物 meta 长期保留
   //
@@ -5339,7 +5765,6 @@
     closeModal($('treeMask'));
     toast(list.length ? `已排除 ${list.length} 项（已记住，下次自动带出）` : '已清空排除清单');
   });
-  $('btnSetTree').addEventListener('click', () => openTreePicker('setSkipDirs'));
   $('btnCostTree').addEventListener('click', () => openTreePicker('txtSkipDirs'));
   $('btnFndTree').addEventListener('click', () => openTreePicker('txtFndSkipDirs'));
   // v2.10.0：确认窗里的「导入知识库」——直接打开知识库弹窗（已按 z-index 叠在上层）
@@ -5454,7 +5879,7 @@
     }).join('');
     const follows = fields.filter(f => f.followKey);
     const fillBtn = follows.length
-      ? `<div class="aef-actions"><button type="button" class="mini" data-aef-fill="1">按主模型补齐留空项</button></div>`
+      ? `<div class="aef-actions"><button type="button" class="mini" data-aef-fill="1">按模型名补齐留空项</button></div>`
       : '';
     const extraHtml = extra.length
       ? `<div class="aef-extra">这些变量当前 agent 用不到（留着不影响，但不会生效）：<code>${esc(extra.join(', '))}</code></div>`
@@ -5488,16 +5913,6 @@
     });
   }
 
-  function fillAgentPresets(presets) {
-    const sel = $('setAgentPreset');
-    const keep = sel.value;
-    const list = presets && presets.length ? presets : AGENT_PRESET_FALLBACK;
-    sel.innerHTML = '<option value="">跟随桥接配置文件（~/.gde-agent/config.json）</option>' +
-      list.map(p => `<option value="${esc(p.name)}">${esc(p.label || p.name)}${p.model ? '（默认 ' + esc(p.model) + '）' : ''}</option>`).join('');
-    sel.value = keep || '';
-    if (sel.value !== keep) sel.value = '';
-  }
-
   // v2.15.40：添加副 Agent 的「预设」下拉 —— 与主 Agent 共用同一份预设清单
   // （桥接探测到更多预设时一起刷新，避免两处显示的预设不一致）
   function fillToolAgentPresets(presets) {
@@ -5511,32 +5926,10 @@
     if (sel.value !== keep) sel.value = '';
   }
 
-  function syncAgentBox() {
-    $('agentBox').classList.toggle('hidden', !$('setAgentOn').checked);
-  }
-  $('setAgentOn').addEventListener('change', syncAgentBox);
-
-  // v2.15.47：主 Agent 的环境变量按选中的 agent 渲染（auto 没有专属字段，退回手填框）
-  function refreshMainAgentEnvFields() {
-    const name = $('setAgentName').value;
-    renderAgentEnvFields('setAgentEnvFields', 'setAgentEnv', name);
-    syncAgentModelHint('setAgentModel', name);
-  }
-  $('setAgentName').addEventListener('change', refreshMainAgentEnvFields);
-  // 手动编辑 textarea（含粘贴整段 export）时，字段区跟着刷新 —— 两边始终一致
-  $('setAgentEnv').addEventListener('input', () => {
-    if (!document.activeElement || document.activeElement.id !== 'setAgentEnv') return;
-    refreshMainAgentEnvFields();
-  });
-
-  function agentFormOptions() {
-    return {
-      agent: $('setAgentName').value,
-      preset: $('setAgentPreset').value,
-      model: $('setAgentModel').value.trim(),
-      envText: $('setAgentEnv').value.trim()
-    };
-  }
+  // v2.19（T03b）：原「主 Agent」区的 syncAgentBox / 环境变量字段 / agentFormOptions 全删了。
+  // 那套字段现在就是工具池里某一条 Agent 的配置（编辑卡与「添加 Agent」共用同一张表单），
+  // 保留两份就会出现「设置里填的 A、工具池里填的 B」两个真相。
+  // ③ 高级里只剩「桥接地址 / 脚本路径」——它们是一个进程供多个 CLI 用的东西，不属于任何单条 Agent。
 
   function renderAgentStatus(st) {
     const el = $('agentStatus');
@@ -5564,11 +5957,14 @@
     try {
       const st = await api('/api/agent/status', {
         repo: state.repo || '',
-        bridgeUrl: $('setAgentUrl').value.trim(),
-        agentOptions: agentFormOptions()
+        bridgeUrl: $('setAgentUrl').value.trim() || DEFAULT_BRIDGE,
+        // 只探桥接本身（/status 会一并回每个 CLI 装没装）；具体某条 Agent 的可用性
+        // 在上面的清单里点那一行的状态芯片测 —— 那里会用该条自己的 CLI / 预设 / 环境变量。
+        agentOptions: { agent: 'auto', preset: '', model: '', envText: '' }
       });
       renderAgentStatus(st);
-      if (st.presets) { fillAgentPresets(st.presets); fillToolAgentPresets(st.presets); }
+      // 桥接探测到更多预设时同步刷新编辑卡里的预设下拉（两处显示的预设必须一致）
+      if (st.presets) fillToolAgentPresets(st.presets);
       $('agentMsg').textContent = st.ok ? '' : '未连通，按提示启动桥接服务';
     } catch (e) {
       $('agentMsg').textContent = e.message;
@@ -5593,34 +5989,34 @@
       btn.textContent = orig;
     }
     settingsCache = s;
-    $('setProvider').value = s.provider || 'glm';
-    $('setApiKey').value = s.apiKey || '';
-    $('setModel').value = s.model || '';
-    $('setBaseUrl').value = s.baseUrl || '';
-    $('setLlmTimeout').value = Math.round((Number(s.llmTimeoutMs) || 120000) / 1000); // v2.9.1：模型超时（秒）
-    $('setAgentTimeout').value = Math.round((Number(s.agentTimeoutMs) || 240000) / 1000); // v2.9.1：agent 超时（秒）
-    $('setAgentSession').checked = !!s.agentSessionReuse; // v2.12.0：复用 agent 会话（默认关）
-    $('setAgentOn').checked = !!s.agentEnabled;
-    $('setAgentUrl').value = s.agentBridgeUrl || 'http://127.0.0.1:8790';
+    // ---- ③ 高级：桥接 / 默认超时 / 并发度 ----
+    $('setLlmTimeout').value = Math.round((Number(s.llmTimeoutMs) || TIMEOUT_DEFAULT_MS.llmTimeoutMs) / 1000); // v2.9.1：模型超时（秒）
+    $('setAgentTimeout').value = Math.round((Number(s.agentTimeoutMs) || TIMEOUT_DEFAULT_MS.agentTimeoutMs) / 1000); // v2.9.1：agent 超时（秒）
+    // 空 = 跟随默认回环地址（不再把默认值写进输入框 —— 用户会以为「已经配过了」）
+    $('setAgentUrl').value = s.agentBridgeUrl || '';
     $('setAgentScript').value = s.agentScript || '';   // v2.15.27：桥接脚本绝对路径（留空自动探测）
-    $('setAgentName').value = s.agentName || 'auto';
-    $('setAgentModel').value = s.agentModel || '';
-    $('setAgentEnv').value = s.agentEnv || '';
+    const conc = s.concurrency || {};
+    $('setConcModel').value = Math.min(10, Math.max(1, Math.round(Number(conc.model) || 3)));
+    $('setConcAgent').value = Math.min(4, Math.max(1, Math.round(Number(conc.agent) || 2)));
+    $('setConcScore').value = Math.min(10, Math.max(1, Math.round(Number(conc.score) || 4)));
     // v2.15.47：规格是静态 JSON（不触发桥接），拿到后按当前 agent 渲染专属字段
     loadAgentEnvSpecs().then(() => {
-      if (!document.body.contains($('setAgentEnvFields'))) return;
-      refreshMainAgentEnvFields();
+      if (!document.body.contains($('toolAgentEnvFields'))) return;
       refreshToolAgentEnvFields();
     });
-    fillAgentPresets(null);
-    $('setAgentPreset').value = s.agentPreset || '';
-    $('setFcDocs').checked = s.flowchartForDocs !== false; // v2.6.2：文档改动是否生成流程图（默认开）
-    $('setSkipNonCode').checked = !!s.genSkipNonCode; // v2.9.0：生成/检查过滤默认值
-    $('setSkipDirs').value = s.genSkipDirs || '';
-    syncAgentBox();
     fillToolAgentPresets();
-    loadToolDrafts(s.reviewModels || [], s.reviewAgents || []);
-    $('setArbitrator').checked = !!s.arbitratorEnabled;
+    // v2.20：检测结论**只在本次打开期间有效** —— 关掉设置再打开一律回到「未测」。
+    // 可用性是会变的（VPN / 网关 / 本机 CLI），重开还挂着上次的绿勾 = 拿过期结论误导人。
+    // 代价只是多点一次「全部检测」，比让人相信一个假的绿勾便宜得多。
+    state.probe = {};
+    probeFlow.total = 0;
+    probeFlow.done = 0;
+    probeLastAt = '';
+    const formProbeMsg = $('toolProbeMsg');
+    if (formProbeMsg) { formProbeMsg.textContent = ''; formProbeMsg.className = 'hint'; }
+    if ($('toolProbeDiag')) { $('toolProbeDiag').classList.add('hidden'); $('toolProbeDiag').innerHTML = ''; }
+    // ① 工具池：整池视图（含默认那条），每一条都是完整独立配置
+    loadToolDrafts(s.poolModels || [], s.poolAgents || []);
     $('setBenchOn').checked = !!s.benchEnabled; // v2.8.0：评测台开关（仅 owner 可见该行）
     // v2.15.28：后台运行日志（仅 owner）—— 默认关闭；保留天数默认 1 天
     $('setLogOn').checked = !!s.logEnabled;
@@ -5631,11 +6027,78 @@
     $('agentStatus').innerHTML = '';
     $('agentMsg').textContent = '';
     $('setMsg').textContent = '';
-    $('modelTestMsg').textContent = '';
-    $('modelTestDiag').classList.add('hidden');
+    // ② 评审组合：与工具池同构的一行一条（异步拉列表，先开窗别让用户等）
+    renderSetPresetList();
+    if (!state.presetsLoaded) loadPresets().then(() => renderSetPresetList());
     openModal($('settingsMask'));
   });
   $('btnSettingsCancel').addEventListener('click', () => closeModal($('settingsMask')));
+  // 「同时跑几个」恢复默认（3 / 2 / 4）—— 与后端 DEFAULT_CONCURRENCY 同值，这里只改输入框，
+  // 仍要点「保存」才落盘（避免「点一下就已经改了」的错觉）。
+  $('btnConcReset').addEventListener('click', () => {
+    $('setConcModel').value = 3;
+    $('setConcAgent').value = 2;
+    $('setConcScore').value = 4;
+    // 已经是默认值时三个框看不出任何变化 —— 必须给一句反馈，否则用户以为按钮坏了
+    toast('已恢复默认（同时 3 / 2 / 4），点「保存」后生效');
+  });
+
+  // ---------- ② 评审组合列表（与工具池同构：类型 | 名称 | 摘要 | 状态 | 编辑/删除） ----------
+  let setPresetDelArmed = '';
+  function renderSetPresetList() {
+    const box = $('setPresetList');
+    if (!box) return;
+    const list = state.presets || [];
+    const cnt = $('setPresetCount');
+    if (cnt) cnt.textContent = list.length ? `${list.length} 个组合` : '还没有';
+    if (!list.length) {
+      box.innerHTML = '<p class="hint pool-empty">还没有评审组合。配好工具后点右上「管理评审组合」新建一个 —— 生成说明与运行检查都只选组合。</p>';
+      return;
+    }
+    box.innerHTML = list.map((p) => {
+      const issues = presetIssues(p);
+      const isTeam = p.scope === 'team';
+      const armed = setPresetDelArmed === p.id;
+      const acts = p.canEdit
+        ? '<span class="tool-acts">' +
+            `<button class="mini" type="button" data-setpreset-edit="${esc(p.id)}" title="打开组合编辑页">编辑</button>` +
+            (armed
+              ? `<button class="mini danger" type="button" data-setpreset-del="${esc(p.id)}">确认删除</button>` +
+                '<button class="mini" type="button" data-setpreset-undel="1">取消</button>'
+              : `<button class="mini danger" type="button" data-setpreset-del="${esc(p.id)}" title="删除这个组合">删除</button>`) +
+          '</span>'
+        : '<span class="tool-acts"><span class="tool-en" title="团队组合仅管理员可修改">只读</span></span>';
+      // 状态列：组合没有「连接」可测，健康度就是「引用的工具还在不在」（服务端 preset.issues 已算好）
+      const st = issues.length
+        ? `<span class="tool-en bad" title="缺失：${esc(issues.map(i => presetToolLabel(i.id)).join('、'))}">缺失 ${issues.length} 个</span>`
+        : '<span class="tool-en ok">可用</span>';
+      return '<div class="rm-item tool-row' + (issues.length ? ' bad' : '') + '" data-setpreset-row="' + esc(p.id) + '">' +
+        '<span class="tool-kind preset">组合</span>' +
+        '<span class="tool-name"><b>' + esc(p.name) + '</b>' +
+          (isTeam ? '<span class="tool-main" title="团队组合：全员可用，仅管理员可修改">团队</span>' : '') + '</span>' +
+        '<span class="hint tool-sub">' + esc(presetSumText(p)) + '</span>' +
+        st + acts +
+        '</div>';
+    }).join('');
+  }
+  $('setPresetList').addEventListener('click', async (e) => {
+    const edit = e.target.closest('[data-setpreset-edit]');
+    if (edit) { openPresetManager({ view: 'edit', focusId: edit.dataset.setpresetEdit }); return; }
+    if (e.target.closest('[data-setpreset-undel]')) { setPresetDelArmed = ''; renderSetPresetList(); return; }
+    const del = e.target.closest('[data-setpreset-del]');
+    if (!del) return;
+    const id = del.dataset.setpresetDel;
+    if (setPresetDelArmed === id) {
+      setPresetDelArmed = '';
+      await deletePreset(id);          // 删除后组合列表会重拉（loadPresets(true) 里已经 refreshPresetPickers）
+      renderSetPresetList();
+      return;
+    }
+    // 第一次点击 = 进入二次确认态（不弹第三层弹窗，与工具池的删除按钮同一手感）
+    setPresetDelArmed = id;
+    renderSetPresetList();
+  });
+
   $('btnSettingsSave').addEventListener('click', async () => {
     // v2.15.40：保存前先在本地查一遍重复（后端仍会 400 兜底，它的 error 下面原样显示）。
     // 前端查重为了「当场告诉你是哪两行」，不用等服务端往返；指纹算法与后端一致（含密钥摘要）。
@@ -5651,53 +6114,63 @@
       return;
     }
     $('toolsDupMsg').textContent = '';
+    // v2.19（T03b）：这里**不再提交**顶层 provider / apiKey / model / baseUrl / agent* ——
+    // 它们的权威落点已经是池里那一条（服务端 applyDerivedSettings 会反向镜像到顶层）。
+    // 仍然提交 llmTimeoutMs / agentTimeoutMs / agentEnabled：它们是「默认值」与「默认 Agent 开不开」，
+    // 服务端会把它们翻译到 main-model / main-agent 那一条上。⚠ 只在池里确实有那条时才提交 ——
+    // 否则服务端会顺手种出一条空配置的 main-model / main-agent。
+    const hasMainModel = reviewModelsDraft.some(m => m && String(m.id || '') === 'main-model');
+    const hasMainAgent = reviewAgentsDraft.some(a => a && String(a.id || '') === 'main-agent');
+    const mainAgentOn = hasMainAgent && (() => {
+      const a = reviewAgentsDraft.find(x => x && String(x.id || '') === 'main-agent');
+      return a.enabled !== false;
+    })();
+    const body = {
+      reviewModels: collectReviewModels(),
+      reviewAgents: collectReviewAgents(),
+      concurrency: {
+        model: Math.min(10, Math.max(1, Number($('setConcModel').value) || 3)),
+        agent: Math.min(4, Math.max(1, Number($('setConcAgent').value) || 2)),
+        score: Math.min(10, Math.max(1, Number($('setConcScore').value) || 4))
+      },
+      benchEnabled: $('setBenchOn').checked, // v2.8.0：评测台开关
+      // v2.15.28：后台运行日志开关与保留天数（后端另有 owner 专属 /api/logs/config 兜底校验）
+      logEnabled: $('setLogOn').checked,
+      logRetentionDays: Math.min(30, Math.max(1, Math.round(Number($('setLogDays').value) || 1))),
+      // 桥接脚本路径不是「某条 Agent 的属性」，直接存到 settings 顶层（后端不拦也不翻译）
+      agentScript: $('setAgentScript').value.trim()
+    };
+    if (hasMainModel) {
+      body.defaultModelId = 'main-model';
+      body.llmTimeoutMs = Math.min(600, Math.max(5, Number($('setLlmTimeout').value) || Math.round(TIMEOUT_DEFAULT_MS.llmTimeoutMs / 1000))) * 1000;
+    }
+    if (hasMainAgent) {
+      // ⚠ 桥接地址 / 默认开启 / 默认超时都是 LEGACY_AGENT_FIELDS：服务端会把它们翻译到
+      // main-agent 那一条上。池里**没有** main-agent 时绝不能提交 —— 否则会顺手种出一条
+      // 空配置的「本地 Agent」（用户在工具池里会莫名其妙多一行）。
+      body.agentBridgeUrl = $('setAgentUrl').value.trim() || 'http://127.0.0.1:8790';
+      body.agentEnabled = mainAgentOn;   // true/false → 服务端把 defaultAgentId 指向 / 清空 main-agent
+      body.agentTimeoutMs = Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || Math.round(TIMEOUT_DEFAULT_MS.agentTimeoutMs / 1000))) * 1000;
+    }
     try {
-      await api('/api/settings', {
-        provider: $('setProvider').value,
-        apiKey: $('setApiKey').value.trim(),
-        model: $('setModel').value.trim(),
-        baseUrl: $('setBaseUrl').value.trim(),
-        // v2.9.1：超时（秒 → 毫秒；越界/非法回落默认）
-        llmTimeoutMs: Math.min(600, Math.max(5, Number($('setLlmTimeout').value) || 120)) * 1000,
-        agentTimeoutMs: Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || 240)) * 1000,
-        agentSessionReuse: $('setAgentSession').checked, // v2.12.0：复用 agent 会话
-        agentEnabled: $('setAgentOn').checked,
-        agentBridgeUrl: $('setAgentUrl').value.trim() || 'http://127.0.0.1:8790',
-        agentScript: $('setAgentScript').value.trim(),   // v2.15.27：桥接脚本路径（留空 = 自动探测）
-        agentName: $('setAgentName').value,
-        agentPreset: $('setAgentPreset').value,
-        agentModel: $('setAgentModel').value.trim(),
-        agentEnv: $('setAgentEnv').value.trim(),
-        agentToken: (settingsCache && settingsCache.agentToken) || '',
-        flowchartForDocs: $('setFcDocs').checked, // v2.6.2
-        reviewModels: collectReviewModels(),
-        reviewAgents: collectReviewAgents(),
-        arbitratorEnabled: $('setArbitrator').checked,
-        benchEnabled: $('setBenchOn').checked, // v2.8.0：评测台开关
-        // v2.15.28：后台运行日志开关与保留天数（后端另有 owner 专属 /api/logs/config 兜底校验）
-        logEnabled: $('setLogOn').checked,
-        logRetentionDays: Math.min(30, Math.max(1, Math.round(Number($('setLogDays').value) || 1))),
-        genSkipNonCode: $('setSkipNonCode').checked, // v2.9.0：生成/检查过滤默认值
-        genSkipDirs: $('setSkipDirs').value.trim()
-      });
+      await api('/api/settings', body);
       if (settingsCache) {
-        settingsCache.genSkipNonCode = $('setSkipNonCode').checked;
-        settingsCache.genSkipDirs = $('setSkipDirs').value.trim();
-        settingsCache.llmTimeoutMs = Math.min(600, Math.max(5, Number($('setLlmTimeout').value) || 120)) * 1000;
-        settingsCache.agentTimeoutMs = Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || 240)) * 1000;
-        settingsCache.agentSessionReuse = $('setAgentSession').checked;
+        settingsCache.llmTimeoutMs = body.llmTimeoutMs || settingsCache.llmTimeoutMs;
+        settingsCache.agentTimeoutMs = body.agentTimeoutMs || settingsCache.agentTimeoutMs;
+        if (body.agentBridgeUrl) settingsCache.agentBridgeUrl = body.agentBridgeUrl;
+        settingsCache.concurrency = Object.assign({}, body.concurrency);
+        settingsCache.benchEnabled = body.benchEnabled;
+        settingsCache.logEnabled = body.logEnabled;
+        settingsCache.logRetentionDays = body.logRetentionDays;
       }
       state.benchEnabled = $('setBenchOn').checked;
       // v2.18：工具清单变了（增删 / 换 key）→ 组合里的引用可能失效；重拉一次，让「组合失效」立刻可见
-      loadPresets(true).then(() => refreshPresetPickers());
-      if (settingsCache) {
-        settingsCache.logEnabled = $('setLogOn').checked;
-        settingsCache.logRetentionDays = Math.min(30, Math.max(1, Math.round(Number($('setLogDays').value) || 1)));
-      }
+      loadPresets(true).then(() => { refreshPresetPickers(); renderSetPresetList(); });
       syncBenchEntry();
-      resyncSkipView();                 // v2.14.3：设置里的默认排除清单变了，左右两侧立刻同步
+      resyncSkipView();                 // v2.14.3：排除清单变了，左右两侧立刻同步
       closeModal($('settingsMask'));
-      toast($('setAgentOn').checked ? '已保存：解读将交给本地 agent' : '模型设置已保存');
+      // 术语统一后不再有「解读交给本地 agent」这种全局说法：谁来评审由组合决定
+      toast('设置已保存');
       refreshAgentBadge();
       refreshModelCount();
       refreshEstimate();
@@ -5750,40 +6223,38 @@
       '<span class="hint">复制后直接粘贴给我即可，API Key 已脱敏</span></div></div>';
     return html;
   }
-  $('btnModelTest').addEventListener('click', async () => {
-    const msg = $('modelTestMsg'), diag = $('modelTestDiag');
-    msg.textContent = '测试中…（20s 超时）';
-    diag.classList.add('hidden'); diag.innerHTML = '';
-    try {
-      const r = await api('/api/llm/test', {
-        provider: $('setProvider').value,
-        apiKey: $('setApiKey').value.trim(),
-        model: $('setModel').value.trim(),
-        baseUrl: $('setBaseUrl').value.trim()
-      });
-      if (r.ok) {
-        msg.innerHTML = '<span style="color:var(--ok-text)">✓ 连通成功（' + r.ms + 'ms）：' + esc(r.reply || '') + '</span>';
-      } else {
-        msg.innerHTML = '<span style="color:var(--sev-blocker)">✗ ' + esc(r.error || '失败') + '</span>';
-        diag.innerHTML = renderLlmTestDiag(r);
-        diag.classList.remove('hidden');
-        diag.querySelector('#btnCopyDiag').addEventListener('click', async () => {
-          const okc = await copyText(llmTestDiagText(r));
-          toast(okc ? '诊断信息已复制，可直接粘贴反馈' : '复制失败，请手动选择复制');
-        });
-      }
-    } catch (e) { msg.textContent = e.message; }
-  });
+  // v2.19（T03b）：原「测试模型」按钮随「模型」区一起删除 —— 检测入口统一到工具池每行的
+  // 状态芯片（点它 = 单独检测）与「⚡ 全部检测」。同一件事不摆两个按钮。
+  // 诊断包的渲染（renderLlmTestDiag / llmTestDiagText）继续被「检测连接」复用。
 
   // ---------- v2.15.40：工具（模型 / Agent）集中清单 ----------
   // 一份清单同时供三处使用：设置弹窗（增删改）、生成确认窗（勾「生成器」）、检查确认窗（勾「评审器」）。
   // 工具 id 由后端分配（主模型 main-model、主 Agent main-agent、副本 m_xxxxxxxx / a_xxxxxxxx），
   // 前端不自造 id；只有后端还没回传 id 的老数据才用 m_local_i 这类临时 key（联调后自然消失）。
+  // 超时区间与默认值（毫秒）。文档 AUTH-04 写的就是这里的上下限，改一处必须同步改文档。
+  const TIMEOUT_DEFAULT_MS = {
+    llmTimeoutMs: Math.min(600, Math.max(5, 120)) * 1000,
+    agentTimeoutMs: Math.min(3600, Math.max(30, 240)) * 1000
+  };
   const PROVIDER_BASE = { glm: 'https://open.bigmodel.cn/api/paas/v4', deepseek: 'https://api.deepseek.com', custom: '' };
   const PROVIDER_MODEL = { glm: 'glm-4.6', deepseek: 'deepseek-chat', custom: '' };
   const DEFAULT_BRIDGE = 'http://127.0.0.1:8790';
+  // 全局桥接地址（③ 高级里那个输入框；没填就用默认回环地址）。
+  // 条目的 bridgeUrl 为空 = 跟随它 —— 与 engine/agent.js 的回退口径一致。
+  function globalBridgeUrl() {
+    const el = $('setAgentUrl');
+    const v = el ? String(el.value || '').trim() : '';
+    if (v) return v;
+    return String((settingsCache && settingsCache.agentBridgeUrl) || '').trim() || DEFAULT_BRIDGE;
+  }
   // 一次最多勾几个：生成器（成本敏感性高，压到 3）/ 评审器（再多就慢到没意义）
-  const TOOL_PICK_MAX = { explain: 3, check: 6 };
+  // v2.19（T05）：取消「说明 3 / 检查 6」的能力限制，只留一道**防呆**上限 20
+  // （与后端 engine/tools.js 的 SAFETY_MAX_TOOLS 同值）。
+  // 说明侧不再截断 —— 勾了几个就真跑几个，所以「前 3 / 仅检查 / 顺位」这套概念全部删除。
+  const TOOL_PICK_MAX = { explain: 20, check: 20 };
+  // 超过这个数开始「软提示」（琥珀色 + 调用量/时长预演 + 就地确认）。后端不认识 4：
+  // 4 只在前端提示，后端只认 20（MCP/外部触发不该被 UI 的提示挡住）。
+  const BULK_SOFT = 4;
   const TOOL_KIND_LABEL = { model: '模型', agent: 'Agent' };
 
   // SHA-1（十六进制）。唯一用途：把密钥摘要成 8 位参与「重复工具」指纹比较。
@@ -5871,107 +6342,140 @@
     return v.slice(0, 6) + '***';
   }
 
-  // 主模型 / 主 Agent 的归一信息。live=true 时读设置表单当前值（未保存也算），
-  // 否则读已保存的设置（勾选窗用 —— 后端跑的是已保存的那份配置）。
-  function mainModelInfo(live) {
-    const s = settingsCache || {};
-    const provider = live ? $('setProvider').value : (s.provider || 'glm');
-    const model = (live ? $('setModel').value.trim() : String(s.model || '')) || PROVIDER_MODEL[provider] || '';
-    const baseUrl = live ? $('setBaseUrl').value.trim() : String(s.baseUrl || '');
-    const apiKey = live ? $('setApiKey').value.trim() : String(s.apiKey || '');
+  // v2.19（T03b）：池里一条的归一信息。**没有主副之分** —— 默认那条只是带 main 标记
+  // （后端 GET /api/settings 的 poolModels / poolAgents 里 id === 'main-model' / 'main-agent' 时 main=true）。
+  //
+  // 为什么统一一个形状：行渲染、检测、查重、组合勾选四处都要读同一条配置。以前分成
+  // 「主模型单独从顶层字段拼 / 副模型从数组拼」两套，改一处忘另一处就会「界面显示 A、后端跑 B」。
+  function poolModelInfo(m, i) {
+    const it = m || {};
+    const id = String(it.id || ('m_local_' + i));
     return {
-      id: 'main-model', kind: 'model', main: true, enabled: true,
-      name: model || '主模型', provider, model, baseUrl, apiKey, env: '', token: ''
+      id, kind: 'model', main: !!it.main || id === 'main-model',
+      probeKey: String(it.__probeKey || id),
+      enabled: it.enabled !== false,
+      name: it.name || it.model || '模型',
+      provider: it.provider || 'custom', model: it.model || '',
+      baseUrl: it.baseUrl || '', apiKey: it.apiKey || '',
+      timeoutMs: Number(it.timeoutMs) || 0,
+      env: '', token: ''
     };
   }
-  function mainAgentInfo(live) {
-    const s = settingsCache || {};
-    const enabled = live ? $('setAgentOn').checked : !!s.agentEnabled;
-    const bridgeUrl = (live ? $('setAgentUrl').value.trim() : String(s.agentBridgeUrl || '')) || DEFAULT_BRIDGE;
-    const agent = live ? $('setAgentName').value : (s.agentName || 'auto');
-    const preset = live ? $('setAgentPreset').value : (s.agentPreset || '');
-    const model = live ? $('setAgentModel').value.trim() : String(s.agentModel || '');
-    const env = live ? $('setAgentEnv').value.trim() : String(s.agentEnv || '');
+  function poolAgentInfo(a, i) {
+    const it = a || {};
+    const id = String(it.id || ('a_local_' + i));
     return {
-      id: 'main-agent', kind: 'agent', main: true, enabled,
-      name: (agent && agent !== 'auto') ? agent : '主 Agent',
-      bridgeUrl, agent, preset, model, env, token: String(s.agentToken || '')
+      id, kind: 'agent', main: !!it.main || id === 'main-agent',
+      probeKey: String(it.__probeKey || id),
+      enabled: it.enabled !== false,
+      name: it.name || it.agent || 'Agent',
+      // 空 bridgeUrl = 跟随「③ 高级」里的全局桥接（数据上仍支持每条自己的地址）
+      bridgeUrl: it.bridgeUrl || '',
+      agent: it.agent || 'auto',
+      preset: it.preset || '', model: it.model || '',
+      timeoutMs: Number(it.timeoutMs) || 0,
+      env: it.env || '', token: it.token || ''
     };
   }
-  // 副模型 / 副 Agent：id 用后端回传的，缺 id 时给一个临时 key（不影响显示与勾选）
-  function subModelInfo(m, i) {
-    const item = m || {};
-    return {
-      id: String(item.id || ('m_local_' + i)), kind: 'model', main: false,
-      enabled: item.enabled !== false,
-      name: item.name || item.model || '副模型',
-      provider: item.provider || 'custom', model: item.model || '',
-      baseUrl: item.baseUrl || '', apiKey: item.apiKey || '', env: '', token: ''
-    };
-  }
-  function subAgentInfo(a, i) {
-    const item = a || {};
-    return {
-      id: String(item.id || ('a_local_' + i)), kind: 'agent', main: false,
-      enabled: item.enabled !== false,
-      name: item.name || item.agent || '副 Agent',
-      bridgeUrl: item.bridgeUrl || DEFAULT_BRIDGE, agent: item.agent || 'auto',
-      preset: item.preset || '', model: item.model || '',
-      env: item.env || '', token: item.token || ''
-    };
-  }
-  // 一行灰色副标题：模型 provider · model · 掩码key；Agent bridgeUrl · agent · model
+  // 一行灰色副标题（形态照样张 §2）：模型到「Key 状态 + 超时」，Agent 到「桥接 + 环境变量数 + 超时」
   function toolSubLine(t) {
-    if (t.kind === 'model') return [t.provider || 'custom', t.model || '（默认模型）', maskKeyText(t.apiKey)].join(' · ');
-    return [t.bridgeUrl || DEFAULT_BRIDGE, t.agent || 'auto', t.model || (t.preset ? '预设 ' + t.preset : '跟随桥接配置')].join(' · ');
+    // 副标题要「一行读完」：列宽固定，写成长句会被截断，反而看不到最关键的 Key 状态 / 超时。
+    const to = t.timeoutMs > 0 ? Math.round(t.timeoutMs / 1000) + 's' : '超时默认';
+    if (t.kind === 'model') {
+      return [t.provider || 'custom', t.model || (PROVIDER_MODEL[t.provider] || '默认模型'),
+        'Key ' + maskKeyText(t.apiKey), to].join(' · ');
+    }
+    const envN = Object.keys(envTextToMap(t.env || '')).length;
+    // 空 bridgeUrl = 跟随「高级」里的全局桥接（一个进程供多个 CLI 用，99% 的用户只有一处）
+    const bridge = t.bridgeUrl ? t.bridgeUrl.replace(/^https?:\/\//, '') : '桥接全局';
+    return [t.agent || 'auto', bridge, envN ? ('环境变量 ' + envN) : '无额外变量', to].join(' · ');
   }
   function toolFingerprint(t) { return t.kind === 'model' ? modelFingerprint(t) : agentFingerprint(t); }
 
   // 「这一项后端真的能跑吗」—— 与 engine 的 modelToolEntries / agentToolEntries 同口径：
-  //   模型：有 baseUrl（含服务商预设）+ 有 apiKey（掩码也算有，真值在服务端）；副模型另要启用；
+  //   模型：启用了 + 有 baseUrl（含服务商预设）+ 有 apiKey（掩码也算有，真值在服务端）；
   //   Agent：只看「启用了没有」（桥接连不通用运行时才知道）。
-  // 为什么要区分 enabled 与 usable：主模型「启用」是常量真（它一直参与），但没配 Key 时
-  // 后端 `resolveLLM` 会抛错、把它从候选里剔除 —— 这时勾它就是必然 400「工具不可用」。
   function toolUsable(t) {
     if (!t) return false;
+    if (!t.enabled) return false;
     if (t.kind === 'model') {
-      if (!t.main && !t.enabled) return false;   // 副模型：用户在设置里停用了，就不进候选
       const base = normBaseUrl(t.baseUrl || PROVIDER_BASE[t.provider] || '');
       return !!base && !!String(t.apiKey || '').trim();
     }
-    return !!t.enabled;
+    return true;
   }
-  // 已保存设置里的工具清单（勾选窗用）。主模型 / 主 Agent 在顶部，其余按保存顺序。
+  // 已保存设置里的工具清单（勾选窗 / 组合编辑用）—— 直接用整池视图，天然含默认那条。
+  // 兼容：老后端没有 poolModels / poolAgents 时退回 reviewModels / reviewAgents（不含默认项，
+  // 那就补一份从顶层字段拼出来的默认项，避免「升级到一半时工具清单为空」）。
   function toolCatalog() {
     const s = settingsCache || {};
-    const list = [mainModelInfo(false), mainAgentInfo(false)]
-      .concat((s.reviewModels || []).map((m, i) => subModelInfo(m, i)))
-      .concat((s.reviewAgents || []).map((a, i) => subAgentInfo(a, i)));
-    list.forEach(t => { t.usable = toolUsable(t); });
+    const hasPool = Array.isArray(s.poolModels) || Array.isArray(s.poolAgents);
+    let models = [];
+    let agents = [];
+    if (hasPool) {
+      models = (s.poolModels || []).map((m, i) => poolModelInfo(m, i));
+      agents = (s.poolAgents || []).map((a, i) => poolAgentInfo(a, i));
+    } else {
+      // silent-ok: 老响应体的降级路径；只要 GET 成功就一定会带 poolModels / poolAgents
+      models = [{ id: 'main-model', main: true, enabled: true, name: s.model || '模型', provider: s.provider || 'custom', model: s.model || '', baseUrl: s.baseUrl || '', apiKey: s.apiKey || '', timeoutMs: Number(s.llmTimeoutMs) || 0 }]
+        .map((m, i) => poolModelInfo(m, i))
+        .concat((s.reviewModels || []).map((m, i) => poolModelInfo(m, i)));
+      agents = [{ id: 'main-agent', main: true, enabled: !!s.agentEnabled, name: s.agentName || 'Agent', bridgeUrl: s.agentBridgeUrl || '', agent: s.agentName || 'auto', preset: s.agentPreset || '', model: s.agentModel || '', env: s.agentEnv || '', token: s.agentToken || '', timeoutMs: Number(s.agentTimeoutMs) || 0 }]
+        .map((a, i) => poolAgentInfo(a, i));
+    }
+    // 后端 modelToolEntries() 把「默认模型」在候选清单里恒定叫 main-model（组合按这个 id 引用）。
+    // 池里还没有那条单例时（全新安装：用户加的第一个模型是 m_xxx），默认就是池里第一条启用项 ——
+    // 它对外同样只能用 main-model 被引用。这里按同一口径补一个对外 id，否则新用户建的组合
+    // 一保存就被服务端判 PRESET_STALE（「引用的工具已失效」），而界面上明明看得到这个模型。
+    if (!models.some(t => t.id === 'main-model')) {
+      const def = models.find(t => t.enabled);
+      if (def) { def.poolId = def.id; def.id = 'main-model'; def.main = true; }
+    }
+    const list = models.concat(agents);
+    list.forEach((t) => { t.usable = toolUsable(t); });
     return list;
+  }
+  // 渲染/删除判定用的「默认那一项」：后端口径 —— 池里有 main-model 就是它，
+  // 没有则是第一条启用的模型（与 toolCatalog 的 alias 同一口径）。
+  function isDefaultDraft(kind, idx) {
+    const list = kind === 'agent' ? reviewAgentsDraft : reviewModelsDraft;
+    const it = list[idx] || {};
+    const mainId = kind === 'agent' ? 'main-agent' : 'main-model';
+    if (String(it.id || '') === mainId) return true;
+    if (kind === 'model' && !list.some(x => String((x || {}).id || '') === 'main-model')) {
+      return idx === list.findIndex(x => x && x.enabled !== false);
+    }
+    return false;
   }
   // 能勾的清单：启用了 + 真的能用（与后端候选集同源，避免「勾了必 400」）
   function usableTools() { return toolCatalog().filter(t => t.usable); }
-  function toolById(id) { return toolCatalog().find(t => t.id === id) || null; }
+  function toolById(id) {
+    const hit = toolCatalog().find(t => t.id === id);
+    if (hit) return hit;
+    // 默认项在池里但 id 被服务端重算过（历史设置文件）：按 main 兜底，别让老组合显示成「工具已删」
+    if (id === 'main-model') return toolCatalog().find(t => t.kind === 'model' && t.main) || null;
+    if (id === 'main-agent') return toolCatalog().find(t => t.kind === 'agent' && t.main) || null;
+    return null;
+  }
 
   // ---------- 设置弹窗里的清单（增删改 + 保存前查重） ----------
   let reviewModelsDraft = [];
   let reviewAgentsDraft = [];
-  let toolAddKind = 'model';
+  let toolFormKind = 'model';        // 编辑卡当前展示哪一类字段（模型 / Agent）
+  let toolEdit = null;               // { kind, idx } —— idx 为 null 表示「添加」，否则是草稿下标
   let toolDupKeys = new Set();
 
-  // 参与查重的条目：主模型始终算；主 Agent 只在开启时算；副项只在启用时算
-  // （把重复项关掉再保存是合理的绕法，不该拦住用户；后端仍会 400 兜底）
+  // 参与查重的条目：只算「启用了」的（把重复项关掉再保存是合理的绕法，不该拦住用户；
+  // 后端仍会 400 兜底）。v2.19：默认项就在草稿里，不再单独拼一份 —— 否则「停用默认模型」
+  // 之后还会被拿去查重，用户明明关了却仍然存不下去。
   function toolFingerprintRows() {
-    const rows = [Object.assign({ key: 'model:main' }, mainModelInfo(true))];
-    const ma = mainAgentInfo(true);
-    if (ma.enabled) rows.push(Object.assign({ key: 'agent:main' }, ma));
+    const rows = [];
     reviewModelsDraft.forEach((m, i) => {
-      const t = subModelInfo(m, i);
+      const t = poolModelInfo(m, i);
       if (t.enabled) rows.push(Object.assign({ key: 'model:' + i }, t));
     });
     reviewAgentsDraft.forEach((a, i) => {
-      const t = subAgentInfo(a, i);
+      const t = poolAgentInfo(a, i);
       if (t.enabled) rows.push(Object.assign({ key: 'agent:' + i }, t));
     });
     return rows;
@@ -5990,7 +6494,7 @@
   }
   // 指认重复项时的叫法，与 engine/tools.js 的 label 同口径（主模型 / 主 agent 要能一眼认出来）
   function toolDupLabel(t) {
-    if (t.main) return t.kind === 'model' ? ('主模型（' + (t.name || t.model || '') + '）') : '主 agent';
+    if (t.main) return t.kind === 'model' ? ('默认模型（' + (t.name || t.model || '') + '）') : '默认 Agent';
     return t.name || t.id;
   }
   function dupMessageText(groups) {
@@ -5999,84 +6503,624 @@
     const more = groups.length > 1 ? `（共 ${groups.length} 组重复）` : '';
     return `工具重复：${toolDupLabel(g[0])} 与 ${toolDupLabel(g[1])} 的 ${what} 完全一致，请删掉一条或换一个密钥${more}`;
   }
+  // ================= v2.20：工具池检测（probe / 一键全部检测） =================
+  // 用户要求：① 一键检测所有模型 / agent，一眼看出哪些不可用；② 添加时也能当场检测。
+  //
+  // 这**不是**从零做检测：单行检测早就有了，后端也一直接受「还没保存的条目」——
+  //   · POST /api/llm/test    显式传 provider/baseUrl/model/apiKey 就能测任意条目（只有缺字段才回落已保存值）
+  //   · POST /api/agent/status 本来就是「按传入的 agentOptions 探一次」
+  // 所以这一轮只做三件事：① 结果从「瞬时文字」变成**常驻状态**；② 加并发限流；③ 检测入口进添加表单。
+  //
+  // 状态只放内存（state.probe），**不落盘**：可用性随 VPN / 网关 / 本机 CLI 变化，
+  // 过期的绿色勾比没有勾更危险。顶部显示「刚检测于 10:42」，新旧由用户自己判断。
+
+  // 「全部检测」一轮的进度（单行检测不计入）
+  const probeFlow = { total: 0, done: 0 };
+  let probeLastAt = '';          // 最近一次检测完成时间（ISO）
+  let probeLocalSeq = 0;         // 未保存草案的稳定检测 key 序号
+
+  // 并发限流（口径拍死，别自由发挥）：
+  //   模型 3 路 —— /api/llm/test 是 20 秒硬超时的 HTTP，3 路够快，也不会把网关打爆；
+  //   Agent 2 路 —— 桥接是**单进程**，engine/agent.js 的 ensureBridge 有 bridgeStarting 单飞锁
+  //                （压太狠只会互相排队等锁），2 路足够；
+  //   同时在跑 ≤ 4 —— 两档叠加后的总闸，避免「3 模型 + 2 Agent」一起把机器与网关打满。
+  // 注：T06 的全局闸门（gate.llm / gate.agent）在后端，这一层是**前端**限流：
+  //     作用是少发无谓的排队请求，两层不冲突。
+  const PROBE_CAP = { model: 3, agent: 2, total: 4 };
+  // 添加表单的检测结果挂在两个固定 key 上（不是工具 id），添加成功后挪到新行
+  const PROBE_FORM_KEY = { model: '@form-model', agent: '@form-agent' };
+
+  // 极简双配额限流器：按 kind 各自限路数 + 一个总闸。排队顺序 = 提交顺序（先到先跑）。
+  function createProbeLimiter() {
+    const queue = [];
+    const live = { model: 0, agent: 0, total: 0 };
+    function pump() {
+      for (let i = 0; i < queue.length;) {
+        const job = queue[i];
+        const cap = PROBE_CAP[job.kind] || PROBE_CAP.model;
+        if (live[job.kind] >= cap || live.total >= PROBE_CAP.total) { i += 1; continue; }
+        queue.splice(i, 1);
+        live[job.kind] += 1;
+        live.total += 1;
+        // 三个 then 各管一段：执行 → 交付结果 → 释放配额并拉起下一路。
+        // 释放配额放在最后一段，保证 job.resolve 里抛错也不会把配额漏掉（漏一次就永远少一路）。
+        Promise.resolve().then(job.run).then(job.resolve, job.reject)
+          .then(() => { live[job.kind] -= 1; live.total -= 1; pump(); });
+      }
+    }
+    return function submit(kind, run) {
+      return new Promise((resolve, reject) => { queue.push({ kind, run, resolve, reject }); pump(); });
+    };
+  }
+  const probeSubmit = createProbeLimiter();
+
+  // 检测状态的稳定 key（见 poolModelInfo / poolAgentInfo 的 probeKey）
+  function probeKeyOf(t) {
+    if (!t) return '';
+    return String(t.probeKey || t.id || '');
+  }
+  function probeOf(key) {
+    const rec = state.probe[String(key || '')];
+    return rec || { status: 'idle' };
+  }
+  function probeNowIso() { return new Date().toISOString(); }
+  // ISO → 「10:42」（时分；本机时区，用户看的就是自己表上的时间）
+  function probeStamp(iso) {
+    const d = iso ? new Date(iso) : new Date();
+    if (!d || isNaN(d.getTime())) return '';
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+  // 后端 /api/llm/test 的 stage 有五种：config / network / http / parse / shape（回的不是可用响应）。
+  // 任务口径是四阶段，shape 归到 parse（原始 stage 仍留在 error/title 里，不丢信息）。
+  function normProbeStage(stage) {
+    const s = String(stage || '').toLowerCase();
+    if (s === 'config') return 'config';
+    if (s === 'network') return 'network';
+    if (s === 'http') return 'http';
+    if (s === 'parse' || s === 'shape') return 'parse';
+    return 'network';        // 没有 stage 的失败（多为 Agent 侧）一律按网络/可达性处理
+  }
+  // 从错误文案里抠 HTTP 码：芯片上「✗ 401」比「✗ 连接失败」有用得多
+  function probeHttpCode(err) {
+    const m = /HTTP\s+(\d{3})/.exec(String(err || ''));
+    return m ? m[1] : '';
+  }
+  // 状态 → 芯片外观。四态：idle / running / ok / fail；
+  // 失败再分两级（与 toolUsable() 同口径）：config = 未配置完整（黄），其余 = 连接失败（红）。
+  // 缺 Key 和连不上是两类问题，混成一种红会把排查方向带偏。
+  function probeView(rec) {
+    const st = (rec && rec.status) || 'idle';
+    if (st === 'running') {
+      return { cls: 'busy', text: '⋯ 检测中', detail: '', title: '正在检测这一行…' };
+    }
+    if (st === 'ok') {
+      const ms = rec.ms != null ? Number(rec.ms) : null;
+      return {
+        cls: 'ok', text: '✓ 可用', detail: ms != null ? ms + 'ms' : '',
+        title: (rec.note ? rec.note + ' · ' : '') + '检测于 ' + (probeStamp(rec.at) || '刚才') + ' · 点一下重新检测'
+      };
+    }
+    if (st === 'fail') {
+      const cfg = rec.stage === 'config';
+      const code = probeHttpCode(rec.error);
+      return {
+        cls: cfg ? 'warn' : 'bad',
+        text: cfg ? '△ 未配置' : (code ? '✗ ' + code : '✗ 连接失败'),
+        detail: (!cfg && rec.ms != null) ? rec.ms + 'ms' : '',
+        title: (cfg ? '未配置完整：' : '连接失败：') + (rec.error || '未知错误') +
+          (rec.at ? ' · 检测于 ' + probeStamp(rec.at) : '') + ' · 点一下重新检测'
+      };
+    }
+    return { cls: 'idle', text: '· 未测', detail: '', title: '还没检测过 · 点一下检测这一行' };
+  }
+  // 芯片本身就是「结论 + 入口」：点它 = 单独检测这一行（不用记按钮叫什么）
+  function probeChipHtml(t, rowKey) {
+    const v = probeView(probeOf(probeKeyOf(t)));
+    const dis = v.cls === 'busy' ? ' disabled' : '';
+    return `<button class="tool-probe ${v.cls}" type="button" data-tool-probe="${rowKey}"` +
+      ` title="${esc(v.title)}"${dis}>${esc(v.text)}` +
+      (v.detail ? `<span class="tool-probe-ms">${esc(v.detail)}</span>` : '') + '</button>';
+  }
+
+  // 当前清单里的所有行（渲染与统计共用同一份，避免「界面显示 4 行、统计按 5 行算」）。
+  // v2.19（T03b）：默认那条就在草稿里，不再额外拼两行 —— 拼的话「删除默认模型」时
+  // 统计会把一条已经不存在的配置算进去。
+  function currentToolRows() {
+    const rows = [];
+    reviewModelsDraft.forEach((m, i) => rows.push({ t: poolModelInfo(m, i), idx: i, kind: 'model' }));
+    reviewAgentsDraft.forEach((a, i) => rows.push({ t: poolAgentInfo(a, i), idx: i, kind: 'agent' }));
+    return rows;
+  }
+  function toolRowKeyOf(row) { return row.kind + ':' + row.idx; }
+
+  // 只改芯片的 class / 文案 / title，**不重画整行** —— 重画会丢焦点、把用户正在滚的位置弹回去，
+  // 一轮检测里要刷新十几次，全量重画会把界面晃得没法用。
+  function refreshProbeChips() {
+    const el = $('toolsList');
+    if (!el) return;
+    currentToolRows().forEach(row => {
+      const node = el.querySelector(`[data-tool-probe="${toolRowKeyOf(row)}"]`);
+      if (!node) return;
+      const v = probeView(probeOf(probeKeyOf(row.t)));
+      node.className = 'tool-probe ' + v.cls;
+      node.disabled = v.cls === 'busy';
+      node.title = v.title;
+      node.textContent = v.text;
+      if (v.detail) {
+        const ms = document.createElement('span');
+        ms.className = 'tool-probe-ms';
+        ms.textContent = v.detail;
+        node.appendChild(ms);
+      }
+    });
+  }
+  // 顶部一句统计：可用 / 不可用 / 未配置 / 检测中 / 未测 + 刚检测于 HH:MM
+  function renderProbeStats(rows) {
+    const bar = $('toolsProbeStats');
+    const btn = $('btnProbeAll');
+    if (!bar || !btn) return;
+    const list = rows || currentToolRows();
+    const n = { ok: 0, fail: 0, cfg: 0, running: 0, idle: 0 };
+    list.forEach(row => {
+      const rec = probeOf(probeKeyOf(row.t));
+      if (rec.status === 'ok') n.ok += 1;
+      else if (rec.status === 'running') n.running += 1;
+      else if (rec.status === 'fail') { if (rec.stage === 'config') n.cfg += 1; else n.fail += 1; }
+      else n.idle += 1;
+    });
+    const busy = probeFlow.total > 0 && probeFlow.done < probeFlow.total;
+    btn.disabled = busy;
+    btn.textContent = busy ? `⚡ 检测中…（${probeFlow.done}/${probeFlow.total}）` : '⚡ 全部检测';
+    const bits = [];
+    if (n.ok) bits.push(`<b>${n.ok} 可用</b>`);
+    if (n.fail) bits.push(`<span class="n-bad">${n.fail} 不可用</span>`);
+    if (n.cfg) bits.push(`<span class="n-warn">${n.cfg} 未配置完整</span>`);
+    if (n.running) bits.push(`<span class="n-idle">${n.running} 检测中</span>`);
+    if (n.idle) bits.push(`<span class="n-idle">${n.idle} 未测</span>`);
+    if (probeLastAt && !busy) bits.push('刚检测于 ' + probeStamp(probeLastAt));
+    bar.innerHTML = bits.length
+      ? bits.join(' · ')
+      : '点「全部检测」并发跑一遍，或点每行右边的状态芯片单独检测';
+  }
+
+  // 真发一次检测（不含限流、不含状态写入）。返回 state.probe 里要存的那条记录。
+  async function probeRun(t) {
+    const started = Date.now();
+    const at = probeNowIso();
+    if (t.kind === 'model') {
+      // 显式把四个字段全带上：后端只在「缺字段」时才用已保存值兜底，
+      // 于是**还没保存的条目**（含添加表单里的当前值）也能测。
+      const payload = { provider: t.provider, baseUrl: t.baseUrl, model: t.model, apiKey: t.apiKey };
+      // 主模型（id=main-model）：不带 testTarget，后端按顶层字段测；
+      // 其它条目：带 testTarget 让它去已保存清单里取「真实 Key」（界面回显的是掩码）。
+      // 草案的 id 在服务端查不到 → 取到 {}，但上面四个字段已显式给全，照样能测。
+      if (!t.main && t.id !== PROBE_FORM_KEY.model) {
+        payload.testTarget = 'reviewModel';
+        payload.reviewModelId = t.id;
+      }
+      try {
+        const r = await api('/api/llm/test', payload);
+        if (r && r.ok) {
+          return {
+            status: 'ok', ms: Number(r.ms) || (Date.now() - started), at,
+            note: r.reply ? ('回复：' + String(r.reply).slice(0, 40)) : ''
+          };
+        }
+        return {
+          status: 'fail', stage: normProbeStage(r && r.stage),
+          error: (r && r.error) || '未知错误',
+          ms: Number(r && r.ms) || (Date.now() - started), at, diag: r || null
+        };
+      } catch (e) {
+        // 注意：config 阶段后端回的是 **HTTP 400**（不是 200+ok:false），所以这里是常走路径
+        const d = (e && e.data) || {};
+        return {
+          status: 'fail',
+          stage: normProbeStage(d.stage || ((e && e.status === 400) ? 'config' : '')),
+          error: d.error || (e && e.message) || '请求失败',
+          ms: Date.now() - started, at,
+          diag: (d && (d.request || d.response)) ? d : null
+        };
+      }
+    }
+
+    // ---- Agent ----
+    // v2.19（T03b）：条目的 bridgeUrl 允许为空 = 「跟随全局」（③ 高级里的桥接地址）。
+    // 空值不是配置错误 —— 绝大多数用户只有一个桥接，逼每条都抄一遍地址才是错的设计。
+    const bridgeUrl = String(t.bridgeUrl || globalBridgeUrl() || DEFAULT_BRIDGE).trim();
+    // 已知缺口（**安全设计，不是 bug**）：/api/agent/status 一律忽略 body.token，只用服务端已保存的
+    // 那把 token —— 否则「指定一个攻击者控制的 bridgeUrl + 让服务端带上真 token」就把凭据外送了
+    // （api.js 里 /api/agent/status 的注释写得很清楚）。影响：一条**自带 token、还没保存**的 Agent，
+    // 检测用的是全局已保存的 token；token 对不对只能保存后再验。
+    try {
+      const st = await api('/api/agent/status', {
+        repo: state.repo || '', bridgeUrl,
+        agentOptions: { agent: t.agent, preset: t.preset, model: t.model, envText: t.env }
+      });
+      const ms = Date.now() - started;
+      if (st && st.ok) {
+        const who = st.agent || t.agent || 'auto';
+        // 桥接连通 ≠ 这个 CLI 装了：/status 会回每个 agent 的 available，装没装一眼就知道
+        const info = (st.agents && who && st.agents[who]) || null;
+        if (info && info.available === false) {
+          return {
+            status: 'fail', stage: 'config',
+            error: `桥接连通了，但 ${who} 找不到可执行文件（${info.install || '先安装这个 CLI，或在桥接配置里填它的路径'}）`,
+            ms, at
+          };
+        }
+        return {
+          status: 'ok', ms, at,
+          note: '桥接连通 · ' + who + (st.model ? (' · ' + st.model) : '') +
+            (st.autoStarted ? ' · 桥接是刚自动拉起的' : '')
+        };
+      }
+      const err = (st && st.error) || '桥接未连通';
+      return {
+        status: 'fail',
+        stage: normProbeStage(/^HTTP\s+\d+/.test(err) ? 'http' : 'network'),
+        error: err, ms, at
+      };
+    } catch (e) {
+      const d = (e && e.data) || {};
+      return {
+        status: 'fail',
+        // 400 基本只有一种：桥接地址不是本机回环（后端的安全限制）→ 属于配置问题
+        stage: (e && e.status === 400) ? 'config' : 'network',
+        error: d.error || (e && e.message) || '请求失败',
+        ms: Date.now() - started, at
+      };
+    }
+  }
+
+  // 测一个工具：写状态 → 交给限流器排队 → 落结果 → 刷新芯片与统计。
+  // opts.batch = 属于「全部检测」这一轮（计入顶部进度）
+  async function probeOne(t, opts) {
+    const key = probeKeyOf(t);
+    if (!key) return { status: 'idle' };
+    const prev = state.probe[key];
+    if (prev && prev.status === 'running') return prev;  // 同一行已有一路在跑，别重复打端点
+    state.probe[key] = { status: 'running', at: probeNowIso() };
+    refreshProbeChips();
+    renderProbeStats();
+    let rec = null;
+    try {
+      rec = await probeSubmit(t.kind, () => probeRun(t));
+    } catch (e) {
+      // 限流器内部/执行期抛错（理论上 probeRun 自己全 catch 了，这里是最后一道防线）
+      rec = { status: 'fail', stage: 'network', error: (e && e.message) || '检测失败', at: probeNowIso() };
+    }
+    if (!rec || !rec.status) rec = { status: 'fail', stage: 'network', error: '检测无结果', at: probeNowIso() };
+    state.probe[key] = rec;
+    probeLastAt = rec.at || probeNowIso();
+    if (opts && opts.batch && probeFlow.total > 0) probeFlow.done += 1;
+    refreshProbeChips();
+    renderProbeStats();
+    return rec;
+  }
+
+  // 一键检测：清单里的每一行都测（含主模型 / 主 Agent / 所有副项）。
+  // 不跳过「看着不可用」的行 —— 用户要的正是「哪些不可用」这份清单。
+  async function probeAll() {
+    if (probeFlow.total > 0 && probeFlow.done < probeFlow.total) return;   // 这一轮还没跑完
+    const rows = currentToolRows();
+    // 空池：**必须有反馈**（原来直接 return，用户点了一下什么都没发生，像是按钮坏了）
+    if (!rows.length) { toast('还没有可检测的模型或 Agent —— 先用上面的「添加」配一个'); return; }
+    probeFlow.total = rows.length;
+    probeFlow.done = 0;
+    renderProbeStats(rows);
+    if (!rows.length) { probeFlow.total = 0; probeFlow.done = 0; renderProbeStats(rows); return; }
+    await Promise.all(rows.map(row => probeOne(row.t, { batch: true })));
+    const okN = rows.filter(row => probeOf(probeKeyOf(row.t)).status === 'ok').length;
+    probeFlow.total = 0;
+    probeFlow.done = 0;
+    renderProbeStats();
+    toast(`检测完成：${okN}/${rows.length} 可用（结论只在本页有效，不落盘）`);
+  }
+
+  // ---------- 添加 / 编辑表单里的「检测连接」（用表单当前值，未保存也能测） ----------
+  function probeLocalKey(kind) {
+    probeLocalSeq += 1;
+    return (kind === 'model' ? 'm_new_' : 'a_new_') + probeLocalSeq;
+  }
+  // 表单当前值 → 一个「假装是工具」的对象，好让 probeRun 走同一套逻辑（不重写两套）。
+  // v2.19（T03b）：编辑既有条目时把真实 id 一起带上 —— 表单里回显的是掩码 Key，
+  // 只有让后端按 id 取回真值才能真的测通（不带 id 只会得到一次 401）。
+  function formEditTargetId(kind) {
+    if (!toolEdit || toolEdit.idx == null) return '';
+    const list = kind === 'model' ? reviewModelsDraft : reviewAgentsDraft;
+    const it = list[toolEdit.idx];
+    return String((it && it.id) || '');
+  }
+  function formModelInfo() {
+    const provider = $('toolProvider').value;
+    const model = $('toolModel').value.trim();
+    const toSec = Number($('toolModelTimeout').value);
+    return {
+      id: formEditTargetId('model') || PROBE_FORM_KEY.model, kind: 'model', main: false, enabled: true,
+      probeKey: PROBE_FORM_KEY.model, form: true,
+      name: $('toolName').value.trim() || model || '（未命名）',
+      provider, model,
+      baseUrl: $('toolBaseUrl').value.trim(),
+      apiKey: $('toolApiKey').value.trim(),
+      timeoutMs: Number.isFinite(toSec) && toSec > 0 ? Math.round(toSec * 1000) : 0,
+      env: '', token: ''
+    };
+  }
+  function formAgentInfo() {
+    const agent = $('toolAgent').value;
+    const customBridge = $('toolBridgeMode').value === 'custom';
+    return {
+      id: formEditTargetId('agent') || PROBE_FORM_KEY.agent, kind: 'agent', main: false, enabled: true,
+      probeKey: PROBE_FORM_KEY.agent, form: true,
+      name: $('toolAgentName').value.trim() || agent,
+      // 跟随全局时留空：probeRun 会退回 DEFAULT_BRIDGE（与真正跑评审时的回退同口径）
+      bridgeUrl: customBridge ? $('toolBridgeUrl').value.trim() : '',
+      agent,
+      preset: $('toolAgentPreset').value,
+      model: $('toolAgentModel').value.trim(),
+      env: $('toolAgentEnv').value.trim(), token: ''
+    };
+  }
+  // hint 的基类必须一直带着：.pool-probe-msg 负责 flex 布局，丢了它结论就会把按钮挤歪
+  const PROBE_MSG_CLASS = 'hint pool-probe-msg';
+  function renderFormProbeMsg(rec, msg, diag) {
+    if (!msg) return;
+    if (rec && rec.status === 'ok') {
+      msg.className = PROBE_MSG_CLASS + ' probe-msg-ok';
+      msg.textContent = '✓ 连通' + (rec.ms != null ? '（' + rec.ms + 'ms）' : '') + (rec.note ? ' · ' + rec.note : '');
+      return;
+    }
+    const cfg = !!(rec && rec.stage === 'config');
+    msg.className = PROBE_MSG_CLASS + ' ' + (cfg ? 'probe-msg-warn' : 'probe-msg-bad');
+    // 两级标记：缺配置（黄）说清缺什么；连不上（红）给诊断包。
+    // **不通过也允许保存** —— 内网网关常常只在 VPN 里通，硬拦会让「先配好、联网后再验」变成不可能。
+    msg.textContent = (cfg ? '△ 未配置完整：' : '✗ 连接失败：') + ((rec && rec.error) || '未知错误') +
+      (cfg ? '（仍可「添加」保存，配齐后再检测）' : '（仍可「添加」保存 —— 内网网关常常只在 VPN 里通）');
+    if (!cfg && diag && rec && rec.diag && (rec.diag.request || rec.diag.response)) {
+      diag.innerHTML = renderLlmTestDiag(rec.diag);
+      diag.classList.remove('hidden');
+      const cp = diag.querySelector('#btnCopyDiag');
+      if (cp) {
+        cp.addEventListener('click', async () => {
+          const okc = await copyText(llmTestDiagText(rec.diag));
+          toast(okc ? '诊断信息已复制，可直接粘贴反馈' : '复制失败，请手动选择复制');
+        });
+      }
+    }
+  }
+  async function probeFormTool() {
+    const btn = $('btnToolProbe');
+    const msg = $('toolProbeMsg');
+    const diag = $('toolProbeDiag');
+    if (!btn || !msg) return;
+    const kind = toolFormKind;
+    if (probeOf(PROBE_FORM_KEY[kind]).status === 'running') return;
+    const t = kind === 'model' ? formModelInfo() : formAgentInfo();
+    // 成本诚实：模型检测真发一次最小请求（几十 token，会计费）；Agent 只探本机 /status（不花钱）
+    msg.className = PROBE_MSG_CLASS;
+    msg.textContent = kind === 'model'
+      ? '检测中…（模型端点 20 秒超时）'
+      : '检测中…（只探本机桥接 /status，不调用 CLI）';
+    if (diag) { diag.classList.add('hidden'); diag.innerHTML = ''; }
+    btn.disabled = true;
+    try {
+      // 占位：probeOne 会把状态写到 '@form-model' / '@form-agent' 上（不污染任何真实工具行）
+      const rec = await probeOne(t);
+      renderFormProbeMsg(rec, msg, diag);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  // 添加成功后，把表单里那次检测的结论挪到新行上 —— 用户刚测完不该看到「未测」
+  function adoptFormProbe(kind, localKey) {
+    const rec = state.probe[PROBE_FORM_KEY[kind]];
+    if (!rec || rec.status === 'running' || rec.status === 'idle') return;
+    state.probe[localKey] = rec;
+  }
+  // 表单里的检测结论一旦改了输入就作废（改了 Key 还挂着上次的绿勾 = 撒谎）
+  function invalidateFormProbe(kind) {
+    const key = PROBE_FORM_KEY[kind];
+    if (state.probe[key]) delete state.probe[key];
+    const msg = $('toolProbeMsg');
+    const diag = $('toolProbeDiag');
+    if (msg) { msg.className = PROBE_MSG_CLASS; msg.textContent = ''; }
+    if (diag) { diag.classList.add('hidden'); diag.innerHTML = ''; }
+  }
+
+  // ================= v2.19（T03b）：工具池列表 + 就地编辑卡 =================
+  // 形态对照样张 §2：类型 | 名称 | 副标题 | 检测状态 | 动作（启用/编辑/删除）。
+  // 关键变化（相对四块时代）：
+  //   · 没有「主」徽章与「始终参与」只读开关 —— 默认那条只是带一个「默认」小标，**能编辑**，只是不能删；
+  //   · 每行都能就地改（原来副项只能删了重加）；
+  //   · 新增/编辑共用一张卡（同一套控件 = 只有一处要维护，也避免「添加表单」和「主模型表单」两个真相）。
+
   function toolRowHtml(t, idx, kind) {
-    const main = idx < 0;
-    const rowKey = kind + ':' + (main ? 'main' : idx);
+    const rowKey = kind + ':' + idx;
     const dup = toolDupKeys.has(rowKey);
-    const en = main
-      ? `<span class="tool-en" title="${kind === 'model' ? '主模型始终参与评审' : '主 Agent 的开关在「主 Agent」区'}">${
-        t.enabled ? (kind === 'model' ? '始终参与' : '已开启') : '未开启'}</span>`
-      : `<label class="kb-toggle"><input type="checkbox" data-tool-en="${kind}:${idx}" ${t.enabled ? 'checked' : ''}><span>启用</span></label>`;
-    // v2.15.42：把「启用 / 测试 / 删除」包进同一个动作区 —— 之前它们和名称、副标题混在一条 flex 里，
-    // 空的消息 span 还夹在中间，导致按钮高低不齐、右边参差（用户截图反馈「不整齐」）。
+    const editing = !!(toolEdit && toolEdit.idx === idx && toolEdit.kind === kind);
+    const isDef = isDefaultDraft(kind, idx);
+    // 启用开关对**每一行**都成立（包括默认那条）。
+    // v2.19（P2 修正）：默认项停用后**不会**回落到池里第一条 —— 那是静默改绑（id 还叫 main-model，
+    // 实际跑的是别人）。现在停用默认项 = 引用它的组合判「已失效」，必须启用它或改组合。
+    const en = `<label class="kb-toggle" title="停用后不再进候选；引用了它的评审组合会提示「已失效」，需要重新启用或改组合（不会自动换成别的模型）">` +
+      `<input type="checkbox" data-tool-en="${rowKey}" ${t.enabled ? 'checked' : ''}><span>启用</span></label>`;
+    // 动作区固定三件：启用 → 编辑 → 删除（删除是唯一危险动作，主项不给删除按钮）。
     const acts = '<span class="tool-acts">' + en +
-      `<button class="mini" type="button" data-tool-test="${kind}:${main ? 'main' : idx}" title="用这一行的配置发一次最小请求">测试</button>` +
-      `<span class="rm-test-msg" data-tool-msg="${rowKey}"></span>` +
-      (main ? '' : `<button class="mini danger" type="button" data-tool-del="${kind}:${idx}" title="从清单里删掉这一行">删除</button>`) +
+      `<button class="mini" type="button" data-tool-edit="${rowKey}" title="就地编辑这一行的完整配置">编辑</button>` +
+      (isDef ? '' : `<button class="mini danger" type="button" data-tool-del="${rowKey}" title="从清单里删掉这一行">删除</button>`) +
       '</span>';
-    return `<div class="rm-item tool-row${dup ? ' dup' : ''}" data-tool-key="${rowKey}">` +
-      `<span class="tool-kind">${TOOL_KIND_LABEL[kind]}</span>` +
-      `<span class="tool-name"><b>${esc(t.name)}</b>` + (main ? '<span class="tool-main">主</span>' : '') + '</span>' +
+    return `<div class="rm-item tool-row${dup ? ' dup' : ''}${t.enabled ? '' : ' off'}${editing ? ' editing' : ''}" data-tool-key="${rowKey}">` +
+      `<span class="tool-kind${kind === 'agent' ? ' agent' : ''}">${TOOL_KIND_LABEL[kind]}</span>` +
+      `<span class="tool-name"><b>${esc(t.name)}</b>` +
+        (isDef ? '<span class="tool-main" title="默认那一项：可以编辑 / 停用，但不能删除（评审组合按 id 引用它）">默认</span>' : '') +
+      '</span>' +
       `<span class="hint tool-sub">${esc(toolSubLine(t))}</span>` +
+      probeChipHtml(t, rowKey) +
       acts +
       '</div>';
   }
+
+  // 空池引导（样张 §1）：新用户以前看到「主模型的 4 个空格 + 一个主 Agent 开关 + 空清单」，
+  // 完全不知道从哪下手。这里直接给两条路，并把「加完会自动建默认组合」写出来。
+  function poolEmptyHtml() {
+    return '<div class="pool-empty">' +
+      '<div class="pe-icon">◇</div>' +
+      '<div class="pe-title">还没有任何模型或 Agent</div>' +
+      '<div class="hint">评审至少要有一个「谁来看代码」。两条路，任选一条就能开始：</div>' +
+      '<div class="pool-acts" style="justify-content:center;margin-top:10px">' +
+        '<button class="primary" type="button" data-empty-add="model">+ 添加模型（有 API Key，1 分钟）</button>' +
+        '<button class="ghost" type="button" data-empty-add="agent">+ 添加 Agent（本机已装 CLI，不用买 Key）</button>' +
+      '</div>' +
+      '<p class="hint" style="margin-top:8px">配好任一项后，会自动帮你建一个「默认组合」，不用再手工去组合页折腾。</p>' +
+      '</div>';
+  }
+
   function renderToolsList(extraDupKeys) {
     const el = $('toolsList');
     if (!el) return;
     const dup = findToolDuplicates();
     // 服务端兜底拦下的那两行（前端因密钥已打码而看不出来时走这条）也要标红
     toolDupKeys = new Set([...dup.keys, ...((extraDupKeys && [...extraDupKeys]) || [])]);
-    const rows = [
-      toolRowHtml(Object.assign({}, mainModelInfo(true), { enabled: true }), -1, 'model'),
-      toolRowHtml(mainAgentInfo(true), -1, 'agent')
-    ];
-    reviewModelsDraft.forEach((m, i) => rows.push(toolRowHtml(subModelInfo(m, i), i, 'model')));
-    reviewAgentsDraft.forEach((a, i) => rows.push(toolRowHtml(subAgentInfo(a, i), i, 'agent')));
-    if (!reviewModelsDraft.length && !reviewAgentsDraft.length) {
-      rows.push('<p class="hint">还没有副模型 / 副 Agent。上面两行是主模型与主 Agent 的现状，要加就在下方选类型后「添加」。</p>');
-    }
-    el.innerHTML = rows.join('');
+    // 渲染与统计用同一份行清单（currentToolRows），避免两处各算一遍导致数字对不上
+    const rows = currentToolRows().map(row => toolRowHtml(row.t, row.idx, row.kind));
+    el.innerHTML = rows.length ? rows.join('') : poolEmptyHtml();
     // 清空错误提示（行已经重画，旧的标红不再成立）
     if (dup.groups.length) $('toolsDupMsg').textContent = dupMessageText(dup.groups);
     else if ($('toolsDupMsg')) $('toolsDupMsg').textContent = '';
+    renderProbeStats();
+    renderPoolCount();
   }
-  // 设置弹窗打开时载入两份草稿（之后所有编辑都改草稿，保存才落盘）
-  function loadToolDrafts(models, agents) {
-    reviewModelsDraft = (models || []).map(m => Object.assign({}, m));
-    reviewAgentsDraft = (agents || []).map(a => Object.assign({}, a));
+  // 区块标题的计数（① 的「3 个模型 · 2 个 Agent」）
+  function renderPoolCount() {
+    const el = $('poolCount');
+    if (!el) return;
+    const m = reviewModelsDraft.length;
+    const a = reviewAgentsDraft.length;
+    el.textContent = (m || a) ? `${m} 个模型 · ${a} 个 Agent` : '空';
+  }
+
+  // 设置弹窗打开时载入两份草稿（之后所有编辑都改草稿，保存才落盘）。
+  // v2.19：入参是**整池视图** poolModels / poolAgents（含默认那条），不再单独拼主模型。
+  function loadToolDrafts(poolModels, poolAgents) {
+    reviewModelsDraft = (poolModels || []).map(m => Object.assign({}, m));
+    reviewAgentsDraft = (poolAgents || []).map(a => Object.assign({}, a));
+    toolEdit = null;
+    closeToolForm();
     renderToolsList();
   }
-  function collectReviewModels() { return reviewModelsDraft; }
-  function collectReviewAgents() { return reviewAgentsDraft; }
+  // 提交给后端的形状：把前端自用的字段（main / probeKey / __probeKey）剥掉。
+  // 不剥 __probeKey 会怎样：它是 non-enumerable，JSON.stringify 本来就看不到；
+  // 但 main 是 enumerable —— 写进 settings.json 就成了永远不更新的死数据（后端不认这个字段）。
+  function collectReviewModels() {
+    return reviewModelsDraft.map((m) => {
+      const o = Object.assign({}, m);
+      delete o.main;
+      delete o.probeKey;
+      return o;
+    });
+  }
+  function collectReviewAgents() {
+    return reviewAgentsDraft.map((a) => {
+      const o = Object.assign({}, a);
+      delete o.main;
+      delete o.probeKey;
+      return o;
+    });
+  }
 
-  // 行内动作：启用 / 删除 / 测试（委托在 #toolsList 上，重画不用重新绑定）
-  function setToolAddKind(kind) {
-    toolAddKind = kind === 'agent' ? 'agent' : 'model';
-    const isModel = toolAddKind === 'model';
-    // 当前选中的那一档置灰（点了也不会有变化 = 没有反馈），另一档才可点 ——
-    // 这样「点一下」永远意味着「切换了类型」，不会出现「按了没反应」。
-    $('btnToolKindModel').classList.toggle('active', isModel);
-    $('btnToolKindAgent').classList.toggle('active', !isModel);
-    $('btnToolKindModel').disabled = isModel;
-    $('btnToolKindAgent').disabled = !isModel;
-    $('btnToolKindModel').title = isModel ? '当前就是「模型」' : '切换到模型';
-    $('btnToolKindAgent').title = isModel ? '切换到 Agent' : '当前就是「Agent」';
-    $('toolModelFields').classList.toggle('hidden', !isModel);
-    $('toolAgentFields').classList.toggle('hidden', isModel);
+  // ---------- 编辑卡：添加 / 编辑共用 ----------
+  function closeToolForm() {
+    const card = $('toolEditCard');
+    if (card) card.classList.add('hidden');
+    toolEdit = null;
+    if ($('btnToolCancelEdit')) $('btnToolCancelEdit').classList.add('hidden');
+    invalidateFormProbe('model');
+    invalidateFormProbe('agent');
+  }
+  // 切换卡片里的类型（模型字段 / Agent 字段二选一）
+  function setToolFormKind(kind) {
+    toolFormKind = kind === 'agent' ? 'agent' : 'model';
+    const isModel = toolFormKind === 'model';
+    $('toolFormModel').classList.toggle('hidden', !isModel);
+    $('toolFormAgent').classList.toggle('hidden', isModel);
     $('toolAgentEnvDetails').classList.toggle('hidden', isModel);
     // v2.15.47：切到 Agent 时按选中的 agent 渲染专属字段（模型侧没有这个区）
     if (isModel) $('toolAgentEnvFields').classList.add('hidden');
     else refreshToolAgentEnvFields();
-    // v2.15.41：切到 Agent 就把环境变量展开 —— 之前是折叠的，用户以为「没法填」
     if (!isModel) $('toolAgentEnvDetails').setAttribute('open', '');
-    $('toolName').placeholder = isModel ? '标签（如 deepseek-v3）' : '标签（如 claude-深读）';
     // 切换类型时把「填法说明」一起换掉：只把输入框藏起来，用户不知道这一段现在要填什么
     $('toolAddHint').textContent = isModel
-      ? '模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址。超时统一用上面的「模型请求超时」。'
-      : 'Agent：选 CLI 与端点预设；模型名留空跟随预设；环境变量已展开，按需填 KEY=VALUE；超时按这一行单独设（留空用 240 秒）。';
+      ? '模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址；超时按这一行单独设（留空用「高级」里的默认值）。'
+      : 'Agent：选 CLI 与端点预设；模型名留空跟随预设；环境变量已展开，按需填 KEY=VALUE；桥接默认跟随全局；超时按这一行单独设（留空用 240 秒）。';
+    // v2.20：检测按钮是**同一个**按钮、两种口径 —— 成本必须先说清楚（用户最恨「点一下悄悄扣钱」）
+    $('btnToolProbe').textContent = isModel ? '检测连接' : '检测桥接';
+    $('btnToolProbe').title = isModel
+      ? '用上面填的当前值测一次（未保存也能测）。⚠ 会向模型端点发一次最小请求（几十 token，会计费）；失败不影响保存'
+      : '用上面选的 agent 探一次本机桥接。只请求 /status，不调用 CLI —— 不花钱、不消耗额度；失败不影响保存';
+    $('toolEditTitle').textContent = (toolEdit && toolEdit.idx != null ? '编辑' : '添加') + (isModel ? '模型' : ' Agent');
+    // 上一次的结论属于上一份配置，切换类型就作废（改完输入还挂着旧绿勾 = 撒谎）
+    invalidateFormProbe('model');
+    invalidateFormProbe('agent');
   }
-  // v2.15.47：副 Agent 的环境变量同样按 agent 渲染
+  function refreshBridgeUrlState() {
+    const custom = $('toolBridgeMode').value === 'custom';
+    const inp = $('toolBridgeUrl');
+    inp.disabled = !custom;
+    inp.placeholder = custom ? '例 http://127.0.0.1:8791' : '跟随「高级」里的桥接地址';
+    $('toolBridgeUrlLabel').textContent = custom ? '桥接地址' : '桥接地址（跟随全局）';
+  }
+  // 打开卡片。idx 为 null → 添加；否则编辑草稿里的那一行（值全部回填，含掩码 Key / 环境变量）。
+  function openToolForm(kind, idx) {
+    const list = kind === 'agent' ? reviewAgentsDraft : reviewModelsDraft;
+    const it = (idx == null ? null : list[idx]) || null;
+    toolEdit = it ? { kind, idx } : { kind, idx: null };
+    toolFormKind = kind;
+    $('toolEditCard').classList.remove('hidden');
+    // 默认值：模型超时 / Agent 超时取「高级」里的默认值（这样用户看到的就是将要存下的数）
+    const llmSec = Math.round((Number(settingsCache && settingsCache.llmTimeoutMs) || TIMEOUT_DEFAULT_MS.llmTimeoutMs) / 1000) || 120;
+    const agSec = Math.round((Number(settingsCache && settingsCache.agentTimeoutMs) || TIMEOUT_DEFAULT_MS.agentTimeoutMs) / 1000) || 240;
+    if (kind === 'model') {
+      $('toolName').value = it ? String(it.name || '') : '';
+      $('toolProvider').value = (it && it.provider) || 'glm';
+      $('toolModel').value = it ? String(it.model || '') : '';
+      $('toolBaseUrl').value = it ? String(it.baseUrl || '') : '';
+      $('toolApiKey').value = it ? String(it.apiKey || '') : '';
+      $('toolModelTimeout').value = (it && Number(it.timeoutMs) > 0) ? Math.round(Number(it.timeoutMs) / 1000) : llmSec;
+    } else {
+      $('toolAgentName').value = it ? String(it.name || '') : '';
+      $('toolAgent').value = (it && it.agent) || 'auto';
+      $('toolAgentPreset').value = (it && it.preset) || '';
+      $('toolAgentModel').value = it ? String(it.model || '') : '';
+      $('toolAgentTimeout').value = (it && Number(it.timeoutMs) > 0) ? Math.round(Number(it.timeoutMs) / 1000) : agSec;
+      // 默认 Agent 的桥接地址**只从「③ 高级」改**（服务端把它翻译成那一条的 bridgeUrl）；
+      // 这里若也允许改，保存时会被高级里的值覆盖 —— 两个入口改同一字段，界面必须只有一个能动手。
+      const isMainAgent = !!(it && String(it.id || '') === 'main-agent');
+      $('toolBridgeMode').disabled = false;   // 上一次可能编辑的是默认 Agent（被禁用过）→ 先复位
+      const customBridge = !isMainAgent && !!(it && String(it.bridgeUrl || '').trim());
+      $('toolBridgeMode').value = customBridge ? 'custom' : '';
+      $('toolBridgeMode').disabled = isMainAgent;
+      $('toolBridgeMode').title = isMainAgent
+        ? '默认 Agent 的桥接地址在「③ 高级 · 本地 Agent 桥接」里改（一个进程供多个 CLI 用）'
+        : '桥接是「一个服务供多个 CLI 用」，默认跟随全局；只有真的要用第二个桥接时才选自定义';
+      $('toolBridgeUrl').value = customBridge ? String(it.bridgeUrl || '') : '';
+      $('toolAgentEnv').value = it ? String(it.env || '') : '';
+      refreshBridgeUrlState();
+    }
+    $('toolEditNote').textContent = it
+      ? 'id ' + (it.id || '（保存后由服务端分配）') + ' · 保存后这一行变回摘要'
+      : '保存后这一行才会出现在上面的清单里';
+    $('btnToolAdd').textContent = it ? '保存修改' : '添加';
+    $('btnToolCancelEdit').classList.toggle('hidden', !it);
+    $('setMsg').textContent = '';
+    setToolFormKind(kind);
+    renderToolsList();   // 让被编辑的那一行显示 .editing 高亮
+    try { $('toolEditCard').scrollIntoView({ block: 'nearest' }); } catch (e) { /* silent-ok: 老浏览器不支持 scrollIntoView 参数，不影响编辑 */ }
+  }
+  // 「+ 添加模型 / + 添加 Agent」与空态里的两个按钮都走这里
+  function startAddTool(kind) { openToolForm(kind === 'agent' ? 'agent' : 'model', null); }
+
+  // v2.15.47：Agent 的环境变量按选中的 agent 渲染
   function refreshToolAgentEnvFields() {
     const name = $('toolAgent').value;
     renderAgentEnvFields('toolAgentEnvFields', 'toolAgentEnv', name);
@@ -6087,46 +7131,65 @@
     if (!document.activeElement || document.activeElement.id !== 'toolAgentEnv') return;
     refreshToolAgentEnvFields();
   });
-  $('btnToolKindModel').addEventListener('click', () => setToolAddKind('model'));
-  $('btnToolKindAgent').addEventListener('click', () => setToolAddKind('agent'));
+  $('toolBridgeMode').addEventListener('change', refreshBridgeUrlState);
+  $('btnAddModel').addEventListener('click', () => startAddTool('model'));
+  $('btnAddAgent').addEventListener('click', () => startAddTool('agent'));
+  $('btnToolCancelEdit').addEventListener('click', () => {
+    closeToolForm();
+    renderToolsList();
+  });
+  // 空态卡里的两个按钮（委托：空态由 JS 渲染，重画不用重新绑定）
+  $('toolsList').addEventListener('click', (e) => {
+    const add = e.target.closest('[data-empty-add]');
+    if (add) startAddTool(add.dataset.emptyAdd);
+  });
 
-  // 单行「测试」：模型走 /api/llm/test，agent 走 /api/agent/status（都用这一行的配置，不看别的行）
-  async function testToolRow(kind, idxKey, btn) {
-    const main = idxKey === 'main';
-    const rowKey = kind + ':' + idxKey;
-    const msg = $('toolsList').querySelector(`[data-tool-msg="${rowKey}"]`);
-    const set = (t, cls) => { if (msg) { msg.textContent = t; msg.className = 'rm-test-msg ' + (cls || ''); } };
-    set('测试中…');
-    btn.disabled = true;
-    try {
-      if (kind === 'model') {
-        const t = main ? mainModelInfo(true) : subModelInfo(reviewModelsDraft[Number(idxKey)], Number(idxKey));
-        const r = await api('/api/llm/test', main
-          ? { provider: t.provider, apiKey: t.apiKey, model: t.model, baseUrl: t.baseUrl }
-          : { testTarget: 'reviewModel', reviewModelId: t.id, provider: t.provider, baseUrl: t.baseUrl, model: t.model, apiKey: t.apiKey });
-        if (r && r.ok) set(`✓ ${r.ms}ms`, 'ok');
-        else set(`✗ ${(r && r.stage) || '?'}：${(r && r.error) || '未知错误'}`, 'bad');
-      } else {
-        const t = main ? mainAgentInfo(true) : subAgentInfo(reviewAgentsDraft[Number(idxKey)], Number(idxKey));
-        const st = await api('/api/agent/status', {
-          repo: state.repo || '', bridgeUrl: t.bridgeUrl,
-          agentOptions: { agent: t.agent, preset: t.preset, model: t.model, envText: t.env }
-        });
-        if (st && st.ok) set(`✓ 桥接连通（${st.agent || t.agent}）`, 'ok');
-        else set(`✗ ${(st && st.error) || '桥接未连通'}`, 'bad');
-      }
-    } catch (e) {
-      set('✗ ' + (e.message || '请求失败'), 'bad');
-    } finally {
-      btn.disabled = false;
-    }
+  // v2.20：一键检测（模型 3 路 / Agent 2 路 / 同时 ≤ 4，见 PROBE_CAP）
+  $('btnProbeAll').addEventListener('click', () => { probeAll(); });
+  // 表单里的「检测连接」：用表单**当前值**测，未保存也能测；不通过也允许保存
+  $('btnToolProbe').addEventListener('click', () => { probeFormTool(); });
+  // 改任何与连通性有关的输入 → 旧的检测结论作废（否则「改了 Key 还显示 ✓ 可用」就是骗人）
+  ['toolProvider', 'toolModel', 'toolBaseUrl', 'toolApiKey'].forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('input', () => invalidateFormProbe('model'));
+    el.addEventListener('change', () => invalidateFormProbe('model'));
+  });
+  ['toolAgent', 'toolAgentPreset', 'toolAgentModel', 'toolAgentEnv', 'toolBridgeMode', 'toolBridgeUrl'].forEach(id => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('input', () => invalidateFormProbe('agent'));
+    el.addEventListener('change', () => invalidateFormProbe('agent'));
+  });
+
+  // 单行检测：把「这一行」的当前配置交给 probe 引擎跑一次。
+  // 结果是**常驻状态**（state.probe），不是点完就消失的一小段文字 ——
+  // 5 行跑完还能一眼看出哪行是坏的，这也是「一键全部检测」的地基。
+  function testToolRow(kind, idx) {
+    const list = kind === 'model' ? reviewModelsDraft : reviewAgentsDraft;
+    const it = list[Number(idx)];
+    if (!it) { toast('这一行已经不在清单里了，重开设置再试'); return null; }
+    const t = kind === 'model' ? poolModelInfo(it, Number(idx)) : poolAgentInfo(it, Number(idx));
+    return probeOne(t);
   }
+  // 状态芯片就是入口：点它 = 单独检测这一行（data-tool-probe="kind:idx"）
   $('toolsList').addEventListener('click', e => {
-    const test = e.target.closest('button[data-tool-test]');
-    if (test) {
-      const raw = test.dataset.toolTest || '';
+    const chip = e.target.closest('button[data-tool-probe]');
+    if (chip) {
+      const raw = chip.dataset.toolProbe || '';
       const i = raw.indexOf(':');
-      testToolRow(raw.slice(0, i), raw.slice(i + 1), test);
+      if (i < 0) return;
+      testToolRow(raw.slice(0, i), raw.slice(i + 1));
+      return;
+    }
+    const edit = e.target.closest('button[data-tool-edit]');
+    if (edit) {
+      const raw = edit.dataset.toolEdit || '';
+      const i = raw.indexOf(':');
+      const kind = raw.slice(0, i), idx = Number(raw.slice(i + 1));
+      const list = kind === 'model' ? reviewModelsDraft : reviewAgentsDraft;
+      if (!list[idx]) { toast('这一行已经不在清单里了，重开设置再试'); return; }
+      openToolForm(kind, idx);
       return;
     }
     const del = e.target.closest('button[data-tool-del]');
@@ -6134,8 +7197,20 @@
       const raw = del.dataset.toolDel || '';
       const i = raw.indexOf(':');
       const kind = raw.slice(0, i), idx = Number(raw.slice(i + 1));
-      if (kind === 'model') reviewModelsDraft.splice(idx, 1);
-      else reviewAgentsDraft.splice(idx, 1);
+      // 默认那一项不给删除按钮；万一点到（旧节点）也说清为什么
+      const list = kind === 'model' ? reviewModelsDraft : reviewAgentsDraft;
+      const it = list[idx];
+      if (!it) { toast('这一行已经不在清单里了，重开设置再试'); return; }
+      if (isDefaultDraft(kind, idx)) {
+        toast('默认那一项不能删除（老评审组合按 id 引用它）；要停用就关掉「启用」');
+        return;
+      }
+      list.splice(idx, 1);
+      // 草稿下标变了 → 编辑目标与检测结论都要重定位，否则会「删一行、结论串到别人身上」
+      if (toolEdit && toolEdit.kind === kind) {
+        if (toolEdit.idx === idx) closeToolForm();
+        else if (toolEdit.idx > idx) toolEdit.idx -= 1;
+      }
       $('setMsg').textContent = '';
       renderToolsList();
     }
@@ -6151,23 +7226,45 @@
     list[idx].enabled = chk.checked;
     renderToolsList();
   });
+  // 添加 / 保存修改：两件事共用一套校验（同一份数据不该有两套规则）
   $('btnToolAdd').addEventListener('click', () => {
-    const name = $('toolName').value.trim();
-    if (toolAddKind === 'model') {
+    const editing = !!(toolEdit && toolEdit.idx != null);
+    const kind = toolFormKind;
+    if (kind === 'model') {
+      const name = $('toolName').value.trim();
       const model = $('toolModel').value.trim();
-      if (!name && !model) { $('setMsg').textContent = '先填模型标签或模型名，再「添加」'; return; }
-      reviewModelsDraft.push({
-        id: '', name: name || model,
+      if (!name && !model) { $('setMsg').textContent = '先填模型标签或模型名，再「' + (editing ? '保存修改' : '添加') + '」'; return; }
+      const toSec = Number($('toolModelTimeout').value);
+      if (!Number.isFinite(toSec) || toSec < 5 || toSec > 600) {
+        $('setMsg').textContent = '超时请填 5~600 秒（留空用默认 ' + Math.round((Number(settingsCache && settingsCache.llmTimeoutMs) || TIMEOUT_DEFAULT_MS.llmTimeoutMs) / 1000) + ' 秒）';
+        return;
+      }
+      const row = {
+        name: name || model,
         provider: $('toolProvider').value, model,
         baseUrl: $('toolBaseUrl').value.trim(),
         apiKey: $('toolApiKey').value.trim(),
+        timeoutMs: Math.round(toSec * 1000),
         enabled: true
-      });
-      $('toolModel').value = ''; $('toolBaseUrl').value = ''; $('toolApiKey').value = '';
+      };
+      if (editing) {
+        const old = reviewModelsDraft[toolEdit.idx] || {};
+        // id 必须保住（组合按 id 引用；丢了 id 服务端会按新指纹重算 → 旧组合立刻失效）
+        const next = Object.assign({}, old, row, { id: old.id || '', main: !!old.main });
+        if (old.enabled === false) next.enabled = false;   // 编辑不该偷偷把停用项启用
+        reviewModelsDraft[toolEdit.idx] = next;
+        adoptFormProbe('model', next.__probeKey || String(next.id || ''));
+      } else {
+        row.id = '';
+        Object.defineProperty(row, '__probeKey', { value: probeLocalKey('model'), enumerable: false });
+        reviewModelsDraft.push(row);
+        adoptFormProbe('model', row.__probeKey);
+      }
     } else {
+      const name = $('toolAgentName').value.trim();
       const agent = $('toolAgent').value;
-      if (!name && agent === 'auto') { $('setMsg').textContent = '先填 Agent 标签或选一个具体 agent，再「添加」'; return; }
-      // v2.15.41：这一行的单次执行超时（秒，留空跟随全局默认 240）
+      if (!name && agent === 'auto') { $('setMsg').textContent = '先填 Agent 标签或选一个具体 agent，再「' + (editing ? '保存修改' : '添加') + '」'; return; }
+      // 这一行的单次执行超时（秒，留空跟随「高级」里的默认 240）
       const toRaw = String($('toolAgentTimeout').value || '').trim();
       let timeoutMs = 0;
       if (toRaw) {
@@ -6178,33 +7275,50 @@
         }
         timeoutMs = Math.round(sec * 1000);
       }
-      reviewAgentsDraft.push({
-        id: '', name: name || agent, agent,
+      const customBridge = $('toolBridgeMode').value === 'custom';
+      const bridgeUrl = customBridge ? $('toolBridgeUrl').value.trim() : '';
+      if (customBridge && !bridgeUrl) { $('setMsg').textContent = '桥接选了「自定义地址」就要填地址；只想用全局那个就选「跟随全局」'; return; }
+      const row = {
+        name: name || agent, agent,
         preset: $('toolAgentPreset').value,
         model: $('toolAgentModel').value.trim(),
         env: $('toolAgentEnv').value.trim(),
-        ...(timeoutMs ? { timeoutMs } : {}),
+        bridgeUrl,
+        timeoutMs,
         enabled: true
-      });
-      $('toolAgentModel').value = ''; $('toolAgentEnv').value = '';
-      $('toolAgentTimeout').value = '';
+      };
+      if (editing) {
+        const old = reviewAgentsDraft[toolEdit.idx] || {};
+        const next = Object.assign({}, old, row, { id: old.id || '', main: !!old.main });
+        if (old.enabled === false) next.enabled = false;
+        // token 掩码原样带回去（服务端按 *** 还原旧值；漏掉这个字段就等于把 token 清空）
+        if (old.token !== undefined && next.token === undefined) next.token = old.token;
+        reviewAgentsDraft[toolEdit.idx] = next;
+        adoptFormProbe('agent', next.__probeKey || String(next.id || ''));
+      } else {
+        row.id = '';
+        Object.defineProperty(row, '__probeKey', { value: probeLocalKey('agent'), enumerable: false });
+        reviewAgentsDraft.push(row);
+        adoptFormProbe('agent', row.__probeKey);
+      }
     }
-    $('toolName').value = '';
+    invalidateFormProbe(kind);
     $('setMsg').textContent = '';
     $('toolsDupMsg').textContent = '';
+    closeToolForm();
     renderToolsList();
   });
 
   // ---------- 勾选窗（生成器 / 评审器）共用的多选渲染 ----------
-  // kind: 'explain'（生成器，最多 3）| 'check'（评审器，最多 6）
+  // kind: 'explain'（生成器）| 'check'（评审器）—— v2.19（T05）起两侧同一个防呆上限 20，不再按 kind 分别限
   // 勾满后其余项置灰并在 title 里说原因 —— 不下掉选项，否则用户以为工具丢了
   function pickTitle(t, on, full, max) {
     if (!t) return '这个工具不在清单里了（设置可能刚改过，重开一次本窗）';
     if (!t.usable) {
-      if (t.main) return '主模型还没配好（设置里填 API Key 后即可使用）';
       if (t.kind === 'model') {
-        return !t.enabled ? '这个副模型在设置里停用了（勾「启用」后可勾选）'
-          : '这个模型还没配好（缺 Base URL 或 API Key），先在设置里补齐';
+        if (!t.enabled) return '这个模型在设置里停用了（勾「启用」后可勾选）';
+        if (t.main) return '默认模型还没配好（设置里填 API Key 后即可使用）';
+        return '这个模型还没配好（缺 Base URL 或 API Key），先在设置里补齐';
       }
       return '这个 Agent 在设置里停用了（勾「启用」后可勾选）';
     }
@@ -6228,10 +7342,10 @@
   function presetModels(p) { return (p && p.models) || []; }
   function presetAgents(p) { return (p && p.agents) || []; }
   function presetAllIds(p) { return presetModels(p).concat(presetAgents(p)); }
-  // 说明侧实际只跑前 3 个（与后端 presetToolIds(preset,'explain') 的 slice(0,3) 同源）：
-  // 「界面显示的前 3 = 实际跑的 3 个」全靠这一处，任何展示都不得重排顺序。
-  function presetExplainIds(p) { return presetAllIds(p).slice(0, TOOL_PICK_MAX.explain); }
-  function presetDroppedIds(p) { return presetAllIds(p).slice(TOOL_PICK_MAX.explain); }
+  // v2.19（T05）：说明侧 = **全部**（后端 presetToolIds 也不截断了）。
+  // 这两个函数名保留（多处调用），语义变成「说明侧参与者」「被落下的人（永远为空）」。
+  function presetExplainIds(p) { return presetAllIds(p); }
+  function presetDroppedIds(p) { return []; }
   // 三种模式统一为「单模型 / 并行 ×N / 本地 agent ×N」—— 列表行、下拉、徽章都必须带 N
   function presetModeText(p) {
     const m = presetModels(p).length;
@@ -6293,21 +7407,22 @@
     // 工具池为空 → 不是「种」，是「去配」：种出来也会被服务端 PRESET_NO_TOOL 拒掉
     if (!toolCatalog().some(t => t.usable)) return false;
     const s = settingsCache || {};
-    // I8：种子必须**带上用户已有的副模型**。原来只取 main-model，于是「升级前并行 ×4 的检查」
-    // 在装好组合之后会静默变成单模型 —— 评审质量悄悄下降，用户完全不知情。
-    const usable = (id) => !!(toolById(id) || {}).usable;
-    const agents = s.agentEnabled ? ['main-agent'].filter(usable) : [];
-    const subModels = (s.reviewModels || [])
-      .filter(m => m && m.enabled !== false && m.id && usable(m.id))
-      .map(m => m.id);
-    const models = ['main-model'].filter(usable)
-      .concat(subModels)
+    // I8：种子必须**带上用户已有的全部可用工具**。否则「升级前并行 ×4 的检查」在装好组合
+    // 之后会静默变成单模型 —— 评审质量悄悄下降，用户完全不知情。
+    // v2.19（T03b）：直接从整池视图取（默认那条也在里面），不再单独拼 main-*。
+    //
+    // 说明方式（viaAgent）：全局开关已删 —— 默认按「池里有没有可用 Agent」决定，
+    // 有就用 Agent 深读（用户配了 agent 显然是想用），没有就模型直连。
+    const cat = toolCatalog().filter(t => t.usable && t.id);
+    const agents = cat.filter(t => t.kind === 'agent').map(t => t.id)
+      .slice(0, Math.max(1, TOOL_PICK_MAX.check - 1));
+    const models = cat.filter(t => t.kind === 'model').map(t => t.id)
       .slice(0, Math.max(1, TOOL_PICK_MAX.check - agents.length));
     if (!models.length && !agents.length) return false;
     try {
       const r = await api('/api/presets/save', {
         name: '默认组合', scope: 'personal', models, agents,
-        viaAgent: !!s.viaAgent, arbitrator: models.length >= 2
+        viaAgent: agents.length > 0, arbitrator: models.length + agents.length >= 2
       });
       lsWriteStr(PRESET_LS.seeded, '1');
       await loadPresets(true);
@@ -6354,7 +7469,7 @@
     if (!sel) return;
     const list = state.presets || [];
     const curId = presetIdOf(kind);
-    const next = pickPresetFallback(list, curId, lsReadStr(PRESET_LS[kind]));
+    const next = pickPresetFallback(list, curId, presetMemRead(kind));
     if (next !== curId) {
       const gone = curId && !presetById(curId);
       setPresetId(kind, next);
@@ -6407,27 +7522,64 @@
     box.innerHTML = lead + chips.join('') + modeChip + arbChip + missChip;
   }
 
-  // ---------- 超限警示（两层：一行短句 + 折叠「为什么」；非阻断） ----------
+  // ---------- 数量软提示（v2.19 T05 重写） ----------
+  // 口径变化：以前 >3 个就警示「说明只用前 3 个」（因为真的会截断）；现在不截断了，
+  // 所以只剩**成本提醒**这一种意义：>4 个工具时琥珀色地说清「这次会跑多少、大概多久」。
+  // 非阻断：用户点「生成」照样能跑（他不在这里被拦住，确认窗会再报一次准确数字）。
+  function presetBulkShape() {
+    const p = presetById(state.genPresetId);
+    const models = p ? presetModels(p).length : 0;
+    const agents = p ? presetAgents(p).length : 0;
+    // 改动处数/文件数取当前评审现场（没打开评审就退化成「每 10 处 8 个文件」，只作量级参考）
+    const ctx = (state.store && state.store.contexts) || null;
+    const hunks = ctx ? Object.keys(ctx).length : 0;
+    const files = (() => {
+      if (!ctx) return 0;
+      const set = new Set();
+      for (const k of Object.keys(ctx)) { const c = ctx[k] || {}; if (c.file) set.add(String(c.file)); }
+      return set.size;
+    })();
+    return { models, agents, total: models + agents, hunks, files };
+  }
+  // 调用量/时长口径与后端 trigger.js 的 estimateCalls / estimateMinutes 同源（改一处必须改两处）
+  function presetBulkPreview() {
+    const b = presetBulkShape();
+    if (!b.total) return null;
+    const hunks = b.hunks || 10;      // 没有现场数据时按「10 处 / 8 个文件」的量级做参考
+    const files = b.files || 8;
+    const perFileHunks = hunks / Math.max(1, files);
+    const generate = b.agents * hunks + b.models * files;
+    const score = b.total * hunks;
+    const sec = (Math.ceil(b.agents / 2) * perFileHunks * 45
+      + Math.ceil(b.models / 3) * 3
+      + Math.ceil(b.total / 4) * perFileHunks * 2) * files;
+    const min = Math.max(1, Math.round(sec / 60 * 0.7));
+    const max = Math.max(min, Math.round(sec / 60 * 1.8));
+    return { ...b, calls: generate + score, generate, score, min, max, live: !!(b.hunks && b.files) };
+  }
+  function bulkBarText(pv) {
+    if (!pv) return '';
+    const mins = pv.max >= 60 ? `${Math.floor(pv.min / 60)}~${Math.ceil(pv.max / 60)} 小时` : `${pv.min}~${pv.max} 分钟`;
+    // 没有现场数据时明确说「量级参考」，不把估算说成承诺
+    return `${pv.total} 个工具 · 约 ${pv.calls} 次调用（生成 ${pv.generate} + 打分 ${pv.score}） · ${mins}` + (pv.live ? '' : '（按 10 处改动粗估）');
+  }
   function renderPresetWarn() {
     const box = $('genPresetWarn');
     if (!box) return;
-    const p = presetById(state.genPresetId);
-    const all = p ? presetAllIds(p) : [];
-    if (!p || all.length <= TOOL_PICK_MAX.explain) {
+    const pv = presetBulkPreview();
+    if (!pv || pv.total <= BULK_SOFT) {
       box.classList.add('hidden');
       box.innerHTML = '';
       return;
     }
-    const used = presetExplainIds(p);
-    const dropped = presetDroppedIds(p);
-    const droppedAgent = dropped.some(id => (toolById(id) || {}).kind === 'agent');
     box.classList.remove('hidden');
     box.innerHTML = '<span class="ico">⚠</span><div class="wbody">' +
-      `说明只用前 ${TOOL_PICK_MAX.explain} 个工具（并行上限）；检查不受影响 ` +
-      '<details><summary>为什么</summary>' +
-      `<div class="why">用于说明：${used.map(id => esc(presetToolLabel(id))).join('、')}</div>` +
-      `<div class="why">未使用：${dropped.map(id => esc(presetToolLabel(id))).join('、')}</div>` +
-      (droppedAgent ? '<div class="why">本地 agent 不在前 3 个 → 本次不会用 agent 深读，流程图不可用</div>' : '') +
+      `<b>${pv.total} 个工具参与本次生成</b>：工具越多，费用与时长按倍数放大（不是线性省事）。` +
+      `<div class="why">${esc(bulkBarText(pv))}</div>` +
+      '<details><summary>为什么变慢这么多</summary>' +
+      '<div class="why">本地 Agent 是「每处改动一次调用」（深读仓库，单次几十秒），' +
+      '模型直连是「每个文件一次调用」；打分/核查还要逐处再跑一遍。</div>' +
+      '<div class="why">想省钱：把组合收窄到 2~3 个工具即可（质量与成本自己权衡，平台不替你砍）。</div>' +
       '</details></div>';
   }
 
@@ -6516,6 +7668,18 @@
     }
   }
 
+  // v2.19（T05）：确认按钮上直接写「多少钱 · 多少次请求」—— 用户点之前就能看到代价，
+  // 不必回头读上面那块。估价还没回来（或失败）时保持原文案「确认生成」。
+  // （lastCostBrief 的声明在 paintCost 上方，避免 TDZ）
+  function syncCostGoLabel() {
+    const el = $('btnCostGo');
+    if (!el) return;
+    if (!lastCostBrief) { el.textContent = '确认生成'; return; }
+    const bits = [`≈ ¥${lastCostBrief.cost}`];
+    if (lastCostBrief.calls) bits.push(`${lastCostBrief.calls} 次请求`);
+    el.textContent = `确认生成（${bits.join(' · ')}）`;
+  }
+
   // 主按钮的可用性：没有可用组合 / 选中的组合失效 → 置灰（原因写在徽章上，见 syncActionAvailability）
   function presetBlockReason(kind) {
     const p = presetById(presetIdOf(kind));
@@ -6559,7 +7723,7 @@
       const noTool = !toolCatalog().some(t => t.usable);
       box.innerHTML = '<div class="empty">还没有评审组合</div>' +
         '<p class="hint" style="text-align:center">' + (noTool
-          ? '还没有可用的模型 —— 评审组合要引用模型 / agent，先去「设置 → 其它工具」加一个。'
+          ? '还没有可用的模型 —— 评审组合要引用模型 / agent，先去「设置 → 模型与 Agent」加一个。'
           : '评审组合决定「谁来评审」。建一个之后才能生成说明 / 检查。') + '</p>' +
         '<div class="modal-actions" style="justify-content:center">' + (noTool
           ? '<button id="btnPresetGotoSettings" class="mini" type="button">打开设置</button>'
@@ -6618,6 +7782,9 @@
       if (el) { el.classList.add('sel'); setTimeout(() => el.classList.remove('sel'), 2000); }
       state.presetFocusId = '';
     }
+    // v2.19（T03b）：设置页的 ② 是同一份数据的第二个视图 —— 组合管理页里增删改后，
+    // 底下那张表必须立刻跟着变（否则用户关掉管理页会看到一份过期的组合列表）。
+    if ($('settingsMask') && !$('settingsMask').classList.contains('hidden')) renderSetPresetList();
   }
 
   // 编辑视图的草稿 → 打开时留一份快照用于 dirty 判定
@@ -6671,14 +7838,14 @@
     syncPresetFormBits();
   }
 
-  // 勾选区两段渲染（B3）：已选段按 ids 顺序带 ①②③、第 4 颗起「仅检查」、第 3/4 之间一条分隔线；
-  // 未选段按 catalog 顺序。**不复用 renderToolPicks 的 catalog 顺序** —— 那会让「前 3」不可见。
+  // 勾选区两段渲染（B3）：已选段按 ids 顺序带 ①②③…（**顺序 = 执行顺序**，一眼可见），未选段按 catalog 顺序。
+  // v2.19（T05）：不再有「第 4 颗起仅检查」「第 3/4 分隔线」—— 说明侧不再只取前 3，勾上就是全跑。
   const PRESET_SEQ = ['①', '②', '③', '④', '⑤', '⑥'];
   function presetPickChip(t, on, opts) {
     const o = opts || {};
     const seq = o.seq ? `<span class="preset-seq">${PRESET_SEQ[o.seq - 1] || String(o.seq)}</span>` : '';
-    const onlyCheck = o.checkOnly ? '<span class="tool-kind">仅检查</span>'
-      : (o.bad ? '<span class="tool-kind bad">已失效</span>' : '');
+    // v2.19（T05）：「仅检查」这一档已不存在（说明侧不再截断），只剩失效标记
+    const onlyCheck = o.bad ? '<span class="tool-kind bad">已失效</span>' : '';
     return `<label class="kb-toggle tool-pick${on ? ' on' : ''}${o.off ? ' off' : ''}${o.bad ? ' bad' : ''}" title="${esc(o.title || '')}">` +
       `<input type="checkbox" data-preset-pick="${esc(t.id)}" ${on ? 'checked' : ''} ${o.off ? 'disabled' : ''}>` +
       `${seq}<span>${esc(t.name)}</span><span class="tool-kind">${TOOL_KIND_LABEL[t.kind]}</span>${onlyCheck}</label>`;
@@ -6710,23 +7877,18 @@
         const known = byId.get(id);
         const usable = isLive(id);
         const seq = seqOf.get(id) || 0;
-        // I5：分隔线插在**第 4 颗正上方**（不是「第 3 颗之后」）——第 3/4 颗可能分属两个分组，
-        // 落在组尾会让读者以为「以下」指的是未选项。
-        if (!splitUsed && seq === TOOL_PICK_MAX.explain + 1) {
-          splitUsed = true;
-          rows.push('<div class="preset-split"><span class="hint" style="margin:0">以下仅用于 AI 检查（AI 说明只取前 3 个）</span></div>');
-        }
         if (!usable) {
           // 失效项：标红、写清「已失效」，别让它长得跟正常项一样
           rows.push(presetPickChip({ id, name: (known && known.name) || id, kind }, true, {
             seq, bad: true, off: false,
-            title: `第 ${seq} 顺位：这个工具已失效（可能已在「设置 → 其它工具」里删除或停用）—— 去掉它或换成可用工具后才能保存`
+            title: `第 ${seq} 顺位：这个工具已失效（可能已在「设置 → 模型与 Agent」里删除或停用）—— 去掉它或换成可用工具后才能保存`
           }));
           return;
         }
         rows.push(presetPickChip(known, true, {
-          seq, checkOnly: seq > TOOL_PICK_MAX.explain,
-          title: seq <= TOOL_PICK_MAX.explain ? `第 ${seq} 顺位：会用于 AI 说明（前 3）与 AI 检查` : `第 ${seq} 顺位：仅用于 AI 检查（说明只看前 3 个）`
+          seq,
+          // v2.19（T05）：每个勾上的工具都同时参与「说明」与「检查」，不再有「仅检查」这一档
+          title: `第 ${seq} 位：AI 说明与 AI 检查都会用它`
         }));
       });
       if (unsel.length) {
@@ -6769,16 +7931,21 @@
       if (missing.length) {
         banner.classList.remove('hidden');
         const labels = missing.map(id => (byId.get(id) || {}).name || id);
-        banner.textContent = `引用的 ${labels.join('、')} 已失效（可能已在「设置 → 其它工具」里删除或停用）—— `
+        banner.textContent = `引用的 ${labels.join('、')} 已失效（可能已在「设置 → 模型与 Agent」里删除或停用）—— `
           + '去掉它们或换成可用工具后才能保存。';
       } else {
         banner.classList.add('hidden');
         banner.textContent = '';
       }
     }
-    // 只此一条常驻说明：6 个上限 / 前 3 / 当前数量 / **顺序规则**（I6：模型在前、agent 在后，界面必须写出来）
-    const head = `一个组合最多 ${max} 个工具${total ? `（现在 ${total} 个）` : ''}：前 ${TOOL_PICK_MAX.explain} 个用于 AI 说明，其余仅用于 AI 检查；`
-      + '顺序 = 模型在前、Agent 在后（想调整就取消再勾，勾上的会排到队尾）。';
+    // 只此一条常驻说明：上限（防呆 20）/ 当前数量 / 顺序规则 / >4 的成本提醒
+    // v2.19（T05）：不再写「前 3 个用于说明，其余仅检查」—— 勾了几个就全跑。
+    const bulk = total > BULK_SOFT
+      ? `超过 ${BULK_SOFT} 个后费用与时长会明显放大（保存时会让你确认一次）；`
+      : '';
+    const head = `一个组合最多 ${max} 个工具${total ? `（现在 ${total} 个）` : ''}；`
+      + bulk
+      + '顺序 = 模型在前、Agent 在后（想调整就取消再勾，勾上的会排到队尾）；这些工具都会同时参与 AI 说明与 AI 检查。';
     $('presetToolsHint').textContent = head;
     syncPresetFormBits();
   }
@@ -6791,14 +7958,13 @@
     if (!arbAllowed && f.arbitrator) { f.arbitrator = false; $('chkArbitrator').checked = false; }
     $('lblChkArbitrator').classList.toggle('hidden', !arbAllowed);
     $('presetArbHint').textContent = arbAllowed
-      ? (f.arbitrator ? '并行多模型时，近似重复的发现会由主模型终审合并。' : '')
+      ? (f.arbitrator ? '并行多模型时，近似重复的发现会由组合里指定的工具终审合并。' : '')
       : '勾选 2 个及以上模型后可启用仲裁。';
     // 深读：勾了 agent 但没开深读 → 提示后果（不阻断）
+    // v2.19（T05）：删掉「agent 不在前 3 顺位」这条 —— 说明侧不再截断，勾了就一定参与。
     const hasAgent = f.agents.length > 0;
-    const outOfFront3 = f.agents.some(id => presetAllIds(f).indexOf(id) >= TOOL_PICK_MAX.explain);
     let viaHint = '';
     if (hasAgent && !f.viaAgent) viaHint = '含本地 agent 但未开启深读：生成说明时流程图不可用。';
-    else if (f.viaAgent && outOfFront3) viaHint = '本地 agent 不在前 3 顺位：本次说明不会用 agent 深读（流程图不可用）。';
     else if (f.viaAgent && !hasAgent) viaHint = '没有选本地 agent：深读不会生效。';
     $('presetViaAgentHint').textContent = viaHint;
     $('presetTeamChip').classList.toggle('hidden', f.scope !== 'team');
@@ -6839,6 +8005,24 @@
       $('presetToolsMsg').textContent = `有 ${staleIds.length} 项引用已失效，去掉它们或换成可用工具后才能保存。`;
       return;
     }
+    // v2.19（T05）：>4 个工具的**就地确认**（不弹新窗、不打断编辑）
+    //   第一次点「保存」只把确认条写出来并改按钮文案；再点一次才真保存。
+    const totalNow = f.models.length + f.agents.length;
+    if (totalNow > BULK_SOFT && !state.bulkConfirmed) {
+      state.bulkConfirmed = true;
+      const pv = presetBulkPreview();
+      $('presetToolsMsg').className = 'msg';
+      $('presetToolsMsg').textContent = '';
+      const bar = $('presetBulkConfirm');
+      if (bar) {
+        bar.classList.remove('hidden');
+        bar.innerHTML = '<span class="ico">⚠</span><span>' + esc(bulkBarText(pv) || `${totalNow} 个工具`) +
+          ' —— 再点一次「确认保存」就生效。</span>';
+      }
+      const btn0 = $('btnPresetSave');
+      if (btn0) btn0.textContent = `确认保存（${totalNow} 个）`;
+      return;
+    }
     const body = {
       name, scope: f.scope, models: f.models.slice(), agents: f.agents.slice(),
       viaAgent: !!f.viaAgent, arbitrator: !!f.arbitrator
@@ -6876,6 +8060,11 @@
       else { $('presetFormMsg').className = 'msg'; $('presetFormMsg').textContent = msg; }
     } finally {
       btn.disabled = false;
+      // 无论成功失败都复位「批量确认」态：下一次保存重新走一遍提示
+      state.bulkConfirmed = false;
+      btn.textContent = '保存';
+      const bar = $('presetBulkConfirm');
+      if (bar) { bar.classList.add('hidden'); bar.innerHTML = ''; }
     }
   }
 
@@ -6916,10 +8105,10 @@
     if ($('fndGoMask') && !$('fndGoMask').classList.contains('hidden')) refreshFndEstimate();
   }
 
-  // 说明侧到底会不会有 agent 深读（流程图前置）：组合 viaAgent 开启 且 agent 在前 3 内
+  // 说明侧到底会不会有 agent 深读（流程图前置）。
+  // v2.19（T05）：顺位概念消失 —— 说明侧不再只取前 3，所以只要「开了深读 + 组合里有 agent」就成立。
   function presetHasAgentDeepRead(p) {
-    if (!p || !p.viaAgent) return false;
-    return presetExplainIds(p).some(id => (toolById(id) || {}).kind === 'agent');
+    return !!(p && p.viaAgent && presetAgents(p).length);
   }
   function hasAgentPick() { return presetHasAgentDeepRead(presetById(state.genPresetId)); }
   function currentMode() {
@@ -6936,9 +8125,10 @@
     try {
       const s = await api('/api/settings');
       settingsCache = s;   // 工具清单（含后端分配的 id）以这份最近读到的设置为准
-      state.reviewModelCount = 1 + (s.reviewModels || []).filter(m => m.enabled !== false).length;
-      state.reviewAgentCount = (s.reviewAgents || []).filter(a => a.enabled !== false).length;
-    } catch (e) { state.reviewModelCount = 1; state.reviewAgentCount = 0; }
+      // v2.19（T03b）：整池视图（含默认那条），不再「1 + 副模型数」
+      state.reviewModelCount = (s.poolModels || []).filter(m => m.enabled !== false).length;
+      state.reviewAgentCount = (s.poolAgents || []).filter(a => a.enabled !== false).length;
+    } catch (e) { state.reviewModelCount = 0; state.reviewAgentCount = 0; }
     syncPresetBadge();
   }
 
@@ -7035,7 +8225,10 @@
     }
     syncFndGoEnabled();
   }
-  $('chkFndSkipNonCode').addEventListener('change', refreshFndEstimate);
+  $('chkFndSkipNonCode').addEventListener('change', () => {
+    if (prefsState.repo) postPrefs({ skipNonCode: !!$('chkFndSkipNonCode').checked });
+    refreshFndEstimate();
+  });
   $('txtFndSkipDirs').addEventListener('change', () => {
     writeSkipMem(state.repo, parseDirText($('txtFndSkipDirs').value));
     resyncSkipView();                   // v2.14.3：排除清单改了，左右两侧立刻同步
@@ -7096,7 +8289,7 @@
       writeIntentMem(state.repo, state.base, state.target, intent);
       const mode = currentFindingsMode();
       // v2.18：记住这次选的组合（检查侧独立记忆；写失败不阻断检查）
-      if ($('chkFndRemember').checked && state.fndPresetId) lsWriteStr(PRESET_LS.check, state.fndPresetId);
+      if ($('chkFndRemember').checked && state.fndPresetId) presetMemWrite('check', state.fndPresetId);
       closeModal($('fndGoMask'));
       await submitFindingsRun(findingsRunBody({ intent }), mode);
     });
@@ -7105,9 +8298,10 @@
   async function doFindings() {
     if (!state.key) return;
     // 预填设置默认，再拉估算开确认窗（过滤控件变更会实时重估）
-    $('chkFndSkipNonCode').checked = !!(settingsCache && settingsCache.genSkipNonCode);
-    // v2.9.7：记住这个仓库上次的排除目录
-    $('txtFndSkipDirs').value = readSkipMem(state.repo).join(', ') || (settingsCache && settingsCache.genSkipDirs) || '';
+    // v2.19（T03b）：与生成侧同一份「本仓库偏好」（服务端 prefs）
+    $('chkFndSkipNonCode').checked = fcPrefsBool('skipNonCode');
+    $('txtFndSkipDirs').value = readSkipMem(state.repo).join(', ');
+    syncSkipMemChip('fndSkipMemChip');
     // v2.10.0：预填上次填过的「本次改动背景」
     $('fndIntent').value = String((state.store && state.store.meta && state.store.meta.intent)
       || readIntentMem(state.repo, state.base, state.target) || '');
@@ -7122,7 +8316,7 @@
     openModal($('fndGoMask'));
     renderPresetPicker('check');
     renderPresetSummary('check');
-    const memId = lsReadStr(PRESET_LS.check);
+    const memId = presetMemRead('check');
     $('fndDefaultChip').classList.toggle('hidden', !(memId && state.fndPresetId === memId));
     renderPresetHint('check', presetBlockReason('check'));
     syncFndGoEnabled();
@@ -8013,7 +9207,6 @@
     setActionAvail('btnSettingsSave', true, 'POST /api/settings');
     setActionAvail('btnRulesSave', true, 'POST /api/rules/save');
     setActionAvail('btnRuleAdd', true, 'POST /api/rules/save');
-    setActionAvail('btnModelTest', true, 'POST /api/llm/test');
     setActionAvail('btnAgentTest', true, 'POST /api/agent/status');
     setActionAvail('btnUserCreate', true, 'POST /api/users/create');
     // v2.18：主按钮还受「评审组合」约束 —— 没组合 / 组合失效一律置灰，
@@ -9225,7 +10418,7 @@
       renderPresetSummary('explain');
       renderPresetWarn();
       renderPresetHint('explain', why);
-      if ($('chkGenRemember').checked && state.genPresetId) { lsWriteStr(PRESET_LS.explain, state.genPresetId); $('genDefaultChip').classList.remove('hidden'); }
+      if ($('chkGenRemember').checked && state.genPresetId) { presetMemWrite('explain', state.genPresetId); $('genDefaultChip').classList.remove('hidden'); }
       syncFcRow();
       syncScopeNote();
       syncCostGoState();     // B1：窗内切到失效组合时，这颗按钮必须立刻灰掉
@@ -9233,7 +10426,7 @@
     } else {
       renderPresetSummary('check');
       renderPresetHint('check', why);
-      if ($('chkFndRemember').checked && state.fndPresetId) { lsWriteStr(PRESET_LS.check, state.fndPresetId); $('fndDefaultChip').classList.remove('hidden'); }
+      if ($('chkFndRemember').checked && state.fndPresetId) { presetMemWrite('check', state.fndPresetId); $('fndDefaultChip').classList.remove('hidden'); }
       syncFndGoEnabled();
       refreshFndEstimate();
     }

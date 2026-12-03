@@ -19,7 +19,7 @@
     <button id="btnFindingsPanel" class="nav-btn nav-accent" title="发现清单：AI 按严重度排序的结构化问题，可采纳 / 驳回（人守门）">发现清单<span id="findingsBadge" class="cnt-chip"></span></button>
     <button id="btnComments" class="nav-btn" title="评论区：按改动处聚合的评论线程，可回复、@ 提及、解决（resolve）；采纳的 AI 发现也会落成线程">评论区<span id="commentCount" class="cnt-chip"></span></button>
     <button id="btnReports" class="nav-btn" title="报告中心：已归档的评审报告（查看/删除）">报告中心</button>
-    <button id="btnHistory" class="nav-btn" title="最近打开过的走读，点一条即可恢复当时的仓库、分支与说明">历史记录</button>
+    <button id="btnHistory" class="nav-btn" title="任务记录：正在跑 / 排队中的任务，以及已完成的走读。点一条已完成的即可恢复当时的仓库、分支与说明">任务记录</button>
     <button id="btnBench" class="nav-btn hidden" title="评测台（测试模式 · 仅所有者）：同一比对用多种模式全量生成，AI 评委逐处打分，产出可归档的对比报告">评测台</button>
     <button id="btnDocs" class="nav-btn" title="使用文档：产品说明、全局流程与各功能用法（新窗口打开，不丢当前比对现场）">📖 文档</button>
   </nav>
@@ -115,7 +115,7 @@
          异常态变红并直达修复/新建 —— 置灰按钮的原因必须出现在按钮旁边，不能只藏在没打开的弹窗里 -->
     <span id="presetBadge" class="preset-badge hidden" role="button" tabindex="0" title="当前评审组合（说明 / 检查）—— 点击管理"></span>
     <span id="riskBadges" class="risk-badges keep-on-fold" title="AI 发现按严重度统计（点击「发现清单」查看明细并处置）"></span>
-    <span id="agentBadge" class="agent-badge hidden keep-on-fold" title="解读由本地 code agent 完成（能读整个仓库）">本地 Agent</span>
+    <span id="agentBadge" class="agent-badge hidden keep-on-fold" title="解读与追问由本地 Agent 完成（能读整个仓库，而不是只看 diff）">本地 Agent</span>
     <span id="barSummary" class="bar-summary keep-on-fold hidden" title="当前评审策略要点"></span>
     <span class="spacer"></span>
     <span class="seg seg-sm" id="viewSeg" title="差异展示方式">
@@ -425,8 +425,10 @@
 <!-- 历史记录弹窗 -->
 <div id="histMask" class="mask hidden">
   <div class="modal wide">
-    <h3>历史记录</h3>
-    <p class="hint">同一个仓库 + 同一对分支算一条，按最近打开时间排序。点一条即可恢复当时的仓库、分支与说明；如果代码在那之后有更新，会提示你只重建有差异的部分。</p>
+    <h3>任务记录</h3>
+    <p class="hint">上半是<b>正在跑</b>与<b>排队中</b>的任务（含谁触发的、跑到第几步），下半是<b>已完成</b>的走读 —— 同一个仓库 + 同一对分支算一条，按最近打开时间排序。点一条已完成的即可恢复当时的仓库、分支与说明；如果代码在那之后有更新，会提示你只重建有差异的部分。</p>
+    <!-- v2.20：网关繁忙度（只在真排队时才显示，平时不占地方） -->
+    <div id="histGate" class="hist-gate hidden"></div>
     <div id="histList" class="hist-list"></div>
     <div class="modal-actions">
       <button id="btnHistClose" class="ghost">关闭</button>
@@ -452,44 +454,55 @@
   <div class="modal" role="dialog" aria-modal="true" aria-label="设置">
     <h3>设置</h3>
     <div id="siteInfo" class="site-info hidden"></div>
-    <h4 class="sec-title">模型</h4>
-    <div class="set-grid">
-    <label>服务商</label>
-    <select id="setProvider">
-      <option value="glm">GLM（智谱开放平台）</option>
-      <option value="deepseek">DeepSeek</option>
-      <option value="custom">自定义 OpenAI 兼容端点</option>
-    </select>
-    <label>API Key</label>
-    <input id="setApiKey" type="password" placeholder="sk-...">
-    <label title="留空则用服务商默认模型">模型名</label>
-    <input id="setModel" type="text" placeholder="glm-4.6 / deepseek-chat">
-    <label title="自定义端点或内网网关地址；留空用服务商默认">Base URL</label>
-    <input id="setBaseUrl" type="text" placeholder="https://llm-gateway.internal/v1">
-    <label title="单次模型请求的超时，5~600 秒，默认 120">请求超时（秒）</label>
-    <input id="setLlmTimeout" type="number" min="5" max="600" step="5" placeholder="120">
-    <div class="agent-row" style="margin-top:8px">
-      <button id="btnModelTest" type="button" class="ghost">测试模型</button>
-      <span id="modelTestMsg" class="hint"></span>
-    </div>
-    <div id="modelTestDiag" class="llm-test-diag hidden"></div>
-    </div>
+    <p class="hint" style="margin-top:0">配工具 → 打包成组合 → 评审时选组合。三步，从上到下。</p>
 
-    <h4 class="sec-title">主 Agent</h4>
-    <div class="agent-sec">
-      <label class="agent-switch">
-        <input type="checkbox" id="setAgentOn">
-        <span><b>用本地 code agent 解读</b>（能读你本机的整个仓库，而不是只看 diff）</span>
-      </label>
-      <p class="hint">开启后，「实时解读 / 追问 / 划词分析」交给本地 agent（claude / costrict / opencode / codex / dsh）跑：它会自己 Read / Grep / git log，能指到 文件:行。<b>桥接服务会自动启动</b>（本机 127.0.0.1，日志在 data/bridge.log），无需手动执行；agent 请求失败会自动退回上面的模型直连。</p>
-      <div id="agentBox" class="agent-box hidden">
-        <label>桥接地址</label>
-        <input id="setAgentUrl" type="text" placeholder="http://127.0.0.1:8790">
-        <label>桥接脚本路径（v2.15.27）</label>
-        <input id="setAgentScript" type="text" placeholder="留空 = 自动探测（也可填 local-agent/server.js 的绝对路径）">
-        <p class="hint">桥接服务由本程序代你启动，需要知道 <code>local-agent/server.js</code> 在哪。<b>留空</b>时按顺序自动探测：包内 <code>local-agent/</code> → 同级 <code>gitlab-diff-explainer/local-agent/</code> → 当前目录。桥接脚本放在别的项目里时，把你的绝对路径填在这里即可（改完立即生效，不用重启）。</p>
-        <label>使用哪个 agent</label>
-        <select id="setAgentName">
+    <!-- ============ ① 模型与 Agent（原「模型 / 主 Agent / 其它工具」三节合并成一份清单） ============ -->
+    <h4 class="sec-title first"><span class="no">①</span>模型与 Agent<span class="cnt" id="poolCount"></span></h4>
+    <div class="pool-head">
+      <p class="hint">每一项都是一个<b>独立的完整配置</b>：自己的服务商、自己的 Key、自己的超时。没有「主 / 副」之分，也不共用任何凭证。</p>
+      <div class="pool-acts">
+        <button id="btnAddModel" class="ghost" type="button">+ 添加模型</button>
+        <button id="btnAddAgent" class="ghost" type="button">+ 添加 Agent</button>
+      </div>
+    </div>
+    <!-- v2.20：一键检测 + 实时统计（T04 的检测体系，重构后原样保留） -->
+    <div class="pool-stats">
+      <button id="btnProbeAll" class="mini" type="button" title="并发检测全部模型与 Agent（模型各发一次最小请求，会计费；Agent 只探本机桥接 /status，不花钱）">⚡ 全部检测</button>
+      <span id="toolsProbeStats" class="pool-stats-text">点「全部检测」并发跑一遍，或点每行右边的状态芯片单独检测</span>
+    </div>
+    <div id="toolsList" class="tools-list"></div>
+    <p class="hint pool-foot">同一份配置不能存两条（服务商 / 模型 / Key 全一样会被判重复）。<b>评审跑的就是这里勾了「启用」的项</b>，具体用哪几个由下面的组合决定。<br>
+      检测结论<b>只在本页有效、不落盘</b>：可用性随网络与 VPN 变化，过期的绿勾比没有绿勾更危险。</p>
+
+    <!-- 添加 / 编辑卡（就地展开，不叠第二层弹窗）：新增与编辑共用同一张卡 -->
+    <div id="toolEditCard" class="edit-card hidden">
+      <div class="edit-head">
+        <h5 id="toolEditTitle">添加模型</h5>
+        <span class="hint" style="margin:0" id="toolEditNote">保存后这一行才会出现在上面的清单里</span>
+      </div>
+      <div class="form" id="toolFormModel">
+        <span class="fl">名称</span>
+        <input id="toolName" type="text" placeholder="标签（如 deepseek-v3）">
+        <span class="fl">服务商</span>
+        <select id="toolProvider">
+          <option value="glm">GLM（智谱开放平台）</option>
+          <option value="deepseek">DeepSeek</option>
+          <option value="custom">自定义 OpenAI 兼容端点</option>
+        </select>
+        <span class="fl">模型名</span>
+        <input id="toolModel" type="text" placeholder="deepseek-chat / glm-4.6">
+        <span class="fl">Base URL</span>
+        <input id="toolBaseUrl" type="text" placeholder="留空用服务商默认地址">
+        <span class="fl">API Key</span>
+        <input id="toolApiKey" type="password" placeholder="sk-...">
+        <span class="fl">请求超时（秒）</span>
+        <input id="toolModelTimeout" type="number" min="5" max="600" step="5" placeholder="留空用默认 120">
+      </div>
+      <div class="form hidden" id="toolFormAgent">
+        <span class="fl">名称</span>
+        <input id="toolAgentName" type="text" placeholder="标签（如 claude-深读）">
+        <span class="fl">使用哪个 CLI</span>
+        <select id="toolAgent">
           <option value="auto">auto（自动挑一个已安装的）</option>
           <option value="claude">claude（Claude Code）</option>
           <option value="costrict">costrict（CoStrict）</option>
@@ -498,111 +511,92 @@
           <option value="dsh">dsh（DeepSeek Harness）</option>
           <option value="custom">custom（桥接里配置的自定义命令）</option>
         </select>
-        <label>模型端点预设</label>
-        <select id="setAgentPreset">
-          <option value="">跟随桥接配置文件（~/.gde-agent/config.json）</option>
+        <span class="fl">模型端点预设</span>
+        <select id="toolAgentPreset" title="模型端点预设（与其它 Agent 共用同一份预设清单）">
+          <option value="">跟随桥接配置文件</option>
         </select>
-        <label>模型名（可选，留空用预设默认值）</label>
-        <input id="setAgentModel" type="text" placeholder="deepseek-flash / glm-4.6">
-        <!-- v2.15.47：按选中的 agent 渲染它真正需要的变量（规格来自 /agent-env-specs.json），
-             不再用一个把 ANTHROPIC_* 写死在占位符里的空框 —— 选 dsh 的人照那个填必然是 MISSING_CREDENTIAL -->
-        <div id="setAgentEnvFields" class="agent-env-fields"></div>
-        <label>环境变量（每行 KEY=VALUE，直接传给 agent 进程）</label>
-        <textarea id="setAgentEnv" rows="5" placeholder="上面的输入框会自动写到这里；也可以手填任意 KEY=VALUE"></textarea>
-        <label>agent 单次执行超时（秒，30~3600，默认 240；深读大仓库可调大）</label>
+        <span class="fl">模型名</span>
+        <input id="toolAgentModel" type="text" placeholder="留空用预设默认值">
+        <span class="fl">执行超时（秒）</span>
+        <input id="toolAgentTimeout" type="number" min="30" max="3600" step="30" placeholder="留空用默认 240">
+        <span class="fl">桥接</span>
+        <select id="toolBridgeMode" title="桥接是「一个服务供多个 CLI 用」，默认跟随全局；只有真的要用第二个桥接时才选自定义">
+          <option value="">跟随全局（高级里的桥接地址）</option>
+          <option value="custom">自定义地址…</option>
+        </select>
+        <span class="fl" id="toolBridgeUrlLabel">桥接地址</span>
+        <input id="toolBridgeUrl" type="text" placeholder="留空跟随全局；例 http://127.0.0.1:8790" disabled>
+      </div>
+      <!-- 环境变量：按选中的 CLI 渲染它真正需要的字段（T04/既有 v2.15.47 逻辑保留） -->
+      <div id="toolAgentEnvFields" class="agent-env-fields hidden"></div>
+      <details id="toolAgentEnvDetails" class="tool-env hidden" open>
+        <summary class="hint">环境变量（可选，每行 KEY=VALUE；上面的输入框会自动写到这里）</summary>
+        <textarea id="toolAgentEnv" rows="3" placeholder="ANTHROPIC_API_KEY=sk-ant-xxx"></textarea>
+      </details>
+      <p id="toolAddHint" class="hint">模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址。</p>
+      <!-- 检测不通过也允许保存（内网网关常常只在 VPN 里通） -->
+      <div class="modal-actions pool-probe-row">
+        <button id="btnToolProbe" type="button" class="ghost" title="用上面填的当前值测一次（未保存也能测）。⚠ 会向模型端点发一次最小请求（几十 token，会计费）；失败不影响保存">检测连接</button>
+        <span id="toolProbeMsg" class="hint pool-probe-msg"></span>
+        <button id="btnToolCancelEdit" type="button" class="ghost hidden">取消编辑</button>
+        <button id="btnToolAdd" type="button" class="ghost pool-add-btn">添加</button>
+      </div>
+      <div id="toolProbeDiag" class="llm-test-diag hidden"></div>
+    </div>
+
+    <!-- ============ ② 评审组合（与工具池同构：一行一条 + 状态 + 编辑/删除） ============ -->
+    <h4 class="sec-title"><span class="no">②</span>评审组合<span class="cnt" id="setPresetCount"></span></h4>
+    <div class="pool-head">
+      <p class="hint">组合 = 从上面挑几个工具去评审。<b>生成说明与运行检查都只选组合</b>，不再逐个勾模型 / Agent。</p>
+      <div class="pool-acts">
+        <button id="btnPresetManageFromSettings" class="ghost" type="button" title="新建 / 编辑评审组合">管理评审组合</button>
+      </div>
+    </div>
+    <div id="setPresetList" class="tools-list"></div>
+    <p class="hint pool-foot">组合没有「连接」可测 —— 它的状态就是<b>引用的工具还在不在</b>（服务端已在 <code>preset.issues</code> 里算好）。<b>「仲裁去重」与「复用会话」都是组合自己的属性</b>，用哪个工具终审也在组合里选。</p>
+
+    <!-- ============ ③ 高级（一般不用动） ============ -->
+    <h4 class="sec-title"><span class="no">③</span>高级 <span class="tag">一般不用动</span></h4>
+    <div class="agent-sec">
+      <h5 class="adv-h">本地 Agent 桥接</h5>
+      <p class="hint" style="margin-top:0">桥接由程序代你启动，通常不用管。桥接是「一个服务供多个 Agent 用」，所以放这里，不放进每个 Agent 的配置里。<br>
+        地址存在<b>默认 Agent 那一条</b>上；工具池里还没有 Agent 时，这里填了暂不生效（加一个 Agent 后保存即可）。</p>
+      <label>桥接脚本路径</label>
+      <input id="setAgentScript" type="text" placeholder="留空 = 自动探测（也可填 local-agent/server.js 的绝对路径）">
+      <label>桥接地址</label>
+      <input id="setAgentUrl" type="text" placeholder="http://127.0.0.1:8790">
+      <div class="agent-row" style="margin-top:8px">
+        <button id="btnAgentTest" type="button" class="ghost">检测桥接</button>
+        <span id="agentMsg" class="hint"></span>
+      </div>
+      <div id="agentStatus" class="agent-status"></div>
+    </div>
+    <div class="agent-sec">
+      <h5 class="adv-h">默认值</h5>
+      <div class="form form-2col">
+        <span class="fl">模型请求超时（秒）</span>
+        <input id="setLlmTimeout" type="number" min="5" max="600" step="5" placeholder="120">
+        <span class="fl">Agent 执行超时（秒）</span>
         <input id="setAgentTimeout" type="number" min="30" max="3600" step="30" placeholder="240">
-        <label class="agent-switch">
-          <input type="checkbox" id="setAgentSession">
-          <span><b>复用本地 agent 会话（实验）</b>（同一仓库同一比对内复用上下文，少重复读代码；换分支 / 24h / 复用 10 次后自动重开；复用失败自动退回新会话）</span>
-        </label>
-        <label class="agent-switch">
-          <input type="checkbox" id="setFcDocs" checked>
-          <span><b>文档改动也生成流程图</b>（.md/.mdx 等纯文档改动的流程图画的是「该文档指向的代码链路」，可核对文档更新但代码未改的错位；关闭则跳过文档文件，节省 agent 调用）</span>
-        </label>
-        <div class="agent-row">
-          <button id="btnAgentTest" type="button" class="ghost">测试连接</button>
-          <span id="agentMsg" class="hint"></span>
-        </div>
-        <div id="agentStatus" class="agent-status"></div>
       </div>
+      <p class="hint">这两个是<b>新建工具时填进去的预填值</b>，也是该条没填超时时的回退值。每一项自己填了超时就用自己那个 —— 内网网关慢的时候不用把所有模型一起调慢。</p>
     </div>
-
-    <!-- v2.15.42 工具选择：模型与 Agent 合成一份清单（主模型 / 主 Agent 固定在顶部、不可删除） -->
-    <h4 class="sec-title">其它工具</h4>
     <div class="agent-sec">
-      <p class="hint">这是一份清单：主模型与主 Agent 固定在最上面（始终参与，不可删除），下面是你自己加的副模型 / 副 Agent。要指定「谁来评审」，请到「评审组合」里把它们打包成一个组合 —— 之后生成说明与运行检查都只选组合。</p>
-      <div class="preset-pick" style="margin:6px 0 2px">
-        <button id="btnPresetManageFromSettings" class="mini" type="button" title="新建 / 编辑评审组合">管理评审组合</button>
+      <h5 class="adv-h">同时跑几个</h5>
+      <p class="hint" style="margin-top:0">一次评审里有很多互相独立的请求，同时发几个能明显缩短等待。调大了会更快，但更容易被模型网关限流、或让本机同时跑太多个 CLI 变卡。</p>
+      <div class="conc-grid">
+        <span class="cg-l">同时请求几个<b>模型</b></span>
+        <input id="setConcModel" type="number" min="1" max="10" step="1" placeholder="3">
+        <span class="cg-h">1~10，默认 3。调高更快；网关限流（429）多半就是这里太大了</span>
+        <span class="cg-l">同时起几个<b>本地 Agent</b></span>
+        <input id="setConcAgent" type="number" min="1" max="4" step="1" placeholder="2">
+        <span class="cg-h">1~4，默认 2。桥接是单个进程，再大只会在本机排队，不会更快</span>
+        <span class="cg-l">同时打几个<b>分</b></span>
+        <input id="setConcScore" type="number" min="1" max="10" step="1" placeholder="4">
+        <span class="cg-h">1~10，默认 4。择优时每份候选要各打一次分，这里调大收益最明显</span>
       </div>
-      <p class="hint">每行的「测试」只测<b>这一行</b>——评审跑的就是它们，<b>主模型测通不代表副模型能用</b>（各自的地址 / 模型名 / 密钥互不相干）。同一份配置不能存两条（provider / 模型 / 密钥全一样会被判重复）。</p>
-      <div id="toolsList" class="tools-list"></div>
-      <div class="rule-add">
-        <div class="row">
-          <span class="seg seg-sm" id="toolAddKind" title="要添加的是模型还是本地 Agent">
-            <button id="btnToolKindModel" class="seg-btn active" type="button" disabled title="当前就是「模型」">模型</button>
-            <button id="btnToolKindAgent" class="seg-btn" type="button" title="切换到 Agent">Agent</button>
-          </span>
-          <input id="toolName" type="text" placeholder="标签（如 deepseek-v3 / claude-深读）">
-        </div>
-        <div class="row" id="toolModelFields">
-          <select id="toolProvider">
-            <option value="glm">GLM</option>
-            <option value="deepseek">DeepSeek</option>
-            <option value="custom">自定义</option>
-          </select>
-          <input id="toolModel" type="text" placeholder="模型名（deepseek-chat）">
-          <input id="toolBaseUrl" type="text" placeholder="Base URL（留空用服务商默认）">
-          <input id="toolApiKey" type="password" placeholder="API Key（sk-...）">
-        </div>
-        <div class="row hidden" id="toolAgentFields">
-          <select id="toolAgent">
-            <option value="auto">auto（自动挑选）</option>
-            <option value="claude">claude</option>
-            <option value="costrict">costrict</option>
-            <option value="opencode">opencode</option>
-            <option value="codex">codex</option>
-            <option value="dsh">dsh</option>
-            <option value="custom">custom</option>
-          </select>
-          <select id="toolAgentPreset" title="模型端点预设（跟主 Agent 用同一份预设清单）">
-            <option value="">跟随桥接配置文件</option>
-          </select>
-          <input id="toolAgentModel" type="text" placeholder="模型名（可选）">
-          <input id="toolAgentTimeout" type="number" min="30" max="3600" step="30" placeholder="超时秒（默认 240）" title="这一行 agent 的单次执行超时，单位秒；留空用默认 240">
-        </div>
-        <div id="toolAgentEnvFields" class="agent-env-fields hidden"></div>
-        <details id="toolAgentEnvDetails" class="tool-env hidden" open>
-          <summary class="hint">环境变量（可选，每行 KEY=VALUE）</summary>
-          <textarea id="toolAgentEnv" rows="3" placeholder="上面的输入框会自动写到这里；也可以手填任意 KEY=VALUE"></textarea>
-        </details>
-        <!-- 切换「模型 / Agent」时这里会换成对应的填法说明（比只切输入框更好懂） -->
-        <p id="toolAddHint" class="hint">模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址。</p>
-        <div class="modal-actions">
-          <button id="btnToolAdd" type="button" class="ghost">添加</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="agent-sec">
-      <label class="agent-switch">
-        <input type="checkbox" id="setArbitrator">
-        <span><b>LLM 仲裁去重</b>（并行评审后，由主模型终审合并近似重复、校准严重度）</span>
-      </label>
-      <p class="hint">勾了 2 个以上评审器（等效并行）时生效：确定性合并后，若同一文件存在多条来自不同评审器的发现，交主模型仲裁一次。仲裁失败自动回退确定性结果，不会丢发现。</p>
-    </div>
-
-    <h4 class="sec-title">其他</h4>
-    <div class="agent-sec">
-      <label class="agent-switch">
-        <input type="checkbox" id="setSkipNonCode">
-        <span><b>默认跳过非代码文档</b>（.md/.txt/.pdf/图片/音视频/压缩包等改动的说明与检查没有代码意义，跳过省钱）</span>
-      </label>
-      <label>默认跳过目录（逗号或空格分隔，相对仓库根，如 <code>docs/ vendor/ assets/</code>）</label>
-      <div class="row" style="margin-top:4px">
-        <input id="setSkipDirs" type="text" placeholder="docs, vendor, assets" style="flex:1">
-        <button id="btnSetTree" class="mini" type="button" title="从仓库文件树勾选要排除的目录">文件树选…</button>
-      </div>
-      <p class="hint">两个默认值在「生成 AI 说明」与「运行 AI 检查」时预填；每次发起前都可在确认窗里临时调整（只影响本次）。</p>
+      <div style="margin-top:8px"><button id="btnConcReset" class="mini" type="button">恢复默认（3 / 2 / 4）</button></div>
+      <p class="hint" style="margin-bottom:0"><b>全系统总上限由部署配置决定（当前 8 路），这里调得再大也不会超过它。</b>平台会同时跑多个评审任务，若不加这一道总闸，任务数 × 这里调的并发会相乘失控。</p>
     </div>
     <div class="agent-sec" id="benchSetRow" style="display:none">
       <label class="agent-switch">
@@ -780,10 +774,22 @@
       <div id="genPresetWarn" class="preset-warn hidden"></div>
       <div id="genPresetHint" class="hint"></div>
     </div>
-    <!-- v2.6：流程图 —— 只有勾了本地 agent 才可勾（直连模型读不到仓库全貌，画不出真实调用链） -->
+    <!-- v2.19（T03b）：本次行为 —— 流程图 + 文件过滤。原来这些都挂在「设置」里当全局默认，
+         但它们跟具体仓库 / 这一次比对挂钩，所以搬到使用现场，按仓库记在服务端。 -->
     <div class="scope-row" id="fcGroup">
-      <label class="hint">附加产物</label>
-      <label id="lblGenFc"><input type="checkbox" id="chkFlowchart"> 同时生成流程图（代码调用链 + 业务链路，每处非测试改动一份 HTML）</label>
+      <label class="hint">本次行为</label>
+      <label id="lblGenFc"><input type="checkbox" id="chkFlowchart"> 同时生成流程图（需要走 Agent 深读：代码调用链 + 业务链路，每处非测试改动一份 HTML）</label>
+      <!-- 子选项：缩进挂在父勾选下面，父子关系一眼可见；父项关掉时整行置灰 -->
+      <label class="kb-toggle sub" id="lblFcDocs"><input type="checkbox" id="chkFcDocs" checked><span><b>文档改动也生成流程图</b>（<code>.md</code> / <code>.mdx</code> 画的是「这份文档指向的代码链路」，可核对文档改了但代码没改的错位；关闭则跳过文档文件，节省 agent 调用）</span></label>
+    </div>
+    <div class="scope-row" id="skipGroup">
+      <label class="hint">本次文件过滤</label>
+      <label class="kb-toggle"><input type="checkbox" id="chkSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
+      <span class="hint" id="skipMemChip" style="margin:0">已记住本仓库上次的选择 · 存服务端</span>
+      <label style="display:flex;align-items:center;gap:6px">跳过目录
+        <input id="txtSkipDirs" type="text" placeholder="docs, vendor（逗号/空格分隔）" style="flex:1;min-width:200px">
+        <button id="btnCostTree" class="mini" type="button" title="从仓库文件树勾选要排除的目录">文件树选…</button>
+      </label>
     </div>
     <!-- v2.14.0：走读旅程 —— 勾上后说明任务完成会自动入队同 key 的 journey 任务（串行） -->
     <div class="scope-row" id="jrGenGroup">
@@ -796,15 +802,6 @@
       <label class="hint">质量</label>
       <label id="lblChkAutoCritic"><input type="checkbox" id="chkAutoCritic" checked> 完成后自动审稿；判「建议改进」的按意见重写</label>
       <div class="hint" id="qaNote">审稿会逐处检查机械复述 / 空话 / 歧义 / 漏关键信息；<b>改写只在分数提高时写回</b>，越改越差会保留原稿。<br>成本：审稿约等于把说明再审一遍（每处一次调用）；判「建议改进」的每处再加「重写 + 复审」两次。整体通常是纯生成的 <b>1~3 倍</b>，上面的预估值只算了生成那部分。</div>
-    </div>
-    <!-- v2.9.0：本次生成的文件过滤（预填设置默认，只影响本次；固定文件/改动时隐藏） -->
-    <div class="scope-row" id="skipGroup">
-      <label class="hint">文件过滤</label>
-      <label><input type="checkbox" id="chkSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
-      <label style="display:flex;align-items:center;gap:6px">跳过目录
-        <input id="txtSkipDirs" type="text" placeholder="docs, vendor（逗号/空格分隔）" style="flex:1;min-width:200px">
-        <button id="btnCostTree" class="mini" type="button" title="从仓库文件树勾选要排除的目录">文件树选…</button>
-      </label>
     </div>
     <div id="skipNote" class="hint"></div>
     <div id="fcNote" class="hint"></div>
@@ -882,9 +879,11 @@
       <div id="fndPresetSummary" class="preset-sum"></div>
       <div id="fndPresetHint" class="hint"></div>
     </div>
-    <div class="scope-row">
-      <label class="hint">文件过滤</label>
-      <label><input type="checkbox" id="chkFndSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
+    <!-- v2.19（T03b）：本次文件过滤（按仓库记在服务端）。检查侧没有流程图产物，所以只有过滤半边。 -->
+    <div class="scope-row" id="fndSkipGroup">
+      <label class="hint">本次文件过滤</label>
+      <label class="kb-toggle"><input type="checkbox" id="chkFndSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
+      <span class="hint" id="fndSkipMemChip" style="margin:0">已记住本仓库上次的选择 · 存服务端</span>
       <label style="display:flex;align-items:center;gap:6px">跳过目录
         <input id="txtFndSkipDirs" type="text" placeholder="docs, vendor（逗号/空格分隔）" style="flex:1;min-width:200px">
         <button id="btnFndTree" class="mini" type="button" title="从仓库文件树勾选要排除的目录">文件树选…</button>
@@ -954,6 +953,8 @@
       <div id="presetAgentPicks" class="tool-picks"></div>
 
       <div id="presetToolsMsg" class="msg"></div>
+      <!-- v2.19（T05）：>4 个工具时的**就地确认条**（不弹新窗，确认后就地再点一次保存） -->
+      <div id="presetBulkConfirm" class="preset-warn hidden"></div>
       <div id="presetToolsHint" class="hint"></div>
 
       <div class="sec-title preset-head">说明侧行为（不影响 AI 检查）</div>
@@ -963,8 +964,8 @@
       <div id="presetViaAgentHint" class="hint"></div>
 
       <div class="sec-title preset-head">检查侧行为（仅并行多模型时生效）</div>
-      <label class="agent-switch hidden" id="lblChkArbitrator" title="多模型的近似重复发现由主模型终审合并">
-        <input type="checkbox" id="chkArbitrator"><span>LLM <b class="b">仲裁去重</b>（近似重复由主模型终审合并）</span>
+      <label class="agent-switch hidden" id="lblChkArbitrator" title="多个评审工具的近似重复发现，由本组合选定的工具终审合并">
+        <input type="checkbox" id="chkArbitrator"><span>LLM <b class="b">仲裁去重</b>（近似重复由本组合选定的工具终审合并）</span>
       </label>
       <div id="presetArbHint" class="hint"></div>
 
