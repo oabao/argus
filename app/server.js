@@ -78,6 +78,18 @@ const kb = createKb(artifacts);
 const { createRunLog } = require('./src/core/runlog');
 const runlog = createRunLog({ dataDir: DATA_DIR, llm });
 require('./src/engine/llm').setRunLog(runlog);   // 模型调用也进运行日志（llm 模块级注入点）
+// v2.20（T06）：全局并发闸门（第 3 层，唯一硬边界）。
+// 为什么需要：queue.concurrency（任务级，默认 2）× settings.concurrency（任务内 model 3 / agent 2）
+//   相乘会失控（10 任务 × 10 模型 = 100 路必炸），这一层不受前两层影响。
+// 为什么两个池：一次 agent 调用动辄 45s，与模型共用槽会让模型请求全排在 agent 后面饿死
+//   （用户看到的是「说明卡住不动」）；反过来 agent 失控是拖死本机 CPU/内存，保护的也不是网关。
+// waitMs：排队超过它就回「系统正忙」（GATE_BUSY），不让用户干等到 HTTP 超时。
+const { createGate } = require('./src/engine/gate');
+const gateCfg = (config && config.gate) || {};
+const llmGate = createGate(gateCfg.llm, gateCfg.waitMs);
+const agentGate = createGate(gateCfg.agent, gateCfg.waitMs);
+require('./src/engine/llm').setLlmGate(llmGate);
+require('./src/engine/agent').setAgentGate(agentGate);
 const agent = createAgent({ llm, dataDir: DATA_DIR, config, runlog });
 const rules = createRules(DATA_DIR);
 const gitlab = createGitlab(config);
@@ -166,7 +178,9 @@ const mcp = createMcpServer({ trigger, appVersion: (() => {
   catch (e) { return '2.15.53'; }
 })() });
 
-const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic, runlog, trigger, presets });
+const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic, runlog, trigger, presets,
+  // v2.20（T06）：闸门实例注入 —— /api/version 与 /api/history 只读它们的数字（不给 endpoint/key）
+  gates: { llm: llmGate, agent: agentGate } });
 
 // ---------- 静态资源 ----------
 const MIME = {

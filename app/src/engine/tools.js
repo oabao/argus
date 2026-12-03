@@ -18,8 +18,13 @@ const crypto = require('crypto');
 const MAIN_MODEL_ID = 'main-model';
 const MAIN_AGENT_ID = 'main-agent';
 
-// 每次请求可勾选的工具数量上限（说明侧要「多选择优」，检查侧略宽）
-const TOOL_LIMITS = { explain: 3, check: 6 };
+// 每次请求可勾选的工具数量上限。
+// v2.19（T05）：取消「说明侧 3 / 检查侧 6」的能力限制 —— 那是「说了算」的上限，
+// 但它挡掉的是用户**明确想跑**的组合（多选择优是他自己付钱买的质量）。
+// 现在只留一道**防呆**：20 个，防止脚本把池子里所有条目一次性塞进请求（误触/坏客户端）。
+// 这个常量是全项目唯一来源（core/presets.js 与本文件的校验都读它），别在别处重写数字。
+const SAFETY_MAX_TOOLS = 20;
+const TOOL_LIMITS = { explain: SAFETY_MAX_TOOLS, check: SAFETY_MAX_TOOLS };
 
 // 服务商预设（与 engine/llm.js 的 PROVIDERS 同源，由 llm.js 注入；这里只放一份兜底）
 let PRESETS = {
@@ -215,7 +220,7 @@ function normalizeToolIds(raw, kind) {
     if (!ids.includes(id)) ids.push(id);
   }
   if (!ids.length) return { ids: null };
-  const limit = TOOL_LIMITS[kind] || 6;
+  const limit = TOOL_LIMITS[kind] || SAFETY_MAX_TOOLS;
   if (ids.length > limit) {
     return { error: `tools.${kind} 最多勾选 ${limit} 个工具（当前 ${ids.length} 个）` };
   }
@@ -243,7 +248,7 @@ function pickByIds(entries, ids) {
 function unavailable(id) { return { error: '工具不可用：' + id, field: 'tools', missing: [id] }; }
 
 module.exports = {
-  MAIN_MODEL_ID, MAIN_AGENT_ID, TOOL_LIMITS,
+  MAIN_MODEL_ID, MAIN_AGENT_ID, TOOL_LIMITS, SAFETY_MAX_TOOLS,
   setPresets, normalizeBaseUrl, resolveModelDescriptor,
   modelFingerprint, modelIdOf, agentFingerprint, agentIdOf,
   modelLabelOf, agentLabelOf, ensureModelId, ensureAgentId,

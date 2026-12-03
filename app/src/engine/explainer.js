@@ -285,6 +285,8 @@ function createExplainer(deps) {
           diffText: hunkBlock(batch), multi: true,
           mrTitle: [env.base, env.target].filter(Boolean).join(' → '),
           sessionKey: env.sessionKey,
+          // v2.19（T02）：会话复用是组合级属性（env.sessionReuse 由 handler 从 payload 取）
+          sessionReuse: env.sessionReuse === true,
           // 桥接把 explanation 当作「已有背景」，正好用来放作者填的改动意图
           ...(env.agentExtra ? { explanation: env.agentExtra } : {})
         });
@@ -320,31 +322,76 @@ function createExplainer(deps) {
     return bodies;
   }
 
+  // ---- v2.20（T06）：任务内并发 ----
+  // 极简并发池（零依赖）：按 limit 路同时跑 fn，**结果顺序与输入下标一一对应**。
+  // 为什么必须保序：择优的「同分取先生成器」是 explainpick.pickBest 的既定口径，
+  // 谁先返回就排前面会让同一份输入在不同网络条件下选出不同答案（不可复现）。
+  async function poolMap(items, limit, fn) {
+    const list = items || [];
+    const cap = Math.max(1, Math.min(Number(limit) || 1, list.length || 1));
+    const out = new Array(list.length);
+    let next = 0;
+    const worker = async () => {
+      while (true) {
+        const i = next++;
+        if (i >= list.length) return;
+        out[i] = await fn(list[i], i);
+      }
+    };
+    await Promise.all(Array.from({ length: cap }, worker));
+    return out;
+  }
+
   // 多生成器择优（本文件的逐处生成 + 打分）
   // 返回 null = 所有生成器都失败（交给调用方走旧的「整文件失败 → 退回模型/降级」路径）。
   async function multiExplainFile(f, gens, env) {
     const { ctx } = env;
-    const cands = new Map();   // hunkId -> [{id, kind, body}]
+    // v2.20（T06）：并发度由 runHandler **在任务入口读一次**给进来（env.conc）。
+    // 不在池子里再读 loadSettings()：评审跑到一半用户改设置会让同一个 job 内并发度变化，
+    // 事后完全无法复现（runConfig 记的是入口那一刻的值）。
+    const conc = env.conc || { model: 1, agent: 1, score: 1 };
+    const cands = new Map();   // hunkId -> [{id, kind, body}]（按生成器顺序）
     const failed = [];
     let okGens = 0;
-    for (const gen of gens) {
-      if (ctx.isCanceled()) break;
+
+    // 生成器分两档并发：模型 3 路 / agent 2 路（agent 侧是单进程桥接，压太狠只是排队）。
+    // 两档各自限路，但**同时**在跑 —— 一个慢 agent 不该把模型生成器一起拖住。
+    const genResult = new Array(gens.length);
+    const runOne = async (gen, idx) => {
+      if (ctx.isCanceled()) { genResult[idx] = { canceled: true }; return; }
       try {
         const bodies = await generateWith(gen, f, env);
         const n = Object.keys(bodies).length;
         if (!n) throw new Error('没有返回可解析的说明');
-        okGens++;
-        for (const h of f.hunks) {
-          if (!bodies[h.id]) continue;
-          const list = cands.get(h.id) || [];
-          list.push({ id: gen.id, kind: gen.kind, body: bodies[h.id] });
-          cands.set(h.id, list);
-        }
-        if (gens.length > 1) ctx.report(`  · 生成器 ${gen.id}：${n}/${f.hunks.length} 处`);
+        genResult[idx] = { bodies, n };
       } catch (e) {
-        failed.push(gen.id);
-        ctx.report(`  ⚠ 生成器 ${gen.id} 失败（${String(e.message).slice(0, 120)}），改用剩下的继续`);
+        genResult[idx] = { error: String(e.message || e).slice(0, 120) };
       }
+    };
+    const modelGens = gens.map((g, i) => ({ g, i })).filter(x => x.g.kind !== 'agent');
+    const agentGens = gens.map((g, i) => ({ g, i })).filter(x => x.g.kind === 'agent');
+    await Promise.all([
+      poolMap(modelGens, conc.model, x => runOne(x.g, x.i)),
+      poolMap(agentGens, conc.agent, x => runOne(x.g, x.i))
+    ]);
+    // 汇总：严格按生成器顺序（保序见 poolMap 注释）
+    for (let i = 0; i < gens.length; i++) {
+      const gen = gens[i];
+      const r0 = genResult[i] || { error: '生成器没有返回' };
+      if (r0.error !== undefined) {
+        failed.push(gen.id);
+        ctx.report(`  ⚠ 生成器 ${gen.id} 失败（${r0.error}），改用剩下的继续`);
+        continue;
+      }
+      if (r0.canceled) continue;
+      okGens++;
+      for (const h of f.hunks) {
+        if (!r0.bodies[h.id]) continue;
+        const list = cands.get(h.id) || [];
+        list.push({ id: gen.id, kind: gen.kind, body: r0.bodies[h.id] });
+        cands.set(h.id, list);
+      }
+      if (gens.length > 1) ctx.report(`  · 生成器 ${gen.id}：${r0.n}/${f.hunks.length} 处`);
     }
     if (!okGens) return null;
 
@@ -352,6 +399,10 @@ function createExplainer(deps) {
     // scoreCandidate 会给 0 分，同分按生成器顺序取先 —— 等于退回「第一个生成器」，不会随机偏袒。
     const finder = async (prompt) => llm.llmChat([{ role: 'user', content: prompt }], { temperature: 0 });
     const out = { bodies: {}, via: {}, chosen: {}, scores: {}, partial: 0, okGens, failed, hunks: 0 };
+
+    // v2.20（T06）：打分是纯读的独立 LLM 调用（每处 × 每个候选），最适合并发 —— conc.score 路。
+    // 只有「候选 ≥2」的 hunk 才需要打分；单侧成功的照旧直接采用（不打分、不进 scores）。
+    const toScore = [];
     for (const h of f.hunks) {
       if (ctx.isCanceled()) break;
       const list = cands.get(h.id) || [];
@@ -366,20 +417,37 @@ function createExplainer(deps) {
         out.partial++;
         continue;
       }
+      toScore.push(h);
+    }
+    const scored = await poolMap(toScore, conc.score, async (h) => {
+      const list = cands.get(h.id) || [];
+      // 一处之内逐个候选打分（顺序、串行）：候选只有几个，串行不慢；
+      // 并发在这里会变成 conc.score × 候选数 —— 那样「并发度」这个数字就对不上真实在飞数了。
       const scores = [];
       for (const c of list) {
-        const r = await explainpick.scoreCandidate(finder, {
-          file: f.path, diffText: h.diffText, repo: env.repo, body: c.body, lines: h.header || ''
-        });
-        scores.push({ id: c.id, score: r.score });
+        try {
+          const r = await explainpick.scoreCandidate(finder, {
+            file: f.path, diffText: h.diffText, repo: env.repo, body: c.body, lines: h.header || ''
+          });
+          scores.push({ id: c.id, score: r.score });
+        } catch (e) {
+          // scoreCandidate 内部已兜底（失败给 0 分），这里再兜一层：单处打不了分不该让整文件失败
+          scores.push({ id: c.id, score: 0 });
+        }
       }
+      return scores;
+    });
+    toScore.forEach((h, i) => {
+      const list = cands.get(h.id) || [];
+      const scores = scored[i] || list.map(c => ({ id: c.id, score: 0 }));
       const best = explainpick.pickBest(scores);
+      // 保序 + 同分取先：pickBest 拿到的是按生成器顺序排列的 scores（poolMap 保序）
       const win = list.find(c => c.id === best.id) || list[0];
       out.bodies[h.id] = win.body;
       out.via[h.id] = win.kind === 'agent' ? 'agent' : 'model';
       out.chosen[h.id] = win.id;
       out.scores[h.id] = scores;
-    }
+    });
     // 所有生成器都漏掉的那几处（例如某处改动太短、某个生成器又只回了部分段落）：
     // 用主模型单点补一次 —— 宁可用模型补，也不要留下空说明（沿用旧路径「单点补」的语义）。
     // 这几处不记 chosen/scores：它们没经过择优，记进去会让人误以为「比过」。
@@ -408,7 +476,7 @@ function createExplainer(deps) {
   // v2.6：勾选流程图时，对本文件的非测试 hunk 调一次 agent（深读仓库），按 hunk 渲染独立 HTML。
   // 返回 {hunkId: {html, agent, at}}；失败返回 {} 且不影响说明本身。
   // v2.6.2：fcDocsOn 由 handler 传入（同一轮生成只读一次设置）；false 时文档文件跳过
-  async function genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key) {
+  async function genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key, sessionReuse) {
     if (isTestPath(f.path)) { ctx.report(`  ↷ ${f.path} 是测试/规格文件，跳过流程图`); return {}; }
     // 纯文档文件的流程图（描述其指向的代码链路）默认生成，可在设置里关掉
     if (isDocPath(f.path) && fcDocsOn === false) {
@@ -428,7 +496,10 @@ function createExplainer(deps) {
       const diffAll = hunkBlock(batch).slice(0, 24000);
       const ask = (extra) => agent.agentExplain({
         kind: 'flowchart', repoPath: agentRepo, filePath: f.path, header, diffText: diffAll,
-        question: FLOWCHART_PROMPT + (extra || '')
+        question: FLOWCHART_PROMPT + (extra || ''),
+        // v2.19（T02）：流程图也走同一份组合的复用开关
+        // （不带 sessionKey：这条链路历史上就没有复用键，不在这里引入新的会话共享）
+        sessionReuse: sessionReuse === true
       });
       let r = null, parsed = null;
       try {
@@ -516,6 +587,20 @@ function createExplainer(deps) {
     // v2.17：本次勾选的生成器（null = 未勾选，走旧默认）
     const gens = resolveExplainGenerators(payload);
     const multi = !!(gens && gens.length >= 2);
+    // v2.20（T06）：任务内并发度**在任务入口读一次**，全程用这一份。
+    // 不在每个池子里重新 loadSettings()：评审跑到一半用户改设置，会让同一个 job 内
+    // 并发度中途变化 —— 事后完全无法复现（runConfig 记的是入口那一刻的值）。
+    // 读不到（老装配 / 单测注入的 llm 没这个函数）时退化为 1 路 = 旧的串行行为，绝不比以前慢。
+    const conc = (() => {
+      try {
+        const c = (typeof llm.resolveConcurrency === 'function') ? llm.resolveConcurrency() : null;
+        return {
+          model: Math.max(1, Number(c && c.model) || 1),
+          agent: Math.max(1, Number(c && c.agent) || 1),
+          score: Math.max(1, Number(c && c.score) || 1)
+        };
+      } catch (e) { return { model: 1, agent: 1, score: 1 }; /* silent-ok: 读不到设置就按串行跑，不能因此让评审失败 */ }
+    })();
     // 单生成器也按勾选生效（用户只勾了一个副模型/副 agent，就该用它）：
     // 但**代码路径不变** —— 模型仍走整文件 llmChat 系，agent 仍走逐处 agentExplainWith。
     const singleGen = (gens && gens.length === 1) ? gens[0] : null;
@@ -565,7 +650,9 @@ function createExplainer(deps) {
       if (multi) {
         const pm = await multiExplainFile(f, gens, {
           ctx, key, repo, base, target, agentRepo, sysPrompt, agentExtra,
-          kbBlock: kbRes.block, sessionKey: repo + '|' + (target || base || '')
+          kbBlock: kbRes.block, sessionKey: repo + '|' + (target || base || ''),
+          sessionReuse: payload.sessionReuse === true,
+          conc                                     // v2.20（T06）：入口读定的并发度
         });
         if (pm) {
           for (const [id, body] of Object.entries(pm.bodies)) {
@@ -600,6 +687,7 @@ function createExplainer(deps) {
               mrTitle: [base, target].filter(Boolean).join(' → '),
               // v2.12.0：会话复用键（仓库 + 比对；换分支自动换会话）
               sessionKey: repo + '|' + (target || base || ''),
+              sessionReuse: payload.sessionReuse === true,
               // 桥接把 explanation 当作「已有背景」，正好用来放作者填的改动意图
               ...(agentExtra ? { explanation: agentExtra } : {})
             });
@@ -625,6 +713,7 @@ function createExplainer(deps) {
                   diffText: hunkBlock([h]), multi: true,
                   mrTitle: [base, target].filter(Boolean).join(' → '),
                   sessionKey: repo + '|' + (target || base || ''),
+                  sessionReuse: payload.sessionReuse === true,
                   ...(agentExtra ? { explanation: agentExtra } : {})
                 });
                 agentNameUsed = r1.agent || agentNameUsed;
@@ -740,7 +829,7 @@ function createExplainer(deps) {
       const docSkipRemove = []; // 文档文件按设置跳过流程图 → 旧流程图（含最新 store 里的）一并声明删除
       if (wantFc) {
         try {
-          const fc = await genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key);
+          const fc = await genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key, payload.sessionReuse === true);
           for (const [id, item] of Object.entries(fc)) {
             try {
               await artifacts.saveFlowchartHtml(key, id, item.html);
@@ -908,7 +997,10 @@ function createExplainer(deps) {
     // 放**在 journey 之前**入队：说明一出来就先去审，用户更早看到改好的版本。
     if (payload.autoCritic && !job.error) {
       try {
-        queue.enqueue('critic', { key, hunkIds: null, force: false, autoFix: true }, '审稿：检查说明是否人看得懂');
+        queue.enqueue('critic', {
+          key, hunkIds: null, force: false, autoFix: true,
+          sessionReuse: payload.sessionReuse === true   // v2.19（T02）：审稿跟随本轮组合的复用开关
+        }, '审稿：检查说明是否人看得懂');
         ctx.report('已入队「审稿」：说明完成后自动执行；判「建议改进」的会按意见重写（更好才写回）');
       } catch (e) {
         ctx.report('⚠ 审稿入队失败：' + String(e.message).slice(0, 80));

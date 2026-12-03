@@ -42,6 +42,68 @@ const { createIdempotency } = require('./idem');
 const DIFF_CACHE_MAX = 8;
 const diffCache = new Map();
 
+// ============================================================================
+// v2.19（T05）：成本提示里的「调用量 / 预计时长」
+//
+// 为什么单独抽出来（而不是散在 estimate 里）：确认窗与组合编辑页的「就地确认条」
+// **必须用同一套算式**，否则两处数字对不上 —— 用户看到「40 分钟」到确认窗变「12 分钟」，
+// 就不再相信任何估算。所以口径只在这里写一遍。
+//
+// 调用量口径（与引擎真实行为对齐，别按直觉改）：
+//   生成 = Agent数 × 处数  +  模型数 × 文件数
+//        · 本地 Agent 是**每处改动一次 CLI 调用**（逐处调用最稳，多 hunk 批量会被输出预算截断）
+//        · 模型直连是**每文件一次整文件调用**（一次写完该文件所有 hunk）
+//        —— 两者粒度不同，"工具数 × 文件数" 会高估 agent、"工具数 × 处数" 会高估模型
+//   打分 = 成功生成器数 × 处数   （多生成器择优要逐处做事实核查，每个候选一次）
+//
+// 时长口径：按三条通道各自的并发度折算（默认 agent 2 / model 3 / score 4，见
+// settings.concurrency），再乘单次耗时经验值。**只给区间不给单值**：
+// 单次 agent 调用 5s~3min 都正常（取决于 CLI、模型、仓库大小），给单值就是骗人。
+const EST_T_AGENT = 45;   // 秒/次：本地 agent 深读仓库后写一处说明
+const EST_T_MODEL = 3;    // 秒/次：模型直连写一个文件
+const EST_T_SCORE = 2;    // 秒/次：逐处择优的事实核查
+const EST_CONC = { agent: 2, model: 3, score: 4 };
+
+/**
+ * 调用量：{ generate, score, total }
+ * @param {{agentN?:number, modelN?:number, scoreN?:number, hunks?:number, files?:number}} o
+ * @returns {{generate:number, score:number, total:number}}
+ */
+function estimateCalls(o) {
+  const x = o || {};
+  const agentN = Math.max(0, Math.floor(Number(x.agentN) || 0));
+  const modelN = Math.max(0, Math.floor(Number(x.modelN) || 0));
+  const scoreN = Math.max(0, Math.floor(Number(x.scoreN) || 0));
+  const hunks = Math.max(0, Math.floor(Number(x.hunks) || 0));
+  const files = Math.max(1, Math.floor(Number(x.files) || 1));
+  const generate = agentN * hunks + modelN * files;
+  const score = scoreN * hunks;
+  return { generate, score, total: generate + score };
+}
+
+/**
+ * 预计时长：{ min, max }（分钟，已向上取整到整数分钟；至少 1 分钟）
+ * @param {{agentN?:number, modelN?:number, scoreN?:number, hunks?:number, files?:number}} o
+ * @returns {{min:number, max:number}}
+ */
+function estimateMinutes(o) {
+  const x = o || {};
+  const agentN = Math.max(0, Math.floor(Number(x.agentN) || 0));
+  const modelN = Math.max(0, Math.floor(Number(x.modelN) || 0));
+  const scoreN = Math.max(0, Math.floor(Number(x.scoreN) || 0));
+  const hunks = Math.max(0, Math.floor(Number(x.hunks) || 0));
+  const files = Math.max(1, Math.floor(Number(x.files) || 1));
+  const perFileHunks = hunks / files;
+  const perFileSec =
+    Math.ceil(agentN / EST_CONC.agent) * perFileHunks * EST_T_AGENT +
+    Math.ceil(modelN / EST_CONC.model) * EST_T_MODEL +
+    Math.ceil(scoreN / EST_CONC.score) * perFileHunks * EST_T_SCORE;
+  const sec = perFileSec * files;
+  const min = Math.max(1, Math.round((sec / 60) * 0.7));
+  const max = Math.max(min, Math.round((sec / 60) * 1.8));
+  return { min, max };
+}
+
 function lruGet(map, k, max) {
   if (!map.has(k)) return undefined;
   const v = map.get(k);
@@ -459,12 +521,16 @@ function createTriggerService(deps) {
     const ref = String(rawRef === null || rawRef === undefined ? '' : rawRef).trim();
     if (!ref) return { none: true, warnings: [] };
 
-    // 互斥：组合已包含「谁来做评审」与「用什么方式」，再传零散参数就是两套真相
+    // 互斥：组合已包含「谁来做评审」与「用什么方式」，再传零散参数就是两套真相。
+    // v2.19（T02）：仲裁工具与会话复用也是组合的属性，同样不许与 preset 同时出现
+    // （尤其 sessionReuse：静默取其一会让调用方以为自己的选择生效了）。
     const conflicts = [];
     if (src.tools !== undefined && src.tools !== null) conflicts.push('tools');
     if (src.viaAgent !== undefined) conflicts.push('viaAgent');
     if (src.mode !== undefined) conflicts.push('mode');
     if (src.arbitrator !== undefined) conflicts.push('arbitrator');
+    if (src.arbitratorTool !== undefined) conflicts.push('arbitratorTool');
+    if (src.sessionReuse !== undefined) conflicts.push('sessionReuse');
     if (conflicts.length) {
       return {
         code: 400,
@@ -519,6 +585,9 @@ function createTriggerService(deps) {
       warnings,
       viaAgent: !!one.viaAgent,
       arbitrator: !!one.arbitrator,
+      // v2.19（T02）：仲裁者与「会话复用」都随组合展开 —— 两条触发链路各自透传进 payload
+      arbitratorTool: String(one.arbitratorTool || ''),
+      sessionReuse: !!one.sessionReuse,
       mode: presetCore.deriveMode(one)
     };
   }
@@ -550,11 +619,13 @@ function createTriggerService(deps) {
     let presetMeta = null;
     let presetWarnings = [];
     let presetTruncated = null;
+    let presetSessionReuse = null;
     if (px.preset) {
       explainSel = { ids: px.ids };
       viaAgentEff = px.viaAgent;
       presetMeta = px.preset;
       presetWarnings = px.warnings;
+      presetSessionReuse = px.sessionReuse;
       if (px.truncated) presetTruncated = { total: px.truncated.total, used: px.truncated.used };
     }
 
@@ -652,6 +723,12 @@ function createTriggerService(deps) {
       est.estCost = +((est.estCost * n) + verifyCost).toFixed(2);
       est.confirmNeeded = est.estCost > 2 || est.totalIn > 120000;
       est.generatorCount = explainIds.length;
+      // v2.19（T05）：调用量与预计时长（确认窗展示；与组合编辑页的就地确认条同一套算式）
+      const agentGen1 = picked.picked.filter(e => e.kind === 'agent').length;
+      const modelGen1 = picked.picked.length - agentGen1;
+      const shape1 = { agentN: agentGen1, modelN: modelGen1, scoreN: picked.picked.length, hunks: est.totalHunks || 0, files: est.fileCount || (files && files.length) || 1 };
+      est.estCalls = estimateCalls(shape1);
+      est.estMinutes = estimateMinutes(shape1);
       est.priceNote += n >= 2
         ? `；多生成器择优 ×${n}（${picked.picked.map(e => e.label || e.name).join('、')}）+ 事实核查（每份候选一次核查）`
         : `；按勾选的生成器（${picked.picked.map(e => e.label || e.name).join('、')}）计价`;
@@ -710,6 +787,9 @@ function createTriggerService(deps) {
       remaining: null,
       via
     };
+    // v2.19（T02）：会话复用只在**有组合时**才进 payload（老 payload 形状逐字不变）。
+    // 说明侧会把它透传给 agent（逐处调用与 genFlowchartsForFile 都读 payload.sessionReuse）。
+    if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
     const label = `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
       `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
       `${flowchart && viaAgentEff ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
@@ -749,9 +829,13 @@ function createTriggerService(deps) {
     let modeEff = mode;
     let presetMeta = null;
     let presetArbitrator = null;
+    let presetArbitratorTool = null;
+    let presetSessionReuse = null;
     if (px.preset) {
       modeEff = px.mode;                 // 与 detector 的 effectiveMode 同源推导（deriveMode）
       presetArbitrator = px.arbitrator;  // 组合说了算：false 必须能压过全局 settings.arbitratorEnabled=true
+      presetArbitratorTool = px.arbitratorTool;
+      presetSessionReuse = px.sessionReuse;
       presetMeta = px.preset;
     }
 
@@ -916,6 +1000,9 @@ function createTriggerService(deps) {
     // v2.18：仲裁开关只在**有组合时**才进 payload（保持老 payload 形状逐字不变）。
     // detector 的判定：payload.arbitrator 存在 → 组合说了算；不存在 → 读全局 settings（老行为）。
     if (presetArbitrator !== null) payload.arbitrator = presetArbitrator;
+    // v2.19（T02）：仲裁者（工具 id）与会话复用同样是组合属性，一起透传。
+    if (presetArbitratorTool !== null) payload.arbitratorTool = presetArbitratorTool;
+    if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
     const label = `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
       (checkIds
         ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
@@ -1199,6 +1286,13 @@ function createTriggerService(deps) {
         est.totalOut = baseEst.totalOut * n;
         est.estCost = +(baseEst.estCost * n + verifyCost).toFixed(2);
         est.generatorCount = picked.picked.length;
+        // v2.19（T05）：同上 —— 调用量 + 时长区间（前端成本块直接用，不再自己算一遍）
+        const shape2 = {
+          agentN: agentN, modelN, scoreN: picked.picked.length,
+          hunks: baseEst.totalHunks || 0, files: est.fileCount || 1
+        };
+        est.estCalls = estimateCalls(shape2);
+        est.estMinutes = estimateMinutes(shape2);
         est.priceNote = basePriceNote + (n >= 2
           ? `；多生成器择优 ×${n}（${labels.join('、')}）+ 事实核查（每份候选一次核查，按 ¥${verifyCost} 量级估算）`
           : `；按勾选的生成器（${labels.join('、')}）计价`);
@@ -1228,4 +1322,8 @@ function createTriggerService(deps) {
   };
 }
 
-module.exports = { createTriggerService, diffFilesCached, _diffCache: diffCache };
+module.exports = {
+  createTriggerService, diffFilesCached, _diffCache: diffCache,
+  // v2.19（T05）：成本提示的两把尺子（前端就地确认条与后端确认窗必须同源）
+  estimateCalls, estimateMinutes
+};

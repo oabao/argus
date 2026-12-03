@@ -33,9 +33,12 @@ const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = requi
 const worktree = require('../core/worktree');
 // v2.17：工具选择（模型/agent 的 id、指纹与重复校验）与「多生成器择优」的成本口径
 const engineTools = require('../engine/tools');
+// v2.19（T01）：统一工具池的纯函数（并发度 clamp / 迁移常量），设置接口的垫片用
+const llmEngine = require('../engine/llm');
 const explainpick = require('../engine/explainpick');
 // v2.16.0：API/MCP 外部触发的触发服务层（REST 与 MCP 共用同一套核心逻辑）
-const { createTriggerService } = require('../trigger/trigger');
+// v2.19（T05）：成本提示的两把尺子与 trigger 同源（确认窗与组合编辑页必须给同一组数字）
+const { createTriggerService, estimateCalls, estimateMinutes } = require('../trigger/trigger');
 // v2.18：评审组合（纯逻辑：校验 / 重名 / 可见性 / 引用失效 / DTO）；存储走 deps.presets
 const presetCore = require('../core/presets');
 
@@ -217,8 +220,75 @@ function restoreEnvText(submitted, original) {
   }).join('\n');
 }
 
-// 仓库文件清单缓存（v2.6.26：/api/code 按「只有文件名」的 loc 兜底定位时用）
-// v2.6.33（加固 5）：缓存 key 从 repo|ref 改为 repo|ref@sha（先 rev-parse）——
+// ---- v2.19（T01）：设置接口的「老客户端垫片」 ----
+// 落点变了（顶层单例 → 池子里 id 固定的那一条），但接口形状必须不变：
+//   ① GET 仍回顶层 provider/model/baseUrl/apiKey 与 agent*，值一律由池里的条目派生（永不过期）；
+//   ② POST 收到顶层字段时翻译成「对池里那一条的更新」，顶层字段不再具备权威性；
+//   ③ 数组里那两条单例（main-model / main-agent）不会被数组提交冲掉（老客户端不提交它们）。
+const POOL_MODEL_ID = engineTools.MAIN_MODEL_ID;   // 'main-model'（v2.17.0 已发版组合按它引用，**不可变**）
+const POOL_AGENT_ID = engineTools.MAIN_AGENT_ID;   // 'main-agent'
+const LEGACY_MODEL_FIELDS = ['provider', 'baseUrl', 'model', 'apiKey', 'llmTimeoutMs'];
+const LEGACY_AGENT_FIELDS = ['agentEnabled', 'agentName', 'agentBridgeUrl', 'agentPreset',
+  'agentModel', 'agentEnv', 'agentToken', 'agentTimeoutMs'];
+
+function poolEntryOf(list, id) {
+  return (Array.isArray(list) ? list : []).find(x => x && String(x.id || '') === id) || null;
+}
+function hasAnyField(body, keys) {
+  return keys.some(k => Object.prototype.hasOwnProperty.call(body || {}, k));
+}
+// 保证单例条目在数组里存在「且只有一条」：老客户端的数组不含它 → 补回去；含它 → 原样保留。
+function withSingletonEntry(list, entry) {
+  const arr = Array.isArray(list) ? list.slice() : [];
+  const id = String((entry && entry.id) || '');
+  if (!id) return arr;
+  if (!arr.some(x => x && String(x.id || '') === id)) arr.unshift(Object.assign({}, entry));
+  return arr;
+}
+// 顶层模型字段 → 池里 main-model 的更新（掩码 Key 原样回传时保留旧值）
+function applyLegacyModelFields(entry, body, prevApiKey) {
+  if (!entry) return;
+  if (body.provider !== undefined) entry.provider = String(body.provider || 'custom');
+  if (body.baseUrl !== undefined) entry.baseUrl = String(body.baseUrl || '');
+  if (body.model !== undefined) entry.model = String(body.model || '');
+  if (body.apiKey !== undefined) {
+    const k = String(body.apiKey || '');
+    entry.apiKey = /\*{3,}/.test(k) ? String(prevApiKey || '') : k;
+  }
+  if (body.llmTimeoutMs !== undefined) {
+    const n = Number(body.llmTimeoutMs);
+    entry.timeoutMs = Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  if (!entry.name || entry.name === '模型') entry.name = entry.model || '模型';
+  entry.enabled = entry.enabled !== false;
+}
+// 顶层 agent 字段 → 池里 main-agent 的更新（token / env 掩码同样保留旧值）
+function applyLegacyAgentFields(entry, body, prev) {
+  if (!entry) return;
+  if (body.agentName !== undefined) entry.agent = String(body.agentName || 'auto');
+  if (body.agentBridgeUrl !== undefined) entry.bridgeUrl = String(body.agentBridgeUrl || '');
+  if (body.agentPreset !== undefined) entry.preset = String(body.agentPreset || '');
+  if (body.agentModel !== undefined) entry.model = String(body.agentModel || '');
+  if (body.agentToken !== undefined) {
+    const t = String(body.agentToken || '');
+    entry.token = /\*{3,}/.test(t) ? String((prev && prev.token) || '') : t;
+  }
+  if (body.agentEnv !== undefined) {
+    // 与老实现同口径：对象形式先归一成 KEY=VALUE 多行文本，再按 *** 行还原旧值
+    const envIn = (body.agentEnv && typeof body.agentEnv === 'object')
+      ? Object.entries(body.agentEnv).map(([k, v]) => `${k}=${v}`).join('\n')
+      : body.agentEnv;
+    entry.env = restoreEnvText(envIn, (prev && prev.env) || '');
+  }
+  if (body.agentTimeoutMs !== undefined) {
+    const n = Number(body.agentTimeoutMs);
+    entry.timeoutMs = Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  if (body.agentEnabled !== undefined) entry.enabled = !!body.agentEnabled;
+  if (!entry.name) entry.name = (entry.agent && entry.agent !== 'auto') ? entry.agent : '本地 Agent';
+}
+
+// 仓库文件清单缓存（v2.6.26：/api/code 按「只有文件名」的 loc 兜底定位时用）// v2.6.33（加固 5）：缓存 key 从 repo|ref 改为 repo|ref@sha（先 rev-parse）——
 // 分支前进后 sha 变化，自动拿到新索引，不再需要「攒到 40 个 key 才 clear」的粗暴失效。
 // 上限 16 条 LRU。
 const REPO_IDX_CACHE_MAX = 16;
@@ -334,12 +404,53 @@ function askHistoryMaxOf(llm) {
   return Math.min(20, Math.floor(n));
 }
 
+/**
+ * v2.19（T02）：这份产物「用哪个组合生成的」→ 该组合的会话复用开关。
+ *
+ * 为什么从产物反查而不是看当前设置：追问/解读是对历史产物的补充操作，必须与「当初生成它的
+ * 那一份组合」保持同一口径 —— 用户后来新建/改了别的组合，不该改变这份产物的行为。
+ *
+ * 组合被删 / 读不到 / 没有组合身份（老产物、手勾工具生成）→ 一律 false（不复用）。
+ * 绝不抛错：追问不能因为「组合已删除」而失败（这是最容易被踩到的降级点）。
+ *
+ * @param {object} store 评审产物
+ * @param {object|null} presets 组合存储（未装配时为 null）
+ * @returns {Promise<boolean>}
+ */
+async function reuseOfReview(store, presets) {
+  const rc = (store && store.meta && store.meta.runConfig) || null;
+  const id = String((rc && rc.preset && rc.preset.id) || '');
+  if (!id || !presets) return false;
+  try {
+    const one = await presets.get(id);
+    return !!(one && one.sessionReuse);
+  } catch (e) {
+    return false;   // silent-ok: 组合已删除/读盘失败 → 按「不复用」继续，追问本身不能因此报错
+  }
+}
+
 function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
   // v2.16.0：触发服务层（REST 与 MCP 共用）。server.js 会显式注入，缺省时这里自建（兼容直接调 createApi 的单测）。
   const trigger = deps.trigger || createTriggerService(deps);
   // v2.18：评审组合存储（server.js 注入）。未装配时 /api/presets* 明确 500，而不是静默返回空表。
   const presets = deps.presets || null;
+  // v2.20（T06）：全局并发闸门（server.js 注入 createGate 实例；未装配时返回 null）。
+  // 只读它的 stats()，绝不对闸门做任何控制动作 —— 接口层不该有「放行/掐断」的权力。
+  const gates = deps.gates || {};
+  function gateStats() {
+    const one = (g) => {
+      if (!g || typeof g.stats !== 'function') return null;
+      try {
+        const s = g.stats() || {};
+        return {
+          inflight: Number(s.inflight) || 0, max: Number(s.max) || 0,
+          waiting: Number(s.waiting) || 0, peak: Number(s.peak) || 0
+        };
+      } catch (e) { return null; /* silent-ok: 闸门读不到数字不该让任何接口失败 */ }
+    };
+    return { llm: one(gates.llm), agent: one(gates.agent) };
+  }
   // v2.15.31：说明 / 发现的版本操作（core/versions.js 纯函数，接口层只做分派与落盘）
   const {
     ensureNote, appendNoteVersion, restoreNoteVersion, noteView, setNoteView,
@@ -721,6 +832,19 @@ function createApi(deps) {
     const q = new URL(req.url, 'http://x').searchParams;
     const me = user || currentUser(req);
 
+    // v2.20（T06）：补记「谁触发的这个任务」。
+    // 为什么不放进 trigger：入队的调用方有四种身份（页面 / REST 外部调用 / MCP / GitLab webhook），
+    // 后两种根本没有登录用户。让 trigger 去关心用户身份是错的抽象 —— 只有接口层知道「现在是谁」。
+    // 补记失败不阻断任务（任务记录里最多显示「—」，不该因为多记一个字段就让用户发不出评审）。
+    const stampOwner = (jobId, owner) => {
+      const id = String(jobId || '');
+      if (!id || typeof queue.setPayload !== 'function') return;
+      // owner 显式给定时优先（webhook 没有登录用户，标成 gitlab-webhook 才不会冒充某个人）
+      const who = String(owner || (me && me.username) || 'local');
+      try { queue.setPayload(id, { jobOwner: who }); }
+      catch (e) { /* silent-ok: 补记触发人失败不影响任务本身 */ }
+    };
+
     // 安全（v2.6.30）：所有携带评审 key 的接口统一先做格式校验 —— key 直接拼成产物文件名
     // （reviews/<key>.json、flowcharts/<key>/），必须是 storeKey 产出的 16 位小写十六进制。
     // 非法值（如 '../users'、'..'）一律 400，杜绝路径穿越；artifactStore 内还有第二道 containment 断言。
@@ -799,7 +923,10 @@ function createApi(deps) {
       return json(res, 200, {
         app: 'argus-v2', version: APP_VERSION, node: process.version,
         pid: process.pid, startedAt: STARTED_AT,
-        uptimeSec: Math.round(process.uptime())
+        uptimeSec: Math.round(process.uptime()),
+        // v2.20（T06）：全局并发闸门的实时数字。**只给数字**（不给 endpoint / key）。
+        // peak = 历史最高在飞数，是唯一能回答「gate.llm 该设多大」的数据。
+        gate: gateStats()
       });
     }
     if (req.method === 'POST' && pathname === '/api/auth/login') {
@@ -912,78 +1039,120 @@ function createApi(deps) {
       return json(res, 404, { error: '找不到该日志接口' });
     }
 
-    // ================= 设置（+ 多模型 reviewModels） =================
+    // ================= 设置（+ 统一工具池 reviewModels / reviewAgents） =================
     if (req.method === 'GET' && pathname === '/api/settings') {
       const s = llm.loadSettings();
+      const poolModels = Array.isArray(s.reviewModels) ? s.reviewModels : [];
+      const poolAgents = Array.isArray(s.reviewAgents) ? s.reviewAgents : [];
+
+      // v2.19：顶层的 provider/model/baseUrl/apiKey 与 agent* 由 loadSettings 从池里那一条派生
+      // （见 engine/llm.js 的 applyDerivedSettings），这里只负责脱敏与「把单例摘出数组视图」。
+      // 注意：下面这些 `s.xxx = 掩码值` 都是**响应体变换**（loadSettings 每次返回新解析的对象，
+      // 这里的赋值不落盘），不是「顶层字段可写」—— 顶层字段的写入口只有迁移函数。
       if (s.apiKey) s.apiKey = s.apiKey.slice(0, 6) + '***'; // 接口脱敏（v2 安全设计）
       s.hasApiKey = !!s.apiKey;
+      // 安全（v2.6.30）：桥接 token 同样脱敏；agentEnv 只回显键名（值掩成 ***），防密钥经设置接口泄漏
+      if (s.agentToken) s.agentToken = s.agentToken.slice(0, 6) + '***';
+      s.hasAgentToken = !!s.agentToken;
+      if (s.agentEnv) s.agentEnv = maskEnvText(s.agentEnv);
+      // 派生 agentEnabled 必须在「把单例摘出数组视图」之前算 —— 摘掉 main-agent 之后就算不出来了
+      const agentOn = llmEngine.derivedAgentEnabled(s);
+
       // v2.17：每条工具都要带稳定 id（老设置文件里没有 id → 服务端按指纹补算），
       // 前端勾选工具时只传 id，所以这里必须回传（否则用户勾完下次就打不开了）。
-      s.reviewModels = (s.reviewModels || []).map((m) => {
+      //
+      // @deprecated reviewModels —— v2.19 起「老视图」：**不含** main-model，仅供 v2.18 及以前的调用方
+      //   （它们把「主模型」当顶层单例，数组里只有副模型）。整池见下面的 `poolModels`。下一版移除。
+      // @deprecated reviewAgents —— 同上：不含 main-agent，整池见 `poolAgents`。下一版移除。
+      s.reviewModels = poolModels.filter(m => m && String(m.id || '') !== POOL_MODEL_ID).map((m) => {
         const o = Object.assign({}, m);
         if (o.apiKey) o.apiKey = o.apiKey.slice(0, 6) + '***';
         o.id = o.id || engineTools.modelIdOf(m);
         return o;
       });
-      // 安全（v2.6.30）：桥接 token 同样脱敏；agentEnv 只回显键名（值掩成 ***），防密钥经设置接口泄漏
-      if (s.agentToken) s.agentToken = s.agentToken.slice(0, 6) + '***';
-      s.hasAgentToken = !!s.agentToken;
-      if (s.agentEnv) s.agentEnv = maskEnvText(s.agentEnv);
       // v2.17 安全修复：此前 reviewAgents 里每条自己的 token / env **完全裸奔**（明文回显）。
-      // 副 agent 的 token 整段掩成 ***（它通常就是桥接口令，没有"前 6 位"这种可展示的部分）；
+      // token 整段掩成 ***（它通常就是桥接口令，没有"前 6 位"这种可展示的部分）；
       // env 与主 agent 同口径，只回显键名。POST 时按同一口径还原（见 restoreEnvText）。
-      s.reviewAgents = (s.reviewAgents || []).map((a) => {
+      s.reviewAgents = poolAgents.filter(a => a && String(a.id || '') !== POOL_AGENT_ID).map((a) => {
         const o = Object.assign({}, a);
         if (o.token) o.token = '***';
         if (o.env) o.env = maskEnvText(o.env);
         o.id = o.id || engineTools.agentIdOf(a);
         return o;
       });
+
+      // v2.19：**整池视图**（含单例），供重构后的设置界面渲染「一份清单、不分主副」。
+      // 与上面两个老视图并存、互不影响；只读（POST 不认这两个字段，见 POST 分支的 delete）。
+      s.poolModels = poolModels.map((m) => {
+        const o = Object.assign({}, m);
+        if (o.apiKey) o.apiKey = o.apiKey.slice(0, 6) + '***';
+        o.id = o.id || engineTools.modelIdOf(m);
+        o.main = String(o.id) === POOL_MODEL_ID;
+        return o;
+      });
+      s.poolAgents = poolAgents.map((a) => {
+        const o = Object.assign({}, a);
+        if (o.token) o.token = '***';
+        if (o.env) o.env = maskEnvText(o.env);
+        o.id = o.id || engineTools.agentIdOf(a);
+        o.main = String(o.id) === POOL_AGENT_ID;
+        return o;
+      });
+
+      // v2.19 派生值与实际生效值：
+      //   · agentEnabled 由 defaultAgentId + 该条是否启用算出（后端 9 处旧调用点直接继续用）；
+      //   · concurrency 回 clamp 后的值 —— 用户填 99 时界面上要看到「实际是 10」，不能回 99。
+      s.agentEnabled = agentOn;
+      s.schemaVersion = llmEngine.SCHEMA_VERSION;
+      s.defaultModelId = String(s.defaultModelId || '');
+      s.defaultAgentId = String(s.defaultAgentId || '');
+      s.concurrency = llmEngine.clampConcurrency(s.concurrency);
       return json(res, 200, s);
     }
     if (req.method === 'POST' && pathname === '/api/settings') {
       const cur = llm.loadSettings();
       // 浅合并：部分字段提交不清掉其他配置（v1 前端全量提交不受影响）
       const next = Object.assign({}, cur, body);
-      // 前端传回掩码 Key 时保留原值（不把 *** 写进设置）
-      if (next.apiKey && /\*{3,}/.test(next.apiKey)) next.apiKey = cur.apiKey;
-      // 安全（v2.6.30）：agentToken 同一机制 —— 回显的是掩码值，原样回传则保留原 token
-      if (next.agentToken && /\*{3,}/.test(next.agentToken)) next.agentToken = cur.agentToken;
-      // 安全（v2.6.30）：agentEnv 回显只有键名，把仍是 *** 的行还原为原值（新增/改值/删除照常生效）
-      // 容错：有客户端会按 JSON 对象传（{KEY: 'value'}），先归一成 KEY=VALUE 多行文本，否则会被存成 "[object Object]"
-      if (body.agentEnv !== undefined) {
-        const envIn = (body.agentEnv && typeof body.agentEnv === 'object')
-          ? Object.entries(body.agentEnv).map(([k, v]) => `${k}=${v}`).join('\n')
-          : body.agentEnv;
-        next.agentEnv = restoreEnvText(envIn, cur.agentEnv || '');
-      }
-      const curModels = cur.reviewModels || [];
+      // v2.19：poolModels / poolAgents 是 GET 的**只读整池视图**，不是可提交字段。
+      // 不清掉的话，客户端顺手把它们回传就会在 settings.json 里长出一份永远不更新的死数据。
+      delete next.poolModels;
+      delete next.poolAgents;
+
+      // ---- 1) 池子：数组提交（掩码还原 + 补 id），并保住两条单例 ----
+      const curModels = Array.isArray(cur.reviewModels) ? cur.reviewModels : [];
+      const curAgents = Array.isArray(cur.reviewAgents) ? cur.reviewAgents : [];
+      // 老客户端看到的数组视图里**没有**单例条目，所以「按下标兜底还原」必须用同一份视图，
+      // 否则 restore 会错位一条（把甲的 Key 还原到乙身上）。
+      const curModelsView = curModels.filter(m => m && String(m.id || '') !== POOL_MODEL_ID);
+      const curAgentsView = curAgents.filter(a => a && String(a.id || '') !== POOL_AGENT_ID);
+
       if (Array.isArray(body.reviewModels)) {
-        next.reviewModels = body.reviewModels.map((m, i) => {
+        const submitted = body.reviewModels.map((m, i) => {
           const o = Object.assign({}, m);
           if (o.apiKey && /\*{3,}/.test(o.apiKey)) {
-            const old = (o.id && curModels.find(x => x.id === o.id)) || curModels[i];
+            const old = (o.id && curModels.find(x => x && String(x.id || '') === String(o.id))) || curModelsView[i];
             o.apiKey = old ? old.apiKey : '';
           }
           // v2.17：缺 id 时按指纹补算（指纹含密钥摘要，换 key 就是另一个工具）
           o.id = o.id || engineTools.modelIdOf(o);
           return o;
         });
+        // v2.19：老客户端不提交 main-model（GET 已把它折进顶层字段），这里按 id 补回去
+        next.reviewModels = withSingletonEntry(submitted, poolEntryOf(curModels, POOL_MODEL_ID));
       } else {
         next.reviewModels = curModels; // 未提交模型清单时保持原状
       }
+
       // v2.2：多本地 agent 清单（未提交时保持原状）
       // v2.17：每条同样补 id，并按「掩码原样回传则保留原值」还原 token / env
-      // （GET 已把 token 整段掩成 ***、env 只回显键名，不还原就会把 *** 存进设置）
-      const curAgents = cur.reviewAgents || [];
       if (Array.isArray(body.reviewAgents)) {
-        next.reviewAgents = body.reviewAgents.map((a, i) => {
+        const submitted = body.reviewAgents.map((a, i) => {
           const o = Object.assign({}, a);
           // 兜底顺序：id 命中 → 数组下标。
           // 下标分支在真实链路上不可达：掩码只可能来自 GET /api/settings，而 GET 一定回 id。
           // 保留它是为了兼容「客户端自造带 *** 且无 id 的数组」，已知局限：可能把两条副 agent 的
           // token/env 还原到彼此身上（不外泄、不越权），故不为此改动主链路。
-          const old = (o.id && curAgents.find(x => x.id === o.id)) || curAgents[i];
+          const old = (o.id && curAgents.find(x => x && String(x.id || '') === String(o.id))) || curAgentsView[i];
           if (o.token && /\*{3,}/.test(o.token)) o.token = old ? (old.token || '') : '';
           if (o.env !== undefined) {
             const envIn = (o.env && typeof o.env === 'object')
@@ -994,22 +1163,104 @@ function createApi(deps) {
           o.id = o.id || engineTools.agentIdOf(o);
           return o;
         });
+        next.reviewAgents = withSingletonEntry(submitted, poolEntryOf(curAgents, POOL_AGENT_ID));
       } else {
         next.reviewAgents = curAgents;
       }
+
+      // ---- 2) 顶层老字段 → 翻译成池里那一条的更新（真正生效的落点只有池子） ----
+      //
+      // ⚠ 掩码还原（*** 出现时取原值）**必须从池里那一条取**，不能从 cur（顶层镜像）取：
+      //   镜像是派生出来的，一旦有 *** 漏进池子，镜像就会把它派生到顶层，再下次还原时自我复制成脏值。
+      //   这里是整个文件里唯一「故意读池里条目的明文」的地方（读出来只为写回同一条，不外送）。
+      if (hasAnyField(body, LEGACY_MODEL_FIELDS)) {
+        let entry = poolEntryOf(next.reviewModels, POOL_MODEL_ID);
+        if (!entry) {
+          // 全新安装、只有顶层字段：先按迁移的口径种出那一条，再套用提交值
+          entry = {
+            id: POOL_MODEL_ID, name: '模型', provider: 'custom', model: '', baseUrl: '',
+            apiKey: '', timeoutMs: 0, enabled: true
+          };
+          next.reviewModels = withSingletonEntry(next.reviewModels, entry);
+          entry = poolEntryOf(next.reviewModels, POOL_MODEL_ID);
+        }
+        const prev = poolEntryOf(curModels, POOL_MODEL_ID);
+        // 池里还没有这条时才退回顶层镜像（只可能是「刚升级、迁移还没跑」的窄窗口）
+        applyLegacyModelFields(entry, body, (prev && prev.apiKey) || cur.apiKey || '');
+        if (!next.defaultModelId) next.defaultModelId = POOL_MODEL_ID;
+      }
+      if (hasAnyField(body, LEGACY_AGENT_FIELDS)) {
+        let entry = poolEntryOf(next.reviewAgents, POOL_AGENT_ID);
+        if (!entry) {
+          entry = {
+            id: POOL_AGENT_ID, name: '本地 Agent', agent: 'auto', preset: '', model: '',
+            env: '', token: '', bridgeUrl: '', timeoutMs: 0, enabled: true
+          };
+          next.reviewAgents = withSingletonEntry(next.reviewAgents, entry);
+          entry = poolEntryOf(next.reviewAgents, POOL_AGENT_ID);
+        }
+        // 同上：原值优先取池里那条；池里没有（刚种出来）才用顶层镜像兜底
+        const prev = poolEntryOf(curAgents, POOL_AGENT_ID) || { token: cur.agentToken, env: cur.agentEnv };
+        applyLegacyAgentFields(entry, body, prev);
+      }
+
+      // ---- 3) defaultAgentId：与旧 agentEnabled 一一对应（true → 指向 main-agent；false → 清空） ----
+      if (body.defaultAgentId !== undefined) {
+        next.defaultAgentId = String(body.defaultAgentId || '');
+      } else if (body.agentEnabled !== undefined) {
+        next.defaultAgentId = body.agentEnabled ? POOL_AGENT_ID : '';
+      }
+      // v2.19 不变式：本版**不支持**「选某个条目当默认 Agent」—— 用户要的是去掉主副概念，
+      // 不是多一个「默认是谁」的旋钮。池里除 main-agent 以外的项都只能作为组合里的普通评审工具。
+      // 放开这条会连带影响组合兼容（main-agent 这个 id 必须永远指向同一条配置），所以直接 400。
+      if (next.defaultAgentId && next.defaultAgentId !== POOL_AGENT_ID) {
+        return json(res, 400, {
+          error: '本版不支持把其它条目设为「默认 Agent」：请用 agentEnabled 开关，或用组合里的评审工具指定',
+          field: 'defaultAgentId'
+        });
+      }
+      if (body.defaultModelId !== undefined) next.defaultModelId = String(body.defaultModelId || '');
+      else if (!next.defaultModelId && poolEntryOf(next.reviewModels, POOL_MODEL_ID)) next.defaultModelId = POOL_MODEL_ID;
+      // 指向的条目被删掉了 → 清空指针，避免「默认 Agent 指向一个不存在的 id」这种半套状态
+      if (next.defaultAgentId && !poolEntryOf(next.reviewAgents, next.defaultAgentId)) next.defaultAgentId = '';
+      if (next.defaultModelId && !poolEntryOf(next.reviewModels, next.defaultModelId)) next.defaultModelId = '';
+
+      // ---- 4) 全局默认过滤：不再接受（口径改为「本次比对」，按仓库记忆在确认窗里选） ----
+      // 仍是「写了就生效」的字段一律清空，否则老客户端会把隐形生效的默认值又写回来。
+      next.genSkipDirs = '';
+      next.genSkipNonCode = false;
+
+      // ---- 5) 并发度：非法值静默夹取（性能参数，不为它报错；GET 回显实际生效值） ----
+      if (body.concurrency !== undefined) next.concurrency = llmEngine.clampConcurrency(body.concurrency);
+
+      // 前端传回掩码 Key 时保留原值（不把 *** 写进设置）——
+      // 顶层字段从此只是池里单例条目的**镜像**（真值在池子里，第 2 步已经写好了）：
+      // 落盘前统一刷一次，保证文件自解释、回滚到 v2.17 也能拿到当前配置，且永远不含 ***。
+      llmEngine.applyDerivedSettings(next);
+      next.schemaVersion = llmEngine.SCHEMA_VERSION;
+
       // v2.2：LLM 仲裁开关（未提交时保持原状）
       if (body.arbitratorEnabled === undefined) next.arbitratorEnabled = !!cur.arbitratorEnabled;
-      // v2.17：保存时禁止重复 —— 同 kind 内指纹唯一、副模型不与主模型同指纹、副 agent 不与主 agent 同指纹。
+
+      // v2.17：保存时禁止重复 —— 同 kind 内指纹唯一、模型池内不与默认模型同指纹、agent 不与默认 agent 同指纹。
       // 冲突必须当场 400：否则同一个模型会被并行评审跑两遍（双倍费用、发现去重后仍带两份来源）。
+      // v2.19：默认项就在池子里，按 id 摘出来单独传（指纹与文案口径与 v2.17 一致：文案点名「主模型」）。
+      // v2.19：默认项就在池子里，按 id 摘出来单独传（指纹与文案口径与 v2.17 一致：文案点名「主模型」）。
+      //        agent 侧有两件事要分开：
+      //          ① main-agent 是**单例**，不管当前是不是默认，都要从 agents 里摘掉
+      //             （否则「关掉主 Agent + 一条同配置的副 Agent」会被误判重复 —— u14 TOOL-A5）；
+      //          ② 真正参与评审的是 defaultAgentId 指向的那条，只有它算「主 agent」。
+      const dupMainModel = poolEntryOf(next.reviewModels, POOL_MODEL_ID);
+      const dupMainAgent = poolEntryOf(next.reviewAgents, POOL_AGENT_ID);
+      const agentInUse = llmEngine.defaultAgentEntry(next);
       const dup = engineTools.findDuplicateTools({
-        mainModel: next,
-        models: next.reviewModels,
-        // 主 agent 只在开启时参与评审；没开时它不构成"两条一样的东西"，不计入重复判定
-        mainAgent: next.agentEnabled ? {
-          bridgeUrl: next.agentBridgeUrl, agent: next.agentName, preset: next.agentPreset,
-          model: next.agentModel, env: next.agentEnv, token: next.agentToken
+        mainModel: dupMainModel,
+        models: next.reviewModels.filter(m => m !== dupMainModel),
+        mainAgent: agentInUse ? {
+          bridgeUrl: agentInUse.bridgeUrl, agent: agentInUse.agent, preset: agentInUse.preset,
+          model: agentInUse.model, env: agentInUse.env, token: agentInUse.token
         } : null,
-        agents: next.reviewAgents
+        agents: next.reviewAgents.filter(a => a !== dupMainAgent && a !== agentInUse)
       });
       if (dup) return json(res, 400, dup);
       llm.saveSettings(next); return json(res, 200, { ok: true });
@@ -1033,7 +1284,9 @@ function createApi(deps) {
         // 评委候选 = 已配置的全部模型（主+副）+ 本地 agent（主 agent 开启时）
         const models = llm.reviewModelsInUse('parallel').map(m => m.name);
         const s = llm.loadSettings();
-        const agents = (s.agentEnabled && agent) ? [{ name: '本地 agent（' + (s.agentName || 'auto') + '）' }] : [];
+        // v2.19：默认 Agent 的名字从池里那一条读（顶层 agentName 只是迁移快照，会变旧）
+        const aCfg = (agent && s.agentEnabled) ? agent.agentConfig() : null;
+        const agents = (aCfg && aCfg.enabled) ? [{ name: '本地 agent（' + (aCfg.options.agent || 'auto') + '）' }] : [];
         return json(res, 200, {
           models, agents,
           judgeDefault: s.benchJudgeName || models[0] || '',
@@ -1181,8 +1434,16 @@ function createApi(deps) {
       const base = String(body.baseUrl || preset.baseUrl || '').replace(/\/+$/, '');
       const model = String(body.model || preset.model || '');
       let apiKey = String(body.apiKey || '');
-      // 设置页回显的是掩码 Key（sk-****），此时用服务端已保存的真实 Key
-      if (/\*{3,}/.test(apiKey)) apiKey = String(llm.loadSettings().apiKey || '');
+      // 设置页回显的是掩码 Key（sk-****），此时用服务端已保存的真实 Key。
+      // v2.19：真实 Key 的权威落点是池里的默认模型那一条（顶层 apiKey 只是迁移快照）。
+      if (/\*{3,}/.test(apiKey)) {
+        let savedKey = '';
+        try {
+          if (typeof llm.pickDefaultModel === 'function') savedKey = String((llm.pickDefaultModel() || {}).apiKey || '');
+          else savedKey = String(llm.loadSettings().apiKey || '');
+        } catch (e) { savedKey = String(llm.loadSettings().apiKey || ''); /* silent-ok: 没配默认模型时退回顶层快照，下面会按「空 Key」报 config 错误 */ }
+        apiKey = savedKey;
+      }
       const endpoint = base + '/chat/completions';
       const reqBody = { model, messages: [{ role: 'user', content: 'ping，请只回复 pong（连通性测试）' }], temperature: 0.3, stream: false };
       const request = {
@@ -1456,6 +1717,8 @@ function createApi(deps) {
           repo: null, base: mr.targetBranch, target: mr.sourceBranch, key,
           paths: null, useKb: false, mode, diffText, mr, remaining: null, via: 'webhook'
         }, `webhook 自动评审：MR !${mr.iid}`);
+        // v2.20（T06）：webhook 没有登录用户 —— 明确标成自动触发，避免「谁跑的」显示成误报的 local
+        stampOwner(job.id, 'gitlab-webhook');
         await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), jobId: job.id, key, state: 'done' });
         return json(res, 200, { ok: true, jobId: job.id, key });
       } catch (e) {
@@ -1714,7 +1977,10 @@ function createApi(deps) {
       return json(res, 200, { files: out });
     }
 
-    // ================= 历史记录 =================
+    // ================= 任务记录（原「历史记录」，v2.20/T06 扩了「进行中」） =================
+    // 一次请求拿全：已完成产物 + 正在跑/排队的任务 + 网关繁忙度。
+    // 为什么不新开一个接口：三块要一起刷新（关掉任务时三块同时变），分三次请求必然出现
+    // 「产物已消失但任务还在进行中」这种自相矛盾的中间态。
     if (req.method === 'GET' && pathname === '/api/history') {
       const list = (await artifacts.listReviews()).map(({ key, store: s }) => {
         const ctxCount = Object.keys(s.contexts || {}).length;
@@ -1740,7 +2006,82 @@ function createApi(deps) {
         };
       });
       list.sort((a, b) => String(b.openedAt || '').localeCompare(String(a.openedAt || '')));
-      return json(res, 200, { items: list.slice(0, 60) });
+
+      // ---- 任务（jobs）----
+      // jobs 集合是所有任务的权威记录（落盘、重启还在）。这里不碰 queue 内部状态，
+      // 只借 queue.snapshot() 拿「排队位置」——位置是队列自己的知识，别在接口层重算。
+      // 注意：meta 不在本函数的解构里，走 deps.meta（同文件其它地方也是这么取的）。
+      // 没装配 meta（极老的直调 createApi）时退化成「没有任务可展示」，产物列表照常给。
+      let jobs = [];
+      try {
+        jobs = (deps.meta && typeof deps.meta.list === 'function') ? (await deps.meta.list('jobs')) : [];
+      } catch (e) { jobs = []; /* silent-ok: 读不到任务集合就只展示产物，别让整个页面 500 */ }
+      jobs = (jobs || []).filter(j => j && j.id);
+      jobs.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      const snap = (typeof queue.snapshot === 'function') ? queue.snapshot() : { waiting: [], active: 0, concurrency: 0 };
+      const queuedAt = new Map((snap.waiting || []).map(w => [String(w.id), w.position]));
+
+      // 每个 key 的「最近一条任务」——产物行据此显示「上次评审结果」（失败原因、谁跑的）
+      const lastJobOfKey = new Map();
+      for (const j of jobs) {
+        const k = String((j.payload && j.payload.key) || '');
+        if (!k || lastJobOfKey.has(k)) continue;     // jobs 已按 createdAt 降序，第一条就是最近
+        lastJobOfKey.set(k, j);
+      }
+
+      const activeJobs = jobs.filter(j => j.status === 'running' || j.status === 'pending');
+      // 角色隔离：只隔离「进行中」这一小段（谁在跑什么 = 资源占用与进度），
+      // **产物列表一行不动** —— 团队里 developer 互看产物是既有协作行为，收紧会破坏 review。
+      const canSeeAll = !(auth && auth.enabled) || !me || ['owner', 'admin'].includes(String(me.role || ''));
+      const mine = String((me && me.username) || 'local');
+      const active = activeJobs
+        .filter(j => canSeeAll || String((j.payload && j.payload.jobOwner) || '') === mine)
+        .map(j => {
+          const p = j.payload || {};
+          const queued = j.status === 'pending';
+          return {
+            jobId: j.id,
+            key: p.key ? String(p.key) : null,
+            repo: String(p.storeRepo || p.repo || ''),
+            // MR 产物的运行期 repo 是本地 clone 路径，展示用 p.storeRepo（gitlab-mr:pid!iid）；两者都留着
+            base: p.base || '', target: p.target || '',
+            type: j.type,
+            label: j.label || j.type,
+            status: queued ? 'queued' : 'running',
+            position: queued ? (queuedAt.get(String(j.id)) || null) : null,
+            createdAt: j.createdAt || null,
+            startedAt: j.startedAt || null,
+            progress: (Array.isArray(j.progress) ? j.progress : []).slice(-10),
+            by: String(p.jobOwner || '')
+          };
+        });
+
+      // 顺序：先「在跑的」（按开始时间早→晚），再「排队的」（按位置 1→N）。
+      // 不按 createdAt 倒序：用户最关心「现在在跑什么」，把最新的排队项顶到最上面会让人以为它在跑。
+      active.sort((a, b) => {
+        if (a.status !== b.status) return a.status === 'running' ? -1 : 1;
+        if (a.status === 'running') return String(a.startedAt || '').localeCompare(String(b.startedAt || ''));
+        return (a.position || 999) - (b.position || 999);
+      });
+      return json(res, 200, {
+        items: list.slice(0, 60).map(it => {
+          const j = lastJobOfKey.get(String(it.key));
+          const act = j && (j.status === 'running' || j.status === 'pending');
+          return Object.assign({}, it, {
+            // 产物行只带「最近一条任务」的结论，不带进度数组（60 行 × 10 条进度会把响应撑大一倍）
+            job: j ? {
+              id: j.id, status: j.status, by: String((j.payload && j.payload.jobOwner) || ''),
+              startedAt: j.startedAt || null, finishedAt: j.finishedAt || null,
+              error: j.error ? String(j.error).slice(0, 300) : ''
+            } : null,
+            active: !!act
+          });
+        }),
+        active,
+        // 页头一行「网关繁忙：3 个请求在等（上限 8）」用它
+        gate: gateStats(),
+        queue: { concurrency: Number(snap.concurrency) || 0, active: Number(snap.active) || 0, waiting: (snap.waiting || []).length }
+      });
     }
 
     // ================= 成本评估（kind: explain | findings；mode 乘以并行模型数） =================
@@ -1847,6 +2188,15 @@ function createApi(deps) {
           est.totalOut = baseEst.totalOut * n;
           est.estCost = +(baseEst.estCost * n + verifyCost).toFixed(2);
           est.generatorCount = picked.picked.length;
+          // v2.19（T05）：调用量 + 时长区间（前端成本块与按钮文案直接用这两个字段）
+          // 口径：生成 = Agent数×处数 + 模型数×文件数；打分 = 生成器数×处数（详见 trigger.js 的注释）
+          const shapeE = {
+            agentN, modelN, scoreN: picked.picked.length,
+            hunks: baseEst.totalHunks || est.totalHunks || 0,
+            files: est.fileCount || 1
+          };
+          est.estCalls = estimateCalls(shapeE);
+          est.estMinutes = estimateMinutes(shapeE);
           est.priceNote = basePriceNote + (n >= 2
             ? `；多生成器择优 ×${n}（${labels.join('、')}）+ 事实核查（每份候选一次核查，按 ¥${verifyCost} 量级估算）`
             : `；按勾选的生成器（${labels.join('、')}）计价`);
@@ -1874,6 +2224,7 @@ function createApi(deps) {
     // 关键口径修正：响应与入队 payload 的 key 一律用服务端重算的 expectKey（不再用用户未传时的 body.key）。
     if (req.method === 'POST' && pathname === '/api/generate') {
       const r = await trigger.triggerExplain(body, { user: me, allowRepo: repo => repoWhitelisted(repo, req), via: 'api' });
+      stampOwner(r && r.jobId);                 // v2.20（T06）：任务记录显示「谁触发的」
       return respondTrigger(res, r);
     }
 
@@ -1930,6 +2281,7 @@ function createApi(deps) {
         kbBranchMap: kbPrep.branchMap || {}, kbWarnings: kbPrep.warnings || [],
         intent: String(body.intent || '').slice(0, 2000)
       }, `走读旅程：${steps} 步`);
+      stampOwner(job.id);                        // v2.20（T06）
       return json(res, 200, { jobId: job.id, key: jkey });
     }
     // 读取：journey 不存在时给 {journey:null}（前端据此显示「还没有旅程，点这里生成」）
@@ -1999,8 +2351,11 @@ function createApi(deps) {
       if (!store || !store.hunks || !Object.keys(store.hunks).length) {
         return json(res, 400, { error: '还没有 AI 说明，先把说明生成出来再审稿' });
       }
-      const job = queue.enqueue('critic', { key, hunkIds: Array.isArray(hunkIds) ? hunkIds : null, force: !!force },
-        '审稿：检查 AI 说明是否清晰、不偷懒');
+      const job = queue.enqueue('critic', {
+        key, hunkIds: Array.isArray(hunkIds) ? hunkIds : null, force: !!force,
+        sessionReuse: await reuseOfReview(store, presets)   // v2.19（T02）：审稿跟随产物所属组合
+      }, '审稿：检查 AI 说明是否清晰、不偷懒');
+      stampOwner(job.id);                        // v2.20（T06）
       return json(res, 200, { jobId: job.id });
     }
     if (req.method === 'GET' && pathname === '/api/critic') {
@@ -2025,7 +2380,8 @@ function createApi(deps) {
         const rw = await critic.rewriteOne({
           file: h.file || c.file || '', header: c.header || '', diffText: c.diffText || '',
           body: h.body || '', critique: cr, repo: store.repo, base: store.base, target: store.target,
-          useAgent: wantAgent
+          useAgent: wantAgent,
+          sessionReuse: await reuseOfReview(store, presets)   // v2.19（T02）
         });
         return json(res, 200, { body: rw.body, by: rw.by });
       } catch (e) { return json(res, 500, { error: '重写失败：' + String(e.message || e).slice(0, 200) }); }
@@ -2045,8 +2401,10 @@ function createApi(deps) {
       const useAgent = judgeType === 'agent' || (judgeType == null && llm.loadSettings().agentEnabled);
       const job = queue.enqueue('criticfix', {
         key, hunkIds: Array.isArray(hunkIds) && hunkIds.length ? hunkIds : null,
-        useAgent, rounds: Math.max(1, Math.min(3, Number(rounds) || 1))
+        useAgent, rounds: Math.max(1, Math.min(3, Number(rounds) || 1)),
+        sessionReuse: await reuseOfReview(store, presets)   // v2.19（T02）
       }, `修正说明：${(Array.isArray(hunkIds) && hunkIds.length) ? hunkIds.length : weak.length} 处（${useAgent ? '本地 agent' : '模型'}）`);
+      stampOwner(job.id);                        // v2.20（T06）
       return json(res, 200, { jobId: job.id, count: (Array.isArray(hunkIds) && hunkIds.length) ? hunkIds.length : weak.length, by: useAgent ? 'agent' : 'model' });
     }
     // 采用建议稿：写回该处说明
@@ -2070,6 +2428,7 @@ function createApi(deps) {
     // v2.16.0：退化为薄壳 —— 校验/评审器选择/估算/幂等/快照/入队收敛到触发服务层（trigger.triggerFindings）。
     if (req.method === 'POST' && pathname === '/api/findings/generate') {
       const r = await trigger.triggerFindings(body, { user: me, allowRepo: repo => repoWhitelisted(repo, req), via: 'api' });
+      stampOwner(r && r.jobId);                 // v2.20（T06）
       return respondTrigger(res, r);
     }
 
@@ -2633,10 +2992,12 @@ function createApi(deps) {
         .map(t => `${t.q ? '问：' + t.q : '（实时解读）'}\n答：${t.a}`).join('\n\n');
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, ctx.file + '\n' + ctx.diffText + '\n' + question, 2) : { block: '', used: 0 };
+      // v2.19（T02）：追问的会话复用跟随「这份产物所属的组合」（见 reuseOfReview）
+      const reuse = await reuseOfReview(store, presets);
       const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
           kind: 'hunk', repoPath, filePath: ctx.file, header: ctx.header,
-          diffText: ctx.diffText,
+          diffText: ctx.diffText, sessionReuse: reuse,
           question: `${question}\n\n${AGENT_READ_DIRECTIVE}`,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
@@ -2665,9 +3026,11 @@ function createApi(deps) {
       if (!ctx) return json(res, 400, { error: '找不到该处改动的上下文' });
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, ctx.file + '\n' + ctx.diffText, 2) : { block: '', used: 0 };
+      const reuse = await reuseOfReview(store, presets);   // v2.19（T02）
       const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
           kind: 'hunk', repoPath, filePath: ctx.file, header: ctx.header, diffText: ctx.diffText,
+          sessionReuse: reuse,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
         },
         messages: [
@@ -2687,10 +3050,11 @@ function createApi(deps) {
       if (!code || !String(code).trim()) return json(res, 400, { error: '选区内容为空' });
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, `${file || ''}\n${code}`, 2) : { block: '', used: 0 };
+      const reuse = await reuseOfReview(store, presets);   // v2.19（T02）
       const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
           kind: 'selection', repoPath, filePath: file, header: lines,
-          diffText: code, selectionText: code,
+          diffText: code, selectionText: code, sessionReuse: reuse,
           // v2.15.30：agent 必须自己去仓库核对（用户要求：不能只看选中片段）
           question: AGENT_READ_DIRECTIVE,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
@@ -2738,10 +3102,11 @@ function createApi(deps) {
       const history = (sel.thread || []).slice(-askHistoryMaxOf(llm))
         .map(t => `${t.q ? '问：' + t.q : '（首次解读）'}\n答：${t.a}`).join('\n\n');
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, `${sel.file || ''}\n${sel.code}\n${question}`, 2) : { block: '', used: 0 };
+      const reuse = await reuseOfReview(store, presets);   // v2.19（T02）
       const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
         agentPayload: {
           kind: 'selection', repoPath, filePath: sel.file, header: sel.lines,
-          diffText: sel.code, selectionText: sel.code,
+          diffText: sel.code, selectionText: sel.code, sessionReuse: reuse,
           // 追问也要求 agent 回仓库核对（含选择文本本身 + 用户的追问 + 硬要求）
           question: `${question}\n\n${AGENT_READ_DIRECTIVE}`,
           mrTitle: [store.base, store.target].filter(Boolean).join(' → ') + (store.mr ? ` · MR !${store.mr.iid}` : '')
@@ -2768,7 +3133,9 @@ function createApi(deps) {
     }
 
     // ================= v2.17：按项目保存的默认工具（说明/检查各一份勾选结果） =================
-    // 落盘：<dataDir>/projects/<repoHash>.json —— 内容 { repo, repoHash, tools:{explain,check}, updatedAt }
+    // 落盘：<dataDir>/projects/<repoHash>.json —— 内容 { repo, repoHash, tools:{explain,check}, prefs:{…}, updatedAt }
+    // v2.20（T03a）：POST 从「整体覆盖」改成「部分更新」，GET 的 tools / prefs 各自独立成段 ——
+    // 否则前端只存 prefs 时会把 tools 清空（反之亦然），这是最典型的静默数据丢失。
     // 为什么放服务端而不是 localStorage：同一个人换机器/换浏览器还要再勾一次；团队里同一仓库
     // 的默认组合本来就是「这个项目该怎么评」的一部分，应该跟着站点工作目录一起备份。
     if (pathname === '/api/project-defaults') {
@@ -2798,6 +3165,29 @@ function createApi(deps) {
         const pick = (v) => (Array.isArray(v) ? v.map(x => String(x == null ? '' : x)).filter(Boolean) : []);
         return { explain: pick(src.explain), check: pick(src.check) };
       };
+      // v2.20（T03a）：按仓库的界面偏好。此前这些值只在浏览器 localStorage 里，换机器 /
+      // 换浏览器 / 清缓存就全没了；「跳过哪些目录」「文档改动要不要生成流程图」其实属于
+      // 「这个仓库该怎么评」，应该跟站点数据目录一起备份，所以挪到服务端。
+      //
+      // 服务端 allowlist：白名单外的键一律丢弃（不认识的字段绝不落盘），
+      // 且每个字段都做长度 / 类型收敛 —— 前端传什么都写不坏这份文件。
+      const shapePrefs = (p) => {
+        if (!p || typeof p !== 'object') return null;
+        const s = (v, max) => String(v == null ? '' : v).slice(0, max);
+        const b = (v) => !!v;
+        // 组合 id 只校验「格式」，不校验组合是否存在：组合被删是正常情况，
+        // 前端有三级回落（组合 → 全局默认 → 内置默认），服务端卡死反而加载不出来。
+        const pid = (v) => { const t = String(v == null ? '' : v).trim(); return presetCore.PRESET_ID_RE.test(t) ? t : ''; };
+        return {
+          skipDirs: s(p.skipDirs, 1000).trim(),
+          skipNonCode: b(p.skipNonCode),
+          flowchart: b(p.flowchart),
+          // 缺省为 true：老版本没有这个键，语义上「文档改动也生成流程图」是原来的默认行为
+          flowchartForDocs: p.flowchartForDocs === undefined ? true : b(p.flowchartForDocs),
+          presetExplain: pid(p.presetExplain),
+          presetCheck: pid(p.presetCheck)
+        };
+      };
 
       if (req.method === 'GET' && pathname === '/api/project-defaults') {
         const repo = String(q.get('repo') || '').trim();
@@ -2810,14 +3200,17 @@ function createApi(deps) {
         }
         const hash = artifacts.repoHash(repo);
         const obj = readOne(hash);
-        // 没有默认值不是错误：返回 tools:null（前端据此用「全局默认」）
-        if (!obj) return json(res, 200, { tools: null });
+        // 没有默认值不是错误：tools / prefs **各自独立**返回 null（前端据此用「全局默认」）。
+        // 两者绝不能合成一个 null —— 某仓库可能只存过 tools 没存过 prefs，合成的话前端会
+        // 误判「这仓库什么都没有」→ 回头把已有的 tools 覆盖掉（静默数据丢失，最难查）。
+        if (!obj) return json(res, 200, { tools: null, prefs: null });
         // 防篡改：文件里的 repoHash 必须是同一仓库重算出来的值，否则当作没有
-        if (String(obj.repoHash || '') !== hash) return json(res, 200, { tools: null });
+        if (String(obj.repoHash || '') !== hash) return json(res, 200, { tools: null, prefs: null });
         return json(res, 200, {
           repo: obj.repo || (isLogicalRepoId(repo) ? repo : path.resolve(repo)),
           repoHash: hash,
-          tools: shapeTools(obj.tools),
+          tools: obj.tools === undefined || obj.tools === null ? null : shapeTools(obj.tools),
+          prefs: obj.prefs === undefined || obj.prefs === null ? null : shapePrefs(obj.prefs),
           updatedAt: obj.updatedAt || null
         });
       }
@@ -2829,23 +3222,46 @@ function createApi(deps) {
         }
         // repoHash 一律服务端重算（不信客户端传的）—— 否则可以拿着 A 仓库的 hash 覆盖 B 的默认值
         const hash = artifacts.repoHash(repo);
-        const rawTools = (body && body.tools) || {};
-        const fit = shapeTools(rawTools);
-        for (const kind of ['explain', 'check']) {
-          const norm = engineTools.normalizeToolIds(fit[kind], kind);
-          if (norm.error) return json(res, 400, { error: norm.error });
-          const ids = norm.ids || [];
-          if (ids.length) {
-            const picked = pickToolEntries(ids);
-            if (picked.missing.length) return json(res, 400, engineTools.unavailable(picked.missing[0]));
+        // 【关键】部分更新：只有 body 里**真的出现过**的键才覆盖，其余从磁盘上的现值继承。
+        // 早先这里是整体覆盖（一次 POST 写全 {tools}），前端只存 prefs 时就会把 tools 清空 ——
+        // 静默数据丢失：界面上没有任何报错，下次打开默认勾选全没，极难定位。
+        const hasKey = (k) => Object.prototype.hasOwnProperty.call(body || {}, k);
+        const cur = readOne(hash) || {};
+        const out = {
+          // 逻辑标识原样存（不要 path.resolve，否则会写成 /…/app/gitlab-mr:1!1 这种假路径）
+          repo: isLogicalRepoId(repo) ? repo : path.resolve(repo),
+          repoHash: hash,
+          updatedAt: new Date().toISOString()
+        };
+        if (hasKey('tools')) {
+          const fit = shapeTools(body.tools);
+          for (const kind of ['explain', 'check']) {
+            const norm = engineTools.normalizeToolIds(fit[kind], kind);
+            if (norm.error) return json(res, 400, { error: norm.error });
+            const ids = norm.ids || [];
+            if (ids.length) {
+              const picked = pickToolEntries(ids);
+              if (picked.missing.length) return json(res, 400, engineTools.unavailable(picked.missing[0]));
+            }
+            fit[kind] = ids;
           }
-          fit[kind] = ids;
+          out.tools = fit;
+        } else if (cur.tools !== undefined) {
+          out.tools = cur.tools;
         }
-        // 逻辑标识原样存（不要 path.resolve，否则会写成 /…/app/gitlab-mr:1!1 这种假路径）
-        const out = { repo: isLogicalRepoId(repo) ? repo : path.resolve(repo), repoHash: hash, tools: fit, updatedAt: new Date().toISOString() };
+        if (hasKey('prefs')) out.prefs = shapePrefs(body.prefs);
+        else if (cur.prefs !== undefined) out.prefs = cur.prefs;
         try { writeOne(hash, out); }
         catch (e) { return json(res, 500, { error: '保存默认工具失败：' + String(e.message).slice(0, 120) }); }
-        return json(res, 200, out);
+        // 回包与 GET 同形（缺哪段就 null）：前端拿到 POST 的结果可以直接当缓存用，
+        // 不必再区分「没存过」和「存成了空」。
+        return json(res, 200, {
+          repo: out.repo,
+          repoHash: hash,
+          tools: out.tools === undefined || out.tools === null ? null : shapeTools(out.tools),
+          prefs: out.prefs === undefined || out.prefs === null ? null : out.prefs,
+          updatedAt: out.updatedAt
+        });
       }
       return json(res, 405, { error: '该方法不支持' });
     }

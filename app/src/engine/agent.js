@@ -7,6 +7,18 @@ const path = require('path');
 const { spawn } = require('child_process');
 const engineTools = require('./tools');
 
+// 桥接默认地址（写一处，agentConfig / 未启用兜底共用）
+const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790';
+
+// v2.20（T06）：本机 Agent 的全局并发闸门（engine/gate.js 实例，server.js 注入）。
+// **必须是独立于模型闸门的第二个池**：一次 agent 调用动辄 45 秒，如果和模型共用 8 个槽，
+// 8 个 agent 一开就把池子占满几分钟，所有模型请求全饿死（用户看到的是「说明卡住不动」，
+// 其实是排队排在一个 45s 的 agent 后面）。agent 侧失控同样真实：10 任务 × 4 agent
+// = 40 个 Node 子进程，机器先垮，轮不到网关。
+// 没注入（单测 / 直调 createAgent）时直接跑，行为与装之前逐字一致。
+let agentGate = null;
+function setAgentGate(g) { agentGate = g; }
+
 function createAgent(deps) {
   const { llm, config, runlog } = deps;
   let dataDir = deps.dataDir; // v2.5：可变（站点工作目录热切换）
@@ -26,14 +38,18 @@ function createAgent(deps) {
   }
   // 拆分：explicit（用户显式给的，永远参与）与 guessed（相对位置猜的，可被关掉）
   function bridgeSources() {
+    // 候选路径一律归一成「非空字符串」。原因：config.yaml 里 bridgeScript 若写成嵌套结构，
+    // yaml 会解析成对象 —— 直接拼进报错文案就变成「已尝试：… | [object Object]」，
+    // 而那段文案正是让用户自己去核对路径的唯一线索，脏值会让排障彻底失效（T04 反馈）。
+    const asPath = (v) => (typeof v === 'string' ? v.trim() : '');
     let fromSettings = '';
     // 设置文件读坏了就当「没填」，继续走后面的探测；这里不该把整个桥接启动搞挂。
-    try { fromSettings = String((llm.loadSettings() || {}).agentScript || '').trim(); }
+    try { fromSettings = asPath((llm.loadSettings() || {}).agentScript); }
     catch (e) { fromSettings = ''; /* silent-ok: 设置读取失败按未配置处理，后续候选路径仍可命中 */ }
     const explicit = [
       fromSettings,
-      String(process.env.GDE_BRIDGE_SCRIPT || '').trim(),
-      config && config.agent && config.agent.bridgeScript
+      asPath(process.env.GDE_BRIDGE_SCRIPT),
+      asPath(config && config.agent && config.agent.bridgeScript)
     ];
     const guessed = [
       // 包内布局：<包根>/app/src/engine → <包根>/local-agent/server.js
@@ -47,8 +63,8 @@ function createAgent(deps) {
     const dedupe = (arr) => {
       const seen = new Set();
       return arr.filter(p => {
-        if (!p) return false;
-        const s = String(p);
+        const s = asPath(p);
+        if (!s) return false;
         if (seen.has(s)) return false;
         seen.add(s);
         return true;
@@ -72,19 +88,41 @@ function createAgent(deps) {
     try { fs.mkdirSync(dataDir, { recursive: true }); } catch (e) { /* 忽略 */ }
   }
 
+  // v2.19（T01）：Agent 不再是「settings 顶层的 8 个 agent* 字段」，而是池子里的一条。
+  // 读侧统一走 settings.defaultAgentId：指向哪一条就用哪一条；空 / 指向已停用的条目 = 不用 Agent
+  // （等价于旧的 agentEnabled=false）。顶层 agent* 字段由迁移搬进 main-agent 后停止读取。
+  //
+  // cfg.id 是「实际生效的那一条的 id」，必须带出去：agentToolEntries / mainRunner 用它当工具 id，
+  // 否则会出现「按 main-agent 勾选、实际跑的是 a_xxx 的配置」这种错位（评审者与标注不是同一个）。
   function agentConfig() {
     const s = llm.loadSettings();
+    const id = String(s.defaultAgentId || '');
+    const list = Array.isArray(s.reviewAgents) ? s.reviewAgents : [];
+    const e = list.find(x => x && String(x.id || '') === id && x.enabled !== false);
+    if (!e) {
+      // 未启用：返回与启用时同形的一份（调用方按 cfg.enabled 判断，不需要额外分支）
+      return {
+        id: '',
+        enabled: false,
+        bridgeUrl: DEFAULT_BRIDGE_URL,
+        token: '',
+        configPath: s.agentConfigPath || '',
+        options: { agent: 'auto', preset: '', model: '', envText: '', timeoutMs: 0 }
+      };
+    }
     return {
-      enabled: !!s.agentEnabled,
-      bridgeUrl: String(s.agentBridgeUrl || 'http://127.0.0.1:8790').replace(/\/+$/, ''),
-      token: s.agentToken || '',
-      configPath: s.agentConfigPath || '',
+      id: String(e.id || id),
+      enabled: true,
+      bridgeUrl: String(e.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, ''),
+      token: e.token || '',
+      // configPath 是「桥接级」参数（一个桥接供多个 Agent 用），条目上没写就沿用顶层
+      configPath: e.configPath || s.agentConfigPath || '',
       options: {
-        agent: s.agentName || 'auto',
-        preset: s.agentPreset || '',
-        model: s.agentModel || '',
-        envText: s.agentEnv || '',
-        timeoutMs: Number(s.agentTimeoutMs) || 0
+        agent: e.agent || 'auto',
+        preset: e.preset || '',
+        model: e.model || '',
+        envText: e.env || '',
+        timeoutMs: Number(e.timeoutMs) || 0
       }
     };
   }
@@ -239,15 +277,38 @@ function createAgent(deps) {
     if (all[key]) { delete all[key]; saveSessions(all); }
   }
 
+  // v2.19（T02）：会话复用开关从「全局 settings.agentSessionReuse」改成「**组合级**属性」。
+  //
+  // 口径（P3 修正）：payload.sessionReuse 有值 → 以它为准；**没有值 → 不复用（false）**。
+  //   以前在这里回落全局设置，结果是「走读（journey）与任何内部直调」仍然被那个全局开关影响 ——
+  //   与「复用是组合级属性」的口径自相矛盾：用户明明没在任何组合里开复用，走读却复用了上一个会话。
+  //   现在全局 settings.agentSessionReuse 只剩一个用途：**新建组合时的预填默认值**（编辑页初值）。
+  //
+  // 为什么默认不是「沿用全局」：复用会把上一个任务的上下文带进来、改变结论可信度。
+  // 宁可不复用（慢一点、结论干净），也不要用户没开就被复用。
+  function sessionReuseOf(payload) {
+    const p = payload || {};
+    return p.sessionReuse === true;
+  }
+
   // 调桥接的 /explain（SSE），把流拼成完整回答
   // v2.2：agentExplainWith(cfg, payload) 支持传入自定义配置（多本地 agent 并行评审用，各自独立 agent/模型/env）；
   //      agentExplain(payload) = 用全局设置调 agentExplainWith。
+  // v2.20（T06）：全局 agent 闸门包在**整个调用**外面（含桥接启动判定、SSE 流读完）——
+  //   只包 bridgeFetch 是不够的：bridgeFetch 只拿到响应头就返回，真正的时长在「把流读完」这段，
+  //   提前放槽等于没限流。一次 agent 调用 = 一个槽，且槽一直持有到回答拼完。
   async function agentExplainWith(cfg, payload) {
+    const run = () => agentExplainRun(cfg, payload);
+    return agentGate ? agentGate.run(run) : run();
+  }
+
+  async function agentExplainRun(cfg, payload) {
     const boot = await ensureBridge(cfg);
     if (!boot.ok) throw new Error(boot.error);
     const started = Date.now();
     // v2.12.0：会话复用（默认关；payload.sessionKey 由引擎给：repo|base...target）
-    const reuseOn = !!llm.loadSettings().agentSessionReuse;
+    // v2.19（T02）：复用开关由 payload 决定（组合级），见 sessionReuseOf
+    const reuseOn = sessionReuseOf(payload);
     const skey = reuseOn ? String(payload.sessionKey || payload.repoPath || payload.repo || '') : '';
     const reuseId = skey ? pickSession(skey) : null;
     if (skey) sessionLocks.set(skey, true);
@@ -355,19 +416,29 @@ function createAgent(deps) {
     };
   }
 
+  // v2.2：参与并行评审的本地 agent 清单（settings.reviewAgents 中启用的项）
+  // v2.19：`main-agent` 那一条与「当前默认 Agent」都**排除在外** —— 它们由 mainRunner() 提供
+  //        （id 恒为 main-agent），两边都收会在并行检查里把同一个 agent 跑两遍（双倍耗时 + 重复发现）。
+  //        这也保持了重构前的口径：主 agent 从来不由 reviewAgents 清单提供。
   function reviewAgentsInUse() {
     const s = llm.loadSettings();
-    return (s.reviewAgents || []).filter(a => a && a.enabled !== false && (a.name || a.agent))
+    const defId = String(s.defaultAgentId || '');
+    return (s.reviewAgents || []).filter(a => a && a.enabled !== false && (a.name || a.agent) &&
+      String(a.id || '') !== engineTools.MAIN_AGENT_ID &&
+      !(defId && String(a.id || '') === defId))
       .map(agentRunnerOf);
   }
 
   // v2.9.3：把设置里「用本地 code agent 解读」开启的**主 agent**也当成一个评审器，
   // 供 AI 检查（findings）使用 —— 此前只有 reviewAgents（另配的清单）能参与，
   // 普通用户只开了主 agent 时，AI 检查永远是纯模型。
+  // v2.19：id 取「实际解析到的那一条」（cfg.id），不再写死 main-agent ——
+  // 写死会让「组合引用 main-agent」命中一条根本不存在的配置，评审者与报告标注对不上。
+  // 迁移态下 cfg.id === 'main-agent'，行为与 v2.17 逐字一致。
   function mainRunner(label) {
     const cfg = agentConfig();
     if (!cfg.enabled) return null;
-    return { id: engineTools.MAIN_AGENT_ID, label: label || '本地 agent（主）', cfg };
+    return { id: String(cfg.id || engineTools.MAIN_AGENT_ID), label: label || '本地 agent（主）', cfg };
   }
 
   // v2.17：可勾选的 agent 工具清单（主 agent 开启时 + 启用的副 agent）。
@@ -407,8 +478,10 @@ function createAgent(deps) {
     // v2.15.46：解析结果是可诊断的（「我到底会用哪份脚本」），测试也靠它免去真去 spawn
     bridgeScript, bridgeCandidates,
     // v2.12.0：会话复用（便于测试/运维排查）
-    pickSession, recordSession, dropSession, SESSION_TTL_MS, SESSION_MAX_USES
+    pickSession, recordSession, dropSession, SESSION_TTL_MS, SESSION_MAX_USES,
+    // v2.19（T02）：复用开关的判定（单点口径，测试与 detector/explainer/critic 共用）
+    sessionReuseOf
   };
 }
 
-module.exports = { createAgent };
+module.exports = { createAgent, setAgentGate };

@@ -452,7 +452,9 @@ function createDetector(deps) {
       const r = await agent.agentExplainWith(runner.cfg, {
         kind: 'findings',
         repoPath: /^gitlab-mr:/.test(agentRepo || '') ? null : agentRepo,
-        filePath: f.path, header, diffText: diffAll, question, sessionKey: f.sessionKey
+        filePath: f.path, header, diffText: diffAll, question, sessionKey: f.sessionKey,
+        // v2.19（T02）：会话复用跟「这份组合」走（不是全局开关）
+        sessionReuse: f.sessionReuse === true
       });
       return r.answer;
     };
@@ -535,8 +537,11 @@ function createDetector(deps) {
     };
   }
 
-  // ---- M6 Arbitrator：LLM 仲裁去重（仅并行模式 + 开关开启时）----
-  async function arbitrate(merged, f, validIds) {
+  // ---- M6 Arbitrator：LLM 仲裁去重（多评审器 + 开关开启时）----
+  // v2.19（T02）：第 4 参 arbiter = { id, kind:'model'|'agent', cfg, label }，由 resolveArbiter() 解析。
+  //   为什么要分派：以前这里写死 llm.llmChat()（= 默认模型），组合里指定了别的工具也用不上，
+  //   报告里标的仲裁者和实际跑的不是同一个。agent 仲裁同样可行（它能深读仓库，判重更准）。
+  async function arbitrate(merged, f, validIds, arbiter) {
     if (!Array.isArray(merged) || merged.length < 2) return { findings: merged, used: false };
     // 只在有跨评审器信号时才值得仲裁
     const detectors = new Set(merged.flatMap(x => String(x.detectedBy || '').split('+')));
@@ -552,8 +557,28 @@ function createDetector(deps) {
       '字段与输入一致（hunkId/severity/category/confidence/title/description/evidence/suggestion/detectedBy），不要输出其他文字。' +
       'evidence 只能沿用或精简输入里已有的依据，不得编造新依据。';
     const usr = `文件：${f.path}\n候选发现（已按 hunkId 归组）：\n${JSON.stringify({ findings: payload }, null, 1)}\n\n请输出仲裁后的最终清单。`;
+    const arb = arbiter || null;
     try {
-      const content = await llm.llmChat([{ role: 'system', content: sys }, { role: 'user', content: usr }]);
+      let content = '';
+      if (arb && arb.kind === 'agent' && arb.cfg && agent && typeof agent.agentExplainWith === 'function') {
+        // agent 仲裁：question 里同时给 rubric 与候选清单（桥接的「追问」模式正合适）
+        const r = await agent.agentExplainWith(arb.cfg, {
+          kind: 'arbitrate',
+          repoPath: (f.agentRepo && !/^gitlab-mr:/.test(String(f.agentRepo))) ? f.agentRepo : null,
+          filePath: f.path, header: '',
+          diffText: JSON.stringify({ findings: payload }).slice(0, 24000),
+          question: sys + '\n\n' + usr,
+          sessionKey: f.sessionKey || '',
+          sessionReuse: f.sessionReuse === true
+        });
+        content = (r && r.answer) || '';
+      } else if (arb && arb.kind === 'model' && arb.cfg && typeof llm.llmChatWith === 'function') {
+        // 模型仲裁：用**这一条工具的配置**（可能是组合里选的副模型），不是全局默认模型
+        content = await llm.llmChatWith(arb.cfg, [{ role: 'system', content: sys }, { role: 'user', content: usr }]);
+      } else {
+        // 兜底（未给 arbiter / 老调用点直接调 arbitrate）：保持 v2.6.30 的行为逐字不变
+        content = await llm.llmChat([{ role: 'system', content: sys }, { role: 'user', content: usr }]);
+      }
       const parsed = extractJson(content);
       const checked = parsed ? validateFindings(parsed.findings, validIds) : { ok: false, findings: [], dropped: [] };
       if (checked.ok && checked.findings.length && checked.findings.length <= merged.length) {
@@ -562,6 +587,26 @@ function createDetector(deps) {
       }
     } catch (e) { /* 仲裁失败：保留确定性结果 */ }
     return { findings: merged, used: false };
+  }
+
+  // v2.19（T02）：解析「本次用哪个工具终审」。
+  //   · payload.arbitratorTool 命中本次实际参与者 → 就用它（组合内已校验过，正常路径必命中）；
+  //   · 没给 / 没命中（老客户端、入队后工具被停用）→ 缺省：第一个模型，无模型则第一个 agent。
+  // 返回 { id, kind, cfg, label } 交给 arbitrate() 分派；runners 为空时返回 null（=老行为）。
+  function resolveArbiter(payload, runners) {
+    const all = (runners || []).map((r) => {
+      const cfg = r.cfg || {};
+      return {
+        id: String(r.kind === 'agent' ? (r.id || '') : (cfg.id || '')),
+        kind: r.kind === 'agent' ? 'agent' : 'model',
+        cfg,
+        label: String(r.kind === 'agent' ? (r.label || '本地 agent') : (cfg.name || cfg.model || '模型'))
+      };
+    });
+    const wanted = String((payload && payload.arbitratorTool) || '').trim();
+    const hit = wanted ? all.find(x => x.id === wanted) : null;
+    if (hit) return hit;
+    return all.find(x => x.kind === 'model') || all[0] || null;
   }
 
   async function runHandler(job, ctx, state) {
@@ -622,9 +667,11 @@ function createDetector(deps) {
     const effectiveMode = checkIds.length
       ? (models.length && agentRunners.length ? 'parallel' : (models.length ? 'single' : 'agent'))
       : (agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'));
+    // v2.19（T02）：runners 里每条都要带 id —— 仲裁工具（payload.arbitratorTool）按 id 定位。
+    // 模型的 id 在 cfg.id（reviewModelsInUse / modelToolEntries 都会给），agent 的 id 单独带着。
     const runners = [
-      ...models.map(m => ({ kind: 'model', cfg: m })),
-      ...agentRunners.map(r => ({ kind: 'agent', label: r.label, cfg: r.cfg }))
+      ...models.map(m => ({ kind: 'model', cfg: m, id: String((m && m.id) || '') })),
+      ...agentRunners.map(r => ({ kind: 'agent', label: r.label, cfg: r.cfg, id: String(r.id || '') }))
     ];
     if (!runners.length) {
       ctx.report(missingTools.length
@@ -674,14 +721,21 @@ function createDetector(deps) {
     const settings = llm.loadSettings();
     // v2.18：仲裁开关的三态判定 —— 组合（preset）驱动时由组合说了算，老客户端继续读全局设置。
     //   payload.arbitrator 不存在（undefined/null）→ 沿用 settings.arbitratorEnabled（老行为逐字不变）；
-    //   存在 → 以它为准，**组合的 false 必须能压过全局的 true**（用户在组合里明确关掉，不能被全局偷偷打开）；
-    //   两种情况下仲裁都只在 parallel 生效 —— 仲裁的用途是给「多模型的近似重复发现」做终审合并，
-    //   单模型/只跑 agent 时没有可合并的对象（设计 §1.6 兼容矩阵第 5 行）。
+    //   存在 → 以它为准，**组合的 false 必须能压过全局的 true**（用户在组合里明确关掉，不能被全局偷偷打开）。
+    // v2.19（T02）：门槛从「effectiveMode==='parallel'」改成「**本次实际参与者 ≥2**」。
+    //   旧口径两个真相：「2 模型 + 0 agent」被 deriveMode 判成 single → 仲裁永不触发，界面却显示「并行 ×2」；
+    //   「1 模型 + 1 agent」判成 parallel，两类评审器的措辞差异本来也该合并。
+    //   安全性由 arbitrate() 自己的两道早退（merged<2 / 无跨评审器信号且 merged<3）保证，不会空烧钱。
     const presetArbitrator = (payload.arbitrator === undefined || payload.arbitrator === null)
       ? null : !!payload.arbitrator;
-    const arbitratorOn = effectiveMode === 'parallel' &&
-      (presetArbitrator === null ? !!settings.arbitratorEnabled : presetArbitrator);
-    if (arbitratorOn) ctx.report('已启用 LLM 仲裁去重（近似重复将由主模型终审合并）');
+    const wantArbitrator = presetArbitrator === null ? !!settings.arbitratorEnabled : presetArbitrator;
+    const arbitratorOn = wantArbitrator && runners.length >= 2;
+    // 谁是仲裁者：组合里的 arbitratorTool → 命不中就缺省「第一个模型 / 第一个 agent」
+    const arbiter = arbitratorOn ? resolveArbiter(payload, runners) : null;
+    if (arbitratorOn) {
+      // 播报要念**实际工具名** —— 写死「主模型」会让用户以为终审用的还是那个模型（v2.19 §8 术语表）
+      ctx.report(`已启用 LLM 仲裁去重（近似重复将由「${(arbiter && arbiter.label) || '默认工具'}」终审合并）`);
+    }
 
     const files = deriveFiles(payload, ctx);
     if (!files.length) {
@@ -695,7 +749,13 @@ function createDetector(deps) {
     if (intent) files.forEach(f => { f.intent = intent; f.intentFile = intentFile; });
     if (agentCtxNote) files.forEach(f => { f.agentCtxNote = agentCtxNote; });
     // v2.12.0：会话复用键（仓库 + 比对）
-    files.forEach(f => { f.sessionKey = String(repo || '') + '|' + String(target || base || ''); });
+    // v2.19（T02）：复用开关改成**组合级**属性，随文件对象往下传（与 f.intent / f.sessionKey 同一套做法，
+    //   detectBatched 的浅拷贝不会丢）。agent.js 的 sessionReuseOf(payload) 按它决定是否复用。
+    files.forEach(f => {
+      f.sessionKey = String(repo || '') + '|' + String(target || base || '');
+      f.sessionReuse = payload.sessionReuse === true;
+      f.agentRepo = agentRepo;   // 仲裁者若走 agent，要用同一份检出目录（不是原 repo）
+    });
     // v2.15.16：知识库的「按分支对齐」方案随文件对象传下去（buildPrompt 里读 f.kbBranchMap）；
     // 不要再在 buildPrompt 里直接引用 payload —— 那是 runHandler 的局部变量，勾了知识库就必炸。
     files.forEach(f => { f.kbBranchMap = payload.kbBranchMap || null; });
@@ -813,7 +873,7 @@ function createDetector(deps) {
         let final = r.findings;
         if (arbitratorOn && final.length >= 2) {
           const validIds = new Set(f.hunks.map(h => h.id));
-          const arb = await arbitrate(final, f, validIds);
+          const arb = await arbitrate(final, f, validIds, arbiter);
           if (arb.used) { final = arb.findings; arbitratedFiles++; ctx.report(`  ✓ 仲裁合并后保留 ${final.length} 条`); }
         }
         // v2.16.0：「✓ 未发现问题」只在真的检查成功且零发现时出现（此前全失败也打勾）
@@ -943,7 +1003,10 @@ function createDetector(deps) {
           return +(e.estCost * n).toFixed(2);
         } catch (e) { return null; }
       })(),
-      ...(arbitratorOn ? { arbitrator: 'enabled（' + arbitratedFiles + ' 个文件经仲裁合并）' } : {})
+      ...(arbitratorOn ? {
+        arbitrator: 'enabled（' + arbitratedFiles + ' 个文件经仲裁合并' +
+          (arbiter && arbiter.label ? '，仲裁者：' + arbiter.label : '') + '）'
+      } : {})
     });
 
     // P1-5：「完成但实际全失败」的假成功修正：全部失败 → job.error（写明原因，不再只说「所有文件检查失败」）；
@@ -1094,7 +1157,7 @@ function createDetector(deps) {
 
   queue.on('findings', handler);
   return {
-    handler, detectFile, detectWithModel, detectWithAgent, deriveFiles, extractJson, mergeFindings, arbitrate, FINDINGS_SYSTEM, FINDINGS_SYSTEM_MODEL,
+    handler, detectFile, detectWithModel, detectWithAgent, deriveFiles, extractJson, mergeFindings, arbitrate, resolveArbiter, FINDINGS_SYSTEM, FINDINGS_SYSTEM_MODEL,
     classifyError, redactErr, describeFailure
   };
 }

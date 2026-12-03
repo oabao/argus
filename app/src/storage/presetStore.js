@@ -37,6 +37,10 @@ function shapeRecord(raw) {
     agents: presets.asIdList(one.agents),
     viaAgent: !!one.viaAgent,
     arbitrator: !!one.arbitrator,
+    // v2.19（T02）：组合自己的可执行属性。**必须在这里显式白名单**，
+    // 否则 normalize 算出来的值会在落盘/读回时被抹掉（仲裁者变空串、复用恒 false）。
+    arbitratorTool: String(one.arbitratorTool === null || one.arbitratorTool === undefined ? '' : one.arbitratorTool),
+    sessionReuse: !!one.sessionReuse,
     createdAt: one.createdAt || null,
     updatedAt: one.updatedAt || null
   };
@@ -138,6 +142,9 @@ function createPresetStore(deps) {
       agents: src.agents,
       viaAgent: src.viaAgent,
       arbitrator: src.arbitrator,
+      // v2.19（T02）：组合的可执行属性必须显式搬进来 —— 漏一个就等于「保存后被静默丢弃」
+      arbitratorTool: src.arbitratorTool,
+      sessionReuse: src.sessionReuse,
       createdAt: (prev && prev.createdAt) || src.createdAt || now,
       updatedAt: now
     });

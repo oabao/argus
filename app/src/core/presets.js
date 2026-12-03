@@ -42,7 +42,9 @@ const REASON = Object.freeze({
   EMPTY: 'PRESET_EMPTY',
   STALE: 'PRESET_STALE',
   CONFLICT: 'PRESET_CONFLICT',
-  EMPTY_TOOLS: 'PRESET_EMPTY_TOOLS'
+  EMPTY_TOOLS: 'PRESET_EMPTY_TOOLS',
+  // v2.19（T02）：仲裁工具必须来自组合自身的 models ∪ agents
+  ARBITRATOR_NOT_IN_PRESET: 'PRESET_ARBITRATOR_NOT_IN_PRESET'
 });
 
 // ---------------- 基础小工具 ----------------
@@ -120,7 +122,7 @@ function normalizePreset(input) {
     return fail(REASON.BAD_SCOPE, '组合范围只能是 personal（个人）或 team（团队）', 'scope');
   }
 
-  // 顺序即语义：models 在前、agents 在后 —— 说明侧「前 3 个」就是按这个顺序取的（共享知识 16）
+  // 顺序即语义：models 在前、agents 在后 —— 展开成工具列表时按这个顺序（说明/检查同一条，共享知识 16）
   // 跨两段去重：同一个 id 出现两次会让检查侧把同一个工具跑两遍
   const seen = new Set();
   const models = [];
@@ -143,13 +145,34 @@ function normalizePreset(input) {
   }
 
   const viaAgent = !!src.viaAgent;
-  // 仲裁只对「多个模型的近似重复发现」有意义（detector 的 M6）；本地 agent 的发现不走这条路。
-  // 所以基数按模型数，且服务端强制归一 —— 前端交互不能是唯一防线。
+  // v2.19（T02）：仲裁门槛从「模型数 ≥2」改成「**工具数 ≥2**」。
+  //   为什么不能只数模型：1 模型 + 1 Agent 会对同一问题给出措辞不同的发现，mergeFindings 用 detectedBy
+  //   的 + 连接正是为跨评审器重复准备的，同样需要合并；而「2 模型 + 0 agent」在旧口径下被判 single，
+  //   仲裁永不触发，界面却显示「并行 ×2」—— 两个真相。
+  //   安全性没问题：arbitrate() 开头还有 merged.length < 2 与 detectors.size < 1 两道早退，不会空烧钱。
   const wantArbitrator = !!src.arbitrator;
-  const arbitrator = models.length >= 2 && wantArbitrator;
+  const arbitrator = total >= 2 && wantArbitrator;
+  // 仲裁用哪个工具：必须在组合内（models ∪ agents），否则 400 —— 不然「终审」会用到一个用户
+  // 根本没选进这份组合的模型，报告里也没法解释它从哪来。
+  const rawArbiterTool = String(src.arbitratorTool === null || src.arbitratorTool === undefined ? '' : src.arbitratorTool).trim();
+  let arbitratorTool = '';
+  if (rawArbiterTool && !models.includes(rawArbiterTool) && !agents.includes(rawArbiterTool)) {
+    return fail(REASON.ARBITRATOR_NOT_IN_PRESET,
+      `仲裁工具必须来自本组合内的模型或 Agent（${rawArbiterTool} 不在组合里）`, 'arbitratorTool');
+  }
+  if (arbitrator) {
+    // 缺省：组合里第一个模型；一个模型都没选（纯 agent 组合）就用第一个 agent
+    arbitratorTool = rawArbiterTool || models[0] || agents[0] || '';
+  } else {
+    // 仲裁关着时保留用户已选的那个（下次打开不用重选），但绝不做缺省填充
+    arbitratorTool = rawArbiterTool;
+  }
+  // v2.19（T02）：会话复用改成组合级属性（缺字段 = false，天然兼容老组合）。
+  // 全局 settings.agentSessionReuse 降级为「新建组合时的预填值」，不再影响已存在的组合。
+  const sessionReuse = !!src.sessionReuse;
   const normalized = (wantArbitrator && !arbitrator) ? { arbitrator: false } : null;
 
-  const value = { name, scope, models, agents, viaAgent, arbitrator };
+  const value = { name, scope, models, agents, viaAgent, arbitrator, arbitratorTool, sessionReuse };
   return normalized ? { value, normalized } : { value };
 }
 
@@ -251,18 +274,19 @@ function deriveMode(models, agents) {
 // ---------------- 组合 → 触发参数展开 ----------------
 
 /**
- * 把组合展开成「本次实际要跑的工具 id」，按用途区分上限。
+ * 把组合展开成「本次实际要跑的工具 id」。
  *
- * · kind='check'  → 全量（保存时已按 TOOL_LIMITS.check=6 校验过）
- * · kind='explain'→ 最多 TOOL_LIMITS.explain=3；超了**不报错**，取前 3 并给出 truncated 明细
- *   （用户已拍板的口径：提示 + 继续，见设计 1.4.1）
+ * v2.19（T05）：**两个 kind 完全一样 —— 全量，不再截断**。
+ *   旧行为是「说明侧最多取前 3 个」：用户勾了 5 个，说明却只用 3 个，还只在响应里塞一句
+ *   warnings —— 用户付钱买的多选择优被悄悄砍掉，属于「隐形地少做事」，必须废掉。
+ *   上限只剩 engine/tools.js 的 SAFETY_MAX_TOOLS（20，防呆），保存时校验，展开时不再拦。
  *
- * 顺序规则（可解释性）：先 models 后 agents，各自按数组顺序 —— 「保留哪 3 个」由用户勾选先后决定。
+ * 顺序规则（可解释性）：先 models 后 agents，各自按数组顺序 —— 与用户勾选先后一致。
  *
  * @param {object} preset 组合实体
- * @param {'explain'|'check'} kind 用途
- * @param {Array<{id:string,label?:string,kind?:string}>} [catalog] 工具池（只用于把被截断的 id 翻成名字）
- * @returns {{ids?:string[], truncated?:{total:number,used:number,dropped:Array<object>}, error?:string, reason?:string, field?:string}}
+ * @param {'explain'|'check'} kind 用途（保留参数：调用方按用途传，行为已一致）
+ * @param {Array<{id:string,label?:string,kind?:string}>} [catalog] 工具池（保留参数：截断已不存在，用不到）
+ * @returns {{ids?:string[], error?:string, reason?:string, field?:string}}
  */
 function presetToolIds(preset, kind, catalog) {
   const p = preset || {};
@@ -274,25 +298,17 @@ function presetToolIds(preset, kind, catalog) {
   if (!all.length) {
     return fail(REASON.EMPTY_TOOLS, `组合${name ? '「' + name + '」' : ''}没有可用工具，请修复该组合`, 'preset');
   }
-  if (kind === 'check') return { ids: all.slice() };
-
-  const limit = TOOL_LIMITS.explain;
-  if (all.length <= limit) return { ids: all.slice() };
-
-  const used = all.slice(0, limit);
-  const labelOf = labelLookup(catalog);
-  const modelSet = new Set(models);
-  const dropped = all.slice(limit).map((id) => ({
-    id,
-    label: labelOf(id),
-    kind: modelSet.has(id) ? 'model' : 'agent'
-  }));
-  return { ids: used, truncated: { total: all.length, used: used.length, dropped } };
+  // 两个 kind 同一条路径：勾了几个就跑几个（上限在保存时由 TOOL_LIMITS 拦）
+  return { ids: all.slice() };
 }
 
 /**
  * 把 truncated 明细翻成一句「能直接给人看」的警示（触发响应 warnings[] 的正文）。
- * 被截掉的含本地 agent 时必须追加一句后果说明 —— 否则用户以为开了深读、实际没开。
+ *
+ * @deprecated v2.19（T05）：说明侧已取消截断，本函数**不再有生产调用点**（展开不再产生 truncated）。
+ *   保留原因：外部触发 / MCP 的响应契约里有 warnings[] 字段，删掉这个函数就可能有人顺手删字段，
+ *   让第三方解析器直接报错。下个大版本连同字段一起清。
+ *
  * @param {object} preset 组合实体
  * @param {{total:number,used:number,dropped:Array<object>}} truncated
  * @param {Array<object>} [catalog] 工具池
@@ -470,6 +486,9 @@ function toDto(preset, opts) {
     agents: asIdList(p.agents),
     viaAgent: !!p.viaAgent,
     arbitrator: !!p.arbitrator,
+    // v2.19（T02）：组合自己的可执行属性（老组合缺字段 → 空串 / false，行为与以前一致）
+    arbitratorTool: String(p.arbitratorTool === null || p.arbitratorTool === undefined ? '' : p.arbitratorTool),
+    sessionReuse: !!p.sessionReuse,
     mode: deriveMode(p),
     canEdit: canEditPreset(p, o.user),
     issues: refs.missing,

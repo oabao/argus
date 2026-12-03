@@ -54,7 +54,8 @@ function createCritic(deps) {
 
   // 审一份说明。v2.9.6：改为**模型直连**为主 —— 桥接的 agent 只有带 question 时才走「简短追问」模式，
   // 不会输出 JSON；用 agent 审只会稳定失败。若调用方坚持用 agent，失败会自动回落模型（不静默丢结果）。
-  async function critiqueOne({ file, header, diffText, body, repo, useAgent }) {
+  // v2.19（T02）：sessionReuse 由调用方从 payload 传进来（组合级属性，不再读全局开关）
+  async function critiqueOne({ file, header, diffText, body, repo, useAgent, sessionReuse }) {
     const user = buildAsk({ file, header, diffText, body });
     let text = '', by = 'model';
     if (useAgent && agent && agent.agentExplain) {
@@ -63,7 +64,8 @@ function createCritic(deps) {
           kind: 'critic', repoPath: (/^gitlab-mr:/.test(repo || '') ? null : repo), filePath: file || '',
           header: header || '', diffText: String(diffText || '').slice(0, 6000),
           question: CRITIC_SYSTEM + '\n\n' + user,
-          sessionKey: String(repo || '') + '|critic'   // v2.12.0：会话复用（同一仓库审稿复用上下文）
+          sessionKey: String(repo || '') + '|critic',  // v2.12.0：会话复用（同一仓库审稿复用上下文）
+          sessionReuse: sessionReuse === true
         });
         const p0 = extractJson(r.answer);
         if (p0) { text = r.answer; by = 'agent:' + (r.agent || 'agent'); }
@@ -94,7 +96,7 @@ function createCritic(deps) {
   // 按审稿意见重写一处说明。
   // useAgent=true 时走本地 agent 的**四段式生成**（传 explanation，不传 question —— 见桥接 buildPrompt），
   // 这样 agent 能深读仓库补事实；失败回落模型。
-  async function rewriteOne({ file, header, diffText, body, critique, repo, base, target, useAgent }) {
+  async function rewriteOne({ file, header, diffText, body, critique, repo, base, target, useAgent, sessionReuse }) {
     const hint = critiqueText(critique || {});
     if (useAgent && agent && agent.agentExplain && !/^gitlab-mr:/.test(repo || '')) {
       try {
@@ -107,7 +109,8 @@ function createCritic(deps) {
           mrTitle: [base, target].filter(Boolean).join(' → '),
           // 桥接把 explanation 当作「已有的浅层说明（可直接纠错补充）」，正合适
           explanation: [String(body || '').slice(0, 6000), '', '【审稿意见（必须逐条落实）】', hint].filter(Boolean).join('\n'),
-          sessionKey: String(repo || '') + '|critic'
+          sessionKey: String(repo || '') + '|critic',
+          sessionReuse: sessionReuse === true
         });
         const text = String((r && r.answer) || '').trim();
         if (text) return { body: text, by: 'agent:' + (r.agent || 'agent') };
@@ -128,6 +131,7 @@ function createCritic(deps) {
   async function handler(job, ctx) {
     const payload = job.payload || {};
     const { key, hunkIds, force } = payload;
+    const sessionReuse = payload.sessionReuse === true;   // v2.19（T02）：组合级复用开关
     const store = await artifacts.loadReview(key);
     if (!store || !store.hunks || !Object.keys(store.hunks).length) {
       ctx.report('还没有 AI 说明，先把说明生成出来再审稿');
@@ -148,7 +152,7 @@ function createCritic(deps) {
       try {
         const r = await critiqueOne({
           file: h.file || c.file || '', header: c.header || '', diffText: c.diffText || '',
-          body: h.body || '', repo: store.repo, useAgent
+          body: h.body || '', repo: store.repo, useAgent, sessionReuse
         });
         results[id] = r;
         done++;
@@ -175,7 +179,7 @@ function createCritic(deps) {
     // 只自动跑一轮：多轮留给用户手动（避免成本失控与半夜长跑）。
     if (payload.autoFix && !job.error && !ctx.isCanceled() && weak > 0) {
       try {
-        queue.enqueue('criticfix', { key, useAgent, rounds: 1, autoChain: true },
+        queue.enqueue('criticfix', { key, useAgent, rounds: 1, autoChain: true, sessionReuse },
           `按审稿意见重写 ${weak} 处说明`);
         ctx.report(`已入队「按审稿意见重写」：${weak} 处（改完自动复审，只有分数提高才写回）`);
       } catch (e) {
@@ -190,6 +194,7 @@ function createCritic(deps) {
   // 只有分数严格提高才写回（否则保留原文，避免越改越差）。可多轮（每轮都重新审、重新改）。
   async function fixHandler(job, ctx) {
     const { key, hunkIds, useAgent, rounds } = job.payload || {};
+    const sessionReuse = (job.payload || {}).sessionReuse === true;   // v2.19（T02）
     const store = await artifacts.loadReview(key);
     const criticMap = (store && store.critic) || {};
     if (!store || !store.hunks || !Object.keys(store.hunks).length) {
@@ -219,7 +224,8 @@ function createCritic(deps) {
         for (let round = 1; round <= maxRounds; round++) {
           const rw = await rewriteOne({
             file: h.file || c.file || '', header: c.header || '', diffText: c.diffText || '',
-            body: bestBody, critique: bestCritic, repo: store.repo, base: store.base, target: store.target, useAgent
+            body: bestBody, critique: bestCritic, repo: store.repo, base: store.base, target: store.target,
+            useAgent, sessionReuse
           });
           if (!rw.body) break;
           const nc = await critiqueOne({

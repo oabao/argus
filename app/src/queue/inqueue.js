@@ -86,6 +86,35 @@ class InProcessQueue {
     this._persist(job);
   }
 
+  // v2.20（T06）：给任务的 payload 补字段并落盘。
+  // 用途：入队发生在 trigger 层，而「谁触发的」只有 HTTP 层知道 —— 让 trigger 去关心用户身份是错的
+  // （MCP / webhook / 后台触发都没有登录用户）。所以由入口层在拿到 jobId 后补一笔。
+  //
+  // 【必须原地改，不能 job.payload = Object.assign({}, payload, patch)】：
+  // 任务一旦开始跑，解释器/检查器的 runHandler 拿着的是 `const payload = job.payload`（同一个对象）。
+  // 换掉 job.payload 会让 handler 手里那个变成孤儿 —— 它后面写的 payload.remaining（断点续跑清单）
+  // 再也进不了 _persist，重启后就被当成「一个文件都没做完」从头再来。
+  // 这个坑是实测出来的：job_background_test 的「续跑不重跑已完成文件」当场变红。
+  setPayload(id, patch) {
+    const job = this.known.get(id);
+    if (!job || !patch) return false;
+    if (!job.payload || typeof job.payload !== 'object') job.payload = {};
+    Object.assign(job.payload, patch);
+    job.updatedAt = new Date().toISOString();
+    this._persist(job);
+    return true;
+  }
+
+  // v2.20（T06）：队列快照（「任务记录」的「进行中」小节用）。
+  // waiting 严格 FIFO（_pump 用 shift()），所以「下标 + 1」就是准确排队位置 —— 不估算、不编数字。
+  snapshot() {
+    return {
+      concurrency: this.concurrency,
+      active: this.active,
+      waiting: this.waiting.map((id, i) => ({ id, position: i + 1 }))
+    };
+  }
+
   cancel(id) {
     const job = this.known.get(id);
     if (!job) return false;
@@ -110,6 +139,9 @@ class InProcessQueue {
       const job = this.known.get(id);
       if (!job || job.status !== 'pending') continue;
       job.status = 'running';
+      // v2.20（T06）：「任务记录」要显示「运行了多久」，得有个明确的开始时刻
+      // （不能拿 updatedAt 顶：进度播报会一直刷新它）
+      if (!job.startedAt) job.startedAt = new Date().toISOString();
       job.updatedAt = new Date().toISOString();
       this._persist(job);
       this.active++;
@@ -117,6 +149,7 @@ class InProcessQueue {
         job.error = e.message || String(e);
         job.status = 'failed';
         job.updatedAt = new Date().toISOString();
+        job.finishedAt = job.updatedAt;   // v2.20（T06）：失败也有结束时刻（任务记录要显示）
         this._persist(job);
       }).finally(() => { this.active--; this._pump(); });
     }
@@ -134,6 +167,7 @@ class InProcessQueue {
     if (job.canceled) job.status = 'canceled';
     else job.status = 'done';
     job.updatedAt = new Date().toISOString();
+    job.finishedAt = job.updatedAt;   // v2.20（T06）：任务记录显示「何时结束」
     job.done = true;
     this._persist(job);
   }

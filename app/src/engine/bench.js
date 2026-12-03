@@ -269,7 +269,10 @@ function createBench(deps) {
         kind: 'judge', repoPath: run.repo, filePath: file,
         header: '', diffText: String(hunkDiffText).slice(0, 9000),
         question: JUDGE_SYSTEM + '\n\n' + parts.slice(4).join('\n'),
-        sessionKey: String(run.repo || '') + '|judge'   // v2.12.0：评委会话复用
+        sessionKey: String(run.repo || '') + '|judge',   // v2.12.0：评委会话复用
+        // v2.19（T02）：评测台**一律不复用** —— 复用会把上一轮评分的上下文带进来，污染评分可比性
+        // （同一份说明在两轮之间拿到的分数就没法对比了）。这里显式 false，不受组合开关影响。
+        sessionReuse: false
       });
       // v2.9.6：桥接带 question 时走「简短追问」模式，不保证输出 JSON ——
       // 解析不了就回落到模型评委，而不是让整处评分失败
