@@ -347,6 +347,62 @@ const F = [
     }
 
     // =====================================================================
+    // A14：同一份评审的「说明」与「检查」必须能同时跑（它们共用同一个 key）
+    //   旧逻辑按 key 一刀切拦叠跑 —— 说明刚入队，检查就被判「已有任务在跑」，
+    //   于是 webhook 的自动评审永远只跑一半。三种触发方里只有 webhook 会一次要两个。
+    // =====================================================================
+    {
+      const gl = fakeGitlab({ repoDir: repo.dir });
+      const running = [];   // 模拟「任务已入队且还在跑」
+      const realQueue = {
+        enqueue: (type, payload, label) => {
+          const j = { id: 'q' + (running.length + 1), type, payload, label, status: 'running', progress: [] };
+          running.push(j); return j;
+        },
+        get: async (id) => running.find(j => j.id === id) || null,
+        cancel: () => false,
+        setPayload: () => true,
+        // 关键：listByKey 返回该 key 下所有「还在跑」的任务（含刚入队的说明）
+        listByKey: async (key, opts) => running.filter(j => j.payload && j.payload.key === key)
+      };
+      const { api } = buildApi({
+        gitlab: gl, apiOnly: { queue: realQueue },
+        config: { gitlab: { publicBaseUrl: 'http://10.0.0.9:8799', autoReview: { explain: true } } }
+      });
+      const call = callOf(api);
+      const r = await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+      const j = r.json() || {};
+      const types = (j.jobs || []).slice().sort();
+      await R.checkAsync('A14 说明与检查同时入队（不会因为说明在跑就把检查拦下）',
+        r.status === 200 && JSON.stringify(types) === '["findings","generate"]',
+        'resp=' + JSON.stringify(j).slice(0, 240));
+    }
+
+    // =====================================================================
+    // A13：trigger 的「正常短路」不能被当成失败
+    //   { reused:true } / { activeJob:{...} } 都是 ok —— 曾把这两种判成「入队失败」，
+    //   结果 MR 评论被改成「评审未能完成」，而实际上说明被复用、检查正在跑，两边都正常。
+    // =====================================================================
+    {
+      const gl = fakeGitlab({ repoDir: repo.dir });
+      const stubTrigger = {
+        async triggerExplain() { return { ok: true, reused: true, key: 'x' }; },
+        async triggerFindings() { return { ok: true, activeJob: { id: 'busy1', type: 'findings' } }; }
+      };
+      const { api } = buildApi({ gitlab: gl, apiOnly: { trigger: stubTrigger },
+        config: { gitlab: { publicBaseUrl: 'http://10.0.0.9:8799', autoReview: { explain: true } } } });
+      const call = callOf(api);
+      const r = await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+      const j = r.json() || {};
+      const edits = gl.notes.filter(n => n.api === 'edit');
+      await R.checkAsync('A13 说明被复用 / 检查已在跑时，不算失败（不把 MR 评论改成「未能完成」）',
+        r.status === 200 && j.ok === true && edits.length === 0,
+        'resp=' + JSON.stringify(j).slice(0, 220) + ' 编辑评论=' + edits.length);
+      await R.checkAsync('A13b 这种情况如实告诉调用方「已有结果 / 已在跑」，而不是默默返回 ok',
+        Array.isArray(j.notes) && j.notes.length === 2, 'notes=' + JSON.stringify(j.notes));
+    }
+
+    // =====================================================================
     // 安全：review-done 不能变成「谁都能改别人 MR 评论」的后门
     // =====================================================================
     {

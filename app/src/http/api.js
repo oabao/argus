@@ -1779,6 +1779,7 @@ function createApi(deps) {
 
         const jobs = [];
         const failures = [];
+        const notes = [];
         const webhookCtx = { user: null, via: 'webhook', allowRepo: () => true };
         const mrRef = { projectId: mr.projectId, iid: mr.iid };
         const common = { mr: mrRef, confirmCost: true, via: 'webhook' };
@@ -1805,24 +1806,35 @@ function createApi(deps) {
           stampOwner(job.id, 'gitlab-webhook');
           jobs.push({ type: 'findings', id: job.id, key });
         } else {
-          if (wantExplain) {
-            const r = await trigger.triggerExplain(Object.assign({}, common), webhookCtx);
-            if (r && r.ok && r.jobId) jobs.push({ type: 'generate', id: r.jobId, key: r.key || key });
-            else failures.push({ type: 'generate', error: (r && r.error) || '入队失败' });
-          }
-          {
-            const r = await trigger.triggerFindings(Object.assign({}, common), webhookCtx);
-            if (r && r.ok && r.jobId) jobs.push({ type: 'findings', id: r.jobId, key: r.key || key });
-            else failures.push({ type: 'findings', error: (r && r.error) || '入队失败' });
-          }
+          // trigger 有几种「ok 但没有 jobId」的正常短路，webhook 必须如实区分：
+          //   · { reused: true }        —— 这次 diff 已有说明，跳过（说明侧不重复花钱）
+          //   · { activeJob: {...} }    —— 同一份评审已有任务在跑，不叠跑
+          // 把这两种当失败会得到「入队失败」这种假错误（实测踩过：说明被复用 + 检查正在跑，
+          // 结果 MR 评论被改成「评审未能完成」，而实际上两边都正常）。
+          const take = (type, r) => {
+            if (r && r.ok && r.jobId) { jobs.push({ type, id: r.jobId, key: r.key || key }); return; }
+            if (r && r.ok && r.reused) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有结果，本次复用`); return; }
+            if (r && r.ok && r.activeJob) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有任务在跑（${r.activeJob.id}）`); return; }
+            failures.push({ type, error: (r && r.error) || '入队失败' });
+          };
+          if (wantExplain) take('generate', await trigger.triggerExplain(Object.assign({ force: true }, common), webhookCtx));
+          take('findings', await trigger.triggerFindings(Object.assign({ force: true }, common), webhookCtx));
         }
-        if (!jobs.length) {
-          // 「没能入队」的原因必须如实回传：要么组合失效、要么拉源码失败 —— 别都糊成一句话，
-          // 用户在 GitLab 侧只看到一条「未能完成」的评论，得知道去平台哪个地方修。
+        // 判定失败的标准是「**确实失败了**」（failures 非空），而不是「没有新任务」：
+        // 说明被复用、检查已在跑都会得到 0 个新任务，但那是正常结果，不该报错、更不该改评论。
+        if (failures.length) {
           const why = failures.map(f => f.error).join('；').slice(0, 300) || '评审任务没能入队';
           if (noteId) await gitlab.editMRNote(mr.projectId, mr.iid, noteId, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why })).catch(() => {});
           await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
           return json(res, 200, { ok: false, error: why, failures });
+        }
+        if (!jobs.length) {
+          // 全部是「复用 / 已在跑」：评审本身没问题，如实告诉调用方发生了什么
+          await metaRepoPut('webhookSeen', {
+            id: idem, at: new Date().toISOString(), key, noteId, base,
+            projectId: mr.projectId, iid: mr.iid, state: 'done', notes
+          });
+          return json(res, 200, { ok: true, key, jobs: [], noteId, notes });
         }
         const primary = jobs[jobs.length - 1];
         for (const j of jobs) stampOwner(j.id, 'gitlab-webhook');
@@ -1830,7 +1842,10 @@ function createApi(deps) {
           id: idem, at: new Date().toISOString(), key: primary.key, jobId: primary.id,
           jobs, noteId, base, projectId: mr.projectId, iid: mr.iid, state: 'done'
         });
-        return json(res, 200, { ok: true, jobId: primary.id, key: primary.key, jobs: jobs.map(j => j.type), noteId });
+        return json(res, 200, {
+          ok: true, jobId: primary.id, key: primary.key, jobs: jobs.map(j => j.type), noteId,
+          ...(notes.length ? { notes } : {})
+        });
       } catch (e) {
         await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试
         return json(res, 502, { error: e.message });

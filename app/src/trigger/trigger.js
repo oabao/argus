@@ -299,11 +299,17 @@ function createTriggerService(deps) {
   }
 
   // 同一份评审同时只允许一个任务在跑
-  async function activeJobOf(key) {
+  // v2.20（回链）：「同 key 不叠跑」只拦**同一类**任务（说明 vs 检查）。
+  // 起因（实测）：webhook 一次要入队「说明 + 检查」，两者共用同一个评审 key，
+  // 旧逻辑按 key 一刀切 —— 说明刚入队，检查就被判「已有任务在跑」，于是每次自动评审
+  // 都只跑了一半，三种触发方（页面按钮 / MCP / webhook）里只有 webhook 会撞上。
+  // 不同类型同时跑是安全的：说明写 hunks，检查写 findings，产物里不是同一块。
+  async function activeJobOf(key, type) {
     if (!key || typeof queue.listByKey !== 'function') return null;
     try {
       const rows = await queue.listByKey(key, { activeOnly: true });
-      const j = (rows || [])[0];
+      const busyOfType = (type ? (rows || []).filter(j => j && j.type === type) : (rows || []))[0];
+      const j = busyOfType;
       if (!j) return null;
       return {
         id: j.id, type: j.type, label: j.label || '',
@@ -736,7 +742,7 @@ function createTriggerService(deps) {
     if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
 
     // 同 key 不叠跑
-    const busyG = await activeJobOf(expectKey);
+    const busyG = await activeJobOf(expectKey, 'generate');
     if (busyG) {
       if (!body.replaceActive) return { ok: true, activeJob: busyG };
       await cancelAndWait(busyG.id);
@@ -947,7 +953,7 @@ function createTriggerService(deps) {
     }
     if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
 
-    const busyF = await activeJobOf(expectKey);
+    const busyF = await activeJobOf(expectKey, 'findings');
     if (busyF) {
       if (!body.replaceActive) return { ok: true, activeJob: busyF };
       await cancelAndWait(busyF.id);
