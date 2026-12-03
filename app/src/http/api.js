@@ -1815,6 +1815,17 @@ function createApi(deps) {
         // missing 的判据是「当前每个 hunk 在 store.hunks 里有没有说明」，这才是用户关心的「有没有东西要生成」。
         if (isIncremental && stale.missingCount === 0 && stale.orphanCount === 0) {
           await saveStore(key, store);          // 只更新 mr 元信息（标题可能变了），不动说明
+          // v2.20.9：「不重跑」不等于「评论不用管」—— 评论可能停在「进行中/已开始」，
+          // 而那两个任务其实早就跑完了（实测：评论卡在「第 5/5 个文件」）。
+          // 这里刷新一次，让它反映当前真实状态；失败不影响返回。
+          try {
+            const fs4 = findingsSummary(ensureStoreShape(store));
+            const prog4 = await taskProgressOf(key);
+            await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
+              kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
+              key, mr, findings: fs4 && fs4.total ? fs4 : null, progress: prog4
+            }));
+          } catch (e) { /* silent-ok: 评论刷新失败不影响「没变化」的结论 */ }
           await metaRepoPut('webhookSeen', {
             id: idem, at: new Date().toISOString(), key, state: 'done',
             note: 'diff 指纹未变（仅描述/标签变化），不重跑'
