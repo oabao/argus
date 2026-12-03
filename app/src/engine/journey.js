@@ -222,14 +222,13 @@ function hunkListOf(hunks) {
 }
 
 // 确定性排序：文件路径 → 行号（降级路径与「补齐缺失 id」都用它，保证可复现）
+// v2.21.2（旅程优化 P0，§4.2）：兜底顺序改为「确定性语义分层」。
+// 设计文档明确要求：模型失败时的兜底顺序**不得退化为简单的路径字典序** ——
+// 按字典序排出来的顺序毫无阅读逻辑（a 开头的测试文件会排在最前）。
+// 新顺序：入口/路由 → API → 领域 → 存储 → 基础设施 → UI → 异常/兼容 → 配置/迁移 → 测试 → 文档。
+// 函数名保留（调用点有 6 处），语义已升级。
 function sortByPath(hunkList) {
-  return hunkList.slice().sort((a, b) => {
-    const af = a.file, bf = b.file;
-    if (af !== bf) return af < bf ? -1 : 1;
-    const aa = Number(a.at) || 0, ba = Number(b.at) || 0;
-    if (aa !== ba) return aa - ba;
-    return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
-  });
+  return require('./journeyPipeline').deterministicOrder(hunkList);
 }
 
 // 合法排列：元素集合与 hunkIds 完全一致、无重复、无越界
