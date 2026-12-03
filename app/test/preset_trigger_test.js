@@ -168,19 +168,18 @@ const FIVE = {
     }
   });
 
-  await okAsync('按名字解析 + 说明侧展开：models 在前、agents 在后，超 3 个取前 3', async () => {
+  // 【v2.19 变更（T05）】说明侧不再截断：勾了几个就跑几个（旧口径「取前 3 + warnings」已废）
+  await okAsync('按名字解析 + 说明侧展开：models 在前、agents 在后，**全量 5 个**（不截断）', async () => {
     const { trigger, presets } = mkTrigger();
     const rec = await presets.save(FIVE);
     const px = await trigger.presetExpansion({ preset: '五工具组合' }, { user: ALICE }, 'explain');
     assert.ok(px.preset, JSON.stringify(px));
     assert.strictEqual(px.preset.id, rec.id);
     assert.strictEqual(px.preset.name, '五工具组合');
-    assert.deepStrictEqual(px.ids, ['m_11112222', 'main-model', 'm_33334444'], '顺序由组合里勾选先后决定，不许重排');
-    assert.strictEqual(px.truncated.total, 5);
-    assert.strictEqual(px.truncated.used, 3);
-    assert.strictEqual(px.warnings.length, 1);
-    assert.ok(px.warnings[0].includes('只用前 3 个'), px.warnings[0]);
-    assert.ok(px.warnings[0].includes('流程图不可用'), 'agent 被截掉必须说清后果：' + px.warnings[0]);
+    assert.deepStrictEqual(px.ids, ['m_11112222', 'main-model', 'm_33334444', 'main-agent', 'a_55556666'],
+      '顺序由组合里勾选先后决定，不许重排，也不许少');
+    assert.strictEqual(px.truncated, null, '不再有截断明细');
+    assert.deepStrictEqual(px.warnings, [], '不截断就没有警示');
   });
 
   await okAsync('按 ID 解析 + 检查侧展开：全量（不截断、无 warnings）', async () => {
@@ -270,23 +269,24 @@ const FIVE = {
     assert.strictEqual(p.viaAgent, false);
   });
 
-  await okAsync('有 preset：tools.explain = 前 3、viaAgent 取自组合、响应带 warnings 与 preset', async () => {
+  await okAsync('有 preset：tools.explain = **全量 5 个**、viaAgent 取自组合、无 warnings、runConfig 不含 presetTruncated', async () => {
     const { trigger, presets, enqueued, saved } = mkTrigger();
     const rec = await presets.save(FIVE);
     const r = await trigger.triggerExplain({ repo, base: 'HEAD~1', target: 'HEAD', preset: '五工具组合' }, { user: ALICE });
     assert.ok(r.ok, JSON.stringify(r));
     assert.strictEqual(r.preset.id, rec.id);
     assert.strictEqual(r.preset.scope, 'personal');
-    assert.strictEqual(r.warnings.length, 1);
+    assert.strictEqual(r.warnings, undefined, '不再截断 → 响应里没有 warnings');
     const p = enqueued[0].payload;
-    assert.deepStrictEqual(p.tools.explain, ['m_11112222', 'main-model', 'm_33334444'], '说明侧只跑前 3 个');
+    assert.deepStrictEqual(p.tools.explain, ['m_11112222', 'main-model', 'm_33334444', 'main-agent', 'a_55556666'],
+      '说明侧全量参与（勾了几个跑几个）');
     assert.strictEqual(p.viaAgent, true, 'viaAgent 由组合决定');
-    // runConfig 快照：只记组合身份 + 截断审计，不存展开快照用于复现
+    // runConfig 快照：只记组合身份，不存展开快照用于复现，也不再记截断审计
     const store = saved.get(p.key);
     assert.ok(store && store.meta && store.meta.runConfig, '应落 runConfig 快照');
     assert.deepStrictEqual(store.meta.runConfig.preset, { id: rec.id, name: '五工具组合', scope: 'personal' });
-    assert.deepStrictEqual(store.meta.runConfig.presetTruncated, { total: 5, used: 3 });
-    assert.strictEqual(store.meta.runConfig.tools.explain.length, 3, 'tools 快照仍是「本次实际跑了哪些」');
+    assert.strictEqual(store.meta.runConfig.presetTruncated, undefined);
+    assert.strictEqual(store.meta.runConfig.tools.explain.length, 5, 'tools 快照仍是「本次实际跑了哪些」');
   });
 
   await okAsync('有 preset 且工具 <= 3：不截断、无 warnings、无 presetTruncated', async () => {
@@ -459,7 +459,7 @@ const FIVE = {
     assert.ok(byPreset.ok, JSON.stringify(byPreset));
     const byTools = await trigger.estimate({
       repo, base: 'HEAD~1', target: 'HEAD', kind: 'explain',
-      tools: { explain: byPreset.estimate && ['m_11112222', 'main-model', 'm_33334444'] }
+      tools: { explain: ['m_11112222', 'main-model', 'm_33334444', 'main-agent', 'a_55556666'] }
     }, { user: ALICE });
     assert.ok(byTools.ok, JSON.stringify(byTools));
     assert.strictEqual(byPreset.estimate.estCost, byTools.estimate.estCost, '组合与手勾的估价必须完全一致');
@@ -467,14 +467,16 @@ const FIVE = {
     assert.strictEqual(byPreset.estimate.totalIn, byTools.estimate.totalIn);
   });
 
-  await okAsync('estimate 吃 preset（超 3 个）：把同一句警示回给调用方（确认窗就能看到）', async () => {
+  await okAsync('estimate 吃 preset（5 个）：按全量计价，且给出调用量与时长区间', async () => {
     const { trigger, presets } = mkTrigger();
     await presets.save(FIVE);
     const r = await trigger.estimate({ repo, base: 'HEAD~1', target: 'HEAD', kind: 'explain', preset: '五工具组合' }, { user: ALICE });
     assert.ok(r.ok, JSON.stringify(r));
-    assert.strictEqual(r.warnings.length, 1);
-    assert.ok(r.warnings[0].includes('只用前 3 个'), r.warnings[0]);
-    assert.strictEqual(r.estimate.generatorCount, 3, '估价按实际会跑的 3 个生成器算');
+    assert.ok(!r.warnings || r.warnings.length === 0, '不截断就没有警示');
+    assert.strictEqual(r.estimate.generatorCount, 5, '估价按实际会跑的 5 个生成器算');
+    assert.ok(r.estimate.estCalls && r.estimate.estCalls.total > 0, '要给出调用次数：' + JSON.stringify(r.estimate.estCalls));
+    assert.ok(r.estimate.estMinutes && r.estimate.estMinutes.max >= r.estimate.estMinutes.min,
+      '要给出时长区间：' + JSON.stringify(r.estimate.estMinutes));
   });
 
   await okAsync('estimate 吃 preset（检查侧）：按全量工具计价', async () => {
@@ -525,7 +527,8 @@ const FIVE = {
     }
     const est = await tools.call('review_estimate', { repo, base: 'HEAD~1', target: 'HEAD', kind: 'explain', preset: '五工具组合' }, { user: ALICE });
     assert.ok(est.estCost !== undefined, JSON.stringify(est));
-    assert.ok(Array.isArray(est.warnings) && est.warnings.length === 1, 'MCP 也要能拿到「只用了前 3 个」的警示');
+    assert.ok(!est.warnings || est.warnings.length === 0, 'v2.19 起不截断，MCP 也不会收到截断警示');
+    assert.ok(est.estMinutes && est.estMinutes.min >= 1, 'MCP 的估价同样带时长区间（第三方也能提示用户）');
   });
 
   fs.rmSync(repo, { recursive: true, force: true });

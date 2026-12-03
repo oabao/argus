@@ -42,7 +42,9 @@ const LEGACY = [
   // 评审组合（T01）：纯逻辑 + 存储层 —— 同步/异步 meta 双跑，钉住「list* 必须 await」与并发写不互丢
   'preset_store_test.js',
   // 评审组合（T03）：触发链路 —— 展开 / 互斥 / 失效硬失败 / 超限只警示 / 仲裁兼容矩阵 / 老 payload 形状不变
-  'preset_trigger_test.js'
+  'preset_trigger_test.js',
+  // 设置重构（T01）：统一工具池 —— 迁移幂等 / 老组合 id 不变 / 工具指纹不含 timeoutMs / 并发度 clamp
+  't01-pool-migration.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

@@ -453,18 +453,20 @@ const STUB_JOB_TRUNC = {
     check('A1 空态给出下一步（原因见进度框 / 重试）', /原因见进度框/.test(uiA2.findingsText), uiA2.findingsText.slice(0, 140));
     await closeFindingsPanel();
 
-    // 「去设置里测试模型」→ 打开设置窗并把模型测试区滚到眼前
+    // 「去设置里测试模型」→ 打开设置窗并把**工具池的检测入口**滚到眼前
+    // v2.19（T03b）：原来的「测试模型」按钮随「模型」区一起删了；检测入口是工具池顶部的
+    // 「⚡ 全部检测」与每行的状态芯片，所以这里验的是「设置窗打开 + 检测入口可见」。
     await page.click('#ffSettings');
     const settingsUp = await page.waitForFunction(
       () => !document.getElementById('settingsMask').classList.contains('hidden'), null, { timeout: 8000 }
     ).catch(() => null);
     const testBtnVisible = await page.evaluate(() => {
-      const b = document.getElementById('btnModelTest');
+      const b = document.getElementById('btnProbeAll');
       if (!b) return false;
       const r = b.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     });
-    check('A1 「去设置里测试模型」真的把人带到设置窗的模型测试按钮', !!settingsUp && testBtnVisible, String(testBtnVisible));
+    check('A1 「去设置里测试模型」真的把人带到设置窗的工具池检测入口', !!settingsUp && testBtnVisible, String(testBtnVisible));
     await page.click('#btnSettingsCancel');
     await page.waitForTimeout(250);
 

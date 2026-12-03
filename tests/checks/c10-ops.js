@@ -83,9 +83,17 @@ const PWD = 'qa-pass-123456';
     R.checkAsync('EXP-14 复用开关可保存并回读（不是写了就丢）',
       s1.status === 200 && (s2.json || {}).agentSessionReuse === true, JSON.stringify({ save: s1.status, read: (s2.json || {}).agentSessionReuse }));
     // 复用会话的真正消费点在 engine/agent.js（explainer / agentctx 只是传参）
+    // 【v2.19 变更（T02/P3）】复用的**决定权**从「全局 settings.agentSessionReuse」搬到「评审组合」：
+    //   · 运行时只看 payload.sessionReuse（组合级），payload 没带 = 不复用（走读/内部直调都按不复用走）；
+    //   · settings.agentSessionReuse 只剩「新建组合时的预填默认值」这一个用途，引擎不再读它。
+    //   所以这条守卫从「搜 agentSessionReuse」改成「搜 payload.sessionReuse 的消费点」——
+    //   守的还是同一件事：复用开关不是死开关，它真的被引擎读。
     const eng = fs.readFileSync(path.join(APP, 'src/engine', 'agent.js'), 'utf8');
-    R.check('EXP-14 代码里确实有「复用会话」这条路径（agentSessionReuse 被消费，不是死开关）',
-      /agentSessionReuse/.test(eng), '解释器/上下文模块里搜不到 agentSessionReuse');
+    R.check('EXP-14 代码里确实有「复用会话」这条路径（payload.sessionReuse 被消费，不是死开关）',
+      /sessionReuseOf/.test(eng) && /sessionReuseOf\(payload\)/.test(eng), 'agent.js 里搜不到 sessionReuseOf(payload) 的消费点');
+    R.check('EXP-14 复用是组合级属性：payload 没带就不复用（不再回落全局开关）',
+      !/\.agentSessionReuse\b/.test(eng.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')),
+      'agent.js 里仍在读全局 settings.agentSessionReuse（会让走读被全局开关影响）');
     R.check('EXP-14 会话复用有硬性失效条件（24h 或 10 次上限，防止无限复用）',
       /24|86[0-9]{3}|10\s*次|maxReuse/i.test(eng), '未找到时效/次数上限');
   } finally {

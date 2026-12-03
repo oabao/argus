@@ -284,13 +284,22 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
     // =====================================================================
     // B. 说明侧多选与择优（接口层）
     // =====================================================================
-    // B6-a：上限 —— 4 个 id 应被 400（上限 3）
-    r = await api('POST', '/api/generate', {
-      repo: repoA.dir, base: 'main', target: 'feature', key: keyA,
+    // B6-a：上限只剩防呆 20（v2.19/T05：取消「说明 3 / 检查 6」的能力限制）。
+    // 4 个现在必须**能过**；21 个才被拦（防呆，不是能力限制）。
+    // 用 /api/estimate 验数量闸门：等价于 generate 的同一套校验，但**不入队**（不会干扰后面的用例）
+    r = await api('POST', '/api/estimate', {
+      repo: repoA.dir, base: 'main', target: 'feature', kind: 'explain',
       tools: { explain: [ID.main, ID.alpha, ID.beta, ID.ghost] }
     });
-    R.check('TOOL-B5 接口拦「生成器超过 3 个」：400 + 文案说明上限',
-      r.status === 400 && /最多勾选\s*3/.test(String((r.json || {}).error)), r.status + ' ' + JSON.stringify(r.json).slice(0, 160));
+    R.check('TOOL-B5 4 个生成器不再被拦（说明侧不再限 3 个）',
+      !/最多勾选/.test(String((r.json || {}).error)) && r.status !== 400,
+      r.status + ' ' + JSON.stringify(r.json).slice(0, 160));
+    const many = Array.from({ length: 21 }, (_, i) => 'm_' + String(i).padStart(8, '0'));
+    r = await api('POST', '/api/estimate', {
+      repo: repoA.dir, base: 'main', target: 'feature', kind: 'explain', tools: { explain: many }
+    });
+    R.check('TOOL-B5 超过防呆上限 21 个 → 400 + 文案说明上限 20',
+      r.status === 400 && /最多.*20/.test(String((r.json || {}).error)), r.status + ' ' + JSON.stringify(r.json).slice(0, 160));
     // 不存在的 id → 400 工具不可用
     r = await api('POST', '/api/generate', {
       repo: repoA.dir, base: 'main', target: 'feature', key: keyA, tools: { explain: ['m_deadbeef'] }
@@ -381,8 +390,9 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
       repo: repoA.dir, base: 'main', target: 'feature', key: keyA, confirmCost: true,
       tools: { check: [ID.main, ID.alpha, ID.beta, ID.ghost, 'main-agent', 'a_deadbeef', 'm_deadbeef'] }
     });
-    R.check('TOOL-C10 接口拦「评审器超过 6 个」：400 + 说明上限', r.status === 400 && /最多勾选\s*6/.test(String((r.json || {}).error)),
-      r.status + ' ' + JSON.stringify(r.json).slice(0, 160));
+    // v2.19（T05）：检查侧同样只剩防呆 20 —— 7 个不再被拦（上面这批里有失效 id，会走「工具不可用」）
+    R.check('TOOL-C10 7 个评审器不再被「数量上限」拦（v2.19 起上限为 20）',
+      !/最多勾选\s*6/.test(String((r.json || {}).error)), r.status + ' ' + JSON.stringify(r.json).slice(0, 160));
 
     const estOf = async (picks) => (await api('POST', '/api/estimate', {
       repo: repoA.dir, base: 'main', target: 'feature', kind: 'findings', tools: { check: picks }
@@ -593,19 +603,29 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
       await page.click('#btnSettings');
       await page.waitForSelector('#settingsMask:not(.hidden) #toolsList .tool-row', { timeout: 15000 });
       await page.waitForTimeout(400);
+      // v2.19（T03b）契约变更：设置里不再有「主 / 副」——池里每一项都是完整独立配置，
+      // 默认那条只是带一个「默认」小标：**能编辑、能停用，但不能删除**（老组合按 id 引用它）。
       const rows = await page.$$eval('#toolsList .tool-row', els => els.map(e => ({
         key: e.dataset.toolKey,
         main: !!e.querySelector('.tool-main'),
+        mainTxt: (e.querySelector('.tool-main') || {}).textContent || '',
         del: !!e.querySelector('[data-tool-del]'),
+        edit: !!e.querySelector('[data-tool-edit]'),
+        en: !!e.querySelector('input[data-tool-en]'),
         text: e.textContent.replace(/\s+/g, ' ').slice(0, 60)
       })));
-      R.check('TOOL-A1 设置清单顶部两行是主模型/主 Agent，且没有删除按钮',
-        rows.length >= 2 && rows[0].key === 'model:main' && rows[0].main && !rows[0].del &&
-        rows[1].key === 'agent:main' && rows[1].main && !rows[1].del,
+      // 行 key 用「类型:草稿下标」（查重标红按它对齐），主/默认语义看 .tool-main 与小标文案
+      R.check('TOOL-A1 工具池第一行是默认模型（.tool-main 标「默认」，无删除按钮）',
+        rows.length >= 1 && /^model:\d+$/.test(rows[0].key) && rows[0].main && !rows[0].del,
         JSON.stringify(rows.slice(0, 2)));
-      R.check('TOOL-A1 主模型行写明「始终参与」（不可关闭）', /始终参与/.test(rows[0].text), rows[0].text);
+      R.check('TOOL-A1 默认项也能编辑、也有启用开关（不再有「始终参与」只读态）',
+        rows[0].edit === true && rows[0].en === true && /默认/.test(rows[0].mainTxt),
+        JSON.stringify({ edit: rows[0].edit, en: rows[0].en, mainTxt: rows[0].mainTxt }));
 
       const addSubModel = async (name, model, base, key) => {
+        // v2.19（T03b）：添加表单改成「就地编辑卡」，默认收起 —— 先点「+ 添加模型」再填
+        await page.click('#btnAddModel');
+        await page.waitForSelector('#toolEditCard:not(.hidden) #toolFormModel:not(.hidden)', { timeout: 5000 });
         await page.selectOption('#toolProvider', 'custom');
         await page.fill('#toolName', name);
         await page.fill('#toolModel', model);
@@ -699,9 +719,11 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
       const pOne = await presetApi('UI-单模型组', [ID.main], []);
       const pTwo = await presetApi('UI-双模型组', [ID.main, ID.alpha], []);
       const pFour = await presetApi('UI-四工具组', [ID.main, ID.alpha, ID.beta], [ID.agent]);
-      R.check('TOOL-E19 前置：能通过 API 建出三个组合（1 / 2 / 4 个工具）',
-        !!pOne && !!pTwo && !!pFour,
-        JSON.stringify([pOne && pOne.id, pTwo && pTwo.id, pFour && pFour.id]));
+      // v2.19（T05）：再建一个 **5 工具** 组合（ghost 指向断网端点，但它是池里的可用项）
+      const pFive = await presetApi('UI-五工具组', [ID.main, ID.alpha, ID.beta, ID.ghost], [ID.agent]);
+      R.check('TOOL-E19 前置：能通过 API 建出四个组合（1 / 2 / 4 / 5 个工具）',
+        !!pOne && !!pTwo && !!pFour && !!pFive,
+        JSON.stringify([pOne && pOne.id, pTwo && pTwo.id, pFour && pFour.id, pFive && pFive.id]));
       // 组合列表是页面 bootstrap 时拉一次的（和设置一样）：由外部 API 新建的组合，刷新一次页面才可见
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.waitForTimeout(1400);
@@ -745,9 +767,16 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
         one.fcDisabled && /本地 Agent/.test(one.fcTitle), JSON.stringify(one));
       R.check('TOOL-B5 只读摘要显示「本次使用：」（替代原来的勾选摘要）', /本次使用：/.test(one.sum), one.sum);
       const four = await pickGen(pFour.id);
-      R.check('TOOL-E19 超 3 个 → 黄字警示（短句 + 折叠「为什么」），且**不阻断**确认生成',
-        four.warn && /说明只用前 3 个工具/.test(four.warnTxt) && four.chipWarn && four.goDisabled === false,
+      // v2.19（T05）：「说明只用前 3 个」的警示**整条删除**（不再截断，没话要说）。
+      // 4 个工具时不该出现任何超限警示；>4 才出「成本提醒」（下面用 5 工具组验证）。
+      R.check('TOOL-E19 4 个工具不再出现「只用前 3 个」警示（该口径已废）',
+        four.warn === false && !/说明只用前 3 个/.test(four.warnTxt) && four.goDisabled === false,
         JSON.stringify(four));
+      const five = await pickGen(pFive.id);
+      R.check('TOOL-E19 5 个工具 → 琥珀色成本提醒（给调用量与时长），且**不阻断**确认生成',
+        five.warn && /个工具参与本次生成/.test(five.warnTxt) && /次调用/.test(five.warnTxt) &&
+        five.chipWarn && five.goDisabled === false,
+        JSON.stringify(five));
       const two = await pickGen(pTwo.id);
       R.check('TOOL-B5 只有 2 个工具 → 不出现超限警示（也不禁用按钮）', two.warn === false, JSON.stringify(two));
 
@@ -880,6 +909,61 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
         reviewModels: CANONICAL_MODELS().map(m => Object.assign({}, m, { enabled: true }))
       });
       R.check('TOOL-C9 收尾：把副模型恢复启用', ren.status === 200, ren.status + '');
+
+      // =====================================================================
+      // v2.19（T05）：>4 个工具的「就地确认条」——第一次点保存只出确认，再点才真存
+      // =====================================================================
+      // 先刷新页面：C9 收尾是通过 API 恢复的，页面手里的 presets 仍是「失效」快照（按钮会置灰）
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(1400);
+      await loadRepo(repoA.dir);
+      // 走「生成确认窗 → 管理」(这条入口在本用例里已经验证过可达)
+      await page.click('#btnGenerate');
+      await page.waitForSelector('#costMask:not(.hidden)', { timeout: 15000 });
+      await page.waitForTimeout(400);
+      await page.click('#btnGenPresetManage');
+      await page.waitForSelector('#presetMask:not(.hidden)', { timeout: 15000 });
+      await page.waitForTimeout(400);
+      await page.click('#btnPresetNew');
+      await page.waitForSelector('#presetEditView:not(.hidden)', { timeout: 10000 });
+      await page.waitForTimeout(300);
+      await page.fill('#presetName', 'UI-五工具确认');
+      // 勾满 5 个（池里就这 5 个：4 模型 + 1 agent）。
+      // 注意：每勾一个都会整段重渲染，所以必须**每次重新查 DOM**（静态 NodeList 会失效）
+      for (let i = 0; i < 5; i++) {
+        const boxes = await page.$$('#presetEditView input[data-preset-pick]');
+        let clicked = false;
+        for (const b of boxes) {
+          if (!(await b.isChecked()) && (await b.isEnabled())) { await b.click(); clicked = true; break; }
+        }
+        if (!clicked) break;
+        await page.waitForTimeout(120);
+      }
+      await page.waitForTimeout(200);
+      const picked5 = await page.evaluate(() => document.querySelectorAll('#presetEditView input[data-preset-pick]:checked').length);
+      await page.click('#btnPresetSave');
+      await page.waitForTimeout(400);
+      const bulkBar = await page.evaluate(() => ({
+        visible: !document.getElementById('presetBulkConfirm').classList.contains('hidden'),
+        text: (document.getElementById('presetBulkConfirm') || {}).textContent || '',
+        btn: (document.getElementById('btnPresetSave') || {}).textContent || '',
+        stillEdit: !document.getElementById('presetEditView').classList.contains('hidden')
+      }));
+      R.check('TOOL-E20 5 个工具点保存：**就地**出确认条（不弹新窗、不离开编辑页）',
+        picked5 === 5 && bulkBar.visible && bulkBar.stillEdit && /再点一次/.test(bulkBar.text),
+        JSON.stringify({ picked5, ...bulkBar }));
+      R.check('TOOL-E20 主按钮变「确认保存（5 个）」，且确认条给出调用量',
+        /确认保存（5 个）/.test(bulkBar.btn) && /次调用/.test(bulkBar.text), JSON.stringify(bulkBar));
+      await page.click('#btnPresetSave');
+      await page.waitForTimeout(900);
+      const bulkSaved = await page.evaluate(() => ({
+        listVisible: !document.getElementById('presetListView').classList.contains('hidden'),
+        names: [...document.querySelectorAll('#presetList [data-preset-row] .nm')].map(e => e.textContent)
+      }));
+      R.check('TOOL-E20 再点一次（确认）→ 真的保存成功并回到列表',
+        bulkSaved.listVisible && bulkSaved.names.includes('UI-五工具确认'), JSON.stringify(bulkSaved));
+      await page.click('#btnPresetClose');
+      await page.waitForTimeout(300);
 
       R.check('TOOL-E18 全程无未捕获的前端异常（pageerror）', errs.length === 0, errs.slice(0, 3).join(' | '));
       // console.error 里排除网络层的失败请求（那是用例故意打的断网端点）

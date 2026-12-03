@@ -12,6 +12,12 @@
 // 依赖：tests/lib/harness.js（隔离实例 / 临时仓库 / 断言汇总）。假模型是本地 http 服务，
 // 按提示词形态回对应 JSON，所以全程不出网、不花钱。
 // 运行：node tests/matrix/m1-shape-matrix.js    结尾输出「结果：N 通过，M 失败」
+//
+// 【v2.19 变更】用例 5d（EXP-11.6a / 11.6c）的口径改了（设置重构 T01）：
+//   跳过目录改为「本次比对 + 按仓库记忆」（确认窗里选、localStorage 按 repo 分键），
+//   settings.genSkipDirs / genSkipNonCode 已从设置里移除（POST 忽略、回读恒为空）。
+//   为什么改：全局默认保留下来 = 隐形地少做检查，而用户永远发现不了这类漏检；
+//   而「按仓库记忆」那条路径本来就跟设置无关（readSkipMem + localStorage），所以 Web 端零影响。
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -855,8 +861,10 @@ const KB = (n) => (n / 1024).toFixed(0) + 'KB';
     await step('5d EXP-11 过滤按仓库记忆', async () => {
       const setDef = await inst.api('POST', '/api/settings', { genSkipDirs: 'docs', genSkipNonCode: false });
       const readDef = await inst.api('GET', '/api/settings');
-      R.check('EXP-11.6a 设置里的默认过滤值可写入可回读（genSkipDirs=docs / genSkipNonCode=false）',
-        setDef.status === 200 && (readDef.json || {}).genSkipDirs === 'docs' &&
+      // v2.19（T01 设置重构）：全局默认过滤已从设置里删除（口径改为「本次比对」+ 按仓库记忆），
+      // POST 这两个字段必须被忽略 —— 保留它的失败模式是「隐形地少做事」，用户永远发现不了。
+      R.check('EXP-11.6a 全局默认过滤已从设置移除：POST genSkipDirs 被忽略，回读恒为空',
+        setDef.status === 200 && (readDef.json || {}).genSkipDirs === '' &&
         (readDef.json || {}).genSkipNonCode === false,
         { status: setDef.status, genSkipDirs: (readDef.json || {}).genSkipDirs, genSkipNonCode: (readDef.json || {}).genSkipNonCode });
 
@@ -878,8 +886,8 @@ const KB = (n) => (n / 1024).toFixed(0) + 'KB';
         { label: labelA, 片段: snip({ text: txtA }, 240), 产物: covA.files });
 
       const afterA = await inst.api('GET', '/api/settings');
-      R.check('EXP-11.6c A 仓库的一次性过滤没有回写全局默认（设置里仍是 docs / false）',
-        (afterA.json || {}).genSkipDirs === 'docs' && (afterA.json || {}).genSkipNonCode === false,
+      R.check('EXP-11.6c A 仓库的一次性过滤没有回写设置（全局默认过滤已删除，恒为空）',
+        (afterA.json || {}).genSkipDirs === '' && (afterA.json || {}).genSkipNonCode === false,
         { genSkipDirs: (afterA.json || {}).genSkipDirs, genSkipNonCode: (afterA.json || {}).genSkipNonCode });
 
       // B 仓库（同形状、不同目录 = 另一条评审）：显式不过滤 → 一个文件都不能被 A 的选择带走

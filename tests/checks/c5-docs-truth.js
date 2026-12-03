@@ -68,9 +68,9 @@ const UI_NAME_WHITELIST = {};
 const NAV_WHITELIST = {
   '深色': '主题按钮文案随状态在「深色 / 浅色」之间翻转，且属于个人偏好开关、不是功能入口；要求文档逐字写按钮文案会把每次文案微调变成文档红'
 };
-const SEC_WHITELIST = {
-  '其他': '「设置 → 其他」是通用兜底分组，没有独立功能语义；文档无法按这个词定位任何功能'
-};
+// v2.19（T03b）：设置页从四块改成三块（模型与 Agent / 评审组合 / 高级），
+// 原来的「其他」分组已被拆走（跳过目录 → 确认窗、日志 → 高级），故白名单清空。
+const SEC_WHITELIST = {};
 // 文档语料里本来就会出现、但不该按「配置项」校验的 token（由命名空间过滤自动筛掉，这里只留需要解释的）
 const CONFIG_WHITELIST = {
   'agentOptions.bare': '这是本地 agent CLI 的参数形态（`--allowedTools=` / bare 开关），不是 config.yaml 的键；正确真源是 agent 桥接参数列表，不属配置项校验范围'

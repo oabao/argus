@@ -188,16 +188,14 @@ async function httpJson(method, pathname, body) {
       count: (document.getElementById('presetModelCount') || {}).textContent || '',
       hint: (document.getElementById('presetToolsHint') || {}).textContent || ''
     }));
-    check('② 已选段按勾选顺序带 ①②③④ 序号（顺序即「前 3」的判据）',
+    // v2.19（T05）：说明侧不再截断 → 「仅检查」「第 3/4 分隔线」全部删除，勾上的都同时参与说明与检查
+    check('② 已选段按勾选顺序带 ①②③④ 序号（顺序 = 执行顺序）',
       seq.seqs.join('') === '①②③④', JSON.stringify(seq.seqs));
-    check('② 第 4 颗起标「仅检查」（前 3 颗不加标）', seq.onlyCheck === 1, JSON.stringify(seq.onlyCheck));
-    // v2.18 复评整改（I5）：分隔线改为「插在④正上方」并去掉箭头文案 —— 原来落在模型组末尾，
-    // 紧跟着「未选」区，读者会以为「以下」指的是未选项
-    check('② 第 4 颗正上方有分隔线，文案说明「以下仅用于 AI 检查」且不带箭头',
-      /以下仅用于 AI 检查/.test(seq.splitText) && !/↑/.test(seq.splitText), seq.splitText);
-    // v2.18 复评整改（计数口径）：「本组 N · 总计 M / 6」——分子是本组、分母是总上限，必须写清免得误读
-    check('② 分组计数写成「本组 N · 总计 M / 6」+ 唯一一条常驻说明（含顺序规则）',
-      /本组 4 · 总计 4 \/ 6/.test(seq.count) && /一个组合最多 6 个工具（现在 4 个）/.test(seq.hint) &&
+    check('② 不再有「仅检查」标记（说明侧不截断了）', seq.onlyCheck === 0, JSON.stringify(seq.onlyCheck));
+    check('② 不再有「以下仅用于 AI 检查」的分隔线', seq.splitText === '', seq.splitText);
+    // v2.19（T05）：上限从「检查侧 6」变成防呆 20
+    check('② 分组计数写成「本组 N · 总计 M / 20」+ 常驻说明（含顺序规则）',
+      /本组 4 · 总计 4 \/ 20/.test(seq.count) && /一个组合最多 20 个工具（现在 4 个）/.test(seq.hint) &&
       /顺序 = 模型在前/.test(seq.hint),
       JSON.stringify({ count: seq.count, hint: seq.hint }));
 
@@ -241,9 +239,15 @@ async function httpJson(method, pathname, body) {
       gen2.legacy.length === 0, JSON.stringify(gen2.legacy));
     check('④ 只读摘要「本次使用：」+ 工具徽章 + 模式徽章',
       /本次使用：/.test(gen2.sum) && gen2.chips.includes('tool-main'), gen2.sum);
-    check('④ 超 3 个工具 → 黄字警示（两层、含「为什么」折叠），且**不阻断**确认生成',
-      gen2.warn && /说明只用前 3 个工具/.test(gen2.warnTxt) && gen2.why && gen2.goDisabled === false,
+    // v2.19（T05）：「只用前 3 个」的警示已废（不再截断）。4 个工具正好在软提示阈值内 → 不提示；
+    // 提示只在 >4 时出现（u14 TOOL-E19 用 5 工具组覆盖）。
+    check('④ 4 个工具不出现「只用前 3 个」警示（该口径已废），且**不阻断**确认生成',
+      gen2.warn === false && !/说明只用前 3 个/.test(gen2.warnTxt) && gen2.goDisabled === false,
       JSON.stringify(gen2));
+    // 确认窗必须给出「次数 + 时长」（成本摊开块），否则用户只能看着 token 数猜
+    const costBlock = await page.evaluate(() => (document.getElementById('costBody') || {}).textContent || '');
+    check('④ 确认窗成本块包含「请求次数」与「预计时长」两行',
+      /请求次数：/.test(costBlock) && /预计时长：/.test(costBlock), costBlock.slice(0, 200));
 
     // ---------- ⑤ 生成一次 → 工具条徽章 ----------
     await page.evaluate(() => {

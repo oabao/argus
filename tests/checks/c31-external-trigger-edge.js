@@ -1,5 +1,10 @@
 // tests/checks/c31-external-trigger-edge.js —— 外部触发 API 参数/边界/知识库生效（v2.16.0 补充，验收点 L~O）
 //
+// 【v2.19 变更】M4 的口径改了（设置重构 T01）：跳过目录从「平台级全局默认」改为「本次比对 + 按仓库记忆」，
+//   settings.genSkipDirs / genSkipNonCode 已从设置里移除，POST 会被忽略。所以 M4 从原来的
+//   「不传 skipDirs → 回落全局设置」改为「不传就是不传（payload 无过滤）+ 全局默认字段已不可写」。
+//   为什么改：保留全局默认的失败模式是「隐形地少检查几个目录」，用户永远发现不了 —— 这是必须清空的那一类。
+//
 // 起因：用户指出「参数缺失默认值、知识库、并发、背景说明」等场景覆盖不全。对照 c30 后确认：
 //   c30 已覆盖并发(I1~I4)、查询(D/E/F)、背景说明(A9~A12)，但漏了三组：
 //   ① 必填参数缺失（repo/base/target 少一个）→ 400，不 NPE；
@@ -196,17 +201,21 @@ const repos = [];
       R.skipCase('M2 触发检查不传 mode → 默认 single', '环境无可用模型时 findings 会 400（c30 B4 同口径），跳过');
     }
 
-    // M4：skipDirs/skipNonCode 不传 → 回落到全局设置（settings.genSkipDirs/genSkipNonCode）
-    // 先设一个全局 genSkipDirs，再触发时不传 skipDirs，看 payload 是否带上该跳过目录的过滤结果
+    // M4：skipDirs/skipNonCode 不传 → **不再回落全局设置**（v2.19 设置重构 T01：全局默认过滤已删）
+    // 口径从「平台默认」改成「这一次比对」（确认窗 + 按仓库记忆），所以外部触发不传就是不过滤；
+    // 这里先按老方式写一次 genSkipDirs（POST 必须忽略它），再验证 payload 里不会被塞过滤。
     await call(port, 'POST', '/api/settings', { genSkipDirs: 'skipme/', genSkipNonCode: false }, COOKIE(cookie)).catch(() => {});
-    // 造一个含 skipme 目录的仓库测过滤（这里用 settings 已设，验证缺省回落的口径在 resolveSkip 读取 settings）
     const repo2 = makeRepo({ 'src/a.js': 'const x=1;\n', 'skipme/b.js': 'const y=1;\n' }, { change: { files: { 'src/a.js': 'const x=2;\n' } } });
     repos.push(repo2);
     const m4 = await call(port, 'POST', '/api/generate', { repo: repo2.dir, base: 'main', target: 'feature', force: true }, COOKIE(cookie));
     const m4Job = m4.json && m4.json.jobId ? readJob(inst, m4.json.jobId) : null;
-    await R.checkAsync('M4 触发不传 skipDirs → 回落全局设置 genSkipDirs（payload 带 skipDirs 过滤）',
-      m4.status === 200 && m4Job && m4Job.payload && Array.isArray(m4Job.payload.skipDirs) && m4Job.payload.skipDirs.length > 0,
+    await R.checkAsync('M4 触发不传 skipDirs → 不再回落全局设置（v2.19 起设置为不再接受 genSkipDirs，payload 无过滤）',
+      m4.status === 200 && m4Job && m4Job.payload && Array.isArray(m4Job.payload.skipDirs) && m4Job.payload.skipDirs.length === 0,
       'status=' + m4.status + ' skipDirs=' + JSON.stringify(m4Job && m4Job.payload && m4Job.payload.skipDirs));
+    const m4set = await call(port, 'GET', '/api/settings', undefined, COOKIE(cookie));
+    await R.checkAsync('M4 全局默认过滤已从设置里移除（POST genSkipDirs 被忽略，回读恒为空）',
+      String((m4set.json || {}).genSkipDirs || '') === '' && (m4set.json || {}).genSkipNonCode === false,
+      JSON.stringify({ genSkipDirs: (m4set.json || {}).genSkipDirs, genSkipNonCode: (m4set.json || {}).genSkipNonCode }));
 
     // =====================================================================
     // O. 知识库实际生效（useKb 开关真控制检索，不是只透传字段）

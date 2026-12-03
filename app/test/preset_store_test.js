@@ -209,14 +209,18 @@ function tmpDir() {
     }
   });
 
-  ok(`工具总数上限 = 检查侧 ${TOOL_LIMITS.check} 个（超一个都不行，正好 6 个通过）`, () => {
-    const seven = { name: 'x', models: [MAIN_MODEL, 'm_a', 'm_b', 'm_c', 'm_d', 'm_e', 'm_f'] };
-    const bad = core.normalizePreset(seven);
-    assert.strictEqual(bad.reason, core.REASON.TOO_MANY);
-    assert.ok(bad.error.includes('7'), bad.error);
-    const six = core.normalizePreset({ name: 'x', models: [MAIN_MODEL, 'm_a', 'm_b', 'm_c', 'm_d'], agents: [MAIN_AGENT] });
-    assert.ok(six.value, JSON.stringify(six));
-    assert.strictEqual(six.value.models.length + six.value.agents.length, 6);
+  // 【v2.19 变更（T05）】上限从「说明 3 / 检查 6」统一成 SAFETY_MAX_TOOLS=20（只防呆，不是能力限制）。
+  //   为什么保留一道上限：脚本/坏客户端可能把整池塞进一次请求，20 是「明显不正常」的界线；
+  //   为什么是 20 而不是 3/6：多选几个是用户自己付钱买的质量，产品不该替他砍。
+  ok(`工具总数上限 = SAFETY_MAX_TOOLS ${TOOL_LIMITS.check} 个（超一个都不行，正好 20 个通过）`, () => {
+    const ids = (n) => Array.from({ length: n }, (_, i) => 'm_' + String(i).padStart(8, '0'));
+    const over = core.normalizePreset({ name: 'x', models: ids(21) });
+    assert.strictEqual(over.reason, core.REASON.TOO_MANY);
+    assert.ok(over.error.includes('21'), over.error);
+    assert.ok(over.error.includes('20'), '文案要写清上限是多少：' + over.error);
+    const full = core.normalizePreset({ name: 'x', models: ids(19), agents: ['main-agent'] });
+    assert.ok(full.value, JSON.stringify(full));
+    assert.strictEqual(full.value.models.length + full.value.agents.length, 20);
   });
 
   ok('数组去重且保序（同一 id 勾两次不会跑两遍）', () => {
@@ -235,19 +239,59 @@ function tmpDir() {
     assert.deepStrictEqual(r.value.agents, [SUB_AGENT]);
   });
 
-  ok('arbitrator 但只有 1 个模型 → 归一为 false 并回 normalized（不静默改写）', () => {
+  // 【v2.19 变更（T02）】仲裁门槛从「模型数 ≥2」改成「**工具数 ≥2**」。
+  //   为什么改：1 模型 + 1 Agent 会对同一问题给出措辞不同的发现（mergeFindings 的 detectedBy 的 +
+  //   就是为跨评审器重复准备的），同样需要终审合并；而旧口径下「2 模型 + 0 agent」被判 single，
+  //   仲裁永不触发，界面却显示「并行 ×2」—— 两个真相。改动点：core/presets.js + engine/detector.js 两处。
+  ok('arbitrator + 1 模型 1 Agent（2 个工具）→ 保留 true（门槛按工具数，不按模型数）', () => {
     const r = core.normalizePreset({ name: 'x', models: [MAIN_MODEL], agents: [SUB_AGENT], arbitrator: true });
-    assert.strictEqual(r.value.arbitrator, false, '只有一个模型时仲裁无意义，服务端必须强制关掉');
+    assert.strictEqual(r.value.arbitrator, true, '2 个评审器就有可合并的对象，不该被强制关掉');
+    assert.strictEqual(r.normalized, undefined);
+  });
+
+  ok('arbitrator 但只有 1 个工具 → 归一为 false 并回 normalized（不静默改写）', () => {
+    const r = core.normalizePreset({ name: 'x', models: [MAIN_MODEL], agents: [], arbitrator: true });
+    assert.strictEqual(r.value.arbitrator, false, '只有一个评审器时仲裁无意义，服务端必须强制关掉');
     assert.deepStrictEqual(r.normalized, { arbitrator: false }, '必须告知前端「被改写了」');
   });
 
-  ok('arbitrator + >=2 个模型 → 保留 true', () => {
+  ok('arbitrator + 2 个模型 → 保留 true', () => {
     const r = core.normalizePreset({ name: 'x', models: [MAIN_MODEL, SUB_MODEL_A], arbitrator: true });
     assert.strictEqual(r.value.arbitrator, true);
     assert.strictEqual(r.normalized, undefined);
   });
 
-  ok('只有本地 agent、没有模型：viaAgent 可为 true，仲裁一定 false', () => {
+  ok('arbitrator + 2 个 Agent（无模型）→ 保留 true（终审交给第一个 agent）', () => {
+    const r = core.normalizePreset({ name: 'x', models: [], agents: [MAIN_AGENT, SUB_AGENT], arbitrator: true });
+    assert.strictEqual(r.value.arbitrator, true);
+    assert.strictEqual(r.value.arbitratorTool, MAIN_AGENT, '无模型时默认仲裁者是第一个 agent');
+  });
+
+  // ---- v2.19（T02）：arbitratorTool / sessionReuse 的归一 ----
+  ok('arbitratorTool 缺省：取组合里第一个模型', () => {
+    const r = core.normalizePreset({ name: 'x', models: [MAIN_MODEL, SUB_MODEL_A], arbitrator: true });
+    assert.strictEqual(r.value.arbitratorTool, MAIN_MODEL);
+  });
+  ok('arbitratorTool 显式指定组合内的 agent → 保留', () => {
+    const r = core.normalizePreset({ name: 'x', models: [MAIN_MODEL], agents: [SUB_AGENT], arbitrator: true, arbitratorTool: SUB_AGENT });
+    assert.strictEqual(r.value.arbitratorTool, SUB_AGENT);
+  });
+  ok('arbitratorTool 不在 models ∪ agents 内 → 400 ARBITRATOR_NOT_IN_PRESET（不猜）', () => {
+    const r = core.normalizePreset({ name: 'x', models: [MAIN_MODEL, SUB_MODEL_A], arbitrator: true, arbitratorTool: 'm_deadbeef' });
+    assert.strictEqual(r.reason, 'PRESET_ARBITRATOR_NOT_IN_PRESET');
+    assert.strictEqual(r.field, 'arbitratorTool');
+    assert.ok(/不在组合里/.test(r.error), r.error);
+  });
+  ok('sessionReuse 缺字段 = false（天然兼容老组合）', () => {
+    assert.strictEqual(core.normalizePreset({ name: 'x', models: [MAIN_MODEL] }).value.sessionReuse, false);
+  });
+  ok('sessionReuse: true 原样保留；非布尔一律归一成布尔', () => {
+    assert.strictEqual(core.normalizePreset({ name: 'x', models: [MAIN_MODEL], sessionReuse: true }).value.sessionReuse, true);
+    assert.strictEqual(core.normalizePreset({ name: 'x', models: [MAIN_MODEL], sessionReuse: 'yes' }).value.sessionReuse, true);
+    assert.strictEqual(core.normalizePreset({ name: 'x', models: [MAIN_MODEL], sessionReuse: 0 }).value.sessionReuse, false);
+  });
+
+  ok('只有本地 agent、没有模型：viaAgent 可为 true，只有 1 个工具时仲裁 false', () => {
     const r = core.normalizePreset({ name: 'x', models: [], agents: [MAIN_AGENT], viaAgent: true, arbitrator: true });
     assert.strictEqual(r.value.viaAgent, true);
     assert.strictEqual(r.value.arbitrator, false);
@@ -356,56 +400,45 @@ function tmpDir() {
     agents: [MAIN_AGENT, SUB_AGENT],
     arbitrator: true
   });
+  // 【v2.19 变更（T05）】说明侧不再截断：勾了几个就跑几个（上限只剩保存时的 SAFETY_MAX_TOOLS=20）。
+  //   旧行为「说明只取前 3 个 + warnings 提示」是隐形地少做事 —— 用户付钱买的多选择优被悄悄砍掉。
   ok('检查侧 = 全量（models 在前、agents 在后，顺序即用户勾选顺序）', () => {
     const r = core.presetToolIds(FIVE, 'check');
     assert.deepStrictEqual(r.ids, [SUB_MODEL_A, MAIN_MODEL, SUB_MODEL_B, MAIN_AGENT, SUB_AGENT]);
-    assert.strictEqual(r.truncated, undefined, '检查侧不截断（保存时已按 6 校验）');
+    assert.strictEqual(r.truncated, undefined, '检查侧从来不截断');
   });
-  ok(`说明侧超过 ${TOOL_LIMITS.explain} 个 → 取前 3 + truncated 明细（不报错）`, () => {
+  ok('说明侧同样是**全量**（5 个工具 → 5 个 id，不再取前 3，也不再产生 truncated）', () => {
     const r = core.presetToolIds(FIVE, 'explain', CATALOG);
-    assert.strictEqual(r.error, undefined, '超限不是错误，只是提示');
-    assert.deepStrictEqual(r.ids, [SUB_MODEL_A, MAIN_MODEL, SUB_MODEL_B], '前 3 个都是模型：顺序由用户勾选决定，不许重排');
-    assert.strictEqual(r.truncated.total, 5);
-    assert.strictEqual(r.truncated.used, 3);
-    assert.strictEqual(r.truncated.dropped.length, 2);
-    assert.deepStrictEqual(r.truncated.dropped.map((d) => d.id), [MAIN_AGENT, SUB_AGENT]);
-    assert.deepStrictEqual(r.truncated.dropped.map((d) => d.kind), ['agent', 'agent']);
-    assert.strictEqual(r.truncated.dropped[0].label, '主 agent', '被截掉的要能说清是哪个工具');
+    assert.strictEqual(r.error, undefined);
+    assert.deepStrictEqual(r.ids, [SUB_MODEL_A, MAIN_MODEL, SUB_MODEL_B, MAIN_AGENT, SUB_AGENT],
+      '顺序与勾选一致，一个都不能少');
+    assert.strictEqual(r.truncated, undefined, '说明侧不再有截断明细');
   });
-  ok('agents 排在前 3 之内时不会被误截（models 不足 3 个）', () => {
-    const p = preset({ models: [MAIN_MODEL], agents: [MAIN_AGENT, SUB_AGENT] });
-    const r = core.presetToolIds(p, 'explain', CATALOG);
-    assert.deepStrictEqual(r.ids, [MAIN_MODEL, MAIN_AGENT, SUB_AGENT]);
-    assert.strictEqual(r.truncated, undefined);
-  });
-  ok('工具数正好 3 个 → 无 truncated', () => {
-    const r = core.presetToolIds(preset({ models: [MAIN_MODEL, SUB_MODEL_A], agents: [SUB_AGENT] }), 'explain', CATALOG);
-    assert.strictEqual(r.truncated, undefined);
+  ok('说明侧与检查侧展开结果逐字相同（两个 kind 不再有行为差）', () => {
+    assert.deepStrictEqual(core.presetToolIds(FIVE, 'explain', CATALOG).ids, core.presetToolIds(FIVE, 'check', CATALOG).ids);
   });
   ok('组合没有工具（历史脏数据）→ PRESET_EMPTY_TOOLS 硬报错', () => {
     const r = core.presetToolIds(preset({ models: [], agents: [] }), 'explain', CATALOG);
     assert.strictEqual(r.reason, core.REASON.EMPTY_TOOLS);
     assert.ok(r.error.includes('请修复该组合'), r.error);
   });
-  ok('截断警示文案：说清「只用前 3 个」并点名工具；被截掉 agent 时追加「流程图不可用」', () => {
-    const r = core.presetToolIds(FIVE, 'explain', CATALOG);
-    const msg = core.truncateWarning(FIVE, r.truncated, CATALOG);
+  // truncateWarning 保留但已无生产调用点（外部触发/MCP 的响应契约里 warnings 字段还在，
+  // 删函数会让第三方解析报错）。这里直接喂一份手工 truncated，钉住它仍然可用。
+  ok('truncateWarning 仍可用（保留契约）：喂手工 truncated 能生成可读文案', () => {
+    const fake = { total: 5, used: 3, dropped: [{ id: MAIN_AGENT, kind: 'agent' }, { id: SUB_AGENT, kind: 'agent' }] };
+    const msg = core.truncateWarning(FIVE, fake, CATALOG);
     assert.ok(msg.includes('5 个工具'), msg);
     assert.ok(msg.includes('只用前 3 个'), msg);
     assert.ok(msg.includes('deepseek-v3') && msg.includes('glm-4.6'), '要能点名到底用了哪几个：' + msg);
-    assert.ok(msg.includes('运行 AI 检查不受影响'), msg);
     assert.ok(msg.includes('流程图不可用'), 'agent 被截掉必须说清后果：' + msg);
     assert.strictEqual(core.truncateWarning(FIVE, null, CATALOG), '', '没截断就没有警示');
   });
-  ok('截断警示文案：只截掉模型（没有 agent 被截）时不该吓唬用户说流程图不可用', () => {
+  ok('truncateWarning：只截掉模型时不该吓唬用户说流程图不可用', () => {
     const p = preset({ models: [MAIN_MODEL, SUB_MODEL_A, SUB_MODEL_B, 'm_extra'], agents: [] });
-    const r = core.presetToolIds(p, 'explain', CATALOG);
-    assert.strictEqual(r.truncated.dropped.length, 1);
-    assert.strictEqual(r.truncated.dropped[0].kind, 'model');
-    const msg = core.truncateWarning(p, r.truncated, CATALOG);
+    const fake = { total: 4, used: 3, dropped: [{ id: 'm_extra', kind: 'model', label: 'm_extra' }] };
+    const msg = core.truncateWarning(p, fake, CATALOG);
     assert.ok(!msg.includes('流程图不可用'), msg);
     assert.ok(msg.includes('4 个工具') && msg.includes('只用前 3 个'), msg);
-    assert.strictEqual(r.truncated.dropped[0].label, 'm_extra', '被截掉的工具没在池子里时退回 id，不能显示空白');
   });
 
   // ---------------- ⑥ visibleTo / canEditPreset / resolvePreset ----------------

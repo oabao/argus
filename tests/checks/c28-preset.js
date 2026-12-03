@@ -10,9 +10,9 @@
 //   B  名字 / 组合 ID 两种引用都能解析；不存在 404/400 PRESET_NOT_FOUND
 //   C  重名拦截（PRESET_NAME_TAKEN）+ team scope 需 admin（developer 403）
 //   D  引用失效 → 400 PRESET_STALE + missing[]（保存时也拦）
-//   E  说明侧超 3 个：**不报错**，响应带 warnings[]，估价按前 3 个算
+//   E  说明侧**不再截断**（v2.19/T05）：勾几个跑几个，warnings 为空，估价按 N 线性放大
 //   F  preset 与 tools 互斥 → 400 PRESET_CONFLICT（不静默忽略）
-//   G  payload 级：说明侧 tools.explain=前 3、viaAgent 来自组合；检查侧 arbitrator 三态
+//   G  payload 级：说明侧 tools.explain=**全部** N 个、viaAgent 来自组合；检查侧 arbitrator 三态
 //      （组合 true / 组合 false / 无组合 → 读全局）；老 payload 不含 arbitrator 键
 //
 // 两条硬口径（与 c30/c31/c32 一致）：
@@ -237,7 +237,8 @@ function buildInProcess() {
     });
 
     // =====================================================================
-    // E. 说明侧超 3 个：不报错，但必须警示（warnings + 估价按前 3 算）
+    // E. 说明侧不再截断（v2.19 / T05）：4 个工具就真跑 4 个
+    //    旧口径是「只取前 3 + warnings 警示」，那是隐形地少做事（用户付钱买的多选择优被砍掉）。
     // =====================================================================
     const agentOn = await asOwner('POST', '/api/settings', {
       provider: 'custom', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'k-main', model: 'stub-main',
@@ -249,37 +250,34 @@ function buildInProcess() {
     });
     await R.checkAsync('E0 前置：开启本地 Agent（才能造出 4 个工具的组​合）', agentOn.status === 200, agentOn.status + '');
     const pFour = await mk({ name: '四个工具', scope: 'personal', models: ['main-model', models[0], models[1]], agents: ['main-agent'], viaAgent: true });
-    await R.checkAsync('E1 前置：4 个工具的组合能保存（保存按检查侧上限 6 校验）',
-      pFour.status === 200 || (pFour.preset && pFour.preset.id), JSON.stringify(pFour).slice(0, 200));
+    await R.checkAsync('E1 前置：4 个工具的组合能保存', pFour.status === 200 || (pFour.preset && pFour.preset.id), JSON.stringify(pFour).slice(0, 200));
     const fourId = pFour.preset && pFour.preset.id;
 
     const estFour = await asOwner('POST', '/api/estimate', { repo: repo.dir, base: 'main', target: 'feature', kind: 'explain', preset: fourId });
-    await R.checkAsync('E2 说明侧估价：按前 3 个生成器算（generatorCount=3，不是 4）',
-      estFour.status === 200 && j(estFour).generatorCount === 3, estFour.status + ' ' + JSON.stringify(j(estFour)).slice(0, 200));
-    await R.checkAsync('E3 说明侧估价同时回 warnings（确认窗在算价阶段就能看到「只用前 3 个」）',
-      Array.isArray(j(estFour).warnings) && j(estFour).warnings.length === 1 && /只用前 3 个/.test(j(estFour).warnings[0]),
+    await R.checkAsync('E2 说明侧估价：按**全部 4 个**生成器算（generatorCount=4，不再取前 3）',
+      estFour.status === 200 && j(estFour).generatorCount === 4, estFour.status + ' ' + JSON.stringify(j(estFour)).slice(0, 200));
+    await R.checkAsync('E3 不再有截断警示（warnings 为空 —— 没有「只用前 N 个」这回事了）',
+      !Array.isArray(j(estFour).warnings) || j(estFour).warnings.length === 0,
       JSON.stringify(j(estFour).warnings));
 
     const genFour = await asOwner('POST', '/api/generate', {
-      repo: repo.dir, base: 'main', target: 'feature', confirmCost: true, preset: fourId, intent: 'c28 超限验证'
+      repo: repo.dir, base: 'main', target: 'feature', confirmCost: true, preset: fourId, intent: 'c28 全量验证'
     });
-    await R.checkAsync('E4 超 3 个**不报错**：/api/generate 正常入队（200 + jobId）',
+    await R.checkAsync('E4 4 个工具**正常入队**（200 + jobId）',
       genFour.status === 200 && !!j(genFour).jobId, genFour.status + ' ' + String(genFour.text).slice(0, 200));
-    await R.checkAsync('E5 响应带 warnings[] 说清「只用前 3 个、检查不受影响」',
-      Array.isArray(j(genFour).warnings) && j(genFour).warnings.length === 1 &&
-      /说明/.test(j(genFour).warnings[0]) && /检查不受影响/.test(j(genFour).warnings[0]),
+    await R.checkAsync('E5 响应里没有 warnings（不截断就没话要说）',
+      j(genFour).warnings === undefined || (Array.isArray(j(genFour).warnings) && j(genFour).warnings.length === 0),
       JSON.stringify(j(genFour).warnings));
     await R.checkAsync('E6 响应回显 preset(dto 身份)：{id,name,scope}（历史页据此显示组合名）',
       !!j(genFour).preset && j(genFour).preset.id === fourId && j(genFour).preset.name === '四个工具' &&
       j(genFour).preset.scope === 'personal', JSON.stringify(j(genFour).preset));
 
-    // 说明侧被截断的审计记录落在 runConfig（历史可查，不用于复现）
+    // 截断的审计记录也必须消失（runConfig 里不该再有 presetTruncated）
     await sleep(50);
     const hist = await asOwner('GET', '/api/external/history?repo=' + encodeURIComponent(repo.dir) + '&base=main&target=feature');
     const rc = (j(hist).latest && j(hist).latest.runConfig) || {};
-    await R.checkAsync('E7 runConfig 记了 preset{id,name,scope} + presetTruncated{total,used}',
-      !!rc.preset && rc.preset.id === fourId && !!rc.presetTruncated &&
-      rc.presetTruncated.total === 4 && rc.presetTruncated.used === 3,
+    await R.checkAsync('E7 runConfig 记了 preset{id,name,scope}，但**没有** presetTruncated（不再截断）',
+      !!rc.preset && rc.preset.id === fourId && rc.presetTruncated === undefined,
       JSON.stringify({ preset: rc.preset, truncated: rc.presetTruncated }));
 
     // =====================================================================
@@ -328,10 +326,9 @@ function buildInProcess() {
 
     const rExp = await inproc.trigger.triggerExplain({ repo: iRepo.dir, base: 'main', target: 'feature', preset: '四工具' }, { user: { username: 'local', role: 'owner', id: 'local' } });
     const expPayload = inproc.jobs.find(x => x.type === 'generate');
-    await R.checkAsync('G3 payload：说明侧 tools.explain = 组合的前 3 个（models 在前、agents 在后截断）',
+    await R.checkAsync('G3 payload：说明侧 tools.explain = 组合的**全部** 4 个（顺序与勾选一致，不截断）',
       rExp.ok === true && !!expPayload &&
-      JSON.stringify(expPayload.payload.tools.explain) === JSON.stringify(['m_33334444', 'main-model', 'm_11112222']) &&
-      expPayload.payload.tools.explain.length === 3,
+      JSON.stringify(expPayload.payload.tools.explain) === JSON.stringify(['m_33334444', 'main-model', 'm_11112222', 'main-agent']),
       JSON.stringify(expPayload && expPayload.payload.tools));
     await R.checkAsync('G4 payload：说明侧 viaAgent 来自组合（不是请求参数），且**不含** arbitrator 键',
       !!expPayload && expPayload.payload.viaAgent === true && expPayload.payload.arbitrator === undefined,

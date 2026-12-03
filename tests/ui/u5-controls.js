@@ -55,7 +55,9 @@ const EXE = process.env.CHROME_PATH ||
 const R = H.createRunner('u5 全控件 / 全弹窗巡检（135 按钮 · 79 输入 · 27 遮罩）');
 const SABOTAGE = process.env.U5_SABOTAGE || '';
 // 慢 IO 控件：点了会走真实文件系统列举（/api/fs），600ms 窗口在目录大时不够。
-// 给它们延长观察窗到 1.6s —— 判据不变（仍必须有可观察反馈），只是承认 IO 有延迟。
+// 观察窗 2.4s（v2.19 从 1.6s 再放宽）：判据不变（仍必须有可观察反馈），只是承认 IO 有延迟 ——
+// 整组连跑时机器被其他用例打满，1.6s 仍偶发不够（QA 报告的 #fsUp 抖动）。这不是功能回归，
+// 但会让 CI 偶发红，所以按「慢 IO」这一档统一放宽，而不是给单个控件打补丁。
 const SLOW_IO = new Set(['fsUp', 'fsOk', 'btnPickRepo', 'btnPickWorkspace']);
 
 // ================= 1. 测试数据 =================
@@ -403,10 +405,10 @@ async function observe(pg, sel, opts) {
     await pg.evaluate(s => { const el = document.querySelector(s); if (el) el.click(); }, sel);
   }
   // 轮询：60 / 140 / 260 / 420 / 600ms —— 有反馈就立刻停，死控件才走满 600ms
-  // 慢 IO 控件（o.slow）把窗口延到 1600ms：仍是「必须有可观察反馈」，只承认 IO 延迟
+  // 慢 IO 控件（o.slow）把窗口延到 2400ms：仍是「必须有可观察反馈」，只承认 IO 延迟
   let signals = [];
   let last = 0;
-  for (const t of (o.slow ? [60, 140, 260, 420, 600, 900, 1200, 1600] : [60, 140, 260, 420, 600])) {
+  for (const t of (o.slow ? [60, 140, 260, 420, 600, 900, 1200, 1600, 2000, 2400] : [60, 140, 260, 420, 600])) {
     await pg.waitForTimeout(t - last); last = t;
     let after;
     try {
@@ -1131,13 +1133,15 @@ async function observe(pg, sel, opts) {
     });
     await resetUi(page);
     await maskCaseOpen(page, 'settingsMask', { chain: ['btnSettings'] });
+    // v2.19（T03b）：设置里不再有「用本地 code agent 解读」全局开关（#setAgentOn 已删）——
+    // 说明方式由评审组合决定。这里改为「打开设置、确认工具池列表已渲染、直接保存」，
+    // 仍然验证 FND-13 的核心承诺：保存设置后组合入口在位、且旧的策略三档段控不回来。
     const toggled = await page.evaluate(() => {
-      const cb = document.getElementById('setAgentOn');
-      if (!cb) return false;
-      if (!cb.checked) cb.click();
+      const rows = document.querySelectorAll('#toolsList .tool-row');
+      const poolHead = !!document.getElementById('btnAddModel');
       const save = document.getElementById('btnSettingsSave');
       if (save) save.click();
-      return true;
+      return poolHead ? rows.length : null;   // 0 行也算「打开成功」（全新库就是空池）
     });
     await page.waitForTimeout(800);
     await resetUi(page);
@@ -1152,9 +1156,9 @@ async function observe(pg, sel, opts) {
     await R.checkAsync('[J] FND-13 旧「评审策略三档」段控已移除，改由工具条 #presetBadge 承载（' +
       JSON.stringify(fnd13a.stillThere) + '）',
       fnd13a.stillThere.length === 0 && fnd13a.badge, JSON.stringify(fnd13a));
-    await R.checkAsync('[J] FND-13 开启本地 agent 并保存后，组合入口仍在位且给出可见状态（「' +
+    await R.checkAsync('[J] FND-13 保存设置（工具池 ' + toggled + ' 行）后，组合入口仍在位且给出可见状态（「' +
       fnd13b.badgeTxt + '」）',
-      toggled && fnd13b.stillThere.length === 0 && /组合/.test(fnd13b.badgeTxt), JSON.stringify(fnd13b));
+      toggled !== null && fnd13b.stillThere.length === 0 && /组合/.test(fnd13b.badgeTxt), JSON.stringify({ toggled, ...fnd13b }));
 
     // ---------- 专项：REL-06（前后端版本不一致 → 徽标变黄） ----------
     const verOk = await page.evaluate(() => {
@@ -1469,7 +1473,8 @@ async function clickButtonCase(pg, c, ctxLabel, ctxSel) {
       '已知体验问题（controls-known-issues.json），修复前不阻断发版');
     return;
   }
-  await R.checkAsync('[A2] button#' + c.id + '「' + c.label.slice(0, 14) + '」' + ctxLabel + ' 点击 600ms 内有反馈：' +
+  await R.checkAsync('[A2] button#' + c.id + '「' + c.label.slice(0, 14) + '」' + ctxLabel
+    + ' 点击 ' + (SLOW_IO.has(c.id) ? '2.4s' : '600ms') + ' 内有反馈：' +
     (r.signals.length ? r.signals.join(' + ') : '（无）'),
   ok, ok ? null : ('点击后 600ms 内遮罩/toast/文本/禁用/URL/localStorage 全无变化' + (r.errDelta ? '；且有 pageerror' : '') + '（' + r.how + ' 点击）'));
 }

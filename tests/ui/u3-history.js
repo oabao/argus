@@ -93,7 +93,8 @@ async function openHistory(page) {
   await page.waitForFunction(() => {
     const l = document.getElementById('histList');
     if (!l) return false;
-    return !!l.querySelector('.hist-item') || /还没有历史记录|读取失败/.test(l.textContent || '');
+    // v2.20（T06）：弹窗改名「任务记录」，空态文案随之改成「还没有任务记录」——两种叫法都接受
+    return !!l.querySelector('.hist-item') || /还没有(历史|任务)记录|读取失败/.test(l.textContent || '');
   }, null, { timeout: 15000 });
   await sleep(200);
 }
@@ -235,7 +236,7 @@ const covOf = (meta) => {
       };
     });
     await R.checkAsync('空态：还没有评审时，历史弹窗给出空态文案（不是空白也不是「读取中…」）',
-      empty.hasEmptyClass && /还没有历史记录/.test(empty.text) && !/读取中/.test(empty.text), JSON.stringify(empty));
+      empty.hasEmptyClass && /还没有(历史|任务)记录/.test(empty.text) && !/读取中/.test(empty.text), JSON.stringify(empty));
     await R.checkAsync('空态：提示里说明「怎么才会出现历史记录」（可行动）',
       /加载仓库|查看差异/.test(empty.text), empty.text);
     await R.checkAsync('空态：弹窗本身没塌（宽 ' + empty.w + ' × 高 ' + empty.h + '）',

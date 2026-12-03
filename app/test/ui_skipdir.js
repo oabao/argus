@@ -178,10 +178,17 @@ const skipNote = () => page.evaluate(() => {
   return el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
 });
 
+// v2.19（T03b）：跳过目录从「设置」搬到**生成确认窗**（「本次文件过滤」，按仓库记在服务端）。
+// 入口变成 #btnCostTree；本用例只验证「选择器本身 + 左右联动」，与确认窗其它内容无关，
+// 所以直接触发入口（确认窗不一定能打开：没有评审组合时 #btnGenerate 是置灰的）。
 async function openPicker() {
-  await page.click('#btnSettings');
-  await page.waitForSelector('#settingsMask:not(.hidden)', { timeout: 8000 });
-  await page.click('#btnSetTree');
+  const opened = await page.evaluate(() => {
+    const btn = document.getElementById('btnCostTree');
+    if (!btn) return false;
+    btn.click();          // 打开 #txtSkipDirs 的文件树选择器
+    return true;
+  });
+  if (!opened) throw new Error('找不到「文件树选…」入口（#btnCostTree）');
   await page.waitForSelector('#treeMask:not(.hidden)', { timeout: 8000 });
   await waitFor(() => page.evaluate(() => document.querySelectorAll('#treeList .tree-row').length > 0), 8000);
 }
@@ -190,15 +197,9 @@ async function pickerOk() {
   await waitFor(() => page.evaluate(() => document.getElementById('treeMask').classList.contains('hidden')), 5000);
   await page.waitForTimeout(500);
 }
-async function closeSettings(save) {
-  await page.click(save ? '#btnSettingsSave' : '#btnSettingsCancel');
-  await waitFor(() => page.evaluate(() => document.getElementById('settingsMask').classList.contains('hidden')), 5000);
-  await page.waitForTimeout(300);
-}
-// 选择器是从设置弹窗里打开的：确定之后连设置弹窗一起关掉，否则它会挡住页面上其它按钮
+// 确定后选择器自己会 writeSkipMem + resyncSkipView + 关窗，不需要再关第二层
 async function pickerDone() {
   await pickerOk();
-  await closeSettings(false);
 }
 
 (async () => {
