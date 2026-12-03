@@ -44,33 +44,61 @@ function createMrNoteStore(deps) {
    * @returns {Promise<{ok:boolean, noteId?:number|string, created?:boolean, error?:string}>}
    *   永不抛异常 —— 评论写不进去不该让评审/处置失败（用户要的是平台上的结果，评论只是同步出去的一份）。
    */
+  /**
+   * 把这个 MR 的智鉴评论写成 body。
+   *
+   * v2.20.8（用户诉求「能不能默认显示在最上方，不然多提交几次就被刷没了」）：
+   * GitLab 的 note **没有置顶能力**，唯一的办法是让它的时间戳始终最新 ——
+   * 所以这里改成「**删旧建新**」：先删掉上一次那条，再发一条新的。
+   *
+   * 代价（已知并接受）：noteId 每次都变，如果有人在别处引用了这条评论的锚点链接会失效。
+   * 安全网：删除失败（权限/网络）时**不硬删**，退化成「编辑旧的」——宁可被刷下去，
+   * 也不能出现「旧的没删掉、新的又发一条」的重复评论。
+   */
   async function upsert(projectId, iid, body) {
     const prev = await read(projectId, iid);
-    // 自动带上「第 N 次 · 时间」：多条提交后读者一眼知道这条是不是最新（用户原话「不知道看哪个」）
+    // 「第 N 次 · 时间」：多条提交后读者一眼知道这条是不是最新
     const n = (prev && prev.revisions ? prev.revisions + 1 : 1);
     const text = stripStamp(String(body || '')) + stampLine(n);
-    // 已有 noteId → 先试编辑。GitLab 那边评论被人删了会 404，这时回落到「重建」。
-    if (prev && prev.noteId) {
+
+    // ① 删旧的（有的话）
+    let deleted = false;
+    if (prev && prev.noteId && typeof gitlab.deleteMRNote === 'function') {
+      try {
+        await gitlab.deleteMRNote(projectId, iid, prev.noteId);
+        deleted = true;
+      } catch (e) {
+        // 404 = 本来就没了，等同删除成功；其它错误（权限/网络）→ 退回编辑
+        const msg = String((e && e.message) || '');
+        if (/404|Not Found/i.test(msg)) deleted = true;
+        else log('warn', `删除旧 MR 评论失败（note ${prev.noteId}），改为更新它：` + msg);
+      }
+    }
+
+    // ② 删不掉就更新旧的（退路，保证不会出现两条）
+    if (prev && prev.noteId && !deleted) {
       try {
         await gitlab.editMRNote(projectId, iid, prev.noteId, text);
         await write(Object.assign({}, prev, {
           updatedAt: new Date().toISOString(), edits: (prev.edits || 0) + 1, revisions: n
         }));
-        return { ok: true, noteId: prev.noteId, created: false };
+        return { ok: true, noteId: prev.noteId, created: false, pinned: false };
       } catch (e) {
-        // 404 = 评论被删了：重建；其他错误（网络/权限）也不阻断，直接尝试重建一次
-        log('warn', `编辑 MR 评论失败（note ${prev.noteId}），尝试重建：` + (e && e.message));
+        log('warn', `更新 MR 评论也失败了（note ${prev.noteId}），尝试新建：` + (e && e.message));
       }
     }
+
+    // ③ 建新的（时间戳最新 → 排在最上面）
     try {
       const posted = await gitlab.postMRNote(projectId, iid, text);
       const noteId = (posted && (posted.id || (posted.note && posted.note.id))) || null;
       const row = {
         id: idOf(projectId, iid), projectId: String(projectId), iid: String(iid),
-        noteId, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), edits: 0, revisions: 1
+        noteId, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        edits: prev ? (prev.edits || 0) : 0, revisions: n
       };
       await write(row);
-      return { ok: true, noteId, created: true };
+      return { ok: true, noteId, created: true, pinned: deleted };
     } catch (e) {
       log('error', '创建 MR 评论失败：' + (e && e.message));
       return { ok: false, error: (e && e.message) || '创建 MR 评论失败' };

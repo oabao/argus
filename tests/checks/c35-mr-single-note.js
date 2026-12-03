@@ -244,6 +244,76 @@ function fake(gitlabOpts) {
         gl.calls.every(c => c.api === 'edit') && gl.calls.length > 0, JSON.stringify(gl.calls.map(c => c.api)));
     }
 
+    // ===== P1/P7：置顶 = 删旧建新（GitLab 没有 sticky） =====
+    {
+      const meta = memMeta();
+      const calls = [];
+      let seq = 500;
+      const gl = {
+        async postMRNote(p, i, body) { calls.push({ api: 'post', body }); return { id: ++seq }; },
+        async editMRNote(p, i, id, body) { calls.push({ api: 'edit', id, body }); return { id }; },
+        async deleteMRNote(p, i, id) { calls.push({ api: 'delete', id }); return true; }
+      };
+      const st = createMrNoteStore({ meta, gitlab: gl });
+      await st.upsert('7', '3', '第一次');
+      await st.upsert('7', '3', '第二次');
+      await st.upsert('7', '3', '第三次');
+      const seq2 = calls.map(c => c.api);
+      await R.checkAsync('P1 每次同步都「删旧建新」（时间戳最新 → 永远排在最上面）',
+        JSON.stringify(seq2) === JSON.stringify(['post', 'delete', 'post', 'delete', 'post']),
+        JSON.stringify(seq2));
+
+      // P7：删完再建，任何时刻只有一条
+      const rows = [...meta._m.entries()].filter(([k]) => k.startsWith('mrNote:'));
+      await R.checkAsync('P7 迁移后仍然只有一条记录（不会残留旧 noteId）',
+        rows.length === 1, 'rows=' + rows.length);
+    }
+
+    // P6：删不掉时退化成更新（绝不留两条）
+    {
+      const meta = memMeta();
+      const calls = [];
+      let seq = 700;
+      const gl = {
+        async postMRNote() { calls.push('post'); return { id: ++seq }; },
+        async editMRNote(p, i, id, body) { calls.push('edit'); return { id }; },
+        async deleteMRNote() { throw new Error('403 Forbidden'); }
+      };
+      const st = createMrNoteStore({ meta, gitlab: gl });
+      await st.upsert('8', '1', '第一');
+      const r2 = await st.upsert('8', '1', '第二');
+      await R.checkAsync('P6 删除失败时退化为「更新旧的」（不重复发一条）',
+        JSON.stringify(calls) === JSON.stringify(['post', 'edit']) && r2.ok && r2.pinned === false,
+        JSON.stringify(calls) + ' r=' + JSON.stringify(r2));
+    }
+
+    // ===== P2/P4/P5/P8：进度与状态标记 =====
+    {
+      const bl = require(path.join(APP, 'src/gitlab/backlink'));
+      const running = bl.taskView({ status: 'running', progress: ['(1/4) 检查 drop.go …', '  ✓ 未发现', '(2/4) 检查 drop_stats.go …'] });
+      await R.checkAsync('P2 进行中能看出「第几个文件 / 在做什么」',
+        /第 2\/4 个文件/.test(bl.progressText(running)) && /drop_stats\.go/.test(bl.progressText(running)),
+        bl.progressText(running));
+      await R.checkAsync('P4 说明与检查各占一行（不混成一句）', (() => {
+        const body = bl.noteBody({
+          kind: 'progress', base: 'http://h:1', key: '5c7413ddffa8d5e0', mr: { iid: 1 },
+          progress: { explain: { state: 'done' }, findings: running }
+        });
+        return /AI 说明\*\*：已完成/.test(body) && /AI 检查\*\*：进行中/.test(body);
+      })(), '');
+      await R.checkAsync('P8 顶部有状态徽章（🟡 进行中 / ✅ 完成 / ⚠️ 失败）', (() => {
+        const mk = (kind) => bl.noteBody({ kind, base: 'http://h:1', key: '5c7413ddffa8d5e0', mr: { iid: 1 }, reason: 'x' });
+        return /🟡/.test(mk('progress')) && /✅/.test(mk('done')) && /⚠️/.test(mk('failed'));
+      })(), '');
+      await R.checkAsync('P5 深链带 jobId（点进去定位到那次任务）',
+        /#\/review\/5c7413ddffa8d5e0\?jobs=job-abc/.test(bl.noteBody({
+          kind: 'progress', base: 'http://h:1', key: '5c7413ddffa8d5e0', mr: { iid: 1 }, jobId: 'job-abc',
+          progress: { findings: running }
+        })), '');
+      await R.checkAsync('空态：没有任何进度数据时不显示空进度块',
+        !/AI 说明|AI 检查/.test(bl.noteBody({ kind: 'done', base: 'http://h:1', key: '5c7413ddffa8d5e0', mr: { iid: 1 }, findings: { total: 0 } })), '');
+    }
+
     // ===== 接线审计：往 MR 写评论的地方必须走 mrNoteStore，不许再直接 postMRNote =====
     {
       const src = fs.readFileSync(path.join(APP, 'src/http/api.js'), 'utf8');

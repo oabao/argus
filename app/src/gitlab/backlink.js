@@ -55,6 +55,57 @@ function reviewUrl(base, key, opts) {
  * @param {object} o  { kind:'started'|'done'|'failed', base, key, jobId, mr:{iid}, findings?:{total,bySeverity,open}, reason?:string }
  * @returns {string}
  */
+// 状态图标：一眼能看出「跑完了没」，不必读文字
+const ICON = { done: '✅', running: '🟡', queued: '⏳', failed: '⚠️', skipped: '⏭️' };
+
+/**
+ * 把队列里的任务记录压成评论用的一行（v2.20.8）。
+ * 用户诉求：「gitlab 上能不能有个进度说明，比如说进行中或者已完成这些」
+ * @returns {{state:string, step?:string, doing?:string, label?:string}|null}
+ */
+function taskView(job) {
+  if (!job) return null;
+  const st = String(job.status || '');
+  const prog = Array.isArray(job.progress) ? job.progress : [];
+  // 取「最近一条 (i/n) 步骤行」，这样进度数字是当前值而不是最早那条
+  const stepLine = [...prog].reverse().find((l) => /^\(\d+\/\d+\)/.test(String(l).trim())) || '';
+  const m = /^\((\d+)\/(\d+)\)\s*(.*)$/.exec(String(stepLine).trim());
+  const state = st === 'running' ? 'running'
+    : (st === 'done' ? 'done' : ((st === 'failed' || st === 'canceled') ? 'failed' : 'queued'));
+  return {
+    state,
+    label: job.label || '',
+    step: m ? `${m[1]}/${m[2]}` : '',
+    doing: m ? String(m[3]).replace(/…+$/, '').trim() : ''
+  };
+}
+
+/** 一行进度文案（给评论正文用）。 */
+function progressText(t) {
+  if (!t || !t.state) return '';
+  if (t.state === 'done') return '已完成';
+  if (t.state === 'failed') return '未能完成';
+  if (t.state === 'queued') return '排队中';
+  return t.step ? `进行中（第 ${t.step} 个文件${t.doing ? '：' + t.doing : ''}）` : '进行中…';
+}
+
+/**
+ * 评论正文（Markdown）。
+ *
+ * v2.20.8（用户诉求）：「gitlab 上能不能有个进度说明，比如说进行中或者已完成这些，
+ *   然后深链到平台可以看到进度，就像手动点过生成 AI 说明和运行 AI 检查那样」
+ *
+ * @param {object} o
+ *   kind      'started' | 'progress' | 'done' | 'failed'
+ *   base      publicBaseUrl（拼深链）
+ *   key       评审 key
+ *   jobId     可选，深链里带 ?jobs=<id> 便于定位那次任务
+ *   mr        { iid }
+ *   findings  { total, bySeverity:{blocker,major,minor,info}, open }
+ *   progress  { explain?: TaskView, findings?: TaskView }
+ *   reason    失败原因
+ * @returns {string}
+ */
 function noteBody(o) {
   const x = o || {};
   const link = reviewUrl(x.base, x.key, { jobId: x.jobId });
@@ -65,34 +116,65 @@ function noteBody(o) {
   if (link) where = `[在智鉴 Argus 中查看本次评审](${link})`;
   else if (rawBase) where = `（\`gitlab.publicBaseUrl\` 填的是 \`${rawBase.slice(0, 60)}\`，不是 http:// 或 https:// 开头的地址，暂时拼不出链接）`;
   else where = '（未配置 `gitlab.publicBaseUrl`，暂无回链 —— 填好后新触发的评审会自动带上链接）';
+
   const sev = (x.findings && x.findings.bySeverity) || {};
   const line = x.findings
     ? `共 ${x.findings.total} 条发现：阻塞 ${sev.blocker || 0} · 严重 ${sev.major || 0} · 一般 ${sev.minor || 0} · 提示 ${sev.info || 0}` +
       `（待处理 ${x.findings.open || 0}）`
     : '';
-  if (x.kind === 'started') {
-    return [
-      '**【智鉴 Argus】已开始 AI 评审**',
-      '',
-      `> MR !${(x.mr && x.mr.iid) || ''} 的 AI 评审已入队/进行中，完成后本评论会更新为结论（不会另发新评论）。`,
-      '',
-      where
-    ].join('\n');
+
+  // ---- 进度块：说明 / 检查 各一行 ----
+  // 为什么分两行而不合成一句：两个任务独立跑，合成会出现「说明完成但检查还在第 1 个文件」
+  // 这种自相矛盾的描述；分开写用户能直接看出哪一半还没好。
+  const pg = x.progress || {};
+  const rows = [];
+  for (const pair of [['explain', 'AI 说明'], ['findings', 'AI 检查']]) {
+    const t = pg[pair[0]];
+    if (!t || !t.state) continue;
+    rows.push(`- ${ICON[t.state] || '•'} **${pair[1]}**：${progressText(t)}`);
   }
+  const progressBlock = rows.join('\n');
+
   if (x.kind === 'failed') {
     return [
-      '**【智鉴 Argus】AI 评审未能完成**',
+      '**【智鉴 Argus】AI 评审未能完成** ⚠️',
       '',
       `> ${String(x.reason || '未知原因').slice(0, 300)}`,
+      ...(progressBlock ? ['', progressBlock] : []),
       '',
       where
     ].join('\n');
   }
+  if (x.kind === 'started') {
+    return [
+      '**【智鉴 Argus】已开始 AI 评审** 🟡',
+      '',
+      `> MR !${(x.mr && x.mr.iid) || ''} 已入队，完成后本评论会更新为结论。`,
+      ...(progressBlock ? ['', progressBlock] : []),
+      '',
+      where
+    ].join('\n');
+  }
+  if (x.kind === 'progress') {
+    return [
+      '**【智鉴 Argus】AI 评审进行中** 🟡',
+      '',
+      progressBlock || '> 正在处理…',
+      '',
+      where
+    ].join('\n');
+  }
+  // done
+  const anyRunning = ['explain', 'findings'].some((k) => pg[k] && pg[k].state === 'running');
+  const title = anyRunning
+    ? '**【智鉴 Argus】AI 评审部分完成** 🟡'
+    : '**【智鉴 Argus】AI 评审完成** ✅';
   return [
-    '**【智鉴 Argus】AI 评审完成**',
+    title,
     '',
     `> ${line || '本次没有产出发现。'}`,
     '> AI 发现仅辅助判断，采纳 / 驳回由评审人决定。',
+    ...(progressBlock ? ['', progressBlock] : []),
     '',
     where
   ].join('\n');
@@ -156,4 +238,4 @@ function onOff(v, dflt) {
   return dflt;
 }
 
-module.exports = { normalizeBase, homeUrl, reviewUrl, noteBody, badgeTemplate, shouldTrigger, onOff, DEFAULT_ON_ACTIONS, KEY_RE, BADGE_NAME };
+module.exports = { noteBody, taskView, progressText, normalizeBase, homeUrl, reviewUrl, noteBody, badgeTemplate, shouldTrigger, onOff, DEFAULT_ON_ACTIONS, KEY_RE, BADGE_NAME };

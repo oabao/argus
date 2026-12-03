@@ -126,6 +126,12 @@ function createGitlab(cfg) {
       body: { body: String(body || '').slice(0, 1000000) }
     });
   }
+  // v2.20.8：删掉自己那条评论（「置顶」的实现方式是删旧建新 —— GitLab 没有 sticky）
+  async function deleteMRNote(projectId, mrIid, noteId) {
+    return call(`/api/v4/projects/${encodeURIComponent(projectId)}/merge_requests/${encodeURIComponent(mrIid)}/notes/${encodeURIComponent(noteId)}`, {
+      method: 'DELETE'
+    });
+  }
   // MR 回链：把「已开始评审」那条评论改写成结论（不新增评论，见 gitlab/backlink.js §③）
   async function editMRNote(projectId, mrIid, noteId, body) {
     return call(`/api/v4/projects/${encodeURIComponent(projectId)}/merge_requests/${encodeURIComponent(mrIid)}/notes/${encodeURIComponent(noteId)}`, {
@@ -158,7 +164,7 @@ function createGitlab(cfg) {
   // 幂等键：同一 MR 的同一头提交只触发一次自动评审
   function idempotencyKey(ev) { return `mr-${ev.projectId}-${ev.iid}-${ev.lastCommit || 'na'}`; }
 
-  return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, getProject, postMRNote, editMRNote, verifyWebhook, idempotencyKey };
+  return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, getProject, postMRNote, editMRNote, deleteMRNote, verifyWebhook, idempotencyKey };
 }
 
 module.exports = { createGitlab, setGitlabTimeoutMs, getGitlabTimeoutMs };

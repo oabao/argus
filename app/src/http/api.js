@@ -1843,10 +1843,9 @@ function createApi(deps) {
 
         // 评论要「先发一条、完成后编辑成结论」：这里先占住 noteId，拿不到就照常评审（链接仍可用）
         const base = (config.gitlab && config.gitlab.publicBaseUrl) || '';
-        // v2.20.4：「只留一条」—— upsert 会复用该 MR 已有的那条评论（有则 edit、无则 post）。
-        // 失败不阻断评审（GitLab 不可写时平台上照常能看结果），upsert 内部已吞异常并记日志。
-        const kicked = await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({ kind: 'started', base, key, mr }));
-        const noteId = (kicked && kicked.noteId) || null;
+        // 评论改到「入队之后」再发（v2.20.8）：这样能带上 jobId，
+        // 深链点进去直接定位到这次任务，而不是只打开这份评审。
+        let noteId = null;
 
         const jobs = [];
         const failures = [];
@@ -1940,6 +1939,30 @@ function createApi(deps) {
         }
         const primary = jobs[jobs.length - 1];
         for (const j of jobs) stampOwner(j.id, 'gitlab-webhook');
+        // v2.20.8：入队后再发评论 —— 能带上 jobId + 各任务的初始状态（排队中）。
+        // 之后每跑完一个任务，收尾钩子会再更新一次（删旧建新，保持最前）。
+        try {
+          const progress = await (async () => {
+            const out = {};
+            for (const j of jobs) {
+              const job = await queue.get(j.id);
+              const tv = backlink.taskView(job);
+              if (tv) out[j.type === 'generate' ? 'explain' : 'findings'] = tv;
+            }
+            return out;
+          })();
+          const kicked = await mrNoteStore.upsert(mr.projectId, mr.iid, backlink.noteBody({
+            kind: 'started', base, key, mr, jobId: primary.id, progress
+          }));
+          noteId = (kicked && kicked.noteId) || null;
+        } catch (e) {
+          // 评论写不进去不影响评审（平台上照常能看结果）
+          try {
+            if (runlog && typeof runlog.write === 'function') {
+              runlog.write({ kind: 'api', level: 'warn', path: '/api/webhook/gitlab', status: 200, actor: 'gitlab-webhook', res: '回链评论写入失败：' + e.message });
+            }
+          } catch (e2) { /* silent-ok: 日志失败不影响评审 */ }
+        }
         await metaRepoPut('webhookSeen', {
           id: idem, at: new Date().toISOString(), key: primary.key, jobId: primary.id,
           jobs, noteId, base, projectId: mr.projectId, iid: mr.iid, state: 'done'
@@ -3580,18 +3603,45 @@ function createApi(deps) {
       return { ok: true, skipped: true, reason: '这份产物不是 MR 评审，无需同步' };
     }
     const fsum = findingsSummary(ensureStoreShape(store));
-    const ar = (config.gitlab && config.gitlab.autoReview) || {};
+    // v2.20.8：带上「说明 / 检查」各自的进度，让 GitLab 上能看出跑到哪一步了
+    const progress = await taskProgressOf(key);
     const body = backlink.noteBody({
       kind: x.ok === false ? 'failed' : 'done',
       base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
       key, mr: { iid: mrOf.iid },
       reason: x.reason,
-      findings: fsum && fsum.total ? fsum : null
+      findings: fsum && fsum.total ? fsum : null,
+      progress
     });
     const r = await mrNoteStore.upsert(mrOf.projectId, mrOf.iid, body);
     return r.ok
       ? { ok: true, edited: !r.created, noteId: r.noteId }
       : { ok: false, error: r.error };
+  }
+
+  /**
+   * v2.20.8：取这份评审里「说明」「检查」最近一次任务，压成评论用的状态。
+   * 用户诉求：「gitlab 上能不能有个进度说明，比如说进行中或者已完成这些」
+   * 取不到就返回空对象 —— 评论退化成只有结论，不显示空进度。
+   */
+  async function taskProgressOf(key) {
+    const out = {};
+    try {
+      if (!queue || typeof queue.listByKey !== 'function') return out;
+      const rows = await queue.listByKey(key);
+      const pick = (type) => {
+        const list = (rows || []).filter(j => j && j.type === type);
+        // 优先「正在跑」的那条，否则取最新一条
+        const running = list.find(j => j.status === 'running');
+        if (running) return running;
+        return list.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || null;
+      };
+      const t1 = backlink.taskView(pick('generate'));
+      const t2 = backlink.taskView(pick('findings'));
+      if (t1) out.explain = t1;
+      if (t2) out.findings = t2;
+    } catch (e) { /* silent-ok: 进度取不到不影响结论同步 */ }
+    return out;
   }
 
   /**
