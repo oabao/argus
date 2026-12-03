@@ -48,7 +48,9 @@ const LEGACY = [
   // v2.20（回链）：配置解析（行内数组）与开关布尔口径 —— explain:false / onActions 曾静默失效
   'config_parse_test.js',
   // v2.20.2：说明正文清洗 —— agent 的 DSML 工具轨迹曾被当成说明渲染给用户
-  'explain_clean_trace_test.js'
+  'explain_clean_trace_test.js',
+  // v2.20.3：MR 增量提交的前提 —— 本地分支必须跟上远端（否则新 hunkId 永远「不存在」）
+  'ensure_branch_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

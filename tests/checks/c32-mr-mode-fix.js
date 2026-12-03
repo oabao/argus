@@ -194,6 +194,14 @@ function callOf(api) {
       !!impStore && impStore.base === 'main' && impStore.target === 'feature',
       'status=' + imp.status + ' base=' + JSON.stringify(impStore && impStore.base) + ' target=' + JSON.stringify(impStore && impStore.target));
 
+    // v2.20.3：webhook 现在按 diff 指纹判「有没有变化」。上面 /api/gitlab/import 已用同一份 diff
+    // 建了产物 → 指纹相同 → 按设计跳过（这正是「只改描述不重跑」的预期行为）。
+    // 所以这里换一个**确实有新增改动**的 MR 现场（真实 GitLab 上 push 后 diff 就是会变），
+    // 用来继续验 base/target 方向。
+    // v2.20.3：webhook 现在按 diff 指纹判「有没有变化」。上面 /api/gitlab/import 已用同一份 diff
+    // 建过产物，指纹相同 → 按设计跳过。这里先把它删掉，模拟「这个 MR 平台还没评审过」，
+    // 才能验到 webhook 的 base/target 方向（F2 的原意）。
+    try { fs.unlinkSync(path.join(dataDir, 'reviews', (imp.json() || {}).key + '.json')); } catch (e) { /* 忽略 */ }
     const wh = await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request', object_attributes: { action: 'open', iid: '1' } });
     const whJob = jobs.find(j => j.type === 'findings');
     await R.checkAsync('F2 webhook 自动评审 base=target_branch(main)、target=source_branch(feature)',

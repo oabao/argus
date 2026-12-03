@@ -130,7 +130,11 @@ function badgeTemplate(base) {
  * 默认只认 open / reopen —— update 太吵：改描述、加标签、改目标分支都会发 update，
  * 每次都跑一遍评审既费钱又没新增信息（真正改了代码会有新的 lastCommit，幂等键也随之变化）。
  */
-const DEFAULT_ON_ACTIONS = Object.freeze(['open', 'reopen']);
+// v2.20.3：默认把 update 也放进来 —— 「推代码」发的正是 update。
+// 真正的门槛移到「diff 指纹有没有变」：改描述/加标签指纹不变 → 不跑（零成本）；
+// 推了新改动 → 指纹变 → 只补新出现的那几处。
+// 这一条是用户实测纠正的：之前默认 [open, reopen]，推了新文件平台完全不动。
+const DEFAULT_ON_ACTIONS = Object.freeze(['open', 'update', 'reopen']);
 function shouldTrigger(action, onActions) {
   const a = String(action || '');
   const list = Array.isArray(onActions) && onActions.length ? onActions : DEFAULT_ON_ACTIONS;

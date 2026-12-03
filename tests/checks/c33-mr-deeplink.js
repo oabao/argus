@@ -19,7 +19,7 @@ const APP = path.join(ROOT, 'app');
 const { createApi } = require(path.join(APP, 'src/http/api'));
 const { createArtifactStore } = require(path.join(APP, 'src/storage/artifactStore'));
 const { createLlm } = require(path.join(APP, 'src/engine/llm'));
-const { parseUnifiedDiff, decorateHunks } = require(path.join(APP, 'src/core/diffparse'));
+const { parseUnifiedDiff, decorateHunks, fingerprintOf } = require(path.join(APP, 'src/core/diffparse'));
 const { storeKey } = createArtifactStore(null, fs.mkdtempSync(path.join(os.tmpdir(), 'argus-c33-probe-')));
 
 const R = createRunner('MR 回链 + webhook 自动评审补全（A2/A3/A6/A9/A10/A11/A12）');
@@ -115,18 +115,25 @@ function fakeGitlab(opts = {}) {
   };
 }
 
-function seedStore(artifacts, findings) {
+function seedStore(artifacts, findings, opts) {
+  const withFp = !opts || opts.fingerprint !== false;
   const repoId = 'gitlab-mr:7!3';
   const key = storeKey(repoId, 'main', 'feature');
+  const files = decorateHunks(parseUnifiedDiff(DIFF_TEXT));
+  const hunkIds = files.flatMap(f => f.hunks.map(h => h.id));
   const store = {
     repo: repoId, base: 'main', target: 'feature',
     mr: { projectId: '7', iid: '3', title: 'Add drop' },
-    contexts: {}, hunks: {}, threads: {}, md: '', meta: { model: 'm', generatedAt: '2026-12-03T00:00:00Z' },
+    contexts: {}, hunks: {}, threads: {}, md: '',
+    // v2.20.3：真实产物 meta 一定带 diffFingerprint（生成时写入）。
+    // 不带的话新逻辑会判「指纹变了」—— 那不是「已评审完」的真实状态，会误导用例。
+    meta: Object.assign({ model: 'm', generatedAt: '2026-12-03T00:00:00Z' },
+      withFp ? { diffIds: hunkIds, diffFingerprint: fingerprintOf(hunkIds) } : {}),
     // 产物里 findings 是「按 hunkId 分组」的形状：{ [hunkId]: Finding[] }
     findings: findings && findings.length ? { hunkA: findings } : {},
     comments: {}
   };
-  for (const f of decorateHunks(parseUnifiedDiff(DIFF_TEXT))) {
+  for (const f of files) {
     for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: h.header, diffText: h.diffText, lines: (h.lines || []).length };
   }
   artifacts.saveReview(key, store);
@@ -255,8 +262,11 @@ const F = [
       const call = callOf(api);
       const r = await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
       const j = r.json() || {};
-      await R.checkAsync('A10a 默认配置下 update 事件不自动重评审（避免描述改动刷支出）',
-        r.status === 200 && jobs.length === 0 && (j.ignored === true),
+      // v2.20.3：默认已把 update 放进 onActions（推代码发的就是 update），
+      // 「改描述不刷支出」改由 diff 指纹把关 —— 这里没有既有产物（首次），所以会正常评审。
+      // 「只改描述不重跑」由 c34 的 C4 专门覆盖（那里 seed 了产物 + 指纹）。
+      await R.checkAsync('A10a 首次收到 update 事件（无既有产物）会正常评审，不被 action 一刀切挡掉',
+        r.status === 200 && jobs.length > 0,
         'status=' + r.status + ' jobs=' + jobs.length + ' resp=' + JSON.stringify(j).slice(0, 160));
     }
     {
@@ -320,13 +330,16 @@ const F = [
       const gl = fakeGitlab({ repoDir: repo.dir });
       const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-c33-done-'));
       const artifacts = createArtifactStore(null, dataDir);
-      const key = seedStore(artifacts, F);
+      // A3 验的是「评论被编辑成结论」，不是增量判定：这里让产物不带指纹，
+      // 等价于「这次是首次评审」（webhook 会正常建评论），跑完再回调 review-done。
+      const key = seedStore(artifacts, F, { fingerprint: false });
       const built = buildApi({
         gitlab: gl, dataDir, artifacts,
         config: { gitlab: { publicBaseUrl: 'http://10.0.0.9:8799', autoReview: { explain: true } } }
       });
       const call = callOf(built.api);
-      await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+      const whResp = await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+      if (process.env.C33_DEBUG) console.log('DBG A3 webhook=' + (whResp.body || ''));
       const postsBefore = gl.notes.filter(n => n.api === 'post');
       // 模拟评审跑完：通知 hook（真实链路是 run-all 结束时回调，这里直接调同一入口）
       const r = await call('POST', '/api/webhook/gitlab/review-done', { key, jobId: 'job-x', projectId: '7', iid: '3' });

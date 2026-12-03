@@ -1731,8 +1731,10 @@ function createApi(deps) {
         }
       }
       if (!['open', 'update', 'reopen'].includes(ev.action)) return json(res, 200, { ok: true, ignored: true });
-      // v2.20（回链）：默认只认 open/reopen —— update 太吵（改描述、加标签都会发），
-      // 真改了代码会有新的 lastCommit，幂等键随之变化，所以「代码变了」不会漏评审。
+      // v2.20（回链）：onActions 决定「哪些事件**允许**触发」，不等于「一定触发」。
+      // v2.20.3（增量）：update 太吵（改描述、加标签都发），但推代码也发 update ——
+      //   只按 action 滤会把「真增量」一起挡掉（用户实测：推了新文件，平台完全不动）。
+      //   所以 update 放行，真正的门槛交给下面的「头提交指纹有没有变」。
       const ar = (config.gitlab && config.gitlab.autoReview) || {};
       if (!backlink.shouldTrigger(ev.action, ar.onActions)) {
         return json(res, 200, { ok: true, ignored: true, reason: `action=${ev.action} 不在 autoReview.onActions 内` });
@@ -1750,11 +1752,48 @@ function createApi(deps) {
         const repoId = mrRepoId(mr.projectId, mr.iid);
         const key = storeKey(repoId, mr.targetBranch, mr.sourceBranch);
         let store = await loadStore(key) || { repo: repoId, base: mr.targetBranch, target: mr.sourceBranch, hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
+
+        // ---- v2.20.3：增量判定（复用页面上已有的 staleInfo，不另造逻辑） ----
+        // 三件事一次算出来：
+        //   · changed   —— diff 指纹变没变（改描述 → 指纹不变 → 不跑，零成本）
+        //   · missing   —— 新出现的改动（要补说明的正是这几处）
+        //   · orphan    —— 已消失的改动（产物里的孤儿说明要清掉）
+        // 判「变了」用指纹而不是 lastCommit：GitLab 的 update 事件在改描述时 lastCommit 也不变，
+        // 但更稳的判据还是 diff 内容本身（force push / 等价改写都能覆盖）。
+        const stale = staleInfo(store, files);
+        const isIncremental = stale.hasMeta;
         store.mr = mr;
         store.contexts = {};
         for (const f of files) for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
         store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: 0, at: new Date().toISOString() };
+
+        // 已有产物，但「没有新出现的改动」→ 这次 update 只是改描述/标签，什么都不做。
+        // 为什么不用 stale.changed 单独判：changed 要求**两边都有指纹**（历史产物没指纹时为 false），
+        // 光看它会漏掉「老产物 + 后来推了新改动」这种常见情况。真正的语义是 missing 为空：
+        //   · 改描述   → 当前 diff 与上次生成时一致 → missing=[] → 跳过
+        //   · 推了代码 → 新改动没有对应说明 → missing 非空 → 增量
+        // missing 的判据是「当前每个 hunk 在 store.hunks 里有没有说明」，这才是用户关心的「有没有东西要生成」。
+        if (isIncremental && stale.missingCount === 0 && stale.orphanCount === 0) {
+          await saveStore(key, store);          // 只更新 mr 元信息（标题可能变了），不动说明
+          await metaRepoPut('webhookSeen', {
+            id: idem, at: new Date().toISOString(), key, state: 'done',
+            note: 'diff 指纹未变（仅描述/标签变化），不重跑'
+          });
+          return json(res, 200, { ok: true, unchanged: true, key, reason: 'diff 指纹未变' });
+        }
+        // 已消失的改动：把它们的说明从产物里剪掉（与 /api/diff 剪枝同口径），否则界面会留着幽灵说明
+        if (stale.orphanCount) {
+          for (const id of stale.orphan) {
+            delete store.hunks[id];
+            delete store.contexts[id];
+            delete store.threads[id];
+            if (store.findings) delete store.findings[id];
+          }
+        }
         await saveStore(key, store);
+
+        // 增量时只补 missing（空数组=没有新改动，说明侧可以不跑，但检查照跑）
+        const missingIds = (isIncremental && stale.missingCount) ? stale.missing.slice() : null;
 
         // ---- 做什么：说明 + 检查（用户诉求「创建 MR 时自动生成 AI 说明 + 运行 AI 检查」） ----
         // 用 trigger 而不是直插队列：组合（preset）展开、失效校验、MR 拉源码、runConfig 快照
@@ -1785,6 +1824,8 @@ function createApi(deps) {
         const common = { mr: mrRef, confirmCost: true, via: 'webhook' };
         if (presetRef) common.preset = presetRef;
         else if (ar.mode === 'parallel') common.mode = 'parallel';
+        // 增量：只补新出现的改动（与页面「重建这 N 处」同一套 hunkIds 语义）
+        if (missingIds && missingIds.length) common.hunkIds = missingIds;
 
         // 工具池为空（没配模型 / 没装配组合）时，trigger 会在「拉源码」以外的环节就拒掉，
         // 而 MR diff 我们手上已经有了 —— 这种情况直接按最朴素的方式入队检查（v2.19 之前的行为），
@@ -1817,7 +1858,9 @@ function createApi(deps) {
             if (r && r.ok && r.activeJob) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有任务在跑（${r.activeJob.id}）`); return; }
             failures.push({ type, error: (r && r.error) || '入队失败' });
           };
-          if (wantExplain) take('generate', await trigger.triggerExplain(Object.assign({ force: true }, common), webhookCtx));
+          // 增量且没有新增改动 → 说明侧不必跑（检查仍要跑：代码可能只是「改内容」而非「加改动」）
+          const needExplain = wantExplain && !(missingIds && missingIds.length === 0);
+          if (needExplain) take('generate', await trigger.triggerExplain(Object.assign({ force: true }, common), webhookCtx));
           take('findings', await trigger.triggerFindings(Object.assign({ force: true }, common), webhookCtx));
         }
         // 判定失败的标准是「**确实失败了**」（failures 非空），而不是「没有新任务」：

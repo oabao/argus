@@ -52,8 +52,12 @@ ok('C7 真布尔照常', backlink.onOff(false, true) === false && backlink.onOff
 ok('C8 没配 → 用默认值', backlink.onOff(undefined, true) === true && backlink.onOff('', false) === false);
 
 // ---- ③ 触发动作判定 ----
-ok('C9 默认动作不含 update（改描述不该重评审）',
-  backlink.shouldTrigger('update', undefined) === false && backlink.shouldTrigger('open', undefined) === true);
+// v2.20.3：默认已纳入 update —— 推代码发的就是 update，光按 action 滤会把真增量挡掉。
+// 「改描述不重跑」改由 diff 指纹/missing 判定（见 c34 的 C4）。
+ok('C9 默认动作包含 open/update/reopen（推代码 = update 必须放行）',
+  backlink.shouldTrigger('update', undefined) === true &&
+  backlink.shouldTrigger('open', undefined) === true &&
+  backlink.shouldTrigger('reopen', undefined) === true);
 ok('C10 配了行内数组后 update 也能触发',
   backlink.shouldTrigger('update', cfg.gitlab.autoReview.onActions) === false &&
   backlink.shouldTrigger('update', ['open', 'update']) === true);

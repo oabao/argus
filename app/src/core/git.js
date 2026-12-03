@@ -155,14 +155,50 @@ function isSafeRef(repo, ref) {
 function ensureLocalBranch(repo, branch) {
   const name = String(branch == null ? '' : branch).trim();
   if (!name || name.startsWith('-')) return false;
-  try { runGit(repo, ['rev-parse', '--verify', '--quiet', 'refs/heads/' + name]); return true; }
+  const refs = 'refs/heads/' + name;
+  const remoteRef = 'refs/remotes/origin/' + name;
+  let hasLocal = false;
+  try { runGit(repo, ['rev-parse', '--verify', '--quiet', refs]); hasLocal = true; }
   catch (e) { /* silent-ok: 本地分支不存在是常态，往下尝试从远端跟踪分支建 */ }
-  try { runGit(repo, ['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/' + name]); }
-  catch (e) { return false; }  // 远端引用也不存在 → 该分支确实拉不到
-  try {
-    runGit(repo, ['branch', '--track', name, 'origin/' + name]);
-    return true;
-  } catch (e) { return false; }
+  let hasRemote = false;
+  try { runGit(repo, ['rev-parse', '--verify', '--quiet', remoteRef]); hasRemote = true; }
+  catch (e) { /* silent-ok: 远端没有该分支 = 确实拉不到，由调用方按 bad(502) 处理 */ }
+
+  if (!hasRemote) return hasLocal;   // 只有本地分支：能用，没什么可对齐的
+
+  // v2.20.3（MR 增量提交）：本地分支存在时**必须跟上远端**。
+  // 之前这里见到本地分支就直接 return true，于是 MR 推了新提交后本地还指在旧 commit，
+  // `git diff base...target` 算出来的是旧 diff —— 新 hunkId 在本地根本不存在，
+  // 表现就是「这些改动已经不存在了，请刷新差异」，增量评审永远跑不起来。
+  //
+  // 安全性：只用 --ff-only 快进，绝不强推/重置。
+  //   · 本地落后 → 快进（正是要的效果）
+  //   · 已同步   → 空操作
+  //   · 本地有独占提交（分叉）→ ff-only 失败，**保持本地不动**并返回 true（别抹掉本地提交，
+  //     也别让调用方误以为分支不可用 —— 评审用本地那份可能不是最新，但那是用户自己造成的分叉）
+  if (!hasLocal) {
+    try {
+      runGit(repo, ['branch', '--track', name, 'origin/' + name]);
+      return true;
+    } catch (e) { return false; /* 建跟踪分支失败 = 分支不可用，如实返回 */ }
+  }
+  // 只做「指针快进」，不用 checkout / merge：
+  //   · 这里绝不能切换当前工作区分支（clone 下来默认停在 main，评审期间不该动它）
+  //   · merge --ff-only 只作用于**当前分支**，对 feature 指针无效（踩过：命令成功但不生效）
+  // 判据：本地是远端的祖先 → 快进；已是同一个 → 空操作；分叉 → 不动。
+  // 上面两次 rev-parse 已确认两个引用都存在，这里直接取 sha（不会失败）
+  const localSha = runGit(repo, ['rev-parse', '--verify', refs]).trim();
+  const remoteSha = runGit(repo, ['rev-parse', '--verify', remoteRef]).trim();
+  if (localSha && remoteSha && localSha !== remoteSha) {
+    let isAncestor = false;
+    try { runGit(repo, ['merge-base', '--is-ancestor', localSha, remoteSha]); isAncestor = true; }
+    catch (e) { /* silent-ok: 非零退出 = 不是祖先（本地有独占提交），按设计不动本地指针 */ }
+    if (isAncestor) {
+      try { runGit(repo, ['update-ref', refs, remoteSha, localSha]); }
+      catch (e) { /* silent-ok: 快进失败就保持旧指针，评审仍能跑（只是可能不是最新） */ }
+    }
+  }
+  return true;
 }
 
 // 文件行内容（带内存缓存），供前端「展开上下文」使用
