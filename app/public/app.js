@@ -497,7 +497,9 @@
   // 浏览器出于安全拿不到本地目录的绝对路径（file input 只给文件名），所以由本机服务端浏览磁盘代劳
   let fsTarget = 'workspace';      // 'workspace' | 'repo' | 'site'（v2.5 新增站点目录）
   let fsCurPath = '';              // 当前浏览的绝对路径
-  let fsParentPath = null;         // 上一级（null = 已在起点，禁用「↑ 上级」）
+  // 上一级：undefined = 还没探测（打开弹窗 / 刚开始读）；null = 服务端明确说没有上级（磁盘最上层）；
+  // 字符串 = 可以上到那一级。这三态要分开，否则「还没读」会被当成「已在最上层」而静默无反馈。
+  let fsParentPath = undefined;
   const fsInput = () => $(fsTarget === 'repo' ? 'repoPath' : (fsTarget === 'site' ? 'siteDir' : 'workspacePath'));
   const fsHint = msg => { $('fsHint').textContent = msg || ''; };
   const joinPath = (base, name) => (base.endsWith('/') || base.endsWith('\\') ? base : base + '/') + name;
@@ -516,9 +518,15 @@
       const r = await api('/api/fs/browse?path=' + encodeURIComponent(p || ''));
       if (r.error) { fsHint(r.error); return; }   // 服务端对不可读目录返回 200 + error，不清空当前路径
       fsCurPath = r.path || '';
-      fsParentPath = r.parent || null;
+      // v2.22.2：不能用 `r.parent || null` —— `''`（根目录）和「没有这个字段」都会变成 null，
+      // 于是「已经在最上层」和「还没读到」共用同一个值，按钮被禁用后点击没有反馈（u5 A2 抓到的死控件）。
+      fsParentPath = Object.prototype.hasOwnProperty.call(r, 'parent') && r.parent ? r.parent : null;
       $('fsCur').textContent = fsCurPath || '（请选择目录）';
-      $('fsUp').disabled = !fsParentPath;
+      // 禁用是「真实用户点不到」；但禁用态必须**把原因写在按钮上**，否则用户只会觉得「点了没反应」。
+      // 三态：undefined = 还没探测（不禁用，点了提示稍候）／null = 已在最上层（禁用 + title 说明）／字符串 = 可上。
+      $('fsUp').disabled = fsParentPath === null;
+      $('fsUp').title = fsParentPath === null ? '已经在磁盘最上层，没有更上一级了'
+        : (fsParentPath === undefined ? '正在读取目录…' : '返回上一级：' + fsParentPath);
       $('fsList').innerHTML = (r.entries || []).length
         ? (r.entries || []).map(e =>
             '<div class="fs-item" data-path="' + esc(e.path) + '" title="' + esc(e.path) + '">' +
@@ -554,6 +562,7 @@
     $('fsTitle').textContent = fsTarget === 'repo' ? '选择本地仓库目录'
       : (fsTarget === 'site' ? '选择站点工作目录' : '选择代码克隆目录');
     $('fsNewName').value = '';
+    fsParentPath = undefined;    // v2.22.2：换了目标目录，上一轮的 parent 不能留
     fsHint('');
     openModal($('fsMask'));
     fsBrowse(fsInput().value.trim());   // 空值 → 服务端返回盘符 / 根目录起点
@@ -562,7 +571,13 @@
   $('btnPickRepo').addEventListener('click', () => openFsPicker('repo'));
   $('fsClose').addEventListener('click', closeFsPicker);
   $('fsCancel').addEventListener('click', closeFsPicker);
+  // v2.22.2：两个必须同时成立的点，u5 A2 的「死控件棘轮」抓到了第 2 条：
+  //   ① 真在磁盘最上层时给出提示，而不是「点了什么都不发生」；
+  //   ② **探测还没回来**（fsParentPath 仍是初始的 null）时也不能静默 return ——
+  //      注意 `!fsParentPath` 把这两种情况混成了一种，所以看起来「有提示」其实常常没提示。
+  //      用 undefined 表示「还不知道」（初始值 / 打开弹窗后还没翻过目录），null 表示「服务端说没有上级」。
   $('fsUp').addEventListener('click', () => {
+    if (fsParentPath === undefined) { fsHint('正在读取目录，请稍候再点'); return; }
     if (!fsParentPath) { fsHint('已经在磁盘最上层，没有更上一级了'); return; }
     fsHint('正在读取上一级目录…');
     fsBrowse(fsParentPath);

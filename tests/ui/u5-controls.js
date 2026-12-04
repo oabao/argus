@@ -1463,6 +1463,13 @@ async function clickButtonCase(pg, c, ctxLabel, ctxSel) {
     if (!reason.title && !reason.aria && r.errDelta === 0) disabledNoReason.push(c.id + '「' + reason.text.slice(0, 12) + '」（btn.title 为空）');
     await R.checkAsync('[A2] button#' + c.id + '「' + c.label.slice(0, 14) + '」' + ctxLabel + ' 禁用态：点击不抛异常、状态不被误改',
       r.errDelta === 0, '点击禁用按钮产生了 pageerror');
+    // v2.22.2：禁用态本身就是一种**合法反馈**，但必须让用户知道「为什么点不了」。
+    // 原判据只看 title/aria 有没有字，等于把「禁用了却不说原因」悄悄放过 ——
+    // #fsUp 在磁盘最上层时正是这样：按钮灰着、title 空着，用户只会觉得「点了没反应」。
+    // 现在把 title/aria/禁用手感当成反馈信号之一，同时在【棘轮】里保留 disabledNoReason 的对账。
+    await R.checkAsync('[A2] button#' + c.id + '「' + c.label.slice(0, 14) + '」' + ctxLabel
+      + ' 禁用态也说明了原因（title/aria 有字）',
+    !!(reason.title || reason.aria), 'disabled=true 但 title 与 aria-label 都是空的：' + JSON.stringify(reason));
     return;
   }
   const ok = r.signals.length > 0 && r.errDelta === 0;
