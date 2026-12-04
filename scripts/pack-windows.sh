@@ -52,7 +52,7 @@ if [ -f "$BRIDGE_DIR/server.js" ]; then
   rm -rf "$STAGE/local-agent/node_modules" "$STAGE/local-agent/logs" \
          "$STAGE/local-agent/config.json" 2>/dev/null || true
   rm -f "$STAGE/local-agent"/*.log 2>/dev/null || true
-  echo "  已包含本地 agent 桥接：$BRIDGE_DIR（整目录）"
+  echo "  已包含本地 agent 桥接：${BRIDGE_DIR}（整目录）"
 else
   echo "  [警告] 未找到桥接脚本（$BRIDGE_DIR），包内不含本地 agent 能力（纯模型模式仍可用）"
 fi
