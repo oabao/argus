@@ -52,7 +52,11 @@ const LEGACY = [
   // v2.20.3：MR 增量提交的前提 —— 本地分支必须跟上远端（否则新 hunkId 永远「不存在」）
   'ensure_branch_test.js',
   // v2.21.2：旅程优化 P0 —— 确定性分层 / 7 级解析恢复 / 模块覆盖率
-  'journey_pipeline_test.js'
+  'journey_pipeline_test.js',
+  // v2.22.1：Webhook 按仓库配置 —— URL 参数解析（白名单 / 上限 / 非法当没填）
+  'webhook_params_test.js',
+  // v2.22.0：独立总览页的视图推导（四段叙事 / 主链路三问 / 角色分组 / 质量状态）
+  'journey_view_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

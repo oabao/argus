@@ -3668,6 +3668,56 @@
         "tests/ui/u5-controls.js"
       ],
       "note": "v2.22.0 u5 A2 棘轮抓到"
+    },
+    {
+      "id": "WH-01",
+      "area": "GitLab 集成",
+      "title": "Webhook 按仓库配置：skipDirs/skipNonCode/autoCritic/flowchart/journey 写在 URL 上并真正影响评审",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/webhook_params_test.js",
+        "tests/checks/c41-webhook-params.js"
+      ],
+      "note": "v2.22.1：仓库级配置不进 settings/config.yaml"
+    },
+    {
+      "id": "WH-02",
+      "area": "GitLab 集成",
+      "title": "Webhook 鉴权双通道（URL token / Secret Token 头）与 ?project= 项目限定",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c41-webhook-params.js"
+      ],
+      "note": "v2.22.1：仓库级配置不进 settings/config.yaml"
+    },
+    {
+      "id": "WH-03",
+      "area": "GitLab 集成",
+      "title": "Webhook 参数非法值按没填处理 + 上限截断 + 未知参数只提示",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/webhook_params_test.js"
+      ],
+      "note": "v2.22.1：仓库级配置不进 settings/config.yaml"
+    },
+    {
+      "id": "WH-04",
+      "area": "GitLab 集成",
+      "title": "GitLab 面板「Webhook 地址生成器」（实时 URL / 复制 / token 安全提示）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c41-webhook-params.js",
+        "tests/ui/u6-signup.js"
+      ],
+      "note": "v2.22.1：仓库级配置不进 settings/config.yaml"
     }
   ]
 }
