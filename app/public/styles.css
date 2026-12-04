@@ -1138,6 +1138,23 @@ body.split-dragging * { cursor: col-resize !important; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
+/* v2.22.1：Webhook 地址生成器（GitLab MR 面板 · 回链区下方） */
+.wh-box { margin-top: 10px; border-top: 1px dashed var(--border); padding-top: 8px; }
+.wh-box h5 { margin: 0 0 6px; font-size: 12.5px; color: var(--text); }
+.wh-grid { display: grid; grid-template-columns: 110px 1fr; gap: 6px 8px; align-items: center; }
+.wh-grid label { font-size: 12px; color: var(--text-2); }
+.wh-grid input[type="text"] { font-size: 12px; padding: 4px 8px; }
+.wh-grid .wh-chk { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.wh-url {
+  margin-top: 8px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+  padding: 6px 8px; word-break: break-all; user-select: all;
+}
+.wh-warn { font-size: 11.5px; color: var(--warn, #b45309); margin-top: 6px; }
+.wh-note { font-size: 11.5px; color: var(--text-2); margin-top: 4px; }
+@media (max-width: 640px) { .wh-grid { grid-template-columns: 1fr; } }
+.wh-box-acts { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+
 /* 登录 / 注册（v2.3：本地模式也登录，未初始化时引导创建所有者账号） */
 #loginMask .modal label { margin-top: 10px; }
 #loginMask input { width: 100%; }

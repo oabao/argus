@@ -10563,14 +10563,101 @@
         `AI 说明 ${ar.explain ? '开' : '关'} · 触发动作 ${esc((ar.onActions || []).join(' / ') || 'open / reopen')}` +
         `${ar.preset ? ' · 组合 ' + esc(ar.preset) : '（未指定组合，按 ' + esc(ar.mode || 'single') + ' 跑）'}` +
       `</p>` +
-      `<p class="hint">每次自动评审会在 MR 讨论区留一条评论；跑完会更新为结论，并带上「在智鉴 Argus 中查看本次评审」的深链。</p>`;
-    box.querySelectorAll('[data-bl-copy]').forEach(btn => {
+      `<p class="hint">每次自动评审会在 MR 讨论区留一条评论；跑完会更新为结论，并带上「在智鉴 Argus 中查看本次评审」的深链。</p>` +
+      webhookGenHtml(t);
+    bindWebhookGen(box);
+    copyButtons(box);
+  }
+
+  // ---------- v2.22.1：Webhook 地址生成器 ----------
+  // 为什么放在这里：跳过目录 / 跳过文档 / 自动审稿都是「这个仓库该怎么评」，
+  // 平台不给全局开关（全局会让 A 项目的规则串到 B 项目）。一条 GitLab 项目一条 Webhook URL，
+  // 参数跟着 URL 走，天然按仓库隔离。
+  function webhookGenHtml(t) {
+    const base = String((t && t.webhookUrl) || '').trim() || (location.origin + '/api/webhook/gitlab');
+    return `<div class="wh-box" id="whBox" data-base="${esc(base)}">
+      <h5>Webhook 地址生成器（按仓库配置，不影响别的项目）</h5>
+      <div class="hint">勾选/填写后，把下面这条地址填进 GitLab 项目 → 设置 → Webhook，并勾选 Merge request events。</div>
+      <div class="wh-grid">
+        <label for="whProject">项目 ID（可选）</label>
+        <input id="whProject" type="text" placeholder="如 12；填了就只接受这个项目的 MR 事件">
+        <label for="whSkipDirs">跳过目录</label>
+        <input id="whSkipDirs" type="text" placeholder="如 docs, vendor, assets（可写单个文件 CLAUDE.md）">
+        <label>跳过非代码文档</label>
+        <label class="wh-chk"><input type="checkbox" id="whSkipNonCode"> .md/.txt/图片/压缩包等不送审</label>
+        <label>自动审稿</label>
+        <label class="wh-chk"><input type="checkbox" id="whAutoCritic"> 说明跑完自动审稿，判「建议改进」的按意见重写</label>
+        <label>生成流程图</label>
+        <label class="wh-chk"><input type="checkbox" id="whFlowchart"> 需要评审组合开了「用本地 agent 深读」，否则不生成</label>
+        <label>走读旅程</label>
+        <label class="wh-chk"><input type="checkbox" id="whJourney"> 说明跑完自动接「代码走读旅程」</label>
+        <label>带上令牌</label>
+        <label class="wh-chk"><input type="checkbox" id="whToken"> 地址里带 token（配置阶段方便；配好建议删掉改用 Secret Token）</label>
+      </div>
+      <div class="wh-url" id="whUrl"></div>
+      <div class="wh-box-acts row">
+        <button class="mini primary" type="button" id="whCopy">复制地址</button>
+        <span class="wh-note" id="whNote"></span>
+      </div>
+      <div class="wh-warn">地址会在 GitLab 设置页明文显示：配好之后建议把 token 从地址里删掉，继续用 Secret Token 那一路。</div>
+    </div>`;
+  }
+
+  function copyButtons(root) {
+    root.querySelectorAll('[data-bl-copy]').forEach(btn => {
       btn.addEventListener('click', async () => {
         try { await navigator.clipboard.writeText(btn.dataset.blCopy); toast('已复制'); }
         catch (e) { toast('复制失败，请手动选中复制'); }
       });
     });
   }
+
+  function bindWebhookGen(root) {
+    const box = root.querySelector('#whBox');
+    if (!box) return;
+    const base = box.dataset.base || (location.origin + '/api/webhook/gitlab');
+    const val = id => { const el = box.querySelector('#' + id); return el ? el.value.trim() : ''; };
+    const chk = id => !!((box.querySelector('#' + id) || {}).checked);
+    function build() {
+      const q = [];
+      const pid = val('whProject');
+      if (pid) q.push('project=' + encodeURIComponent(pid));
+      if (chk('whToken')) q.push('token=' + encodeURIComponent('（填你的 webhookSecret）'));
+      const dirs = val('whSkipDirs');
+      if (dirs) q.push('skipDirs=' + encodeURIComponent(dirs.replace(/\s*,\s*/g, ',')));
+      if (chk('whSkipNonCode')) q.push('skipNonCode=1');
+      if (chk('whAutoCritic')) q.push('autoCritic=1');
+      if (chk('whFlowchart')) q.push('flowchart=1');
+      if (chk('whJourney')) q.push('journey=1');
+      const url = q.length ? base + '?' + q.join('&') : base;
+      const el = box.querySelector('#whUrl');
+      if (el) el.textContent = url;
+      const note = box.querySelector('#whNote');
+      if (note) {
+        note.textContent = q.length
+          ? '计划：' + [
+            dirs ? '跳过目录 ' + dirs.split(',').filter(Boolean).length + ' 项' : '',
+            chk('whSkipNonCode') ? '跳过非代码文档' : '',
+            chk('whAutoCritic') ? '自动审稿' : '',
+            chk('whFlowchart') ? '生成流程图' : '',
+            chk('whJourney') ? '走读旅程' : ''
+          ].filter(Boolean).join(' · ')
+          : '不填参数 = 与现在完全一样（全部文件都送审，不审稿、不画流程图、不出旅程）';
+      }
+    }
+    box.querySelectorAll('input').forEach(el => {
+      el.addEventListener('input', build);
+      el.addEventListener('change', build);
+    });
+    const cp = box.querySelector('#whCopy');
+    if (cp) cp.addEventListener('click', async () => {
+      const url = (box.querySelector('#whUrl') || {}).textContent || base;
+      try { await navigator.clipboard.writeText(url); toast('已复制 Webhook 地址'); }
+      catch (e) { toast('复制失败，请手动选中复制'); }
+    });
+    build();
+  }
+
   $('btnGitlab').addEventListener('click', openGitlab);
   $('btnGitlabClose').addEventListener('click', () => closeModal($('gitlabMask')));
   async function openGitlab() {

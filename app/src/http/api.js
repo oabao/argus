@@ -1587,6 +1587,10 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/gitlab/status') {
       const ar = (config.gitlab && config.gitlab.autoReview) || {};
       return json(res, 200, {
+        // v2.22.1：Webhook 地址模板 —— 面板据此拼「带参数的 Webhook 地址生成器」
+        // 回链基址为空时退回「当前访问的地址」，面板照样能生成一条可用的 URL（现场换 IP 不用改配置）
+        webhookUrl: ((require('../gitlab/backlink').normalizeBase(config.gitlab && config.gitlab.publicBaseUrl) || '')
+          .replace(/\/*$/, '') || originOf(req)) + '/api/webhook/gitlab',
         configured: !!(gitlab && gitlab.configured()),
         baseUrl: gitlab ? gitlab.baseUrl : '',
         // v2.20（回链）：前端「GitLab 集成」面板要显示「回链是否可用 + 徽章怎么配」
@@ -1741,14 +1745,54 @@ function createApi(deps) {
       const t = backlink.badgeTemplate(config.gitlab && config.gitlab.publicBaseUrl);
       return json(res, 200, Object.assign({}, t, {
         serviceUrl: (config.gitlab && config.gitlab.baseUrl) || '',
+        // v2.22.1：Webhook 地址模板（面板的「Webhook 地址生成器」用它拼 URL）
+        webhookUrl: ((backlink.normalizeBase(config.gitlab && config.gitlab.publicBaseUrl) || '')
+          .replace(/\/*$/, '') || originOf(req)) + '/api/webhook/gitlab',
         autoReview: { explain: backlink.onOff(ar.explain, true), onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS, preset: ar.preset || '', mode: ar.mode || 'single' }
       }));
+    }
+
+    // v2.22.1：这个组合开没开「用本地 agent 深读」—— 流程图与 agent 深读硬绑定
+    //（直连模型只看得到 diff，画不出真实调用链）。组合读不到时返回 false（宁可不画，也不假装画了）。
+    // 当前访问来源（用于拼 webhook 地址；反代场景读 x-forwarded-proto/host）
+    function originOf(req) {
+      const h = (req && req.headers) || {};
+      const proto = String(h['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+      const host = String(h['x-forwarded-host'] || h.host || '').split(',')[0].trim();
+      return host ? proto + '://' + host : '';
+    }
+
+    // 回显用：token 绝不进响应（它是密钥），只回「用鉴权来源」这种非敏感事实
+    function webhookConfigSummary(wp) {
+      if (!wp || !wp.hasAny && !(wp.skipDirs && wp.skipDirs.length)) return null;
+      const out = {};
+      if (wp.project) out.project = wp.project;
+      if (wp.skipDirs && wp.skipDirs.length) out.skipDirs = wp.skipDirs.slice();
+      if (wp.skipNonCode !== null && wp.skipNonCode !== undefined) out.skipNonCode = wp.skipNonCode;
+      if (wp.autoCritic) out.autoCritic = true;
+      if (wp.flowchart) out.flowchart = true;
+      if (wp.journey) out.journey = true;
+      return Object.keys(out).length ? out : null;
+    }
+
+    function presetHasAgentDeepRead(presetId) {
+      const id = String(presetId || '').trim();
+      if (!id || !presets || typeof presets.catalog !== 'function') return false;
+      try {
+        const list = presets.catalog() || [];
+        const hit = list.find(p => p && p.id === id);
+        return !!(hit && hit.viaAgent && Array.isArray(hit.agents) && hit.agents.length);
+      } catch (e) { return false; }
     }
 
     if (req.method === 'POST' && pathname === '/api/webhook/gitlab') {
       const v = gitlab.verifyWebhook(req, body);
       if (!v.ok) return json(res, v.error ? 401 : 200, v.error ? { error: v.error } : { ok: true, ignored: true });
       const ev = v.event;
+      // v2.22.1：Webhook URL 上的「按仓库」配置（跳过目录/跳过文档/自动审稿/流程图/走读旅程）。
+      // 为什么在 URL 而不是设置里：这些都是「这个仓库该怎么评」，写进全站配置会串味。
+      // 解析规则见 app/src/gitlab/webhookParams.js（白名单 + 上限 + 非法当没填）。
+      const wp = v.params || require('../gitlab/webhookParams').parseWebhookParams('');
       // ---- M6：MR 合并 → 自动归档评审报告（快照留痕，与手动「归档报告」同一入口） ----
       if (ev.action === 'merge') {
         const idem = 'merged-' + gitlab.idempotencyKey(ev);
@@ -1875,6 +1919,23 @@ function createApi(deps) {
         else if (ar.mode === 'parallel') common.mode = 'parallel';
         // 增量：只补新出现的改动（与页面「重建这 N 处」同一套 hunkIds 语义）
         if (missingIds && missingIds.length) common.hunkIds = missingIds;
+        // v2.22.1：把 URL 参数带进 trigger —— **只在用户真的写了才带**，
+        // 不写就完全不下发（trigger 的 resolveSkip 会回落全局默认，那条默认现在是空的，
+        // 但「不写就不带」能保证老 URL 的请求体形状一个字都不变）。
+        const wpNotes = [];
+        if (wp.skipDirs && wp.skipDirs.length) common.skipDirs = wp.skipDirs.slice();
+        if (wp.skipNonCode === true) common.skipNonCode = true;
+        if (wp.skipNonCode === false) common.skipNonCode = false;
+        if (wp.autoCritic === true) common.autoCritic = true;
+        if (wp.flowchart === true) common.flowchart = true;
+        if (wp.journey === true) common.journey = true;
+        if (wp.notes && wp.notes.length) wpNotes.push(...wp.notes);
+        // 流程图有硬前置：没有本地 agent 深读就画不出真实调用链。
+        // 这时**不能静默吞掉**（用户以为开了），要在结果里写明原因（验收 W5）。
+        if (common.flowchart && !presetHasAgentDeepRead(ar.preset)) {
+          wpNotes.push('流程图未生成：评审组合没开「用本地 agent 深读」（或未指定组合）');
+          delete common.flowchart;
+        }
 
         // 工具池为空（没配模型 / 没装配组合）时，trigger 会在「拉源码」以外的环节就拒掉，
         // 而 MR diff 我们手上已经有了 —— 这种情况直接按最朴素的方式入队检查（v2.19 之前的行为），
@@ -1946,7 +2007,11 @@ function createApi(deps) {
             id: idem, at: new Date().toISOString(), key, noteId, base,
             projectId: mr.projectId, iid: mr.iid, state: 'done', notes
           });
-          return json(res, 200, { ok: true, key, jobs: [], noteId, notes });
+          return json(res, 200, {
+            ok: true, key, jobs: [], noteId, notes,
+            ...(webhookConfigSummary(wp) ? { config: webhookConfigSummary(wp), summary: require('../gitlab/webhookParams').summaryOf(wp) } : {}),
+            ...(wpNotes.length ? { webhookNotes: wpNotes } : {})
+          });
         }
         const primary = jobs[jobs.length - 1];
         for (const j of jobs) stampOwner(j.id, 'gitlab-webhook');
@@ -1982,7 +2047,9 @@ function createApi(deps) {
         });
         return json(res, 200, {
           ok: true, jobId: primary.id, key: primary.key, jobs: jobs.map(j => j.type), noteId,
-          ...(notes.length ? { notes } : {})
+          // v2.22.1：把「这条 URL 上的规则」如实回显 —— 排查「为什么没跳文档」时第一眼看这里
+          ...(webhookConfigSummary(wp) ? { config: webhookConfigSummary(wp), summary: require('../gitlab/webhookParams').summaryOf(wp) } : {}),
+          ...(wpNotes.length ? { notes: wpNotes } : (notes.length ? { notes } : {}))
         });
       } catch (e) {
         await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试

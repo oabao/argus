@@ -6,6 +6,9 @@
 // 未配置 GitLab（config 无 gitlab 段）时全平台功能不受影响（个人模式不变）。
 'use strict';
 
+// v2.22.1：Webhook URL 上的按仓库参数（skipDirs / skipNonCode / autoCritic / flowchart / journey / project / token）
+const params = require('./webhookParams');
+
 // v2.6.30（P1-4）：GitLab API 调用加 AbortController 超时，默认 60s（模块级可注入，测试可调小）。
 let gitlabTimeoutMs = 60000;
 function setGitlabTimeoutMs(ms) {
@@ -148,24 +151,44 @@ function createGitlab(cfg) {
   }
 
   // ---- webhook ----
-  // 校验 X-Gitlab-Token；解析 merge_request 事件 → {projectId, iid, action, lastCommit, title} 或 null
+  // 校验令牌 + 解析 merge_request 事件 → {projectId, iid, action, lastCommit, title}
+  //
+  // v2.22.1：令牌可以从 URL 读（?token=...）—— 这是给「配置阶段」用的：
+  //   GitLab 的项目 Webhook 页就算填了 Secret Token，很多团队还是习惯把地址甩给人复制，
+  //   地址里带 token 能少一步。**配好之后建议把 token 从 URL 删掉**，继续用 X-Gitlab-Token 头：
+  //   URL 在 GitLab 的设置页是明文显示的，不算安全的长期方案。
+  //   两个都带时以 URL 为准（它是这条项目专属的）。
+  // 另外支持 ?project=<项目ID> 限定：一个 token 全站通用，限定后这条 webhook 只能触发它自己的项目。
   function verifyWebhook(req, body) {
     if (!webhookSecret) return { ok: false, error: '未配置 gitlab.webhookSecret，webhook 入口关闭' };
-    const got = req.headers['x-gitlab-token'];
+    const url = parseUrlOf(req);
+    const p = params.parseWebhookParams(url.search ? url.search.slice(1) : '');
+    const headerToken = String((req.headers && req.headers['x-gitlab-token']) || '');
+    const got = p.token || headerToken;
     if (got !== webhookSecret) return { ok: false, error: 'webhook 令牌不匹配' };
     if (body.object_kind !== 'merge_request') return { ok: false, error: null }; // 非 MR 事件：安静忽略
     const attrs = body.object_attributes || {};
-    return {
-      ok: true,
-      event: {
-        projectId: String(body.project && body.project.id || attrs.project_id || ''),
-        iid: String(attrs.iid || ''),
-        action: attrs.action || 'open',
-        lastCommit: attrs.last_commit && attrs.last_commit.id || attrs.sha || '',
-        title: attrs.title || '',
-        sourceBranch: attrs.source_branch, targetBranch: attrs.target_branch
-      }
+    const ev = {
+      projectId: String(body.project && body.project.id || attrs.project_id || ''),
+      iid: String(attrs.iid || ''),
+      action: attrs.action || 'open',
+      lastCommit: attrs.last_commit && attrs.last_commit.id || attrs.sha || '',
+      title: attrs.title || '',
+      sourceBranch: attrs.source_branch, targetBranch: attrs.target_branch
     };
+    // 项目限定：带了 project 就必须对上（对不上直接拒，不跑任务 —— 避免「这条 URL 能改别的仓库」）
+    if (p.project && String(p.project) !== ev.projectId) {
+      return { ok: false, error: `webhook 限定了项目 ${p.project}，但事件来自项目 ${ev.projectId}`, projectMismatch: true };
+    }
+    return { ok: true, event: ev, params: p };
+  }
+
+  // 从 req 里尽量还原 URL（只看查询串，不需要 host）
+  function parseUrlOf(req) {
+    const raw = String((req && req.url) || '');
+    const i = raw.indexOf('?');
+    const search = i >= 0 ? raw.slice(i) : '';
+    return { search, pathname: i >= 0 ? raw.slice(0, i) : raw };
   }
 
   // 幂等键：同一 MR 的同一头提交只触发一次自动评审
