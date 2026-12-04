@@ -3792,6 +3792,18 @@
         "tests/ui/u21-critic-collapse.js"
       ],
       "note": "v2.22.3 用户反馈：审稿意见常驻展开遮住说明"
+    },
+    {
+      "id": "PACK-01",
+      "area": "发布打包",
+      "title": "安装包里的本地 agent 桥接必须整目录带走（含 lib/），闸门递归比对",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c43-pack-bridge-tree.js"
+      ],
+      "note": "v2.22.4 用户报障：装完 Cannot find module ./lib/session-args；打包脚本写死只 cp 两个文件"
     }
   ]
 }

@@ -42,10 +42,17 @@ mkdir -p "$STAGE/app/data"                    # 空数据目录，首次启动�
 # 换台机器或别人 clone 后打包会直接失败（cp 在 set -e 下就是硬失败），而且那份代码没有任何版本控制。
 BRIDGE_DIR="${BRIDGE_DIR:-$ROOT/local-agent}"
 if [ -f "$BRIDGE_DIR/server.js" ]; then
-  mkdir -p "$STAGE/local-agent"
-  cp "$BRIDGE_DIR/server.js" "$STAGE/local-agent/"
-  cp "$BRIDGE_DIR/config.example.json" "$STAGE/local-agent/" 2>/dev/null || true
-  echo "  已包含本地 agent 桥接：$BRIDGE_DIR/server.js"
+  # v2.22.4（用户报障）：原来这里只 cp server.js 与 config.example.json **两个文件**，
+  # 桥接后来拆出了 local-agent/lib/session-args.js，包里就少了它 ——
+  # 用户装完直接 `Cannot find module './lib/session-args'`，桥接起不来。
+  # 改成整目录复制（走 copy_tree，与 app/src 同一套）：桥接里所有相对 require 的文件都会跟着走，
+  # 以后再加 lib/*.js 不用再回来改打包脚本。
+  copy_tree "$BRIDGE_DIR" "$STAGE/local-agent"
+  # 运行时产物不进包（对端机器上会自己生成；带过去反而盖掉用户配置）
+  rm -rf "$STAGE/local-agent/node_modules" "$STAGE/local-agent/logs" \
+         "$STAGE/local-agent/config.json" 2>/dev/null || true
+  rm -f "$STAGE/local-agent"/*.log 2>/dev/null || true
+  echo "  已包含本地 agent 桥接：$BRIDGE_DIR（整目录）"
 else
   echo "  [警告] 未找到桥接脚本（$BRIDGE_DIR），包内不含本地 agent 能力（纯模型模式仍可用）"
 fi

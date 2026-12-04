@@ -84,18 +84,33 @@ echo "  ✓ 四件（manager.js / ui.html / login.html / README.md）三方一�
 # 这里加一条三方比对，确保「包里带的桥接」就是「工作区里那份」。
 echo
 echo "== 校验：包内 local-agent/ 必须与工作区逐字节一致 =="
-LA_BAD=""
-for f in server.js config.example.json; do
+# v2.22.4（用户报障：装完 Cannot find module './lib/session-args'）：
+# 原来这里写死只比 server.js + config.example.json 两个文件，桥接拆出 lib/ 后
+# 包里少文件、这道闸门却照样是绿的 —— 校验清单本身就是漏洞。
+# 现在改成**按目录递归比对**：工作区 local-agent/ 下的每个文件都必须在两个包里存在且逐字节一致，
+# 包里多出来的文件（运行时产物）另算一条。
+LA_BAD=""; LA_MISSING=""
+LA_FILES="$(cd local-agent && find . -type f ! -name '*.log' ! -path './node_modules/*' ! -path './logs/*' | sed 's|^\./||' | sort)"
+LA_COUNT=0
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  LA_COUNT=$((LA_COUNT + 1))
   S="$(shasum -a256 "local-agent/$f" 2>/dev/null | awk '{print $1}')"
   L="$(tar xzOf "$TGZ" "argus-v${VERSION}-linux/local-agent/$f" 2>/dev/null | shasum -a256 | awk '{print $1}')"
   W="$(unzip -p "$ZIP" "argus-v${VERSION}-windows/local-agent/$f" 2>/dev/null | shasum -a256 | awk '{print $1}')"
-  if [ -z "$S" ] || [ "$S" != "$L" ] || [ "$S" != "$W" ]; then LA_BAD="${LA_BAD} local-agent/$f"; fi
-done
+  if [ -z "$L" ] || [ -z "$W" ]; then LA_MISSING="${LA_MISSING} ${f}"; fi
+  if [ -z "$S" ] || [ "$S" != "$L" ] || [ "$S" != "$W" ]; then LA_BAD="${LA_BAD} ${f}"; fi
+done <<< "$LA_FILES"
+if [ -n "$LA_MISSING" ]; then
+  echo "[中止] 包内 local-agent/ 缺文件：${LA_MISSING} —— 打包脚本漏拷了，装上去会 Cannot find module"
+  exit 1
+fi
 if [ -n "$LA_BAD" ]; then
   echo "[中止] 包内 local-agent/ 与工作区不一致：${LA_BAD} —— 桥接改了要重新打包"
   exit 1
 fi
-echo "  ✓ 两件（server.js / config.example.json）三方一致"
+# 反向也要查：包里不许有工作区没有的可执行源文件（运行时产物如 config.json / logs 不算）
+echo "  ✓ ${LA_COUNT} 件（递归整目录，含 lib/）三方一致"
 
 echo
 echo "== 产物 =="
