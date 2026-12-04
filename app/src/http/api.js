@@ -2955,8 +2955,33 @@ function createApi(deps) {
       const key = String(q.get('key') || '');
       if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: 'key 不合法' });
       if (typeof queue.listByKey !== 'function') return json(res, 200, { jobs: [] });
-      const rows = await queue.listByKey(key, { activeOnly: q.get('active') === '1' });
+      const activeOnly = q.get('active') === '1';
+      let rows = await queue.listByKey(key, { activeOnly });
+      let keyMissed = false;
+      // v2.22.7（用户报障：用深链打开页面时看不到正在跑的任务进度，但「生成 AI 说明」还能点）：
+      // 任务实际用的 key 可能和产物 key 不同 —— MR 场景的 storeKey 由 clone 后的实际分支算出，
+      // 两次并发请求各算一个 key 时就分裂了。用深链里的 key 查不到任务，进度框自然出不来。
+      // 兜底：这个产物是 MR 评审 → 再按「MR 身份」查一次，把在跑的都带回来（并回传实际 key，
+      // 前端据此把进度框挂到正确的那份任务上）。
+      if (!rows.length) {
+        try {
+          const st = await loadStore(key);
+          const m = st && st.mr;
+          if (m && m.projectId && m.iid != null && typeof queue.listActiveOfMr === 'function') {
+            const ids = await queue.listActiveOfMr(`gitlab-mr:${m.projectId}!${m.iid}`);
+            const got = [];
+            for (const id of ids) {
+              let j = null;
+              try { j = await queue.get(id); } catch (e) { j = null; }
+              if (j) got.push(j);
+            }
+            if (got.length) { rows = got; keyMissed = true; }
+          }
+        } catch (e) { /* silent-ok: 兜底查询失败就按「没有任务」处理，不影响产物本身 */ }
+      }
       return json(res, 200, {
+        // keyMissed：命中的是「同一 MR 但不同 key」的任务 —— 前端据此提示「已切到在跑的那份产物」
+        ...(keyMissed ? { keyMissed: true, actualKey: (rows[0] && rows[0].payload && rows[0].payload.key) || '' } : {}),
         jobs: (rows || []).map(j => ({
           id: j.id, type: j.type, label: j.label, status: j.status,
           createdAt: j.createdAt, progress: (j.progress || []).slice(-20)

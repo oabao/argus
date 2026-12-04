@@ -81,6 +81,30 @@ class InProcessQueue {
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   }
 
+  // v2.22.7：按 **MR 身份**（gitlab-mr:<pid>!<iid>）列正在跑的任务。
+  // 为什么不能只按 key：MR 场景的 storeKey 由「clone 后的实际分支」算出，
+  // 两次并发请求都可能在产物落盘前各算一个 key → 按 key 查会互相看不见 → 去重失效
+  // （用户实测：同一 MR 点两次，出现两个「AI 说明中…」任务同时跑）。
+  // MR 身份是稳定的，用它查才可靠。返回 id 数组（调用方自己拿 job 对象判断类型）。
+  async listActiveOfMr(mrIdentity) {
+    const id = String(mrIdentity || '');
+    if (!id) return [];
+    let rows = [];
+    try { rows = await this.meta.list('jobs'); } catch (e) { return []; }
+    return (rows || [])
+      .filter(j => {
+        if (!j || !j.id) return false;
+        const p = j.payload || {};
+        const mr = p.mr || {};
+        if (!mr.projectId || mr.iid == null) return false;
+        if (`gitlab-mr:${mr.projectId}!${mr.iid}` !== id) return false;
+        if (!['pending', 'running'].includes(j.status)) return false;
+        if (j.canceled) return false;          // 已点停止的不算在跑
+        return true;
+      })
+      .map(j => j.id);
+  }
+
   report(job, line) {
     const p = Array.isArray(job.progress) ? job.progress : (job.progress = []);
     p.push(line);

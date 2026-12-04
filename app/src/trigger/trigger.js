@@ -315,15 +315,34 @@ function createTriggerService(deps) {
   // 旧逻辑按 key 一刀切 —— 说明刚入队，检查就被判「已有任务在跑」，于是每次自动评审
   // 都只跑了一半，三种触发方（页面按钮 / MCP / webhook）里只有 webhook 会撞上。
   // 不同类型同时跑是安全的：说明写 hunks，检查写 findings，产物里不是同一块。
-  async function activeJobOf(key, type) {
-    if (!key || typeof queue.listByKey !== 'function') return null;
+  // v2.22.7（用户报障：同一 MR 点两次，出现两个「AI 说明中…」任务同时在跑）：
+  // 去重不能再只看 payload.key —— MR 场景的 key 会漂移：
+  //   mrExpectKey 有三条路径（前端传的 key / 找已有产物 / 兜底 storeKey(repoId, base, target)），
+  //   而 base/target 来自 clone 后的实际分支。两次请求几乎同时到达时，都可能在产物落盘前
+  //   走兜底分支，算出不同 key → listByKey 互相看不见 → 去重失效。
+  // 稳定身份是「MR 身份」：gitlab-mr:<projectId>!<iid>。用户确认的口径：
+  //   · 同一 MR：说明 1 个 + 检查 1 个可并行（按类型隔离，v2.20 的结论不变）
+  //   · 同类型重复触发：取消旧的、跑新的
+  async function activeJobOf(key, type, mrIdentity) {
     try {
-      const rows = await queue.listByKey(key, { activeOnly: true });
-      const busyOfType = (type ? (rows || []).filter(j => j && j.type === type) : (rows || []))[0];
-      const j = busyOfType;
+      let ids = [];
+      if (mrIdentity && typeof queue.listActiveOfMr === 'function') {
+        ids = await queue.listActiveOfMr(mrIdentity);
+      } else if (key && typeof queue.listByKey === 'function') {
+        ids = (await queue.listByKey(key, { activeOnly: true })).map(j => j.id);
+      }
+      const rows = [];
+      for (const id of ids) {
+        let j = null;
+        try { j = await queue.get(id); } catch (e) { j = null; }
+        if (!j || j.done || !['pending', 'running'].includes(j.status)) continue;
+        if (j.canceled) continue;              // 已点停止的不再算「在跑」
+        rows.push(j);
+      }
+      const j = (type ? rows.filter(x => x && x.type === type) : rows)[0];
       if (!j) return null;
       return {
-        id: j.id, type: j.type, label: j.label || '',
+        id: j.id, type: j.type, label: j.label || '', key: (j.payload && j.payload.key) || key,
         progress: (j.progress || []).slice(-3).map(x => String(x))
       };
     } catch (e) { return null; }
@@ -753,10 +772,13 @@ function createTriggerService(deps) {
     if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
 
     // 同 key 不叠跑
-    const busyG = await activeJobOf(expectKey, 'generate');
+    // v2.22.7：MR 场景按「MR 身份」去重（key 会漂移）；用户口径：同类型重复触发 → 取消旧的跑新的
+    const mrIdentity = mr ? `gitlab-mr:${mr.projectId}!${mr.iid}` : '';
+    const busyG = await activeJobOf(expectKey, 'generate', mrIdentity);
     if (busyG) {
-      if (!body.replaceActive) return { ok: true, activeJob: busyG };
-      await cancelAndWait(busyG.id);
+      // MR 场景（或显式 replaceActive）：用户重复触发就是想按新配置重跑 → 取消旧的
+      if (!body.replaceActive && !mr) return { ok: true, activeJob: busyG };
+      await cancelAndWait(busyG.id, 12000);
     }
 
     // 幂等键
@@ -968,10 +990,12 @@ function createTriggerService(deps) {
     }
     if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
 
-    const busyF = await activeJobOf(expectKey, 'findings');
+    // v2.22.7：同 generate，MR 场景按 MR 身份去重；同类型重复触发 → 取消旧的跑新的
+    const mrIdentityF = mr ? `gitlab-mr:${mr.projectId}!${mr.iid}` : '';
+    const busyF = await activeJobOf(expectKey, 'findings', mrIdentityF);
     if (busyF) {
-      if (!body.replaceActive) return { ok: true, activeJob: busyF };
-      await cancelAndWait(busyF.id);
+      if (!body.replaceActive && !mr) return { ok: true, activeJob: busyF };
+      await cancelAndWait(busyF.id, 12000);
     }
 
     const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
