@@ -21,11 +21,13 @@ R.begin();
 // 两个文件各改一处 → 至少 2 个 hunk（构造「已审稿 / 未审稿」两种卡片需要）
 const BASE_FILES = {
   'src/add.js': 'export function add(a, b) {\n  return a - b;\n}\n',
-  'src/sub.js': 'export function sub(a, b) {\n  return b - a;\n}\n'
+  'src/sub.js': 'export function sub(a, b) {\n  return b - a;\n}\n',
+  'src/mul.js': 'export function mul(a, b) {\n  return a + b;\n}\n'
 };
 const FEAT_FILES = {
   'src/add.js': 'export function add(a, b) {\n  return a + b;\n}\n',
-  'src/sub.js': 'export function sub(a, b) {\n  return a - b;\n}\n'
+  'src/sub.js': 'export function sub(a, b) {\n  return a - b;\n}\n',
+  'src/mul.js': 'export function mul(a, b) {\n  return a * b;\n}\n'
 };
 
 (async () => {
@@ -42,8 +44,9 @@ const FEAT_FILES = {
     const storeFile = path.join(inst.dir, 'data', 'reviews', key + '.json');
     const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
     const ids = Object.keys(store.contexts || {});
-    R.checkAsync('前置：产物里有至少 2 处改动（够构造「已审稿 / 未审稿」两种卡片）', ids.length >= 2, '改动了 ' + ids.length + ' 处');
-    if (!key || ids.length < 2) throw new Error('造数失败，后续断言无意义');
+    // 三种形态各占一处改动：5 分零意见 / 2 分带意见 / 未审稿 → 至少 3 个 hunk
+    R.checkAsync('前置：产物里有至少 3 处改动（构造 已审稿两种 + 未审稿 三张卡片）', ids.length >= 3, '改动了 ' + ids.length + ' 处');
+    if (!key || ids.length < 3) throw new Error('造数失败，后续断言无意义');
 
     const [idOk, idWeak, idNone] = ids;
     // 三种真实形态：
@@ -232,6 +235,7 @@ const FEAT_FILES = {
 
     // ---------- C4/C9：未审稿的那一处 —— 不出现按钮 ----------
     jumped = await gotoHunk(idNone);
+    R.checkAsync('前置：能找到「未审稿」那一处改动并打开它', jumped, 'idNone=' + idNone);
     if (jumped) {
       await freezeCard();
       const s = await snapCritic();

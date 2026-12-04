@@ -3767,6 +3767,31 @@
         "app/test/agent_bridge_test.js"
       ],
       "note": "v2.22.2 端到端验证暴露并修复"
+    },
+    {
+      "id": "CRIT-07",
+      "area": "AI 说明",
+      "title": "审稿意见默认折叠成「查看审查意见（N 分）」按钮：5 分/4 分都折叠，未审稿不出现按钮",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u21-critic-collapse.js",
+        "tests/checks/c24-card-layout.js"
+      ],
+      "note": "v2.22.3 用户反馈：审稿意见常驻展开遮住说明"
+    },
+    {
+      "id": "CRIT-08",
+      "area": "AI 说明",
+      "title": "折叠态的「按意见重写」只在展开面板里；5 分零意见不提供重写",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u21-critic-collapse.js"
+      ],
+      "note": "v2.22.3 用户反馈：审稿意见常驻展开遮住说明"
     }
   ]
 }
