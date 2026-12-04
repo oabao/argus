@@ -775,6 +775,26 @@ body.split-dragging * { cursor: col-resize !important; }
 
 /* ---------- v2.9.5：审稿意见（说明卡内） ---------- */
 .card-critic { border-top: 1px dashed var(--border-2); padding-top: 8px; margin-bottom: 8px; font-size: 12px; }
+
+/* v2.22.3：审稿意见折叠成按钮（用户要求：所有内容都进折叠面板，按钮显示分数；未审稿不出按钮） */
+.critic-toggle {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+  border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer;
+}
+.critic-toggle:hover { border-color: var(--primary); color: var(--primary); }
+.critic-toggle.ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+.critic-toggle-t { font-weight: 600; }
+.critic-toggle-s { color: var(--text-2); }
+.critic-toggle.ok .critic-toggle-s { color: var(--ok); font-weight: 600; }
+.critic-toggle-c { margin-left: 2px; color: var(--text-2); font-size: 11px; }
+/* 收起态：面板不占位（display:none 而不是 max-height:0，避免它还参与 flex 分配挤说明） */
+/* 选择器要带 #cardCritic：#cardCritic 上有 id，id 选择器的优先级高于 .card-critic.open 这类
+   两个类的组合会打成平手再按源码顺序……—— 实测（u21 C1b/C6b）不带 id 时面板照样可见，
+   于是「收起」只是视觉上没展开，DOM 里的意见正文与「按意见重写」还在，用户滚动/读屏仍能碰到。 */
+#cardCritic .critic-panel { display: none; }
+#cardCritic.open .critic-panel { display: block; margin-top: 6px; }
+#cardCritic.open { padding-bottom: 2px; }
 /* 修复（用户报）：审稿一轮跑完，说明「看不到了，也不能滑动」。
    根因：审稿块没有限高，作为 .card-main 的 flex item 时 min-height:auto 让它不肯收缩，
    一次 6~8 条依据核查就能占 400px+；而 #cardBody 是 flex:1 1 auto + min-height:0，

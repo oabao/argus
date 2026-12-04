@@ -8520,32 +8520,67 @@
     } catch (e) { toast(e.message); }
   });
 
+  // v2.22.3（用户要求）：审稿意见**一律折叠**成一个按钮「查看审查意见（N 分）」。
+  // 起因：一轮自动审稿后，每处说明下面都摊着一大块意见（5 分通过也摊着，还带「按意见重写」），
+  // 把正文挤没了。用户明确要求：所有内容都进折叠面板，按钮显示分数，**没审过就不出现按钮**。
+  // 展开状态按 hunk id 记（换到别的改动不会把上一处的展开态带过去）；点开只看当前这一处的。
+  const criticOpen = new Set();
   function renderCritic(id) {
     const el = $('cardCritic');
     if (!el) return;
     const c = criticOf(id);
+    // 未审稿：整块不出现（也不留按钮）—— 「未审查不要展示这个按钮」
     if (!c) { el.classList.add('hidden'); el.innerHTML = ''; return; }
     el.classList.remove('hidden');
+
+    const score = Number(c.score) || 0;
     const bad = c.verdict === 'weak';
+    // 有没有「可改的东西」：5 分且零意见时，重写按钮没有意义，收起来
+    const hasIssues = !!(c.issues && c.issues.length);
+    const canRewrite = hasIssues || !!String(c.rewriteHint || '').trim();
+    const open = criticOpen.has(id);
+    const verdictText = bad ? '建议改进' : '通过';
+
+    const body =
+      `<div class="critic-panel" id="criticPanel">` +
+        `<div class="critic-head"><span class="critic-title">审稿意见</span>` +
+          `<span class="critic-badge${bad ? '' : ' ok'}">${score} 分 · ${verdictText}</span>` +
+          `<span class="hint" style="margin-left:auto">${esc(c.by || '')}</span>` +
+        `</div>` +
+        (hasIssues
+          ? `<ul class="critic-list">${c.issues.map(x => `<li><b>${esc(CRITIC_KIND[x.kind] || x.kind)}</b>：${esc(x.detail)}</li>`).join('')}</ul>`
+          : '') +
+        (c.questions && c.questions.length
+          ? '<div class="hint">读者会追问（点一下填进下方提问框）：</div>' +
+            c.questions.map(q => `<button type="button" class="critic-q" data-cq="${esc(q)}">${esc(q)}</button>`).join('')
+          : '') +
+        (c.rewriteHint ? `<div class="hint" style="margin-top:4px">改写方向：${esc(c.rewriteHint)}</div>` : '') +
+        // 「按意见重写」只在展开后出现；没什么可改（5 分且零意见）时不出现
+        (canRewrite
+          ? `<div class="card-actions"><button type="button" class="mini" id="btnCriticRewrite">按意见重写</button></div>`
+          : '') +
+      `</div>`;
+
     el.innerHTML =
-      `<div class="critic-head"><span class="critic-title">审稿意见</span>` +
-      `<span class="critic-badge${bad ? '' : ' ok'}">${Number(c.score) || 0} 分 · ${bad ? '建议改进' : '通过'}</span>` +
-      `<span class="hint" style="margin-left:auto">${esc(c.by || '')}</span></div>` +
-      (c.issues && c.issues.length
-        ? `<ul class="critic-list">${c.issues.map(x => `<li><b>${esc(CRITIC_KIND[x.kind] || x.kind)}</b>：${esc(x.detail)}</li>`).join('')}</ul>`
-        : '') +
-      (c.questions && c.questions.length
-        ? '<div class="hint">读者会追问（点一下填进下方提问框）：</div>' +
-          c.questions.map(q => `<button type="button" class="critic-q" data-cq="${esc(q)}">${esc(q)}</button>`).join('')
-        : '') +
-      (c.rewriteHint ? `<div class="hint" style="margin-top:4px">改写方向：${esc(c.rewriteHint)}</div>` : '') +
-      `<div class="card-actions"><button type="button" class="mini" id="btnCriticRewrite">按意见重写</button></div>`;
+      `<button type="button" class="critic-toggle${bad ? '' : ' ok'}" id="btnCriticToggle"
+         aria-expanded="${open ? 'true' : 'false'}"
+         title="${open ? '收起审查意见' : '展开查看审查意见：' + verdictText + '，' + score + ' 分'}">
+         <span class="critic-toggle-t">查看审查意见</span><span class="critic-toggle-s">（${score} 分）</span>
+         <span class="critic-toggle-c">${open ? '收起' : '展开'}</span>
+       </button>` + body;
+
+    el.classList.toggle('open', open);
     el.querySelectorAll('[data-cq]').forEach(b => b.addEventListener('click', () => {
       $('askInput').value = b.dataset.cq;
       $('askInput').focus();
     }));
     const rw = el.querySelector('#btnCriticRewrite');
     if (rw) rw.addEventListener('click', () => rewriteByCritic(id));
+    const tg = el.querySelector('#btnCriticToggle');
+    if (tg) tg.addEventListener('click', () => {
+      if (criticOpen.has(id)) criticOpen.delete(id); else criticOpen.add(id);
+      renderCritic(id);
+    });
   }
 
   // 按审稿意见生成「建议稿」→ 用户确认后写回（不自动覆盖原文）

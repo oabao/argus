@@ -49,14 +49,23 @@ const ISSUES = [
   '唯一能确认的调用关系反而没讲清楚。'
 ];
 
-function fixture(expanded) {
+function fixture(expanded, opt) {
+  const folded = !!(opt && opt.folded);
   const lis = ISSUES.map(t => `<li><b>缺乏依据</b>：${t}</li>`).join('');
   const body = `<p>这一处把 absl::Status 转成 Status，用于统一 worker 的错误返回。</p>
     <p>改动很小：只是把执行入口再转发一次，实际效果对两个调用点等于不变。</p>
     <p>调用方是 be/src/tools/meta_tool_staros.cpp:65 的 init_meta_tool_staros_worker。</p>`;
-  const critic = `<div id="cardCritic" class="card-critic">
-      <div class="critic-head"><span class="critic-title">审稿意见</span><span class="critic-badge">2 分 · 建议改进</span></div>
-      <ul class="critic-list">${lis}</ul></div>`;
+  // v2.22.3：审稿意见默认折叠（用户要求），所以 fixture 必须还原**展开态**的 DOM ——
+  // 「展开后长审稿会不会把说明挤没」正是 CARD-01 要守的，折叠后这条风险依然存在（用户点开才看到）。
+  const criticOpenCls = folded ? 'card-critic' : 'card-critic open';
+  const critic = `<div id="cardCritic" class="${criticOpenCls}">
+      <button type="button" class="critic-toggle" id="btnCriticToggle" aria-expanded="true">
+        <span class="critic-toggle-t">查看审查意见</span><span class="critic-toggle-s">（2 分）</span>
+        <span class="critic-toggle-c">收起</span></button>
+      <div class="critic-panel">
+        <div class="critic-head"><span class="critic-title">审稿意见</span><span class="critic-badge">2 分 · 建议改进</span></div>
+        <ul class="critic-list">${lis}</ul>
+      </div></div>`;
   // 放大态：材料被 mountMaterials 搬到左栏，右栏只留对话（与 app.js 的真实结构一致）
   const split = expanded
     ? `<div class="card-exp">
@@ -81,10 +90,13 @@ function fixture(expanded) {
 const card = document.getElementById('card');
 const body = document.getElementById('cardBody');
 const critic = document.getElementById('cardCritic');
+const panel = critic ? critic.querySelector('.critic-panel') : null;
 document.getElementById('probe').textContent = JSON.stringify({
   bodyH: body.offsetHeight, bodyScroll: body.scrollHeight,
   criticH: critic.offsetHeight, criticScroll: critic.scrollHeight,
   criticOverflow: getComputedStyle(critic).overflowY,
+  panelVisible: !!(panel && panel.offsetHeight > 0),
+  panelText: panel ? panel.textContent.substring(0, 40) : '',
   cardH: card.clientHeight
 });
 </script></body></html>`;
@@ -121,6 +133,11 @@ function measure(chrome, html) {
       await R.checkAsync('CARD-01 审稿块自己限高且可滚（不再靠挤占说明）',
         normal.criticOverflow === 'auto' && normal.criticH <= 300,
         JSON.stringify({ 审稿高: normal.criticH, overflow: normal.criticOverflow }));
+      // v2.22.3：折叠态下整块只剩一个按钮，绝不占说明的地方
+      const folded = measure(chrome, fixture(false, { folded: true }));
+      await R.checkAsync('CARD-01 折叠态整块只有一个按钮高（不挤占说明，也不出意见正文）',
+        !!folded && folded.criticH <= 40 && folded.panelVisible === false,
+        folded ? JSON.stringify({ 审稿高: folded.criticH, 面板可见: folded.panelVisible }) : '量不出来');
     }
 
     const big = measure(chrome, fixture(true));
