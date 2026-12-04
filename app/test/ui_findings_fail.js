@@ -334,8 +334,13 @@ const STUB_JOB_TRUNC = {
     // 任务结束的判据：进度框被标了 data-finished。框在 5s 后自动移除，所以每 120ms 抢一次。
     // consumed 记已经取过的 jobId：上一轮的收尾框可能还在 DOM 里，别把它的行当成本轮结果。
     const consumed = new Set();
-    const waitJobDone = async () => {
-      for (let i = 0; i < 250; i++) {
+    // v2.22.8：全量跑时这条会偶发「没抓到收尾的进度框」—— 不是功能错，是 250×120ms≈30s
+    // 在「几十个用例争抢 CPU + 真起浏览器 + 真跑检查」时不够（单跑 63/63 全绿）。
+    // 判断口径不变（仍要求真的抓到 data-finished 且是本轮 jobId），只是把等待放宽到 ~120s，
+    // 让它在慢机器/并发下也能定性成「慢」而不是「坏」。
+    const waitJobDone = async (maxPolls) => {
+      const polls = Number(maxPolls) > 0 ? Number(maxPolls) : 250;
+      for (let i = 0; i < polls; i++) {
         const r = await page.evaluate(() => {
           const box = document.querySelector('#jobBar .progress[data-finished="1"]');
           if (!box) return null;
@@ -648,7 +653,7 @@ const STUB_JOB_TRUNC = {
     console.log('· 场景 C：真实后端全成功（假模型 {"findings":[]}）…');
     await loadRepo(REPO_OK);
     await runFindings();
-    const doneC = await waitJobDone();
+    const doneC = await waitJobDone(1000);   // 场景 C 单独放宽（见 waitJobDone 注释）
     check('C 全成功：检查任务跑完', !!doneC, '没抓到收尾的进度框');
     const uiC = await uiState();
     check('C 全成功：不出现失败摘要块', !uiC.panelExists && !/未检查成功/.test(uiC.panelText), uiC.panelText.slice(0, 60));

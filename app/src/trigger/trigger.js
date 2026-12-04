@@ -334,7 +334,9 @@ function createTriggerService(deps) {
       const rows = [];
       for (const id of ids) {
         let j = null;
-        try { j = await queue.get(id); } catch (e) { j = null; }
+        // 单条任务读不到（已被清理/存储抖动）不该让「有没有在跑」整个判断失败，
+        // 这一条当作不存在即可；真正读不到全部任务时下面的 rows 为空 → 返回 null（放行新任务）。
+        try { j = await queue.get(id); } catch (e) { /* silent-ok: 单条任务读不到按「不存在」处理，不阻断去重判断 */ j = null; }
         if (!j || j.done || !['pending', 'running'].includes(j.status)) continue;
         if (j.canceled) continue;              // 已点停止的不再算「在跑」
         rows.push(j);
