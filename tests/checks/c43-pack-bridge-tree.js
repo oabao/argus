@@ -67,6 +67,16 @@ function read(rel) {
     if (!tars.length) {
       R.skipCase('PACK-01 真包里桥接文件齐全（含 lib/）', 'dist/ 里没有 linux 包，跳过（打包后再跑会检查）');
     } else {
+      // 只验**当前版本**的包：dist/ 里留着历史包（包括已知有问题的旧版本）是常态，
+      // 拿旧包判红等于「用历史缺陷否掉今天的修复」。当前版本还没打包时跳过 ——
+      // 打包后 `node tests/run-all.js --only=checks` 会真正核对它。
+      const curVer = (read('VERSION') || '').trim();
+      if (!tars[0].includes('-v' + curVer + '-')) {
+        R.skipCase('PACK-01 真包里桥接文件齐全（含 lib/）',
+          'dist/ 最新包是 ' + tars[0] + '，当前版本 v' + curVer + ' 还没打包（打完再跑会核对）');
+        const fail0 = R.done();
+        process.exit(fail0 ? 1 : 0);
+      }
       const tgz = path.join(dist, tars[0]);
       const inner = tars[0].replace(/\.tar\.gz$/, '') + '/local-agent';
       const listed = run('tar', ['tzf', tgz], { cwd: ROOT }).out || '';
