@@ -325,7 +325,8 @@ function truncateWarning(preset, truncated, catalog) {
   let msg = `组合${name ? '「' + name + '」' : ''}含 ${t.total} 个工具，本次生成说明只用前 ${t.used} 个`
     + `（${names}）；运行 AI 检查不受影响`;
   const agentDropped = (Array.isArray(t.dropped) ? t.dropped : []).some((d) => d && d.kind === 'agent');
-  if (agentDropped) msg += `；本地 agent 不在前 ${t.used} 个，本次说明不会用 agent 深读（流程图不可用）`;
+  // v2.22.8：不再说「流程图不可用」—— 流程图只看「勾选里有没有 agent」（择优路径下 agent 同样逐处深读）。
+  if (agentDropped) msg += `；本地 agent 不在前 ${t.used} 个，本次说明不会用 agent 深读`;
   return msg;
 }
 

@@ -3852,6 +3852,18 @@
         "tests/checks/c46-mr-dedupe-identity.js"
       ],
       "note": "v2.22.7 用户报障：同 MR 点两次出现两个说明任务；深链看不到进度"
+    },
+    {
+      "id": "EXP-06",
+      "area": "AI 说明",
+      "title": "流程图的前置条件是「组合里有本地 agent」，不再被 viaAgent 卡住；来源标注按真实产出",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-flowchart-preset-agent.js"
+      ],
+      "note": "用户报障（2026-12-04 真实 MR）：webhook URL 写了 flowchart=1 却一张流程图都没有。根因是三处判据各说各话：前端/webhook 入口判「组合有 agent 且 viaAgent」，引擎判「payload.viaAgent」——而组合勾了 ≥2 个生成器时说明走「逐处择优」，viaAgent 已不代表「有没有 agent 参与」，于是静默不画；同一字段还让收尾的来源标注把 agent 深读的说明标成「模型直连」（INV-7 失真）。修法：三处统一为「勾选里有本地 agent 即可」，来源标注改看真实产出（agentFiles）。c47 真跑说明任务（临时 git 仓库 + 假 agent/假模型 + 真落盘）断言产物里到底有没有流程图，F1~F7：择优路径生成 / 整窗深读生成 / 没勾就不生成 / 没 agent 不冒充 / 三处判据同源 / 来源标注真实 / 测试与文档排除口径不变。"
     }
   ]
 }

@@ -430,7 +430,9 @@ function tmpDir() {
     assert.ok(msg.includes('5 个工具'), msg);
     assert.ok(msg.includes('只用前 3 个'), msg);
     assert.ok(msg.includes('deepseek-v3') && msg.includes('glm-4.6'), '要能点名到底用了哪几个：' + msg);
-    assert.ok(msg.includes('流程图不可用'), 'agent 被截掉必须说清后果：' + msg);
+    // v2.22.8：流程图只看「勾选里有没有 agent」，不再与「深读」绑定，所以文案不再说「流程图不可用」。
+    assert.ok(/不会用 agent 深读/.test(msg), 'agent 被截掉必须说清后果：' + msg);
+    assert.ok(!/流程图不可用/.test(msg), '流程图已不与深读绑定，不该再吓唬用户：' + msg);
     assert.strictEqual(core.truncateWarning(FIVE, null, CATALOG), '', '没截断就没有警示');
   });
   ok('truncateWarning：只截掉模型时不该吓唬用户说流程图不可用', () => {

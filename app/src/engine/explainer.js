@@ -353,6 +353,10 @@ function createExplainer(deps) {
           if (body) bodies[batch[0].id] = body;
         }
       }
+      // v2.22.8：如实记下「这个文件的说明确实由本地 agent 产出」。
+      // 收尾的 allAgent/mixed 原来只看「整窗 viaAgent」，择优路径下 viaAgent 恒为 false，
+      // 于是一份 agent 深读出来的说明被标成「模型直连」—— 来源标注失真（INV-7）。
+      env.onAgentOk && env.onAgentOk();
       return bodies;
     }
     // 模型生成器
@@ -448,6 +452,11 @@ function createExplainer(deps) {
       if (gens.length > 1) ctx.report(`  · 生成器 ${gen.id}：${r0.n}/${f.hunks.length} 处`);
     }
     if (!okGens) return null;
+    // v2.22.8：agent 生成器真的产出了内容才能算「本文件有 agent 参与」
+    // （只在 runOne 成功后才记，失败/取消的不算 —— 来源标注必须真实）。
+    if (env.onAgentOk && gens.some((g, i) => g.kind === 'agent' && genResult[i] && genResult[i].bodies)) {
+      env.onAgentOk();
+    }
 
     // 事实核查方 = 主模型（temperature 0 求确定性）。主模型没配 / 核查失败时
     // scoreCandidate 会给 0 分，同分按生成器顺序取先 —— 等于退回「第一个生成器」，不会随机偏袒。
@@ -633,13 +642,20 @@ function createExplainer(deps) {
     let agentFiles = 0; // 实际由 agent 成功产出的文件数（退回直连的不算）
     let fcTotal = 0;    // 本轮新产出的流程图数
     let failCount = 0;  // P1-5：真实失败的文件数（异常或整文件零产出）
-    // 流程图仅本地 agent 深读仓库才有意义（直连模型看不到仓库全貌）；存储不支持时静默跳过
-    const wantFc = !!(payload.flowchart && viaAgent && agent && typeof artifacts.saveFlowchartHtml === 'function');
-    const fcDocsOn = wantFc ? llm.loadSettings().flowchartForDocs !== false : true; // v2.6.2：文档改动默认生成，可关
-    if (wantFc) ctx.report('已勾选流程图：每处非测试改动将额外生成「代码调用链 + 业务链路」HTML');
-
     // v2.17：本次勾选的生成器（null = 未勾选，走旧默认）
     const gens = resolveExplainGenerators(payload);
+    // v2.22.8（用户报障：URL 带 flowchart=1 却没有一张流程图）：前置条件从「payload.viaAgent」
+    // 改成「本次真的有本地 agent 在产出说明」。viaAgent 只是「生成方式」开关，而说明侧一旦
+    // 勾了 ≥2 个生成器（默认组合 = main-model + main-agent 就是两个），走的是「逐处择优」，
+    // agent 明明参与了 —— 前端界面判的也是「组合里有 agent 就能开流程图」。两套判据不一致，
+    // 用户按界面打开了，引擎却静默不画，还只在进度里留一行没人看的字。
+    // 现在与界面同源：勾选里有 agent（或老路径的 viaAgent）即可。
+    const agentInGens = !!(gens && gens.some(g => g.kind === 'agent'));
+    const fcAllowed = !!(agentInGens || viaAgent);
+    // 存储不支持时静默跳过
+    const wantFc = !!(payload.flowchart && fcAllowed && agent && typeof artifacts.saveFlowchartHtml === 'function');
+    const fcDocsOn = wantFc ? llm.loadSettings().flowchartForDocs !== false : true; // v2.6.2：文档改动默认生成，可关
+    if (wantFc) ctx.report('已勾选流程图：每处非测试改动将额外生成「代码调用链 + 业务链路」HTML');
     const multi = !!(gens && gens.length >= 2);
     // v2.20（T06）：任务内并发度**在任务入口读一次**，全程用这一份。
     // 不在每个池子里重新 loadSettings()：评审跑到一半用户改设置，会让同一个 job 内
@@ -712,6 +728,7 @@ function createExplainer(deps) {
           ctx, key, repo, base, target, agentRepo, sysPrompt, agentExtra,
           kbBlock: kbRes.block, sessionKey: repo + '|' + (target || base || ''),
           sessionReuse: payload.sessionReuse === true,
+          onAgentOk: () => { agentFiles++; },     // v2.22.8：来源标注要真实（见 generateWith）
           conc                                     // v2.20（T06）：入口读定的并发度
         });
         if (pm) {
@@ -971,8 +988,12 @@ function createExplainer(deps) {
     let modelLabel = '';
     try { modelLabel = llm.resolveLLM().model; } catch (e) { modelLabel = '（未配置直连模型）'; }
 
-    const allAgent = viaAgent && agentFiles === files.length;
-    const mixed = viaAgent && agentFiles > 0 && agentFiles < files.length;
+    // v2.22.8：判据从「整窗 viaAgent」改成「实际有 agent 产出」。
+    // 择优路径下 viaAgent 被置 false，但 agentFiles 会如实计数 —— 以前一份 agent 深读的
+    // 说明被标成「模型直连」，流程图也据此不画。现在两个结论都以真实产出为准。
+    const agentTouched = !!(viaAgent || agentFiles > 0);
+    const allAgent = agentTouched && agentFiles === files.length;
+    const mixed = agentTouched && agentFiles > 0 && agentFiles < files.length;
     const agentTag = agentNameUsed ? `本地 agent（${agentNameUsed}）` : '本地 agent';
 
     // v2.17：勾选生成器时的来源标注（INV-7：来源必须真实）

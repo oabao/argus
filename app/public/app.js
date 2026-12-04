@@ -4426,12 +4426,12 @@
   // 一个都没有时置灰并说明原因（而不是把整块藏起来，用户会以为功能没了）。
   // I7：流程图为什么不可用，三种原因要分开说，而且必须**可见**（不只 title）。
   // v2.19（T05）：删掉「本地 Agent 不在前 3 顺位」这条 —— 说明侧不再截断，这个原因不存在了。
-  // 只剩三种：没选组合 / 组合里没有 agent / 组合没开深读。
+  // v2.22.8：第三种原因（组合没开深读）也删了 —— 流程图要的是「有本地 agent 逐处深读」，
+  // 择优路径下 agent 同样在深读，不用整窗开关也能画。只剩两种会真的开不了。
   function fcDisabledReason() {
     const p = presetById(state.genPresetId);
     if (!p) return '还没有选评审组合';
     if (!presetAgents(p).length) return '所选组合里没有本地 Agent';
-    if (!p.viaAgent) return '所选组合没开「用本地 agent 深读」';
     return '';
   }
   function syncFcRow() {
@@ -8070,7 +8070,8 @@
     // v2.19（T05）：删掉「agent 不在前 3 顺位」这条 —— 说明侧不再截断，勾了就一定参与。
     const hasAgent = f.agents.length > 0;
     let viaHint = '';
-    if (hasAgent && !f.viaAgent) viaHint = '含本地 agent 但未开启深读：生成说明时流程图不可用。';
+    // v2.22.8：不再说「流程图不可用」—— 勾了 agent 就能画流程图（择优路径同样逐处深读）。
+    if (hasAgent && !f.viaAgent) viaHint = '未开启深读：说明整体走模型直连，仅流程图仍由本地 agent 逐处深读生成。';
     else if (f.viaAgent && !hasAgent) viaHint = '没有选本地 agent：深读不会生效。';
     $('presetViaAgentHint').textContent = viaHint;
     $('presetTeamChip').classList.toggle('hidden', f.scope !== 'team');
@@ -8212,9 +8213,12 @@
   }
 
   // 说明侧到底会不会有 agent 深读（流程图前置）。
-  // v2.19（T05）：顺位概念消失 —— 说明侧不再只取前 3，所以只要「开了深读 + 组合里有 agent」就成立。
+  // v2.19（T05）：顺位概念消失 —— 说明侧不再只取前 3，所以只要「组合里有 agent」就成立。
+  // v2.22.8：不再要求 viaAgent。viaAgent 只决定走不走整窗深读；组合里同时有模型时会走
+  // 「逐处择优」，agent 照样逐处深读 —— 旧判据把这种最常见组合判成「不能画流程图」，
+  // 而引擎那边又因为 viaAgent 为假不画，两头一致地静默失败。现在统一为「有 agent 即可」。
   function presetHasAgentDeepRead(p) {
-    return !!(p && p.viaAgent && presetAgents(p).length);
+    return !!(p && presetAgents(p).length);
   }
   function hasAgentPick() { return presetHasAgentDeepRead(presetById(state.genPresetId)); }
   function currentMode() {
@@ -10654,7 +10658,7 @@
         <label>自动审稿</label>
         <label class="wh-chk"><input type="checkbox" id="whAutoCritic"> 说明跑完自动审稿，判「建议改进」的按意见重写</label>
         <label>生成流程图</label>
-        <label class="wh-chk"><input type="checkbox" id="whFlowchart"> 需要评审组合开了「用本地 agent 深读」，否则不生成</label>
+        <label class="wh-chk"><input type="checkbox" id="whFlowchart"> 需要评审组合里有本地 agent（本机 agent 可用），否则不生成</label>
         <label>走读旅程</label>
         <label class="wh-chk"><input type="checkbox" id="whJourney"> 说明跑完自动接「代码走读旅程」</label>
         <label>带上令牌</label>

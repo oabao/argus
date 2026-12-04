@@ -1786,13 +1786,17 @@ function createApi(deps) {
       return Object.keys(out).length ? out : null;
     }
 
+    // v2.22.8：流程图的前置条件 = 组合里有本地 agent（与引擎 explainer.js / 前端 fcDisabledReason 同源）。
+    // 以前这里还要求 viaAgent 为真，但 viaAgent 只是「生成方式」开关：组合里同时勾了模型时会走
+    // 「逐处择优」，viaAgent 即便为真也不代表走整窗深读 —— 旧的与逻辑会把「agent + 模型」这种
+    // 最常见组合判成没有深读，用户按界面开了流程图却一张都拿不到（用户报障）。
     function presetHasAgentDeepRead(presetId) {
       const id = String(presetId || '').trim();
       if (!id || !presets || typeof presets.catalog !== 'function') return false;
       try {
         const list = presets.catalog() || [];
         const hit = list.find(p => p && p.id === id);
-        return !!(hit && hit.viaAgent && Array.isArray(hit.agents) && hit.agents.length);
+        return !!(hit && Array.isArray(hit.agents) && hit.agents.length);
       } catch (e) { return false; }
     }
 
@@ -1948,8 +1952,11 @@ function createApi(deps) {
         if (wp.notes && wp.notes.length) wpNotes.push(...wp.notes);
         // 流程图有硬前置：没有本地 agent 深读就画不出真实调用链。
         // 这时**不能静默吞掉**（用户以为开了），要在结果里写明原因（验收 W5）。
+        // v2.22.8：判据与引擎/界面统一为「组合里有本地 agent」，不再额外要求 viaAgent ——
+        // viaAgent 只是生成方式开关，组合里同时有模型时会走逐处择优，agent 照样在跑；
+        // 旧判据会把这种情况误判成「没开深读」，用户明明按界面开了流程图却一张都拿不到。
         if (common.flowchart && !presetHasAgentDeepRead(ar.preset)) {
-          wpNotes.push('流程图未生成：评审组合没开「用本地 agent 深读」（或未指定组合）');
+          wpNotes.push('流程图未生成：评审组合里没有本地 agent（或未指定组合），无法深读仓库画调用链');
           delete common.flowchart;
         }
 
