@@ -54,11 +54,15 @@ const EXE = process.env.CHROME_PATH ||
   '/Users/zmb/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell';
 const R = H.createRunner('u5 全控件 / 全弹窗巡检（135 按钮 · 79 输入 · 27 遮罩）');
 const SABOTAGE = process.env.U5_SABOTAGE || '';
-// 慢 IO 控件：点了会走真实文件系统列举（/api/fs），600ms 窗口在目录大时不够。
-// 观察窗 2.4s（v2.19 从 1.6s 再放宽）：判据不变（仍必须有可观察反馈），只是承认 IO 有延迟 ——
-// 整组连跑时机器被其他用例打满，1.6s 仍偶发不够（QA 报告的 #fsUp 抖动）。这不是功能回归，
-// 但会让 CI 偶发红，所以按「慢 IO」这一档统一放宽，而不是给单个控件打补丁。
-const SLOW_IO = new Set(['fsUp', 'fsOk', 'btnPickRepo', 'btnPickWorkspace']);
+// 慢 IO 控件：点下去要等服务端真干活（列目录 / 建目录 / 提交后台任务），
+// 600ms 窗口在机器被其他用例打满时不够。观察窗 2.4s（v2.19 从 1.6s 再放宽）：
+// 判据不变（**仍必须有可观察反馈**），只是承认 IO 有延迟。
+// 整组连跑时会出现抖动（QA 报告的 #fsUp），按「慢 IO」这一档统一放宽，而不是给单个控件打补丁。
+//
+// v2.22.4 补 jrRegen：它是 POST /api/journey/generate（提交后台任务 → 服务端入队 → toast），
+// 全量里偶发判「无反馈」（单跑 741/741 通过；现象是 600ms 内 toast 还没渲染出来）。
+// 同属「点了要等服务端」这一类，按上面同一档处理，不单独打补丁。
+const SLOW_IO = new Set(['fsUp', 'fsOk', 'btnPickRepo', 'btnPickWorkspace', 'jrRegen']);
 
 // ================= 1. 测试数据 =================
 function fileBody(tag, lines, changed) {
