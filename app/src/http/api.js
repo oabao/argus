@@ -1956,6 +1956,11 @@ function createApi(deps) {
         // 工具池为空（没配模型 / 没装配组合）时，trigger 会在「拉源码」以外的环节就拒掉，
         // 而 MR diff 我们手上已经有了 —— 这种情况直接按最朴素的方式入队检查（v2.19 之前的行为），
         // 不让「没配组合」演变成「webhook 完全不工作」。
+        // v2.22.5 修复（用户报障：MR 事件返回 502 {"error":"anyActive is not defined"}）：
+        // `anyActive` 原来声明在下面的 else 分支里，但判定失败时在分支外使用它 ——
+        // 只要走 poolEmpty 分支（没配评审组合/工具池为空），就必然 ReferenceError → 502。
+        // 声明提到两个分支共同的外层，两个分支都能正确判定。
+        let anyActive = false;
         const poolEmpty = (() => {
           try {
             const ms = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
@@ -1978,8 +1983,6 @@ function createApi(deps) {
           //   · { activeJob: {...} }    —— 同一份评审已有任务在跑，不叠跑
           // 把这两种当失败会得到「入队失败」这种假错误（实测踩过：说明被复用 + 检查正在跑，
           // 结果 MR 评论被改成「评审未能完成」，而实际上两边都正常）。
-          // 「已在跑 / 已复用」不是失败 —— 它们说明这次不用重做，评论仍应写成当前结论
-          let anyActive = false;
           const take = (type, r) => {
             if (r && r.ok && r.jobId) { jobs.push({ type, id: r.jobId, key: r.key || key }); return; }
             if (r && r.ok && r.reused) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有结果，本次复用`); anyActive = true; return; }

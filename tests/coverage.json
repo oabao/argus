@@ -3804,6 +3804,18 @@
         "tests/checks/c43-pack-bridge-tree.js"
       ],
       "note": "v2.22.4 用户报障：装完 Cannot find module ./lib/session-args；打包脚本写死只 cp 两个文件"
+    },
+    {
+      "id": "WH-07",
+      "area": "GitLab 集成",
+      "title": "Webhook 处理 MR 时不许因变量作用域抛 ReferenceError（clone 失败也要如实报错，不能 502）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c44-webhook-empty-pool.js"
+      ],
+      "note": "v2.22.5 用户报障：真实 MR 返回 502 {\"error\":\"anyActive is not defined\"}；anyActive 声明在 else 块内、块外使用"
     }
   ]
 }

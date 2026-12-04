@@ -8,11 +8,11 @@
 
 ## 总览
 
-- 条目总数：**318**
-- 已覆盖 ✅ 318（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
-- P0 条目 134 条：可跑 134 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
+- 条目总数：**319**
+- 已覆盖 ✅ 319（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
+- P0 条目 135 条：可跑 135 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
   注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。
-- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 318 条，不可跑 0 条（其中部分覆盖 0 条）——
+- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 319 条，不可跑 0 条（其中部分覆盖 0 条）——
   所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
 
 | 状态 | 含义 | 判定口径 |
@@ -26,14 +26,14 @@
 
 | 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 功能 | 160 | 160 | 0 | 0 | 0 | 0 |
+| 功能 | 161 | 161 | 0 | 0 | 0 | 0 |
 | UI布局 | 30 | 30 | 0 | 0 | 0 | 0 |
 | 准确性 | 46 | 46 | 0 | 0 | 0 | 0 |
 | 健壮性 | 33 | 33 | 0 | 0 | 0 | 0 |
 | 安全 | 26 | 26 | 0 | 0 | 0 | 0 |
 | 兼容 | 3 | 3 | 0 | 0 | 0 | 0 |
 | 发布 | 7 | 7 | 0 | 0 | 0 | 0 |
-| **合计** | 318 | 318 | 0 | 0 | 0 | 0 |
+| **合计** | 319 | 319 | 0 | 0 | 0 | 0 |
 
 ## 按区域
 
@@ -67,7 +67,7 @@
 | 平台管理服务 | 4 | 4 | 0 | 0 | 0 | 0 |
 | API/MCP 外部触发 | 10 | 10 | 0 | 0 | 0 | 0 |
 | 评审组合 | 6 | 6 | 0 | 0 | 0 | 0 |
-| GitLab 集成 | 5 | 5 | 0 | 0 | 0 | 0 |
+| GitLab 集成 | 6 | 6 | 0 | 0 | 0 | 0 |
 | 任务队列 | 2 | 2 | 0 | 0 | 0 | 0 |
 | 本地 Agent | 1 | 1 | 0 | 0 | 0 | 0 |
 | 发布打包 | 1 | 1 | 0 | 0 | 0 | 0 |
@@ -521,12 +521,13 @@
 | PRESET-05 | 仲裁按组合生效：arbitrator 只在 models>=2 时保留，mode 由 deriveMode 推导且与 detector 的 effectiveMode 同源 | 功能 | P0 | ✅ 已覆盖 | `app/test/preset_store_test.js`<br>`app/test/preset_trigger_test.js`<br>`tests/checks/c28-preset.js` | 归档：单模型即使传 arbitrator=true 也存成 false 且回 normalized:{arbitrator:false}；deriveMode 四象限（双模型+agent=parallel / 单模型=single / 只有 agent=agent / 空=agent）；viaAgent 不参与 mode 推导；源码级断言 presets.deriveMode 与 detector.js 的 effectiveMode 公式同构（防两处漂移）；detector 三态判定与 5 行兼容矩阵由 T03 补｜T05：已挂 c28（真 REST+payload） |
 | PRESET-06 | 说明侧超 3 个只警示不阻断：取前 3（models 在前、agents 在后）+ truncated 明细 + warnings 文案 | 功能 | P0 | ✅ 已覆盖 | `app/test/preset_store_test.js`<br>`app/test/preset_trigger_test.js`<br>`tests/checks/c28-preset.js`<br>`app/test/ui_preset.js` | presetToolIds('explain') 超 TOOL_LIMITS.explain 时**不返回 error**，按用户勾选顺序取前 3，truncated={total,used,dropped:[{id,label,kind}]}；dropped 含 agent 时警示文案追加「本地 agent 不在前 3 个…（流程图不可用）」；检查侧返回全量不截断；触发响应 warnings[] 与 runConfig.presetTruncated 由 T03 补｜T05：已挂 c28（真 REST+payload）/ui_preset（界面） |
 
-## GitLab 集成（5 条：✅5 ⚠️0 ❌0 🔧0）
+## GitLab 集成（6 条：✅6 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | WH-01 | Webhook 按仓库配置：skipDirs/skipNonCode/autoCritic/flowchart/journey 写在 URL 上并真正影响评审 | 功能 | P0 | ✅ 已覆盖 | `app/test/webhook_params_test.js`<br>`tests/checks/c41-webhook-params.js` | v2.22.1：仓库级配置不进 settings/config.yaml |
 | WH-02 | Webhook 鉴权双通道（URL token / Secret Token 头）与 ?project= 项目限定 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c41-webhook-params.js` | v2.22.1：仓库级配置不进 settings/config.yaml |
+| WH-07 | Webhook 处理 MR 时不许因变量作用域抛 ReferenceError（clone 失败也要如实报错，不能 502） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c44-webhook-empty-pool.js` | v2.22.5 用户报障：真实 MR 返回 502 {"error":"anyActive is not defined"}；anyActive 声明在 else 块内、块外使用 |
 | WH-03 | Webhook 参数非法值按没填处理 + 上限截断 + 未知参数只提示 | 功能 | P1 | ✅ 已覆盖 | `app/test/webhook_params_test.js` | v2.22.1：仓库级配置不进 settings/config.yaml |
 | WH-04 | GitLab 面板「Webhook 地址生成器」（实时 URL / 复制 / token 安全提示） | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c41-webhook-params.js`<br>`tests/ui/u6-signup.js` | v2.22.1：仓库级配置不进 settings/config.yaml |
 | WH-05 | 同一项目多条 webhook 并存时，带参数的接管且不重复评审 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c42-webhook-dedupe.js` | v2.22.2 端到端验证暴露并修复 |
