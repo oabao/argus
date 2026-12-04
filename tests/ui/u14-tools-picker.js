@@ -593,7 +593,25 @@ const consoleErrs = [];   // console.error / 页面 JS 报错
         await page.fill('#baseBranch', 'main');
         await page.fill('#targetBranch', 'feature');
         await page.click('#btnDiff');
-        await page.waitForSelector('#diffView tr[data-hunk-id]', { timeout: 30000 });
+        // v2.22.4（排障）：等不到差异行时把页面当时的状态打出来，否则只有一句 Timeout 无从判断
+        try {
+          await page.waitForSelector('#diffView tr[data-hunk-id]', { timeout: 30000 });
+        } catch (e) {
+          const diag = await page.evaluate(() => ({
+            cfgMsg: (document.getElementById('cfgMsg') || {}).textContent || '',
+            repo: (document.getElementById('repoPath') || {}).value || '',
+            base: (document.getElementById('baseBranch') || {}).value || '',
+            target: (document.getElementById('targetBranch') || {}).value || '',
+            btnDiff: (document.getElementById('btnDiff') || {}).textContent || '',
+            btnDiffDisabled: !!(document.getElementById('btnDiff') || {}).disabled,
+            files: document.querySelectorAll('#fileTree .titem').length,
+            rows: document.querySelectorAll('#diffView tr').length,
+            hudRows: document.querySelectorAll('#diffView tr[data-hunk-id]').length,
+            emptyText: ((document.querySelector('#diffView') || {}).innerText || '').slice(0, 160),
+            jobBoxes: document.querySelectorAll('#jobBar .progress').length
+          }));
+          throw new Error('切到仓库 ' + dir + ' 后等不到差异行：' + JSON.stringify(diag));
+        }
         await page.waitForTimeout(600);
         await expandBar();
       };
