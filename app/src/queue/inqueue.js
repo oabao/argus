@@ -16,6 +16,10 @@ const PROGRESS_CAP = 200;
 const JOB_TTL_MS = 7 * 24 * 3600 * 1000;
 const TERMINAL_STATUSES = ['done', 'failed', 'canceled'];
 
+// v2.22.6：取消的宽限期。handler 在文件边界检查 isCanceled，给 10 秒让它自己收尾
+// （能保住已生成的部分）；超时说明它卡在某次调用里，强制终结并释放并发槽。
+const CANCEL_GRACE_MS = 10000;
+
 class InProcessQueue {
   constructor(metaRepo, { concurrency = 1 } = {}) {
     this.meta = metaRepo;           // MetadataRepo
@@ -70,7 +74,10 @@ class InProcessQueue {
     const k = String(key || '');
     return (rows || [])
       .filter(j => j && j.payload && String(j.payload.key || '') === k)
-      .filter(j => !activeOnly || ['pending', 'running'].includes(j.status))
+      // v2.22.6：running 但已经点过「停止」的任务（canceled=true）**不算在跑** ——
+      // 否则用户会看到「任务记录：已取消」和「已有一个任务在跑」同时成立。
+      // 它只是还没走到检查点，不该再挡住新的任务。
+      .filter(j => !activeOnly || (['pending', 'running'].includes(j.status) && !j.canceled))
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   }
 
@@ -126,11 +133,65 @@ class InProcessQueue {
       return true;
     }
     if (job.status === 'running') {
-      job.canceled = true; // 运行中的任务由 handler 在文件间检查并优雅退出
+      job.canceled = true;   // 先温和：让 handler 在下一个检查点自己退出（保留已生成的部分）
+      job.cancelRequestedAt = new Date().toISOString();
       this._persist(job);
+      // v2.22.6（用户报障：点了停止，任务十几分钟还是「运行中」，并发槽被永久占住）：
+      // handler 只在**文件边界**检查 isCanceled。如果它正卡在一次模型/agent 调用里
+      // （网络卡住时 fetch 的 abort 可能不生效），就永远走不到那个检查点 ——
+      // 任务永远 running、并发槽永远不释放，用户看到「任务记录显示已取消，但再点生成说还有任务在跑」。
+      // 兜底：超过 CANCEL_GRACE_MS 还不退出就**强制终结**（不杀进程里的 promise，但把它从
+      // 队列状态机里摘出去，并释放并发槽），保证队列还能继续干活。
+      this._armCancelWatchdog(job);
       return true;
     }
     return false;
+  }
+
+  // v2.22.6：取消的兜底看门狗。宽限期给了 handler 自己体面退出的机会（能保住已写好的部分），
+  // 超时才强制。强制后：status=canceled、done=true、释放 active 并 _pump 下一个任务。
+  _armCancelWatchdog(job) {
+    if (this._cancelTimers && this._cancelTimers.has(job.id)) return;
+    if (!this._cancelTimers) this._cancelTimers = new Map();
+    const ms = Number(this.cancelGraceMs) > 0 ? Number(this.cancelGraceMs) : CANCEL_GRACE_MS;
+    const t = setTimeout(() => {
+      this._cancelTimers.delete(job.id);
+      this._forceFinishCanceled(job);
+    }, ms);
+    if (t && typeof t.unref === 'function') t.unref();   // 别让看门狗吊住进程
+    this._cancelTimers.set(job.id, t);
+  }
+
+  _forceFinishCanceled(job) {
+    if (!job || job.done || job.status !== 'running') return false;
+    job.status = 'canceled';
+    job.done = true;
+    job.canceled = true;
+    job.forced = true;
+    job.updatedAt = new Date().toISOString();
+    job.finishedAt = job.updatedAt;
+    this.report(job, '已强制终止：任务卡在单次调用里没有响应取消，已释放并发槽（已生成的部分保留）');
+    this._persist(job);
+    // 那条 promise 可能永远不 resolve，所以这里手工归还槽位，让队列继续干活
+    this._runFinished(job.id);
+    return true;
+  }
+
+  // 正常结束后清掉看门狗（否则 10 秒后会去处理一个已经结束的任务）
+  _clearCancelWatchdog(id) {
+    if (!this._cancelTimers) return;
+    const t = this._cancelTimers.get(id);
+    if (t) { clearTimeout(t); this._cancelTimers.delete(id); }
+  }
+
+  // 归还一次「run 占用的槽」——同一个 job 只归还一次（_run 的 finally 里也会调用）
+  _runFinished(id) {
+    if (!this._released) this._released = new Set();
+    if (this._released.has(id)) return false;
+    this._released.add(id);
+    if (this.active > 0) this.active--;
+    this._pump();
+    return true;
   }
 
   _pump() {
@@ -152,7 +213,7 @@ class InProcessQueue {
         job.updatedAt = new Date().toISOString();
         job.finishedAt = job.updatedAt;   // v2.20（T06）：失败也有结束时刻（任务记录要显示）
         this._persist(job);
-      }).finally(() => { this.active--; this._pump(); });
+      }).finally(() => { this._runFinished(job.id); });
     }
   }
 
@@ -174,6 +235,7 @@ class InProcessQueue {
     job.updatedAt = new Date().toISOString();
     job.finishedAt = job.updatedAt;   // v2.20（T06）：任务记录显示「何时结束」
     job.done = true;
+    this._clearCancelWatchdog(job.id);
     this._persist(job);
   }
 

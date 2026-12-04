@@ -670,7 +670,13 @@ function createExplainer(deps) {
     const pickScores = {};
     let pickHunks = 0, pickPartial = 0, pickRest = 0, pickAgentWins = 0, pickModelWins = 0;
     if (multi) {
-      ctx.report(`已勾选 ${gens.length} 个生成器（${gens.map(g => g.id).join('、')}）：逐处各写一份，按事实核查择优`);
+      // v2.22.6（用户反馈）：用户选的是「评审组合」，日志却说「已勾选 N 个生成器」，
+      // 容易让人以为平台自作主张加了主模型。如实说明来源：组合展开 / 手动勾选。
+      const fromPreset = !!(payload && payload.preset);
+      ctx.report((fromPreset
+        ? `组合「${payload.preset}」展开为 ${gens.length} 个生成器（${gens.map(g => g.id).join('、')}）`
+        : `已勾选 ${gens.length} 个生成器（${gens.map(g => g.id).join('、')}）`)
+        + '：逐处各写一份，按事实核查择优');
     }
 
     const files = deriveFiles(payload, ctx);

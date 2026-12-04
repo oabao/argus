@@ -807,6 +807,10 @@ function createTriggerService(deps) {
     // v2.19（T02）：会话复用只在**有组合时**才进 payload（老 payload 形状逐字不变）。
     // 说明侧会把它透传给 agent（逐处调用与 genFlowchartsForFile 都读 payload.sessionReuse）。
     if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
+    // v2.22.6：把「这批生成器是从哪个组合展开的」记进 payload —— 进度文案要如实说明来源，
+    // 否则用户选了组合、日志却说「已勾选 N 个生成器」，看起来像平台自作主张加了主模型。
+    // 只在真有组合时写，老 payload 形状不变。
+    if (px.preset) payload.preset = px.preset;
     const label = `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
       `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
       `${flowchart && viaAgentEff ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
