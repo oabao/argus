@@ -1155,6 +1155,9 @@ body.split-dragging * { cursor: col-resize !important; }
 @media (max-width: 640px) { .wh-grid { grid-template-columns: 1fr; } }
 .wh-box-acts { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 
+/* v2.22.2：目录选择器「↑ 上级」在不可用时的视觉淡化（但仍可点，点了有提示） */
+button.is-off { opacity: .55; cursor: default; }
+
 /* 登录 / 注册（v2.3：本地模式也登录，未初始化时引导创建所有者账号） */
 #loginMask .modal label { margin-top: 10px; }
 #loginMask input { width: 100%; }

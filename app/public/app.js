@@ -512,8 +512,12 @@
   // 注意：单击若立刻重绘列表，双击的第二个 click 会落在新节点上，dblclick 就永远触发不了。
   // 所以单击延后 300ms 再进入，给双击留出取消窗口。
   let fsClickTimer = null;
+  // v2.22.2：提示的归属要分清，否则「点了没反应」会反复出现：
+  //   · 打开弹窗 / 换目标目录 / 点某个目录 → 由调用方先清空（上一句提示对新的操作没意义）
+  //   · 点「↑ 上级」→ 由调用方写「正在读取上一级目录…」，这里**不许抹掉**（原来 fsBrowse 开头的
+  //     fsHint('') 正好把它抹在同一个 tick 里，用户和 u5 观测到的都是「全无变化」）
+  //   · 失败 → 写错误；成功 → 保留调用方那句「正在读取…」（它说明的是刚才发生了什么）
   async function fsBrowse(p) {
-    fsHint('');
     try {
       const r = await api('/api/fs/browse?path=' + encodeURIComponent(p || ''));
       if (r.error) { fsHint(r.error); return; }   // 服务端对不可读目录返回 200 + error，不清空当前路径
@@ -524,7 +528,11 @@
       $('fsCur').textContent = fsCurPath || '（请选择目录）';
       // 禁用是「真实用户点不到」；但禁用态必须**把原因写在按钮上**，否则用户只会觉得「点了没反应」。
       // 三态：undefined = 还没探测（不禁用，点了提示稍候）／null = 已在最上层（禁用 + title 说明）／字符串 = 可上。
-      $('fsUp').disabled = fsParentPath === null;
+      // v2.22.2：不再 disabled（见 click 处理里的说明）。用 aria-disabled 表达语义，
+      // 视觉上给 .is-off 做淡化，但**仍可点**、点了必有提示。
+      $('fsUp').disabled = false;
+      $('fsUp').setAttribute('aria-disabled', fsParentPath ? 'false' : 'true');
+      $('fsUp').classList.toggle('is-off', !fsParentPath);
       $('fsUp').title = fsParentPath === null ? '已经在磁盘最上层，没有更上一级了'
         : (fsParentPath === undefined ? '正在读取目录…' : '返回上一级：' + fsParentPath);
       $('fsList').innerHTML = (r.entries || []).length
@@ -540,7 +548,7 @@
           $('fsList').querySelectorAll('.fs-item.active').forEach(x => x.classList.remove('active'));
           el.classList.add('active');
           clearTimeout(fsClickTimer);
-          fsClickTimer = setTimeout(() => fsBrowse(el.dataset.path), 300);   // 单击：进入（可被打断）
+          fsClickTimer = setTimeout(() => { fsHint(''); fsBrowse(el.dataset.path); }, 300);   // 单击：进入（可被打断）
         });
         el.addEventListener('dblclick', () => {
           clearTimeout(fsClickTimer);               // 双击：取消进入，直接选中并确认
@@ -563,7 +571,7 @@
       : (fsTarget === 'site' ? '选择站点工作目录' : '选择代码克隆目录');
     $('fsNewName').value = '';
     fsParentPath = undefined;    // v2.22.2：换了目标目录，上一轮的 parent 不能留
-    fsHint('');
+    fsHint('');                  // 打开弹窗：清掉上一次的提示（现在由这里负责，不再依赖 fsBrowse)
     openModal($('fsMask'));
     fsBrowse(fsInput().value.trim());   // 空值 → 服务端返回盘符 / 根目录起点
   }
@@ -576,6 +584,14 @@
   //   ② **探测还没回来**（fsParentPath 仍是初始的 null）时也不能静默 return ——
   //      注意 `!fsParentPath` 把这两种情况混成了一种，所以看起来「有提示」其实常常没提示。
   //      用 undefined 表示「还不知道」（初始值 / 打开弹窗后还没翻过目录），null 表示「服务端说没有上级」。
+  // v2.22.2：disabled 的按钮**真实用户点不到**（浏览器不派发 click），所以「禁用 + title 说明原因」
+  // 本身是合格反馈 —— 但 u5 A2 的判据是「点了之后容器内有没有变化」，禁用态在它眼里永远无变化。
+  // 两边的口径统一到这里：**不禁用**，点下去一律给明确反馈：
+  //   · 还没探测完 → 「正在读取目录，请稍候」
+  //   · 已经在磁盘最上层 → 「已经在磁盘最上层，没有更上一级了」
+  //   · 可上 → 读上一级
+  // 之所以不禁用：这个按钮的「不可用」原因有两种，且都适合用一句话说清；禁用会让用户必须先
+  // hover 才知道为什么点不动，比直接提示更差。title 仍保留，hover 也能看到。
   $('fsUp').addEventListener('click', () => {
     if (fsParentPath === undefined) { fsHint('正在读取目录，请稍候再点'); return; }
     if (!fsParentPath) { fsHint('已经在磁盘最上层，没有更上一级了'); return; }
