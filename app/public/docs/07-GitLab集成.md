@@ -96,6 +96,11 @@ GitLab 的 MR 讨论区是**时间正序**（旧的在上、新的在下），�
 http://192.168.43.164:8799/api/webhook/gitlab?project=12&skipDirs=docs,vendor&skipNonCode=1&autoCritic=1&journey=1
 ```
 
+**同一个项目只保留一条指向本平台的 Webhook。** GitLab 会把事件**投给所有匹配的 webhook**，
+先到的那条占住这次事件，后到的直接判定为重复 —— 结果就是「参数配了却完全没生效」。
+平台从 v2.22.2 起做了兜底：带参数的 webhook 在「前一条还没真正建任务」时允许接管，
+但两条并存既浪费请求也不好排查，配好后请删除旧的那条。
+
 几条口径要记牢：
 
 - **参数拼错按没填处理**（`skipNonCode=yesplease` → 当没写），不会变成「跳过一切」；含 `..` 的路径一律丢弃。

@@ -262,6 +262,17 @@ function createTriggerService(deps) {
     const hasNc = Object.prototype.hasOwnProperty.call(body || {}, 'skipNonCode');
     const skipDirs = hasDirs ? parseSkipDirs(body.skipDirs) : parseSkipDirs(s.genSkipDirs || '');
     const skipNonCode = hasNc ? !!body.skipNonCode : !!s.genSkipNonCode;
+    // v2.22.1（排查）：过滤是「有就生效、没有就全放过」的静默行为 —— 出了「文档没被跳过」
+    // 这种问题时，光看代码猜不出来是「没传」还是「传了但被丢」。这条日志把三个输入都记下来。
+    try {
+      const line = `[skip] dirs=${JSON.stringify(skipDirs)} nonCode=${skipNonCode} ` +
+        `(body.hasDirs=${hasDirs} body.hasNonCode=${hasNc} body.dirs=${JSON.stringify((body && body.skipDirs) || null)})`;
+      if (deps.runlog && typeof deps.runlog.write === 'function') {
+        deps.runlog.write({ kind: 'api', level: 'info', path: 'trigger.resolveSkip', status: 200, actor: 'system', res: line });
+      }
+      // 测试/排障时看 stdout 最直接（不写入数据目录，不污染运行日志的保留策略）
+      if (process.env.CRV_DEBUG_SKIP === '1') process.stdout.write(line + '\n');
+    } catch (e) { /* silent-ok: 日志失败不影响评审 */ }
     return { skipDirs, skipNonCode };
   }
   function skipActive(skip) { return !!(skip.skipNonCode || skip.skipDirs.length); }

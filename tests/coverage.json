@@ -3718,6 +3718,55 @@
         "tests/ui/u6-signup.js"
       ],
       "note": "v2.22.1：仓库级配置不进 settings/config.yaml"
+    },
+    {
+      "id": "QUE-01",
+      "area": "任务队列",
+      "title": "任务取消后重新入队必须真正执行（取消标记只属于那一次运行）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/queue_cancel_resume_test.js"
+      ],
+      "note": "v2.22.2 端到端验证暴露并修复"
+    },
+    {
+      "id": "QUE-02",
+      "area": "任务队列",
+      "title": "重启续跑清除历史取消标记；失败任务不留取消标记",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/queue_cancel_resume_test.js"
+      ],
+      "note": "v2.22.2 端到端验证暴露并修复"
+    },
+    {
+      "id": "WH-05",
+      "area": "GitLab 集成",
+      "title": "同一项目多条 webhook 并存时，带参数的接管且不重复评审",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c42-webhook-dedupe.js"
+      ],
+      "note": "v2.22.2 端到端验证暴露并修复"
+    },
+    {
+      "id": "AGT-01",
+      "area": "本地 Agent",
+      "title": "MR 模式下本地 agent 拿到正确的仓库绝对路径与模型端点（不再 Not logged in）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c41-webhook-params.js",
+        "app/test/agent_bridge_test.js"
+      ],
+      "note": "v2.22.2 端到端验证暴露并修复"
     }
   ]
 }

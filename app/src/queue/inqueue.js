@@ -148,6 +148,7 @@ class InProcessQueue {
       this._run(job).catch(e => {
         job.error = e.message || String(e);
         job.status = 'failed';
+        job.canceled = false;   // v2.22.2：失败不是「用户取消」，别让标记串到下一次运行
         job.updatedAt = new Date().toISOString();
         job.finishedAt = job.updatedAt;   // v2.20（T06）：失败也有结束时刻（任务记录要显示）
         this._persist(job);
@@ -166,6 +167,10 @@ class InProcessQueue {
     await handler(job, ctx);
     if (job.canceled) job.status = 'canceled';
     else job.status = 'done';
+    // v2.22.2：取消标记只属于「这一次运行」。留着它，之后任何重新入队（重启续跑 / 手动重跑）
+    // 都会在第一处 isCanceled 检查时被判成「已取消」—— 实测：canceled=true 的任务被续跑后，
+    // handler 在第一个文件就退出，任务却显示 done，用户看到「什么都没做就完成了」。
+    if (job.status !== 'canceled') job.canceled = false;
     job.updatedAt = new Date().toISOString();
     job.finishedAt = job.updatedAt;   // v2.20（T06）：任务记录显示「何时结束」
     job.done = true;
@@ -193,6 +198,7 @@ class InProcessQueue {
       if (job.status !== 'pending' && job.status !== 'running') continue;
       this._load(job);
       job.status = 'pending';
+      job.canceled = false;          // v2.22.2：见 _run 里的同一处说明
       this.report(job, '服务重启，任务续跑');
       this.waiting.push(job.id);
       resumed++;

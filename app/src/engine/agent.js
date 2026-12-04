@@ -119,12 +119,27 @@ function createAgent(deps) {
       configPath: e.configPath || s.agentConfigPath || '',
       options: {
         agent: e.agent || 'auto',
-        preset: e.preset || '',
+        // v2.22.2：条目没显式选预设时**不要下发空 preset** —— 桥接会把「空」当成「用本机 CLI 自己的登录态」，
+        // 于是 claude 直接回「Not logged in · Please run /login」（实测：说明/旅程全是这句话）。
+        // 这里是「用哪家模型端点」的默认值来源：桥接配置文件里该 agent 的 provider（如 deepseek-anthropic）。
+        // 显式写了就尊重用户选择（含 'none'）。
+        preset: e.preset || defaultPresetOf(e.agent),
         model: e.model || '',
         envText: e.env || '',
         timeoutMs: Number(e.timeoutMs) || 0
       }
     };
+  }
+
+  // 桥接预设在本地 CLI 生态里是「端点 + 模型」的打包（deepseek-anthropic / cs-deepseek …）。
+  // 平台侧没有这个概念，所以按 agent 类型给一个稳妥默认：
+  //   · claude / costrict：Anthropic 兼容端点（DeepSeek 提供）—— 这两者都认 ANTHROPIC_* 变量
+  //   · 其它 agent：不下发（桥接自会用它自己的默认）
+  // 用户在图层面选的预设（组合里的 agents.preset）优先级更高，这里只是「没选时的兜底」。
+  function defaultPresetOf(agentName) {
+    const a = String(agentName || '').toLowerCase();
+    if (a === 'claude' || a === 'costrict') return 'deepseek-anthropic';
+    return '';
   }
 
   function bridgeTarget(cfg) {
@@ -315,8 +330,23 @@ function createAgent(deps) {
     const opts = reuseId ? Object.assign({}, cfg.options, { sessionId: reuseId }) : cfg.options;
     let res;
     try {
+      // v2.22.2：预设生效但没带 API Key 时，桥接发出的请求没有 Authorization ——
+      // CLI 会回一句「Not logged in · Please run /login」，那句话会被当成「模型回答」写进说明。
+      // 这里提前拦住并给出可行动的话（去设置里填 Key），比让用户对着 Not logged in 猜要好。
+      const optPreset = String((opts && opts.preset) || '');
+      const hasEnv = !!(opts && (opts.env && Object.keys(opts.env).length || String(opts.envText || '').trim()));
+      const hasKey = !!(cfg && (cfg.apiKey || (cfg.options && cfg.options.apiKey)));
+      if (optPreset && optPreset !== 'none' && !hasEnv && !hasKey) {
+        throw new Error('本地 agent 的模型端点没配密钥：请到「设置 → 本地 agent」填 API Key，' +
+          '或把该 Agent 的预设改成「不使用预设」（改用本机 CLI 已登录的账号）');
+      }
       res = await bridgeFetch(cfg, '/explain', Object.assign({}, payload, {
-        projectPath: payload.repoPath || payload.repo,
+        // v2.22.2：必须传**本地绝对路径**。payload.repo 在 MR 模式是本地 clone 路径
+        // （trigger 的 resolveMrRepo 填的），在本地仓库模式就是用户选的那个目录 —— 两种都是绝对路径。
+        // 以前这里只有 repoPath（会话复用时的别名），MR 场景下可能为空，桥接就拿项目名
+        // 去 reposRoot 下搜；平台把仓库 clone 在 data/repos 深处，搜不到 → claude 在错误目录里
+        // 跑起来报「Not logged in」，表现为「所有 agent 输出都是 Not logged in」。
+        projectPath: payload.repoPath || payload.repo || payload.repoAbs || '',
         agentOptions: opts
       }), resolveAgentTimeoutMs(cfg));
     } catch (e) {

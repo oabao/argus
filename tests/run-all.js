@@ -55,6 +55,10 @@ const LEGACY = [
   'journey_pipeline_test.js',
   // v2.22.1：Webhook 按仓库配置 —— URL 参数解析（白名单 / 上限 / 非法当没填）
   'webhook_params_test.js',
+  // v2.22.2：队列取消标记不许串到下一次运行（重启续跑曾把任务直接判成「已取消」）
+  'queue_cancel_resume_test.js',
+  // v2.22.2：本地 agent 的端点预设与仓库绝对路径（否则 claude 回 Not logged in）
+  'agent_preset_default_test.js',
   // v2.22.0：独立总览页的视图推导（四段叙事 / 主链路三问 / 角色分组 / 质量状态）
   'journey_view_test.js'
 ];

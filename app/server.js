@@ -197,6 +197,32 @@ const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rule
 
 // ---------- v2.20（回链）：webhook 触发的评审跑完后，把 GitLab 那条评论更新成结论 ----------
 // 为什么在这里包 handler：队列只会「跑 handler」，没有完成事件；装配层最清楚哪些类型属于一次 MR 评审。
+// v2.22.2：等这个 key 上**所有**任务都跑完（含 generate 派生出的 critic / criticfix / journey），
+// 再补写一次 MR 结论。为什么要单独一次：派生任务不是 MR_TYPES，pending 计数看不到它们，
+// 结果「说明完成」那一刻写下的结论里，检查还显示进行中，而之后没人再改它。
+// 做成轮询而不是订阅：派生任务是在 handler 内部 enqueue 的，订阅不到；轮询按 key 查队列最稳。
+async function settleMrNoteWhenIdle(key) {
+  if (!queue || typeof queue.listByKey !== 'function') return;
+  const IDLE_WAIT_MS = 15 * 60 * 1000;   // 上限：绝不无限等（派生任务卡死也不能挂住收尾）
+  const STEP_MS = 3000;
+  const started = Date.now();
+  let idleRounds = 0;
+  while (Date.now() - started < IDLE_WAIT_MS) {
+    let rows = [];
+    try { rows = await queue.listByKey(key) || []; } catch (e) { return; }
+    const busy = rows.filter(j => j && (j.status === 'running' || j.status === 'queued'));
+    if (!busy.length) {
+      // 连续两轮都空闲才算稳定：派生任务可能是「前一个刚 done、下一个还没 enqueue」的瞬间
+      idleRounds++;
+      if (idleRounds >= 2) break;
+    } else {
+      idleRounds = 0;
+    }
+    await new Promise(r => setTimeout(r, STEP_MS));
+  }
+  try { await api.webhookReviewDone({ key, ok: true }); } catch (e) { /* silent-ok: 回链补写失败不影响评审 */ }
+}
+
 // 包在 handler 外层（而不是改 explainer/detector 内部）对既有链路零影响：它们拿到的 job/ctx 一模一样。
 // 同一个 MR 会入队 generate + findings 两条，只在最后一条跑完时更新一次（两条都跑完才算「评审完成」）。
 (function wireBacklinkOnJobDone() {
@@ -230,6 +256,11 @@ const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rule
         try {
           await api.webhookReviewDone({ key, jobId: job.id, ok: !reason, reason });
         } catch (e) { /* silent-ok: 回链更新失败只影响 GitLab 侧的评论，不影响评审产物 */ }
+        // v2.22.2：说明任务跑完会**再拉起**审稿（critic→criticfix）与走读旅程（journey）——
+        // 那几条都不是 MR_TYPES，计数里看不见，于是上面那次「结论」写的时候它们还在排队：
+        // 评论会永远停在「AI 检查：进行中」（实测：5 个任务全 done，评论仍显示进行中）。
+        // 这里在队列真正空下来后再补写一次，保证 GitLab 上的状态与平台一致。
+        try { await settleMrNoteWhenIdle(key); } catch (e) { /* silent-ok: 同上 */ }
       }
     });
   }

@@ -832,7 +832,12 @@ function createApi(deps) {
   // 崩溃残留的 running 记录超过 30 分钟视为过期，允许新事件接管。
   const WEBHOOK_STALE_MS = 30 * 60 * 1000;
   const webhookInFlight = new Set();
-  async function webhookClaim(idem) {
+  // v2.22.2：占位记录带「这条事件是按什么规则跑的」。
+  // 起因（实测踩到）：同一个 GitLab 项目上挂着两条指向本平台的 webhook（一条带参数、一条不带），
+  // GitLab 会**两条都发**，先到的那条把事件占掉，后到的直接 deduplicated —— 带参数那条等于没用。
+  // 现在带上 rich（参数是否更完整），后来者如果更完整且前一条还没真正落任务，就允许接管。
+  async function webhookClaim(idem, opt) {
+    const o = opt || {};
     if (webhookInFlight.has(idem)) return { dup: true };
     // 进程内互斥：占坑必须在第一个 await 之前完成（否则两个并发请求都会通过哈希检查）
     webhookInFlight.add(idem);
@@ -843,11 +848,17 @@ function createApi(deps) {
       // running 且超过 30 分钟 → 崩溃残留，接管
       const at = Date.parse(seen.at || '') || 0;
       const stale = seen.state === 'running' && at > 0 && (Date.now() - at >= WEBHOOK_STALE_MS);
-      if (!stale) { webhookInFlight.delete(idem); return { dup: true }; }
+      // 更完整的参数可以接管一条「占位中 / 已完成」的记录 —— 但只在它还没真正建立任务时，
+      // 否则会把同一个 MR 的评审跑两遍（那才是真正的浪费）。
+      const richer = o.rich && !seen.jobId && !(Array.isArray(seen.jobs) && seen.jobs.length);
+      if (!stale && !richer) { webhookInFlight.delete(idem); return { dup: true }; }
     }
     try {
       // 占位写必须真正落盘成功才放行（此处的失败要让请求 502，而不是静默失去幂等性）
-      await deps.meta.put('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'running' });
+      await deps.meta.put('webhookSeen', {
+        id: idem, at: new Date().toISOString(), state: 'running',
+        rich: !!o.rich, paramsSummary: String(o.summary || '').slice(0, 200)
+      });
     } catch (e) {
       webhookInFlight.delete(idem);
       throw e;
@@ -1828,7 +1839,12 @@ function createApi(deps) {
         return json(res, 200, { ok: true, ignored: true, reason: `action=${ev.action} 不在 autoReview.onActions 内` });
       }
       const idem = gitlab.idempotencyKey(ev);
-      const claim = await webhookClaim(idem);
+      // v2.22.2：带参数（且有实际内容）的事件算「更完整」，遇到同一事件已被一条**无参**的
+      // webhook 占掉时可以接管 —— 否则项目上同时挂着两条时，用户配的参数永远不生效。
+      const claim = await webhookClaim(idem, {
+        rich: !!(wp && wp.hasAny),
+        summary: require('../gitlab/webhookParams').summaryOf(wp)
+      });
       if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
       try {
         const { mr, diffText } = await gitlab.getMRDiff(ev.projectId, ev.iid);
