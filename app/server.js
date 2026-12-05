@@ -72,7 +72,10 @@ const { createAgent } = require('./src/engine/agent');
 const { createExplainer } = require('./src/engine/explainer');
 const { createDetector } = require('./src/engine/detector');
 const { createRules } = require('./src/engine/rules');
-const { createGitlab } = require('./src/gitlab/client');
+// 多 GitLab 实例：单实例 client 工厂保留（gateway 内部用它构造每个实例的 client），
+// 但**不再把全局单例**交给 api / trigger —— 它们一律经 gateway 取「某个实例的 client」。
+const { createGateway } = require('./src/gitlab/gateway');
+const { createGitlabInstanceStore } = require('./src/storage/gitlabInstanceStore');
 const { createArchive } = require('./src/report/archive');
 const { buildReportHtml } = require('./src/report/report');
 const { createApi } = require('./src/http/api');
@@ -105,7 +108,6 @@ require('./src/engine/llm').setLlmGate(llmGate);
 require('./src/engine/agent').setAgentGate(agentGate);
 const agent = createAgent({ llm, dataDir: DATA_DIR, config, runlog });
 const rules = createRules(DATA_DIR);
-const gitlab = createGitlab(config);
 const archive = createArchive(DATA_DIR, meta, buildReportHtml);
 // v2.15.6：cookie 名默认带端口 —— 浏览器 cookie 不区分端口，同机多实例会互相顶掉登录态
 const auth = new Auth(DATA_DIR, config, meta, { cookieName: 'crv_token_' + PORT });
@@ -158,7 +160,7 @@ const site = {
   switchTo(newDataDir, codeDir) {
     currentDataDir = newDataDir;
     // 各适配器带 setRoot 才切（如 S3/Sqlite/Postgres 等外部存储不适用本地目录切换）
-    for (const m of [artifacts, meta, llm, rules, archive, auth, agent, runlog]) {
+    for (const m of [artifacts, meta, llm, rules, archive, auth, agent, runlog, instances, gateway]) {
       if (m && typeof m.setRoot === 'function') m.setRoot(newDataDir);
     }
     writeSite({
@@ -185,13 +187,19 @@ const presets = createPresetStore({
   }
 });
 
-const trigger = createTriggerService({ artifacts, queue, llm, kb, agent, config, auth, site, gitlab, runlog, meta, presets });
+// v2.23：GitLab 实例（多实例的唯一存储与唯一取 client 的入口）。
+// 放在 presets 之后：实例的组合字段要靠它做「团队组合」校验与失效标记。
+// 从 config.yaml 的迁移是惰性的（首次读时播种一次），这里只装配，不做 IO。
+const instances = createGitlabInstanceStore({ meta, config, presets });
+const gateway = createGateway({ config, instances });
+
+const trigger = createTriggerService({ artifacts, queue, llm, kb, agent, config, auth, site, gitlab: gateway, instances, runlog, meta, presets });
 const mcp = createMcpServer({ trigger, appVersion: (() => {
   try { return fs.readFileSync(path.join(ROOT, '..', 'VERSION'), 'utf8').trim(); }
   catch (e) { return '2.15.53'; }
 })() });
 
-const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, meta, site, bench, critic, runlog, trigger, presets,
+const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab: gateway, instances, archive, auth, meta, site, bench, critic, runlog, trigger, presets,
   // v2.20（T06）：闸门实例注入 —— /api/version 与 /api/history 只读它们的数字（不给 endpoint/key）
   gates: { llm: llmGate, agent: agentGate } });
 
@@ -434,8 +442,12 @@ module.exports = { parseTinyYaml, parseTinyScalar };
 if (process.env.CRV_NO_LISTEN === '1') {
   // 只为了 require 解析器：不监听、也不跑 resume（避免测试碰到真实数据目录）
 } else server.listen(PORT, HOST, () => {
-  // 断点续跑：重启时未完成任务重新入队（异步实现（Redis）同样适用）
-  Promise.resolve(queue.resume()).then(resumed => {
+  // v2.23：先把「GitLab 实例」预热好（老部署的 config.yaml 在这里被迁移成一条实例），
+  // 再恢复队列 —— 顺序不能反：恢复出来的 MR 任务要在收尾时按实例回写评论。
+  // 播种失败只打日志，绝不阻止启动（面板会显示「读取失败」，用户还能手工新增）。
+  Promise.resolve(instances.warmup()).catch(e => {
+    console.error('[gitlab] 实例预热失败（不影响启动）：' + ((e && e.message) || String(e)));
+  }).then(() => Promise.resolve(queue.resume())).then(resumed => {
     console.log(`${appTitle} v2 已启动：http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}` +
       (HOST === '0.0.0.0' ? '（已监听 0.0.0.0，局域网可访问）' : ''));
     console.log('零依赖个人模式 · 产物存储：' + ((config.storage && config.storage.artifacts) || 'local') +
@@ -456,7 +468,10 @@ if (process.env.CRV_NO_LISTEN === '1') {
       console.log('免登录个人模式（auth.enabled: false）：评论作者记为 local；需要署名与 @成员请开启登录');
     }
     console.log('先在页面右上角「设置」里配置 GLM / DeepSeek 的 API Key。');
-    if (gitlab.configured()) console.log('GitLab 集成已开启：' + gitlab.baseUrl);
+    // 实例计数：升级用户一眼看出「config.yaml 里那套配置已经迁成一条实例了」
+    const glCounts = instances.counts();
+    if (glCounts.total) console.log(`GitLab 实例：${glCounts.total} 个（启用 ${glCounts.enabled} 个）`);
+    else console.log('GitLab 实例：0 个（需要接入时在页面「GitLab MR」面板里新增）');
   }).catch(e => {
     console.error('启动失败：' + e.message);
     process.exit(1);

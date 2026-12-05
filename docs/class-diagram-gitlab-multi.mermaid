@@ -1,0 +1,182 @@
+classDiagram
+    %% 多 GitLab 实例（增量）—— 类图
+    %% 对应文档：docs/design-gitlab-multi-instances.md §3 / §4 / §5 / §6
+    %% 注意：docs/class-diagram.mermaid 是既有 MR 设计的图，本文件为新增，不覆盖它。
+
+    class GitlabInstance {
+        +string id
+        +string name
+        +string baseUrl
+        +string token
+        +string webhookSecret
+        +string publicBaseUrl
+        +AutoReview autoReview
+        +string presetInvalid
+        +bool enabled
+        +Status status
+        +object projectOverrides
+        +string createdAt
+        +string updatedAt
+        +string createdBy
+        +int rev
+    }
+
+    class AutoReview {
+        +string preset
+        +string mode
+        +bool explain
+        +string[] onActions
+    }
+
+    class Status {
+        +string state
+        +string message
+        +string at
+    }
+
+    class InstanceDto {
+        +string id
+        +string name
+        +string baseUrl
+        +string publicBaseUrl
+        +bool enabled
+        +string tokenMasked
+        +bool tokenConfigured
+        +string tokenUpdatedAt
+        +string secretMasked
+        +bool secretConfigured
+        +AutoReview autoReview
+        +string presetInvalid
+        +PresetStatus presetStatus
+        +Status status
+        +string webhookUrl
+        +string[] warnings
+        +int rev
+    }
+
+    class PresetStatus {
+        +string state
+        +string error
+        +object[] missing
+    }
+
+    class GitlabInstanceStore {
+        +string COLLECTION
+        +warmup() Promise
+        +list() Promise
+        +get(id) Promise
+        +idsSync() string[]
+        +legacyFallbackAllowed(instanceId) bool
+        +listDtos(user, ctx) Promise
+        +save(input, actor) Promise
+        +remove(id) Promise
+        +regenerateSecret(id) Promise
+        +revealSecret(id, actor) Promise
+        +setStatus(id, state, message) Promise
+        +toDto(record, ctx) InstanceDto
+    }
+
+    class Gateway {
+        +forInstance(id) Client
+        +resolveForWebhook(req) RouteResult
+        +resolveForRequest(idOrEmpty) ResolveResult
+        +instanceCount() int
+        +idempotencyKey(ev) string
+        +backlinkBase(instance) string
+        +invalidate(id) void
+    }
+
+    class RouteResult {
+        +bool ok
+        +Client client
+        +GitlabInstance instance
+        +WebhookParams params
+        +int status
+        +object body
+    }
+
+    class Client {
+        +configured() bool
+        +baseUrl string
+        +verifyWebhook(req, body) VerifyResult
+        +testConnection() Promise
+        +listProjects(search, page, perPage)
+        +listMRs(projectId, state)
+        +getMR(projectId, iid)
+        +getMRDiff(projectId, iid)
+        +getProject(projectId)
+        +postMRNote(projectId, iid, body)
+        +editMRNote(projectId, iid, noteId, body)
+        +deleteMRNote(projectId, iid, noteId)
+        +updateMRDescription(projectId, iid, desc)
+    }
+
+    class Identity {
+        <<pure>>
+        +string PREFIX
+        +RegExp INSTANCE_ID_RE
+        +newInstanceId() string
+        +mrRepoId(instanceId, projectId, iid) string
+        +mrRepoIdLegacy(projectId, iid) string
+        +parseRepoId(repo) ParsedRepo
+        +isMrRepo(repo) bool
+        +mrIdentityOf(mr) string
+        +mrMatches(identity, mr) bool
+    }
+
+    class ParsedRepo {
+        +string instanceId
+        +string projectId
+        +string iid
+        +bool legacy
+    }
+
+    class Secrets {
+        <<pure>>
+        +int SECRET_REVEAL_MS
+        +mask(v) string
+        +newSecret() string
+        +sameSecret(a, b) bool
+        +webhookUrl(base, instanceId, params) string
+    }
+
+    class MrNoteStore {
+        +string COLLECTION
+        +idOf(instanceId, projectId, iid) string
+        +read(instanceId, projectId, iid) Promise
+        +upsert(instanceId, projectId, iid, body) Promise
+    }
+
+    class MrStoreLocator {
+        +mrRepoId(instanceId, projectId, iid) string
+        +mrBranchesOf(store) object
+        +findMrEntry(repo, base, target) Promise
+        +findMrStore(repo, base, target) Promise
+        +pickMrStore(cand, b, t) Promise
+    }
+
+    class WebhookParams {
+        <<pure>>
+        +PARAMS
+        +parseWebhookParams(input) object
+        +summaryOf(p) string
+    }
+
+    GitlabInstance --> AutoReview
+    GitlabInstance --> Status
+    InstanceDto --> AutoReview
+    InstanceDto --> Status
+    InstanceDto --> PresetStatus
+    GitlabInstanceStore --> GitlabInstance : 落盘读回
+    GitlabInstanceStore --> InstanceDto : toDto 唯一出口
+    GitlabInstanceStore --> Secrets : mask newSecret
+    GitlabInstanceStore --> Identity : newInstanceId
+    Gateway --> GitlabInstanceStore : 读实例 idsSync
+    Gateway --> Client : 构造并按 id-rev 缓存
+    Gateway --> RouteResult : 解析结果
+    Gateway --> Secrets : sameSecret webhookUrl
+    Gateway --> WebhookParams : params
+    Client --> Secrets : sameSecret
+    MrNoteStore --> Gateway : resolveClient
+    MrStoreLocator --> Identity : parseRepoId mrRepoIdLegacy
+    MrStoreLocator --> GitlabInstanceStore : legacyFallbackAllowed

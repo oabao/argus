@@ -23,6 +23,7 @@ const crypto = require('crypto');
 const { validateRepo, isSafeRef, cloneRepo, fetchRepo, ensureLocalBranch, repoNameFromUrl } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（与 http/api.js 共用）
+const identity = require('../gitlab/identity');                // MR 身份串的唯一真源（P0-9）
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
@@ -208,6 +209,8 @@ function mrStoreMeta(mr, background) {
   return {
     projectId: mr.projectId,
     iid: mr.iid,
+    // v2.23：产物所属实例（唯一权威来源；回写评论/描述时只认它，不看请求上下文）
+    instanceId: String(mr.instanceId || ''),
     title: mr.title,
     author,
     webUrl: mr.webUrl,
@@ -235,12 +238,18 @@ function createTriggerService(deps) {
   const meta = deps.meta || { get: () => null, put: () => {}, delete: () => {} };
   // v2.18：评审组合存储（server.js 注入）。缺省 null = 未装配，此时传 preset 会明确报错而不是静默忽略。
   const presets = deps.presets || null;
+  // v2.23：GitLab 实例存储（用于「旧产物回落」判定：恰好一个启用实例且 id 相同才回落）
+  const instances = deps.instances || null;
 
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   const loadStore = (key) => artifacts.loadReview(key);
   const saveStore = (key, store) => artifacts.saveReview(key, store);
   // MR 产物定位器（与 http/api.js 同一实现：按 repo 反查、正反方向都比）
-  const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
+  const mrStoreLocator = createMrStoreLocator({
+    artifacts, gitlab,
+    legacyFallbackAllowed: instances && typeof instances.legacyFallbackAllowed === 'function'
+      ? (id) => instances.legacyFallbackAllowed(id) : null
+  });
   const idem = createIdempotency(meta);
 
   const getDataDir = () =>
@@ -775,7 +784,7 @@ function createTriggerService(deps) {
 
     // 同 key 不叠跑
     // v2.22.7：MR 场景按「MR 身份」去重（key 会漂移）；用户口径：同类型重复触发 → 取消旧的跑新的
-    const mrIdentity = mr ? `gitlab-mr:${mr.projectId}!${mr.iid}` : '';
+    const mrIdentity = mr ? identity.mrIdentityOf(mr) : '';
     const busyG = await activeJobOf(expectKey, 'generate', mrIdentity);
     if (busyG) {
       // MR 场景（或显式 replaceActive）：用户重复触发就是想按新配置重跑 → 取消旧的
@@ -808,6 +817,12 @@ function createTriggerService(deps) {
       mrBackground = mrBg.background;
       backgroundFromDescription = mrBg.used;
     }
+    // 入队 payload 里的 mr 必须带实例标识：漏了会让产物算到旧 key 上（串台），
+    // 而这是**静默**的 —— 所以这里硬失败，绝不悄悄退化成旧串。
+    // 例外仅限「根本没装配实例存储」的内嵌/单测形态（此时不存在多实例，也就不存在串台）。
+    if (mr && !String(mr.instanceId || '') && instances) {
+      return bad(400, '这个 MR 没有所属的 GitLab 实例标识（instanceId），无法确定用哪套令牌，请重新导入后再试');
+    }
     const storeMr = mrStoreMeta(mr, mrBackground);
 
     const payload = {
@@ -824,7 +839,7 @@ function createTriggerService(deps) {
       baseSha, targetSha, mr,
       // 产物身份 repo：MR 产物必须挂 gitlab-mr:<pid>!<iid>（运行期 repo 是本地 clone 路径，
       // 引擎落盘时用这个字段，新建产物才不会把本地路径写成身份）。非 MR = null，口径不变。
-      storeRepo: mr ? `gitlab-mr:${mr.projectId}!${mr.iid}` : null,
+      storeRepo: mr ? mrRepoIdOf(mr) : null,
       remaining: null,
       via
     };
@@ -993,7 +1008,7 @@ function createTriggerService(deps) {
     if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
 
     // v2.22.7：同 generate，MR 场景按 MR 身份去重；同类型重复触发 → 取消旧的跑新的
-    const mrIdentityF = mr ? `gitlab-mr:${mr.projectId}!${mr.iid}` : '';
+    const mrIdentityF = mr ? identity.mrIdentityOf(mr) : '';
     const busyF = await activeJobOf(expectKey, 'findings', mrIdentityF);
     if (busyF) {
       if (!body.replaceActive && !mr) return { ok: true, activeJob: busyF };
@@ -1025,6 +1040,9 @@ function createTriggerService(deps) {
       mrBackground = mrBg.background;
       backgroundFromDescription = mrBg.used;
     }
+    if (mr && !String(mr.instanceId || '') && instances) {
+      return bad(400, '这个 MR 没有所属的 GitLab 实例标识（instanceId），无法确定用哪套令牌，请重新导入后再试');
+    }
     const storeMr = mrStoreMeta(mr, mrBackground);
 
     const payload = {
@@ -1040,7 +1058,7 @@ function createTriggerService(deps) {
       mrBackground,
       baseSha, targetSha,
       // 产物身份 repo（与 triggerExplain 同口径，见那里的注释）
-      storeRepo: mr ? `gitlab-mr:${mr.projectId}!${mr.iid}` : null,
+      storeRepo: mr ? mrRepoIdOf(mr) : null,
       remaining: null,
       via
     };
@@ -1073,6 +1091,17 @@ function createTriggerService(deps) {
     return out;
   }
 
+  /**
+   * MR 身份串：有实例 → 新串；没实例 → 旧串。
+   * 生产装配（server.js 注入 instances）下 resolveMrRepo 一定会填上 instanceId，
+   * 这里退化成旧串只可能发生在「未装配实例存储」的内嵌/单测形态。
+   */
+  function mrRepoIdOf(mr) {
+    const inst = String((mr && mr.instanceId) || '').trim();
+    if (inst) return identity.mrRepoId(inst, mr.projectId, mr.iid);
+    return identity.mrRepoIdLegacy(mr.projectId, mr.iid);
+  }
+
   // =========================================================================
   // MR 模式的产物 key（BugFix：MR 生成写回哪一份产物）
   // =========================================================================
@@ -1095,7 +1124,7 @@ function createTriggerService(deps) {
       const sm = (st && st.mr) || null;
       if (sm && String(sm.projectId) === String(mr.projectId) && String(sm.iid) === String(mr.iid)) return want;
     }
-    const repoId = `gitlab-mr:${mr.projectId}!${mr.iid}`;
+    const repoId = mrRepoIdOf(mr);
     const found = await mrStoreLocator.findMrEntry(repoId, localBase, localTarget);
     if (found && found.key) return found.key;
     return storeKey(repoId, localBase, localTarget);
@@ -1108,15 +1137,33 @@ function createTriggerService(deps) {
     const projectId = mrInput && mrInput.projectId;
     const iid = mrInput && mrInput.iid;
     if (!projectId || iid == null) return bad(400, 'mr 需要 projectId 与 iid');
-    if (!gitlab || typeof gitlab.getMRDiff !== 'function') return bad(502, 'GitLab 集成不可用');
+    if (!gitlab) return bad(502, 'GitLab 集成不可用');
+    // v2.23：先解析「这个 MR 属于哪个 GitLab 实例」，再拿**那个实例**的 client。
+    // 规则与 webhook 同口径（绝不猜）：显式给了 instanceId 就必须存在；没给则
+    //   0 个启用实例 → NO_INSTANCE(502) / 恰好 1 个 → 用它 / ≥2 个 → INSTANCE_REQUIRED(400)。
+    // 这也是「入队 payload 里的 mr 一定带 instanceId」的唯一来源。
+    let gl = gitlab;
+    let instanceId = String((mrInput && mrInput.instanceId) || '');
+    if (typeof gitlab.resolveForRequest === 'function') {
+      const resolved = await gitlab.resolveForRequest(instanceId);
+      if (!resolved || !resolved.ok) {
+        const body = (resolved && resolved.body) || {};
+        return bad((resolved && resolved.status) || 400, body.error || 'GitLab 实例不可用');
+      }
+      gl = resolved.client;
+      instanceId = String((resolved.instance && resolved.instance.id) || instanceId);
+    }
+    if (!gl || typeof gl.getMRDiff !== 'function') return bad(502, 'GitLab 集成不可用');
     try {
-      const { mr } = await gitlab.getMRDiff(projectId, iid);
+      const { mr } = await gl.getMRDiff(projectId, iid);
+      // 实例身份由「解析结果」注入，绝不从请求体/事件体反推
+      if (instanceId) mr.instanceId = instanceId;
       const sourceProjectId = mr.sourceProjectId || mr.projectId;
       let gitUrl = '';
       let name = '';
-      if (typeof gitlab.getProject === 'function') {
+      if (typeof gl.getProject === 'function') {
         try {
-          const proj = await gitlab.getProject(sourceProjectId);
+          const proj = await gl.getProject(sourceProjectId);
           gitUrl = proj.httpUrlToRepo || proj.sshUrlToRepo || '';
           name = proj.pathWithNamespace || repoNameFromUrl(gitUrl) || String(sourceProjectId);
         } catch (e) { /* silent-ok: getProject 失败交给下方统一的人话化 git 错误 */ }

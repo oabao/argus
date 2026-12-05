@@ -11,23 +11,38 @@
 // 查找是三级递降的（与 /api/files 的既有行为完全一致，未改语义）：
 //   ① 传入 base/target 方向精确命中 → ② 反方向命中 → ③ 按 repo 反查全部产物后消歧（见 pickMrStore）。
 // 任何情况下都不把 `.v<ts>` 归档版本当成「当前产物」。
+//
+// v2.23（多 GitLab 实例）：身份串新增实例段（gitlab-mr:<instanceId>:<pid>!<iid>），生成与解析
+// 全部委托 gitlab/identity.js（唯一真源）。旧串（无实例段）永久可解析，但**只有在
+// 「当前启用实例恰好 1 个且 id 相同」时才允许回落到旧产物**（legacyFallbackAllowed，设计 §4.4-①）：
+//   · 写宽了 → 多实例下把别人的历史评审当成自己的（P0-9 不过）
+//   · 写严了 → 升级后同一 MR 的评论会变两条（用户看到重复结论）
+// 命中旧产物后的动作只有一件：**幂等补写 store.mr.instanceId**（原值为空才写），
+// 不搬 key、不改 store.repo、不复制文件 —— 用户看到的是同一份评审。
 'use strict';
+const identity = require('../gitlab/identity');
 
 /**
  * 创建 MR 产物定位器。
  * @param {object} deps 依赖
  * @param {object} deps.artifacts 产物存储（需实现 loadReview / listReviews / storeKey）
  * @param {object} [deps.gitlab] GitLab 客户端（仅消歧时用 getMR 取「MR 当前分支」，可缺省）
+ * @param {Function} [deps.legacyFallbackAllowed] (instanceId) => boolean
+ *   旧产物回落判定（实例存储的 legacyFallbackAllowed；缺省 = 永不回落，安全方向）
  * @returns {{mrRepoId: Function, mrBranchesOf: Function, findMrEntry: Function, findMrStore: Function, pickMrStore: Function}}
  */
 function createMrStoreLocator(deps) {
   const artifacts = (deps && deps.artifacts) || {};
   const gitlab = (deps && deps.gitlab) || null;
+  const allowsLegacy = typeof (deps && deps.legacyFallbackAllowed) === 'function'
+    ? deps.legacyFallbackAllowed
+    : () => false;
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   const loadStore = (key) => artifacts.loadReview(key);
 
-  // MR 评审产物 key 命名空间里 repo 的形态（与本地仓库路径同一命名空间，用前缀区分）
-  const mrRepoId = (projectId, iid) => `gitlab-mr:${projectId}!${iid}`;
+  // MR 评审产物 key 命名空间里 repo 的形态（与本地仓库路径同一命名空间，用前缀区分）。
+  // 三参：委托 identity（漏传 instanceId 会立刻抛错 —— 这是故意的）
+  const mrRepoId = (instanceId, projectId, iid) => identity.mrRepoId(instanceId, projectId, iid);
 
   // 产物自带的「基准 / 目标」分支（MR 元信息是权威，缺了才退回 store 字段）
   function mrBranchesOf(store) {
@@ -95,7 +110,37 @@ function createMrStoreLocator(deps) {
    */
   async function findMrEntry(repo, base, target) {
     const repoId = String(repo || '');
-    if (!/^gitlab-mr:/.test(repoId)) return null;
+    const parsed = identity.parseRepoId(repoId);
+    if (!parsed) return null;
+    const hit = await findExact(repoId, base, target);
+    if (hit) return hit;
+    // 旧串本身没有实例段 → 没有「更旧的一层」，到此为止
+    if (parsed.legacy) return null;
+    if (!(await allowsLegacy(parsed.instanceId))) return null;
+    const legacyRepo = identity.mrRepoIdLegacy(parsed.projectId, parsed.iid);
+    const old = await findExact(legacyRepo, base, target);
+    if (!old) return null;
+    // 命中旧产物：幂等补写实例归属（唯一权威来源 store.mr.instanceId，回写评论靠它选令牌）
+    backfillInstance(old, parsed.instanceId);
+    return old;
+  }
+
+  /**
+   * 命中旧产物后补写 store.mr.instanceId（幂等：原值为空才写）。
+   * 只改这一个字段：不搬 key、不改 store.repo、不复制文件 —— 用户看到的还是同一份评审。
+   */
+  function backfillInstance(hit, instanceId) {
+    try {
+      const store = hit && hit.store;
+      if (!store || !store.mr || !hit.key) return;
+      if (String(store.mr.instanceId || '')) return;
+      store.mr = Object.assign({}, store.mr, { instanceId: String(instanceId) });
+      if (artifacts && typeof artifacts.saveReview === 'function') artifacts.saveReview(hit.key, store);
+    } catch (e) { /* silent-ok: 补写失败不影响本次读取（下次命中还会再试一次） */ }
+  }
+
+  /** 按给定 repo 串做三级查找（原 findMrEntry 的实体，抽出来给「新串 + 旧串」各调一次）。 */
+  async function findExact(repoId, base, target) {
     const b = String(base || ''), t = String(target || '');
     if (b && t) {
       const sameKey = storeKey(repoId, b, t);
@@ -108,7 +153,7 @@ function createMrStoreLocator(deps) {
     // 必须 await：本地 JSON store 的 listReviews 是同步的，但 S3/MinIO 实现是 async（s3store.js:149），
     // 漏 await 会在 S3 下拿到 Promise → all.filter is not a function（本地形态测不出来）
     const all = await artifacts.listReviews();
-    const cand = all.filter(({ store: s }) => s && s.mr && String(s.repo) === repoId);
+    const cand = (Array.isArray(all) ? all : []).filter(({ store: s }) => s && s.mr && String(s.repo) === repoId);
     if (!cand.length) return null;
     return (await pickMrStore(cand, b, t)) || null;
   }

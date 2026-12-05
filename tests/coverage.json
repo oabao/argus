@@ -3864,6 +3864,250 @@
         "tests/checks/c47-flowchart-preset-agent.js"
       ],
       "note": "用户报障（2026-12-04 真实 MR）：webhook URL 写了 flowchart=1 却一张流程图都没有。根因是三处判据各说各话：前端/webhook 入口判「组合有 agent 且 viaAgent」，引擎判「payload.viaAgent」——而组合勾了 ≥2 个生成器时说明走「逐处择优」，viaAgent 已不代表「有没有 agent 参与」，于是静默不画；同一字段还让收尾的来源标注把 agent 深读的说明标成「模型直连」（INV-7 失真）。修法：三处统一为「勾选里有本地 agent 即可」，来源标注改看真实产出（agentFiles）。c47 真跑说明任务（临时 git 仓库 + 假 agent/假模型 + 真落盘）断言产物里到底有没有流程图，F1~F7：择优路径生成 / 整窗深读生成 / 没勾就不生成 / 没 agent 不冒充 / 三处判据同源 / 来源标注真实 / 测试与文档排除口径不变。"
+    },
+    {
+      "id": "ACC-GM-01",
+      "area": "多 GitLab 实例",
+      "title": "新增 GitLab 实例（不改文件、不重启、刷新仍在）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_instance_store_test.js"
+      ],
+      "note": "c47 走真实 HTTP 建两个实例并断言刷新后仍在；store 单测覆盖落盘与 rev"
+    },
+    {
+      "id": "ACC-GM-02",
+      "area": "多 GitLab 实例",
+      "title": "编辑实例，保存即生效",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_webhook_route_test.js"
+      ],
+      "note": "c47 验证「令牌留空不改」与改名；gateway 单测用 id:rev 缓存证明「保存即生效」"
+    },
+    {
+      "id": "ACC-GM-03",
+      "area": "多 GitLab 实例",
+      "title": "删除实例（其它实例不受影响、历史保留）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_instance_store_test.js"
+      ],
+      "note": "c47 删除后产物仍可打开（instanceMissing）；store 单测断言不级联删 mrNote/webhookSeen"
+    },
+    {
+      "id": "ACC-GM-04",
+      "area": "多 GitLab 实例",
+      "title": "每实例独立 secret，可重新生成；A 的 secret 打 B 地址被拒",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_webhook_route_test.js"
+      ],
+      "note": "c47 断言 401 WEBHOOK_BAD_SECRET 且文案带 B 的实例名；route 单测覆盖 W7/W8"
+    },
+    {
+      "id": "ACC-GM-05",
+      "area": "多 GitLab 实例",
+      "title": "每实例独立评审组合",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_instance_store_test.js"
+      ],
+      "note": "store 单测覆盖「preset 空串=清空 / 传值必须是团队组合」；c47 覆盖 personal 被拒"
+    },
+    {
+      "id": "ACC-GM-06",
+      "area": "多 GitLab 实例",
+      "title": "personal 组合的生效边界（不许静默按默认组合跑）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_instance_store_test.js"
+      ],
+      "note": "后端在保存时拒绝 personal 组合（口径变更），升级兜底标 presetInvalid=personal 且 webhook 不按它跑并写评论原因"
+    },
+    {
+      "id": "ACC-GM-07",
+      "area": "多 GitLab 实例",
+      "title": "测试连接三选一结论",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_instance_store_test.js",
+        "app/test/gitlab_webhook_route_test.js"
+      ],
+      "note": "client.testConnection 的 token_invalid / unreachable 分类在 route 单测中用到；状态点由 store.setStatus 落盘"
+    },
+    {
+      "id": "ACC-GM-08",
+      "area": "多 GitLab 实例",
+      "title": "多实例 webhook 路由（每条地址带实例标识）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_webhook_route_test.js"
+      ],
+      "note": "c47 断言 gl 精确路由；route 单测覆盖 W1–W10 全矩阵"
+    },
+    {
+      "id": "ACC-GM-09",
+      "area": "多 GitLab 实例",
+      "title": "产物与评论不跨实例串（同 pid!iid）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_identity_test.js"
+      ],
+      "note": "c47 同 projectId=7&iid=3 两实例：不同产物 key、不同 mrNote 记录、不同幂等键"
+    },
+    {
+      "id": "ACC-GM-10",
+      "area": "多 GitLab 实例",
+      "title": "权限：viewer 只读、developer 可改、越权 403",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js"
+      ],
+      "note": "ROUTE_PERMS 8 条登记 + c6-wiring 的「写操作必须有显式权限」；403 文案沿用统一 authGate"
+    },
+    {
+      "id": "ACC-GM-11",
+      "area": "多 GitLab 实例",
+      "title": "token / secret 永不回显明文",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_instance_store_test.js"
+      ],
+      "note": "c47 断言保存响应里没有明文令牌；store 单测对 DTO 做白名单断言；唯一明文出口是 reveal-secret（写审计 + 10s 节流）"
+    },
+    {
+      "id": "ACC-GM-12",
+      "area": "多 GitLab 实例",
+      "title": "老地址继续可用 + 多实例时 400 引导",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_webhook_route_test.js"
+      ],
+      "note": "c47 断言 1 实例老地址 200、2 实例老地址 400 且列出两个实例名"
+    },
+    {
+      "id": "ACC-GM-13",
+      "area": "多 GitLab 实例",
+      "title": "配置持久化与生效时机（写失败必须报错）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_instance_store_test.js",
+        "tests/checks/c47-gitlab-multi-instance.js"
+      ],
+      "note": "store 单测：meta.put 抛错 → INSTANCE_SAVE_FAILED；c47 删除实例后读列表仍是一致状态"
+    },
+    {
+      "id": "ACC-GM-14",
+      "area": "多 GitLab 实例",
+      "title": "实例状态一眼可见",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_instance_store_test.js",
+        "app/test/gitlab_webhook_route_test.js"
+      ],
+      "note": "状态点四态（ok/untested/token_invalid/unreachable）由 setStatus 落盘，DTO 回 status.state"
+    },
+    {
+      "id": "ACC-GM-15",
+      "area": "多 GitLab 实例",
+      "title": "从 MR 页直达本实例配置",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js"
+      ],
+      "note": "MR 页入口由前端 T13 实现；后端提供 open 响应的 instanceId/instanceName 与实例级组合保存接口"
+    },
+    {
+      "id": "ACC-GM-16",
+      "area": "多 GitLab 实例",
+      "title": "组合被删/失效时的处置",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_instance_store_test.js",
+        "app/test/gitlab_webhook_route_test.js"
+      ],
+      "note": "toDto.presetStatus 给出 missing/stale 与缺失名单；webhook 守卫在失效时写评论且不跑"
+    },
+    {
+      "id": "ACC-GM-17",
+      "area": "多 GitLab 实例",
+      "title": "关闭单个实例的自动评审",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_webhook_route_test.js"
+      ],
+      "note": "c47 断言 200 + ignored + INSTANCE_AUTOREVIEW_OFF；route 单测覆盖 W6"
+    },
+    {
+      "id": "ACC-GM-18",
+      "area": "多 GitLab 实例",
+      "title": "实例名称与地址的辨识度",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_instance_store_test.js"
+      ],
+      "note": "同名/同地址都允许保存（Q1），但保存响应带 warnings"
+    },
+    {
+      "id": "ACC-GM-19",
+      "area": "多 GitLab 实例",
+      "title": "首次升级的平滑引导（config.yaml 自动呈现为「默认」实例）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_instance_store_test.js",
+        "tests/checks/c47-gitlab-multi-instance.js"
+      ],
+      "note": "store 单测覆盖 M1–M7：播种幂等、删光不再长回、已有实例不播种"
     }
   ]
 }

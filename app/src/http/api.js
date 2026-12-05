@@ -43,6 +43,9 @@ const { createTriggerService, estimateCalls, estimateMinutes } = require('../tri
 const presetCore = require('../core/presets');
 // v2.20（回链）：GitLab ↔ 平台的深链拼装（纯函数；webhook 评论与徽章模板共用一套口径）
 const backlink = require('../gitlab/backlink');
+// MR 身份串的唯一真源（生成/解析/匹配都不在这里手写 —— P0-9 的唯一硬改点）
+const identity = require('../gitlab/identity');
+const secrets = require('../gitlab/secrets');
 // v2.20.4：一个 MR 只留一条智鉴评论（webhook / 手动回写 / 处置同步三处共用）
 const { createMrNoteStore } = require('../gitlab/mrnote');
 // v2.21.0：结论写进 MR 描述顶部（评论会被后续提交记录压到最下，描述不会）
@@ -437,6 +440,99 @@ async function reuseOfReview(store, presets) {
 
 function createApi(deps) {
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
+  // v2.23：GitLab 实例存储（server.js 注入）。缺省 null = 未装配（单测直调 createApi 时）——
+  // 此时所有「实例」相关接口明确报错，而不是静默返回空表或落到某个实例上。
+  const instances = deps.instances || null;
+
+  /**
+   * 按 instanceId 取 GitLab client（REST / trigger 的实例解析，规则与 webhook 同口径，**绝不猜**）：
+   *   传了 id → 必须存在（404）；没传 → 0 个启用实例 502 / 恰好 1 个用它 / ≥2 个 400。
+   * @returns {Promise<{ok:true, client:object, instance:object|null}|{ok:false, status:number, body:object}>}
+   */
+  async function resolveGitlabFor(idOrEmpty) {
+    const id = String(idOrEmpty == null ? '' : idOrEmpty).trim();
+    if (gitlab && typeof gitlab.resolveForRequest === 'function') return await gitlab.resolveForRequest(id);
+    // 未装配 gateway（单测直调 createApi / 极简装配）：沿用单实例语义
+    return { ok: true, client: gitlab, instance: null };
+  }
+
+  /**
+   * Webhook 入口的实例解析 + 验签。
+   * 装配了 gateway 就走完整的 W1–W10；**未装配**（单测直接注入单实例 client / 内嵌使用）时
+   * 沿用老的单实例验签语义，并把 config.gitlab.autoReview 当作「默认实例」的配置 ——
+   * 这样一条老部署的 webhook 行为一个字都不变。
+   */
+  async function webhookRoute(req, body) {
+    if (gitlab && typeof gitlab.resolveForWebhook === 'function') return await gitlab.resolveForWebhook(req, body);
+    if (!gitlab || typeof gitlab.verifyWebhook !== 'function') {
+      return { ok: false, status: 502, code: 'NO_INSTANCE', body: { ok: false, code: 'NO_INSTANCE', error: '还没有接入任何 GitLab 实例：请先在「GitLab 集成」面板新增一个。' } };
+    }
+    const v = gitlab.verifyWebhook(req, body);
+    if (!v.ok) {
+      return { ok: false, status: v.error ? 401 : 200, code: v.error ? 'WEBHOOK_BAD_SECRET' : 'NOT_MR_EVENT', body: v.error ? { ok: false, error: v.error } : { ok: true, ignored: true } };
+    }
+    const cfgAr = (config.gitlab && config.gitlab.autoReview) || {};
+    return {
+      ok: true,
+      client: gitlab,
+      event: Object.assign({}, v.event, { instanceId: '' }),
+      params: v.params,
+      instance: {
+        id: '', name: '', baseUrl: gitlab.baseUrl || '', publicBaseUrl: '', enabled: true,
+        status: { state: 'untested', message: '', at: null },
+        autoReview: {
+          preset: cfgAr.preset || '',
+          mode: cfgAr.mode || 'single',
+          explain: backlink.onOff(cfgAr.explain, true),
+          onActions: Array.isArray(cfgAr.onActions) && cfgAr.onActions.length ? cfgAr.onActions : backlink.DEFAULT_ON_ACTIONS
+        }
+      }
+    };
+  }
+
+  /**
+   * MR 身份串：有实例 → 新串；没实例（未装配实例存储的内嵌/单测形态）→ 旧串。
+   * 生产装配（server.js 注入 instances）下，调用方必须先解析出实例，这边不允许「悄悄用旧串」。
+   */
+  function mrRepoIdOf(instanceId, projectId, iid) {
+    const inst = String(instanceId || '').trim();
+    if (inst) return identity.mrRepoId(inst, projectId, iid);
+    return identity.mrRepoIdLegacy(projectId, iid);
+  }
+
+  /**
+   * 旧产物（`store.mr.instanceId` 为空）的实例归属：**只在「恰好一个启用实例」时**幂等补写。
+   *
+   * 为什么不猜：多实例下猜错 = 用别人的令牌写别人的 MR（P0-9 直接不过）。
+   * 为什么必须补：升级后老产物没有实例段，不补就永远回写不了评论（U5「历史评审消失」）。
+   * 补的是「归属」而不是身份串：不搬 key、不改 store.repo、不复制文件（设计 §4.4-①）。
+   *
+   * @returns {Promise<string>} 归属到的实例 id（补不了就是空串）
+   */
+  async function adoptInstanceForLegacy(key, store) {
+    if (!store || !store.mr) return '';
+    const cur = String(store.mr.instanceId || '');
+    if (cur) return cur;
+    if (!instances || typeof instances.enabledIdsSync !== 'function') return '';
+    const enabled = instances.enabledIdsSync();
+    if (enabled.length !== 1) return '';
+    const id = enabled[0];
+    try {
+      store.mr = Object.assign({}, store.mr, { instanceId: id });
+      if (key && typeof saveStore === 'function') await saveStore(key, store);
+    } catch (e) { /* silent-ok: 补写失败不影响本次回写（下次还会再试一次） */ }
+    return id;
+  }
+
+  /**
+   * 取「某实例」的 client（同步）。实例被删除 → null（调用方跳过回写或给专门文案，Q2/F6）。
+   */
+  function instanceClientOf(instanceId) {
+    const id = String(instanceId || '').trim();
+    if (!id) return null;
+    if (gitlab && typeof gitlab.forInstance === 'function') return gitlab.forInstance(id);
+    return null;
+  }
   // v2.16.0：触发服务层（REST 与 MCP 共用）。server.js 会显式注入，缺省时这里自建（兼容直接调 createApi 的单测）。
   const trigger = deps.trigger || createTriggerService(deps);
   // v2.18：评审组合存储（server.js 注入）。未装配时 /api/presets* 明确 500，而不是静默返回空表。
@@ -505,16 +601,50 @@ function createApi(deps) {
   const saveStore = (key, store) => artifacts.saveReview(key, store);
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   // MR 产物定位器（api 与 trigger 共用同一实现，见 core/mrstores.js）
-  const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
+  const mrStoreLocator = createMrStoreLocator({
+    artifacts, gitlab,
+    // 旧产物回落：只有「当前启用实例恰好 1 个且 id 相同」才允许（设计 §4.4-①）
+    legacyFallbackAllowed: instances && typeof instances.legacyFallbackAllowed === 'function'
+      ? (id) => instances.legacyFallbackAllowed(id) : null
+  });
   // v2.20.4：MR 评论「只留一条」的统一入口（有就 edit，没有才 post；noteId 落盘）
   const mrNoteStore = createMrNoteStore({
     meta: deps.meta,
+    // 每次调用现解析 client（实例改了令牌/地址，下一次回写立刻用新的 —— 保存即生效）
+    resolveClient: (id) => (gitlab && typeof gitlab.forInstance === 'function' ? gitlab.forInstance(id) : gitlab),
+    legacyFallbackAllowed: (id) => (instances && typeof instances.legacyFallbackAllowed === 'function'
+      ? instances.legacyFallbackAllowed(id) : false),
     gitlab,
     log: (level, msg) => {
       try { if (runlog && typeof runlog.write === 'function') runlog.write({ kind: 'api', level, path: 'mrnote', status: 200, actor: 'gitlab-sync', res: String(msg).slice(0, 400) }); }
       catch (e) { /* silent-ok: 日志失败不影响同步本身 */ }
     }
   });
+
+  /**
+   * 某个评审组合「在自动评审（webhook）下能不能用」（T07 §5 的守卫依据）。
+   *
+   * 为什么不用 presets.resolve(ref, null)：`visibleTo` 对 user=null 走的是「本地模式全部可见」，
+   * 于是 personal 组合在 webhook 上下文里**会**被判为可见 —— 那就等于偷偷用别人的个人组合跑自动评审。
+   * 所以这里按 scope 显式判定（口径变更：实例的组合只能用团队组合）。
+   *
+   * @returns {Promise<{state:'none'|'ok'|'personal'|'missing'|'stale'|'unknown', name?:string, missing?:Array}>}
+   */
+  async function presetStateOf(presetId) {
+    const id = String(presetId == null ? '' : presetId).trim();
+    if (!id) return { state: 'none' };
+    if (!presets || typeof presets.get !== 'function') return { state: 'unknown' };
+    let p = null;
+    try { p = await presets.get(id); }
+    catch (e) { p = null; }   // silent-ok: 组合读不到按「不存在」处理（下面会明确拒绝执行并说明原因）
+    if (!p) return { state: 'missing' };
+    if (p.scope !== 'team') return { state: 'personal', name: p.name };
+    let refs = { ok: true, missing: [] };
+    try { refs = presets.checkRefs(p) || refs; }
+    catch (e) { refs = { ok: true, missing: [] }; }   // silent-ok: 校验函数异常时不阻断（按可用处理）
+    if (refs.ok === false) return { state: 'stale', name: p.name, missing: refs.missing || [] };
+    return { state: 'ok', name: p.name, preset: p };
+  }
 
   // v2.15.6：会话 cookie 名跟随实例（默认带端口），避免同机多实例互相顶掉登录态
   function setSessionCookie(res, token) {
@@ -1596,35 +1726,69 @@ function createApi(deps) {
 
     // ================= GitLab 集成（M2b） =================
     if (req.method === 'GET' && pathname === '/api/gitlab/status') {
-      const ar = (config.gitlab && config.gitlab.autoReview) || {};
+      // v2.23：老字段**全部保留**（老前端不炸），只改语义并在末尾追加实例摘要：
+      //   configured → 「启用实例 ≥ 1」
+      //   baseUrl    → 「恰好一个实例时它的地址，否则空串」
+      //   autoReview → 「恰好一个实例时它的组合，否则默认值」（只读回显用途）
+      const origin = originOf(req);
+      const rows = instances ? await instances.list() : [];
+      const enabledRows = rows.filter(r => r.enabled);
+      const only = enabledRows.length === 1 ? enabledRows[0] : null;
+      const ar = (only && only.autoReview) || { preset: '', mode: 'single', explain: true, onActions: backlink.DEFAULT_ON_ACTIONS };
+      const cfgBase = backlink.normalizeBase(config.gitlab && config.gitlab.publicBaseUrl);
+      const baseOf = (only && only.publicBaseUrl) || cfgBase || origin;
       return json(res, 200, {
         // v2.22.1：Webhook 地址模板 —— 面板据此拼「带参数的 Webhook 地址生成器」
         // 回链基址为空时退回「当前访问的地址」，面板照样能生成一条可用的 URL（现场换 IP 不用改配置）
-        webhookUrl: ((require('../gitlab/backlink').normalizeBase(config.gitlab && config.gitlab.publicBaseUrl) || '')
-          .replace(/\/*$/, '') || originOf(req)) + '/api/webhook/gitlab',
-        configured: !!(gitlab && gitlab.configured()),
-        baseUrl: gitlab ? gitlab.baseUrl : '',
+        webhookUrl: secrets.webhookUrl(baseOf, null, {}),
+        configured: enabledRows.length >= 1,
+        baseUrl: only ? only.baseUrl : '',
         // v2.20（回链）：前端「GitLab 集成」面板要显示「回链是否可用 + 徽章怎么配」
-        publicBaseUrl: backlink.normalizeBase(config.gitlab && config.gitlab.publicBaseUrl),
-        autoReview: { explain: backlink.onOff(ar.explain, true), onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS, preset: ar.preset || '', mode: ar.mode || 'single' }
+        publicBaseUrl: cfgBase,
+        autoReview: {
+          explain: backlink.onOff(ar.explain, true),
+          onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS,
+          preset: ar.preset || '',
+          mode: ar.mode || 'single'
+        },
+        // v2.23 新增（老前端忽略即可）
+        instances: rows.map(r => ({ id: r.id, name: r.name, baseUrl: r.baseUrl, enabled: r.enabled })),
+        instanceCount: rows.length,
+        enabledCount: enabledRows.length,
+        legacyAddressAllowed: enabledRows.length === 1,
+        defaultPublicBaseUrl: cfgBase || origin
       });
     }
     if (req.method === 'GET' && pathname === '/api/gitlab/projects') {
-      try { return json(res, 200, { projects: await gitlab.listProjects(q.get('search') || '') }); }
-      catch (e) { return json(res, 502, { error: e.message }); }
+      // instanceId 缺省：0 实例 → 502 NO_INSTANCE；1 实例 → 用它；多实例 → 400 INSTANCE_REQUIRED
+      const rt = await resolveGitlabFor(q.get('instanceId') || '');
+      if (!rt.ok) return json(res, rt.status, rt.body);
+      try { return json(res, 200, { projects: await rt.client.listProjects(q.get('search') || ''), instanceId: rt.instance ? rt.instance.id : '' }); }
+      catch (e) { return json(res, 502, { error: e.message, code: 'INSTANCE_UNREACHABLE' }); }
     }
     if (req.method === 'GET' && pathname === '/api/gitlab/mrs') {
-      try { return json(res, 200, { mrs: await gitlab.listMRs(q.get('projectId') || '', q.get('state') || 'opened') }); }
-      catch (e) { return json(res, 502, { error: e.message }); }
+      const rt = await resolveGitlabFor(q.get('instanceId') || '');
+      if (!rt.ok) return json(res, rt.status, rt.body);
+      try { return json(res, 200, { mrs: await rt.client.listMRs(q.get('projectId') || '', q.get('state') || 'opened'), instanceId: rt.instance ? rt.instance.id : '' }); }
+      catch (e) { return json(res, 502, { error: e.message, code: 'INSTANCE_UNREACHABLE' }); }
     }
     if (req.method === 'POST' && pathname === '/api/gitlab/import') {
       // 导入 MR：拉 diff 文本 → 建产物（不依赖本地 git）→ 前端用 /api/gitlab/open 打开
+      // v2.23：body 可带 instanceId；缺省按 0/1/多 规则解析（多实例时明确 400，不猜）
+      const rtImp = await resolveGitlabFor(body.instanceId || '');
+      if (!rtImp.ok) return json(res, rtImp.status, rtImp.body);
       try {
         const { projectId, iid } = body;
-        const { mr, diffText } = await gitlab.getMRDiff(projectId, iid);
+        const { mr, diffText } = await rtImp.client.getMRDiff(projectId, iid);
         if (!diffText.trim()) return json(res, 400, { error: '该 MR 没有可评审的文件变更' });
+        // 实例身份写进产物：之后回写评论/描述只认 store.mr.instanceId（唯一权威来源）
+        const instId = String((rtImp.instance && rtImp.instance.id) || body.instanceId || '');
+        if (instId) mr.instanceId = instId;
         const files = decorateHunks(parseUnifiedDiff(diffText));
-        const repoId = mrRepoId(mr.projectId, mr.iid);
+        // /changes 一定会带 project_id/iid；万一上游缺字段，用请求参数兜住（不能因此算出一个坏身份串）
+        const pidOf = (mr.projectId === undefined || mr.projectId === null || mr.projectId === '') ? projectId : mr.projectId;
+        const iidOf = (mr.iid === undefined || mr.iid === null || mr.iid === '') ? iid : mr.iid;
+        const repoId = mrRepoIdOf(instId, pidOf, iidOf);
         const key = storeKey(repoId, mr.targetBranch, mr.sourceBranch);
         let store = await loadStore(key) || {
           repo: repoId, base: mr.targetBranch, target: mr.sourceBranch,
@@ -1641,7 +1805,7 @@ function createApi(deps) {
         const fsum = findingsSummary(store);
         store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: Object.keys(store.hunks || {}).length, at: new Date().toISOString() };
         await saveStore(key, store);
-        return json(res, 200, { ok: true, key, mr });
+        return json(res, 200, { ok: true, key, mr, instanceId: instId });
       } catch (e) { return json(res, 502, { error: e.message }); }
     }
     if (req.method === 'POST' && pathname === '/api/gitlab/open') {
@@ -1651,13 +1815,25 @@ function createApi(deps) {
       // v2.20.4：访客（未登录）只能打开 MR 评审 —— 本地仓库的评审不对访客开放。
       // 这里再兜一道：即使有人构造了 key，也只能落在「MR 产物」这条路径上。
       if (req._guest && !store.mr) return json(res, 403, { error: '只读预览仅限 MR 评审' });
-      const { mr, diffText } = await gitlab.getMRDiff(store.mr.projectId, store.mr.iid).catch(() => ({ mr: store.mr, diffText: '' }));
+      // v2.23：实例从产物里取（store.mr.instanceId，权威来源）。实例已被删除 → **不报错**，
+      // 照常返回产物与（空的）diff，并用 instanceMissing 让前端把工具条标成「已删除（只读）」。
+      // 旧产物（升级前建的）在「恰好一个启用实例」时补写归属 —— 不补的话工具条只能显示「未知」
+      const openInstId = await adoptInstanceForLegacy(body.key, store) || String(store.mr.instanceId || '');
+      const openClient = instanceClientOf(openInstId);
+      const instanceMissing = !!openInstId && !openClient;
+      const instanceName = instanceMissing
+        ? '（已删除）'
+        : (openClient && instances ? (((await instances.get(openInstId)) || {}).name || '') : '');
+      const { mr, diffText } = await (openClient && !instanceMissing
+        ? openClient.getMRDiff(store.mr.projectId, store.mr.iid)
+        : Promise.reject(new Error('实例不可用'))
+      ).catch(() => ({ mr: store.mr, diffText: '' }));
       // v2.20.7：MR 就是 git 仓库 —— 界面要显示**真实 git 克隆地址**（http/ssh），
       // 而不是 `root/argusrepo` 这种项目路径（那个填进「本地目录」框里点什么都失败）。
       // changes 接口不带克隆地址，这里补一次 project（失败不影响评审，只是退化成显示项目路径）。
       try {
-        if (gitlab && typeof gitlab.getProject === 'function' && !(mr && mr.httpUrlToRepo)) {
-          const pj = await gitlab.getProject(mr.sourceProjectId || mr.projectId);
+        if (!instanceMissing && openClient && typeof openClient.getProject === 'function' && !(mr && mr.httpUrlToRepo)) {
+          const pj = await openClient.getProject(mr.sourceProjectId || mr.projectId);
           if (pj) {
             mr.httpUrlToRepo = pj.httpUrlToRepo || '';
             mr.sshUrlToRepo = pj.sshUrlToRepo || '';
@@ -1693,6 +1869,8 @@ function createApi(deps) {
         light: true, totalHunks,
         hasStore: true, hasReview: !!(store.meta && Object.keys(store.hunks).length),
         meta: store.meta || null, mr: store.mr,
+        // v2.23：实例信息（工具条「实例：X · 组合：Y」与「已删除（只读）」都靠它）
+        instanceId: openInstId, instanceName, instanceMissing,
         stale, findings: { total: fsum.total, bySeverity: fsum.bySeverity, open: fsum.open },
         comments: commentsSummary(store),
         stats: { files: files.length, hunks: totalHunks }
@@ -1703,6 +1881,22 @@ function createApi(deps) {
       const { key, scope } = body;
       const store = await loadStore(key);
       if (!store || !store.mr) return json(res, 400, { error: '该产物不是 MR 评审（没有可回写的 MR）' });
+      // v2.23：实例从产物里取（唯一权威来源）。实例已被删除 → 502 专用文案（历史评审仍可查看，Q2/F6）
+      const pushInstId = await adoptInstanceForLegacy(key, store);
+      const pushClient = instanceClientOf(pushInstId);
+      if (pushInstId && !pushClient) {
+        return json(res, 502, {
+          ok: false, code: 'INSTANCE_DELETED',
+          error: '这个 MR 所属的 GitLab 实例已被删除，无法回写评论（历史评审仍可查看）。'
+        });
+      }
+      if (!pushInstId && instances) {
+        // 多实例下无法确定归属 → 不猜（设计 §4.4-①）
+        return json(res, 200, {
+          ok: true, skipped: true,
+          reason: '这份评审创建于旧版本，无法确定它属于哪个 GitLab 实例；请在对应实例里重新导入'
+        });
+      }
       const sum = findingsSummary(store);
       const fscope = String(scope || 'adopted');
       const list = fscope === 'all' ? sum.all
@@ -1729,14 +1923,158 @@ function createApi(deps) {
           ? `\n\n<details><summary>展开 ${parts.length} 条发现明细</summary>\n\n${parts.join('\n\n')}\n\n</details>`
           : '';
         const pushBody = header + '\n\n> AI 发现仅辅助判断，采纳/驳回由评审人决定。' + detail;
-        await mrNoteStore.upsert(store.mr.projectId, store.mr.iid, pushBody);
-        await syncMRDescription(store.mr.projectId, store.mr.iid, pushBody);   // v2.21.0：描述同步
+        await mrNoteStore.upsert(pushInstId, store.mr.projectId, store.mr.iid, pushBody);
+        await syncMRDescription(pushInstId, store.mr.projectId, store.mr.iid, pushBody);   // v2.21.0：描述同步
         store.mr = store.mr || {};
         store.mr.pushedAt = new Date().toISOString();
         store.mr.pushedCount = (store.mr.pushedCount || 0) + pushed;
         await saveStore(key, store);
         return json(res, 200, { ok: true, pushed });
       } catch (e) { return json(res, 502, { error: '回写失败：' + e.message }); }
+    }
+
+    // ================= v2.23：GitLab 实例管理（A1–A8）=================
+    // 统一约定：成功 `{ ok:true, ... }`；失败 `{ ok:false, code, error }`，error 是给人看的整句。
+    // **所有实例对象一律来自 instances.toDto()**（P0-11：token / webhookSecret 永不出现在响应里）。
+    const instFail = (e, fallback) => json(res, (e && e.status) || 500, {
+      ok: false,
+      code: (e && e.code) || fallback || 'INSTANCE_STORE_FAILED',
+      error: (e && e.message) || '操作失败'
+    });
+    const needInstances = () => {
+      if (instances && typeof instances.list === 'function') return null;
+      return json(res, 500, { ok: false, code: 'INSTANCE_STORE_FAILED', error: '读取 GitLab 实例失败：实例存储未装配（请检查服务端启动配置）' });
+    };
+    const dtoCtxOf = async () => ({ origin: originOf(req) });
+
+    // A1 列表（读：viewer）
+    if (req.method === 'GET' && pathname === '/api/gitlab/instances') {
+      const miss = needInstances();
+      if (miss) return miss;
+      try {
+        const ctx = await dtoCtxOf();
+        const list = await instances.listDtos(me, ctx);
+        const enabled = list.filter(one => one.enabled).length;
+        const cfgBase = backlink.normalizeBase(config.gitlab && config.gitlab.publicBaseUrl);
+        return json(res, 200, {
+          ok: true,
+          instances: list,
+          instanceCount: list.length,
+          enabledCount: enabled,
+          // 老地址（不带 gl）现在是否还能用：恰好一个启用实例才行（前端据此决定是否提示）
+          legacyAddressAllowed: enabled === 1,
+          defaultPublicBaseUrl: cfgBase || originOf(req)
+        });
+      } catch (e) { return instFail(e, 'INSTANCE_STORE_FAILED'); }
+    }
+
+    // A7 Webhook 地址（读：viewer）
+    if (req.method === 'GET' && pathname === '/api/gitlab/instances/webhook-url') {
+      const miss = needInstances();
+      if (miss) return miss;
+      try {
+        const id = String(q.get('id') || '').trim();
+        const rec = await instances.get(id);
+        if (!rec) return json(res, 404, { ok: false, code: 'INSTANCE_NOT_FOUND', error: '找不到这个 GitLab 实例：它可能已被删除，请刷新面板。' });
+        const base = rec.publicBaseUrl || backlink.normalizeBase(config.gitlab && config.gitlab.publicBaseUrl) || originOf(req);
+        const warnings = [];
+        if (!rec.webhookSecret) warnings.push('该实例还没有平台 secret：请点「重新生成」后再把地址贴到 GitLab。');
+        if (!rec.enabled) warnings.push('该实例已关闭自动评审：地址仍可复制，但事件会被安静忽略。');
+        return json(res, 200, {
+          ok: true,
+          url: secrets.webhookUrl(base, rec.id, {}),
+          instanceId: rec.id,
+          legacyAllowed: instances.legacyFallbackAllowed(rec.id),
+          warnings
+        });
+      } catch (e) { return instFail(e, 'INSTANCE_STORE_FAILED'); }
+    }
+
+    // A8 审计（读：owner —— 只有 owner 能看「谁在什么时候显示过密钥」）
+    if (req.method === 'GET' && pathname === '/api/gitlab/instances/audit') {
+      const miss = needInstances();
+      if (miss) return miss;
+      try {
+        const records = await instances.audit(String(q.get('id') || '').trim(), Number(q.get('limit') || 20) || 20);
+        return json(res, 200, { ok: true, records });
+      } catch (e) { return instFail(e, 'INSTANCE_STORE_FAILED'); }
+    }
+
+    // A2 保存（写：developer）。字段语义逐个判断在 store 里（token/webhookSecret 空串=不改）
+    if (req.method === 'POST' && pathname === '/api/gitlab/instances/save') {
+      const miss = needInstances();
+      if (miss) return miss;
+      try {
+        const out = await instances.save(body || {}, me, await dtoCtxOf());
+        return json(res, 200, { ok: true, instance: out.instance, warnings: out.warnings || [] });
+      } catch (e) { return instFail(e, 'INSTANCE_SAVE_FAILED'); }
+    }
+
+    // A3 删除（写：developer）。不级联删产物/评论（Q2）
+    if (req.method === 'POST' && pathname === '/api/gitlab/instances/delete') {
+      const miss = needInstances();
+      if (miss) return miss;
+      try {
+        const out = await instances.remove(String((body && body.id) || ''));
+        if (gitlab && typeof gitlab.invalidate === 'function') gitlab.invalidate(out.id);
+        return json(res, 200, { ok: true, id: out.id });
+      } catch (e) { return instFail(e, 'INSTANCE_SAVE_FAILED'); }
+    }
+
+    // A4 测试连接（写：developer —— 会出网，并且会把状态点写回实例）
+    if (req.method === 'POST' && pathname === '/api/gitlab/instances/test') {
+      const miss = needInstances();
+      if (miss) return miss;
+      try {
+        const id = String((body && body.id) || '').trim();
+        const rec = await instances.get(id);
+        if (!rec) return json(res, 404, { ok: false, code: 'INSTANCE_NOT_FOUND', error: '找不到这个 GitLab 实例：它可能已被删除，请刷新面板。' });
+        const client = instanceClientOf(rec.id);
+        const out = (client && typeof client.testConnection === 'function')
+          ? await client.testConnection()
+          : { ok: false, state: 'unreachable', message: '地址不通：该实例的客户端不可用（地址或令牌为空）。请检查地址与网络。' };
+        // 成功/失败都写状态点（用户下次打开面板能直接看到上次结论）
+        await instances.setStatus(rec.id, out.ok ? 'ok' : (out.state || 'unreachable'), out.message || '');
+        const dto = await instances.getDto(rec.id, await dtoCtxOf());
+        if (!out.ok) {
+          return json(res, 502, {
+            ok: false, code: out.state === 'token_invalid' ? 'INSTANCE_TOKEN_INVALID' : 'INSTANCE_UNREACHABLE',
+            state: out.state, message: out.message, error: out.message, instance: dto
+          });
+        }
+        return json(res, 200, { ok: true, instance: dto, state: 'ok', message: '', identity: out.identity || {} });
+      } catch (e) { return instFail(e, 'INSTANCE_UNREACHABLE'); }
+    }
+
+    // A5 重新生成 secret（写：developer）。旧地址立即失效，不设宽限期
+    if (req.method === 'POST' && pathname === '/api/gitlab/instances/regenerate-secret') {
+      const miss = needInstances();
+      if (miss) return miss;
+      try {
+        const rec = await instances.regenerateSecret(String((body && body.id) || ''));
+        if (gitlab && typeof gitlab.invalidate === 'function') gitlab.invalidate(rec.id);
+        const dto = await instances.getDto(rec.id, await dtoCtxOf());
+        return json(res, 200, { ok: true, instance: dto, webhookUrl: dto ? dto.webhookUrl : '' });
+      } catch (e) { return instFail(e, 'INSTANCE_SAVE_FAILED'); }
+    }
+
+    // A6 显示 secret（写：developer）。**唯一**允许返回明文的地方：按次 + 写审计 + 10s 节流
+    if (req.method === 'POST' && pathname === '/api/gitlab/instances/reveal-secret') {
+      const miss = needInstances();
+      if (miss) return miss;
+      try {
+        const out = await instances.revealSecret(String((body && body.id) || ''), me);
+        // 审计同时进运行日志（日志里只有「谁/哪个实例」，不记值）
+        try {
+          if (runlog && typeof runlog.write === 'function') {
+            runlog.write({
+              kind: 'audit', level: 'info', path: '/api/gitlab/instances/reveal-secret', status: 200,
+              actor: actorOf(me), res: '显示平台 secret（实例 ' + String((body && body.id) || '') + '）'
+            });
+          }
+        } catch (e) { /* silent-ok: 运行日志写不进去不该让「已经写好的审计」失败 */ }
+        return json(res, 200, { ok: true, secret: out.secret, expiresIn: out.expiresIn });
+      } catch (e) { return instFail(e, 'INSTANCE_STORE_FAILED'); }
     }
 
     // ================= Webhook（MR 事件 → 幂等自动评审；merge → 自动归档报告） =================
@@ -1752,14 +2090,31 @@ function createApi(deps) {
 
     // v2.20（回链）：给 GitLab 徽章用的配置模板（用户去 GitLab 点一次「添加徽章」）
     if (req.method === 'GET' && pathname === '/api/gitlab/badge-template') {
-      const ar = (config.gitlab && config.gitlab.autoReview) || {};
-      const t = backlink.badgeTemplate(config.gitlab && config.gitlab.publicBaseUrl);
+      // v2.23：按 instanceId 出模板（缺省按 0/1/多 规则）。
+      // ⚠ 兼容取舍：`webhookUrl` 保持「不带查询串的基址」（老前端与 c41 都断言它以
+      //   `/api/webhook/gitlab` 结尾）；带实例标识的完整地址另给 `webhookUrlWithInstance` + `gl`，
+      //   前端生成器把 gl 作为第一个参数拼上去即可。
+      const rtBadge = await resolveGitlabFor(q.get('instanceId') || '');
+      if (!rtBadge.ok) return json(res, rtBadge.status, rtBadge.body);
+      const inst = rtBadge.instance;
+      const ar = (inst && inst.autoReview) || { preset: '', mode: 'single', explain: true, onActions: backlink.DEFAULT_ON_ACTIONS };
+      const baseForBadge = (inst && inst.publicBaseUrl)
+        || backlink.normalizeBase(config.gitlab && config.gitlab.publicBaseUrl) || originOf(req);
+      const t = backlink.badgeTemplate(baseForBadge);
+      const baseNoQuery = secrets.webhookUrl(baseForBadge, null, {});
       return json(res, 200, Object.assign({}, t, {
-        serviceUrl: (config.gitlab && config.gitlab.baseUrl) || '',
-        // v2.22.1：Webhook 地址模板（面板的「Webhook 地址生成器」用它拼 URL）
-        webhookUrl: ((backlink.normalizeBase(config.gitlab && config.gitlab.publicBaseUrl) || '')
-          .replace(/\/*$/, '') || originOf(req)) + '/api/webhook/gitlab',
-        autoReview: { explain: backlink.onOff(ar.explain, true), onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS, preset: ar.preset || '', mode: ar.mode || 'single' }
+        serviceUrl: (inst && inst.baseUrl) || (config.gitlab && config.gitlab.baseUrl) || '',
+        webhookUrl: baseNoQuery,
+        instanceId: inst ? inst.id : '',
+        gl: inst ? inst.id : '',
+        webhookUrlWithInstance: secrets.webhookUrl(baseForBadge, inst ? inst.id : '', {}),
+        legacyAllowed: !!(inst && instances && instances.legacyFallbackAllowed(inst.id)),
+        autoReview: {
+          explain: backlink.onOff(ar.explain, true),
+          onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS,
+          preset: ar.preset || '',
+          mode: ar.mode || 'single'
+        }
       }));
     }
 
@@ -1801,25 +2156,71 @@ function createApi(deps) {
     }
 
     if (req.method === 'POST' && pathname === '/api/webhook/gitlab') {
-      const v = gitlab.verifyWebhook(req, body);
-      if (!v.ok) return json(res, v.error ? 401 : 200, v.error ? { error: v.error } : { ok: true, ignored: true });
-      const ev = v.event;
+      // ---- v2.23 多实例：入口先解析「这条事件属于哪个实例」并验签（设计 §5.2 W1–W10）----
+      // 失败一律直接回 route.status / route.body：
+      //   · 认证类（找不到实例 / secret 不对 / 没实例）→ 4xx：GitLab 侧显示「失败」，用户才查得出地址贴错
+      //   · 业务忽略（关自动评审 / 非 MR 事件）→ 200 + ignored：GitLab 页面不能变红
+      const route = await webhookRoute(req, body);
+      if (!route.ok) return json(res, route.status, route.body);
+      const client = route.client;
+      const instance = route.instance;
+      const ev = route.event;
+      // 自动评审的四项配置**全部来自该实例**（不再读全站 config.gitlab.autoReview，D-6）
+      const ar = instance.autoReview || {};
       // v2.22.1：Webhook URL 上的「按仓库」配置（跳过目录/跳过文档/自动审稿/流程图/走读旅程）。
-      // 为什么在 URL 而不是设置里：这些都是「这个仓库该怎么评」，写进全站配置会串味。
       // 解析规则见 app/src/gitlab/webhookParams.js（白名单 + 上限 + 非法当没填）。
-      const wp = v.params || require('../gitlab/webhookParams').parseWebhookParams('');
+      // ⚠ gl（实例标识）虽然也被解析出来，但它**不参与 hasAny**（见 webhookParams 文件头 §6）。
+      const wp = route.params || require('../gitlab/webhookParams').parseWebhookParams('');
+      // 回链基址：实例 publicBaseUrl → config.gitlab.publicBaseUrl → 请求 origin（§5.4）
+      const base = (typeof gitlab.backlinkBase === 'function')
+        ? gitlab.backlinkBase(instance, originOf(req))
+        : ((config.gitlab && config.gitlab.publicBaseUrl) || '');
+      // 幂等键带实例段：两个实例的同一 pid!iid 永不互相去重（P0-9）
+      const idemOf = (e) => (typeof gitlab.idempotencyKey === 'function'
+        ? gitlab.idempotencyKey(e) : `mr-${e.projectId}-${e.iid}-${e.lastCommit || 'na'}`);
+
+      // 令牌失效的统一处置（F5）：①实例状态点变红 ②MR 评论写明原因 ③502 INSTANCE_TOKEN_INVALID
+      const tokenInvalid = async (key, mr, errMsg) => {
+        try {
+          if (instances && typeof instances.setStatus === 'function') {
+            await instances.setStatus(instance.id, 'token_invalid', String(errMsg || '').slice(0, 200));
+          }
+        } catch (e) { /* silent-ok: 状态点写不进去不该影响错误返回 */ }
+        try {
+          if (key && mr) {
+            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, backlink.noteBody({
+              kind: 'failed', base, key,
+              reason: '本次未完成评审：该 GitLab 实例的访问令牌无效或权限不足。请在「GitLab 集成」面板更新访问令牌后重新推送代码。'
+            }));
+          }
+        } catch (e) { /* silent-ok: 评论写不进去也要如实返回 502（用户至少能在 GitLab 的 webhook 日志里看到） */ }
+      };
+      // 组合不可用的统一处置（F3/F4）：**不静默降级成默认组合**，写清原因后 200 返回
+      const presetUnusable = async (key, mr, why) => {
+        try {
+          if (key && mr) {
+            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, backlink.noteBody({ kind: 'failed', base, key, reason: why }));
+          }
+        } catch (e) { /* silent-ok: 评论写不进去不影响「没跑」这个事实 */ }
+        return json(res, 200, { ok: false, code: 'INSTANCE_PRESET_UNUSABLE', error: why });
+      };
+
       // ---- M6：MR 合并 → 自动归档评审报告（快照留痕，与手动「归档报告」同一入口） ----
       if (ev.action === 'merge') {
-        const idem = 'merged-' + gitlab.idempotencyKey(ev);
+        const idem = 'merged-' + idemOf(ev);
         const claim = await webhookClaim(idem);
         if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
         try {
-          const { mr, diffText } = await gitlab.getMRDiff(ev.projectId, ev.iid);
-          const repoId = mrRepoId(mr.projectId, mr.iid);
+          const { mr, diffText } = await client.getMRDiff(ev.projectId, ev.iid);
+          mr.instanceId = instance.id;
+          // 身份串的 pid/iid 以**事件**为准（/changes 万一缺字段也不会算出坏串）
+          const repoId = mrRepoIdOf(instance.id,
+            mr.projectId === undefined || mr.projectId === '' ? ev.projectId : mr.projectId,
+            mr.iid === undefined || mr.iid === '' ? ev.iid : mr.iid);
           const key = storeKey(repoId, mr.targetBranch, mr.sourceBranch);
           const store = await loadStore(key);
           if (store) {
-            store.mr = Object.assign({}, store.mr, mr);
+            store.mr = Object.assign({}, store.mr, mr, { instanceId: instance.id });
             const entry = archive.archive(store, { key, appTitle, createdBy: 'gitlab-webhook', archivedBy: 'merge' });
             await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), key, archivedReport: entry.id, state: 'done' });
             return json(res, 200, { ok: true, merged: true, archivedReport: entry.id, verdict: entry.verdict });
@@ -1838,26 +2239,30 @@ function createApi(deps) {
       // v2.20.3（增量）：update 太吵（改描述、加标签都发），但推代码也发 update ——
       //   只按 action 滤会把「真增量」一起挡掉（用户实测：推了新文件，平台完全不动）。
       //   所以 update 放行，真正的门槛交给下面的「头提交指纹有没有变」。
-      const ar = (config.gitlab && config.gitlab.autoReview) || {};
       if (!backlink.shouldTrigger(ev.action, ar.onActions)) {
         return json(res, 200, { ok: true, ignored: true, reason: `action=${ev.action} 不在 autoReview.onActions 内` });
       }
-      const idem = gitlab.idempotencyKey(ev);
+      const idem = idemOf(ev);
       // v2.22.2：带参数（且有实际内容）的事件算「更完整」，遇到同一事件已被一条**无参**的
       // webhook 占掉时可以接管 —— 否则项目上同时挂着两条时，用户配的参数永远不生效。
+      // ⚠ 这里绝不能把 gl 算进 hasAny（否则每条事件都「更完整」→ 已完成的记录被接管 → 同一事件重跑）。
       const claim = await webhookClaim(idem, {
         rich: !!(wp && wp.hasAny),
         summary: require('../gitlab/webhookParams').summaryOf(wp)
       });
       if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
       try {
-        const { mr, diffText } = await gitlab.getMRDiff(ev.projectId, ev.iid);
+        const { mr, diffText } = await client.getMRDiff(ev.projectId, ev.iid);
+        // 实例身份由解析结果注入：产物落盘后，「回写评论用哪套令牌」只认 store.mr.instanceId
+        mr.instanceId = instance.id;
         if (!diffText.trim()) {
           await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
           return json(res, 200, { ok: true, empty: true });
         }
         const files = decorateHunks(parseUnifiedDiff(diffText));
-        const repoId = mrRepoId(mr.projectId, mr.iid);
+        const repoId = mrRepoIdOf(instance.id,
+          mr.projectId === undefined || mr.projectId === '' ? ev.projectId : mr.projectId,
+          mr.iid === undefined || mr.iid === '' ? ev.iid : mr.iid);
         const key = storeKey(repoId, mr.targetBranch, mr.sourceBranch);
         let store = await loadStore(key) || { repo: repoId, base: mr.targetBranch, target: mr.sourceBranch, hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
 
@@ -1890,12 +2295,9 @@ function createApi(deps) {
             const fs4 = findingsSummary(ensureStoreShape(store));
             const prog4 = await taskProgressOf(key);
             // v2.21.0：描述区块也要一起刷新（否则第一次之后的同步永远不写描述）
-            const body4 = backlink.noteBody({
-              kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
-              key, mr, findings: fs4 && fs4.total ? fs4 : null, progress: prog4
-            });
-            await mrNoteStore.upsert(mr.projectId, mr.iid, body4);
-            await syncMRDescription(mr.projectId, mr.iid, body4);
+            const body4 = backlink.noteBody({ kind: 'done', base, key, mr, findings: fs4 && fs4.total ? fs4 : null, progress: prog4 });
+            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, body4);
+            await syncMRDescription(instance.id, mr.projectId, mr.iid, body4);
           } catch (e) { /* silent-ok: 评论/描述刷新失败不影响「没变化」的结论 */ }
           await metaRepoPut('webhookSeen', {
             id: idem, at: new Date().toISOString(), key, state: 'done',
@@ -1917,14 +2319,36 @@ function createApi(deps) {
         // 增量时只补 missing（空数组=没有新改动，说明侧可以不跑，但检查照跑）
         const missingIds = (isIncremental && stale.missingCount) ? stale.missing.slice() : null;
 
+        // ---- 触发前的组合守卫（T07 §5）----
+        // 口径变更（用户拍板）：实例的组合**只能用团队组合**。这里三道都可能拒绝执行，
+        // 但**绝不静默降级成默认组合**（用户会以为跑的是自己配的组合）。
+        const presetRef = String(ar.preset || '').trim();
+        if (presetRef) {
+          const ps = await presetStateOf(presetRef);
+          if (ps.state === 'personal') {
+            return await presetUnusable(key, mr,
+              `本次未执行自动评审：该 GitLab 实例指定的组合「${ps.name || presetRef}」是你的个人组合，` +
+              '只有你自己在平台上触发时才生效，GitLab 自动触发无法使用它。请把该实例的组合改为团队组合。');
+          }
+          if (ps.state === 'missing') {
+            return await presetUnusable(key, mr,
+              `本次未按预期评审：评审组合「${presetRef}」已失效（组合不存在）。` +
+              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。');
+          }
+          if (ps.state === 'stale') {
+            const miss = (ps.missing || []).map(m => (m.label || m.id)).join('、');
+            return await presetUnusable(key, mr,
+              `本次未按预期评审：评审组合「${ps.name || presetRef}」已失效（缺少：${miss || '模型或 agent 已删除'}）。` +
+              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。');
+          }
+        }
+
         // ---- 做什么：说明 + 检查（用户诉求「创建 MR 时自动生成 AI 说明 + 运行 AI 检查」） ----
         // 用 trigger 而不是直插队列：组合（preset）展开、失效校验、MR 拉源码、runConfig 快照
         // 都已经在那里做完了，webhook 不该长出第二套。两者都失败才不建评论（避免留一条空承诺）。
-        const presetRef = String(ar.preset || '').trim();
         const wantExplain = backlink.onOff(ar.explain, true);
 
         // 评论要「先发一条、完成后编辑成结论」：这里先占住 noteId，拿不到就照常评审（链接仍可用）
-        const base = (config.gitlab && config.gitlab.publicBaseUrl) || '';
         // 评论改到「入队之后」再发（v2.20.8）：这样能带上 jobId，
         // 深链点进去直接定位到这次任务，而不是只打开这份评审。
         let noteId = null;
@@ -1933,7 +2357,8 @@ function createApi(deps) {
         const failures = [];
         const notes = [];
         const webhookCtx = { user: null, via: 'webhook', allowRepo: () => true };
-        const mrRef = { projectId: mr.projectId, iid: mr.iid };
+        // mr 必须带实例标识（trigger 侧也断言一次；漏了就会算到旧 key 上串台）
+        const mrRef = { projectId: mr.projectId, iid: mr.iid, instanceId: instance.id };
         const common = { mr: mrRef, confirmCost: true, via: 'webhook' };
         if (presetRef) common.preset = presetRef;
         else if (ar.mode === 'parallel') common.mode = 'parallel';
@@ -1972,7 +2397,7 @@ function createApi(deps) {
           try {
             const ms = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
             const as = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : [];
-            return (ms || []).length + (as || []).length === 0;
+            return ((ms || []).length + (as || []).length) === 0;
           } catch (e) { return true; }
         })();
 
@@ -2005,7 +2430,7 @@ function createApi(deps) {
         // 说明被复用、检查已在跑都会得到 0 个新任务，但那是正常结果，不该报错、更不该改评论。
         if (failures.length && !jobs.length && !anyActive) {
           const why = failures.map(f => f.error).join('；').slice(0, 300) || '评审任务没能入队';
-          if (noteId) await gitlab.editMRNote(mr.projectId, mr.iid, noteId, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why })).catch(() => {});
+          if (noteId) await client.editMRNote(mr.projectId, mr.iid, noteId, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why })).catch(() => {});
           await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
           return json(res, 200, { ok: false, error: why, failures });
         }
@@ -2022,12 +2447,9 @@ function createApi(deps) {
             // v2.20.8：带上两类任务的真实进度 —— 否则会一直显示「进行中」，
             // 即使它们其实早就 done 了（实测：评论卡在「第 5/5 个文件」不动）。
             const prog = await taskProgressOf(key);
-            const body2 = backlink.noteBody({
-              kind: 'done', base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
-              key, mr, findings: fs2 && fs2.total ? fs2 : null, progress: prog
-            });
-            await mrNoteStore.upsert(mr.projectId, mr.iid, body2);
-            await syncMRDescription(mr.projectId, mr.iid, body2);   // v2.21.0：描述同步
+            const body2 = backlink.noteBody({ kind: 'done', base, key, mr, findings: fs2 && fs2.total ? fs2 : null, progress: prog });
+            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, body2);
+            await syncMRDescription(instance.id, mr.projectId, mr.iid, body2);   // v2.21.0：描述同步
           } catch (e) { /* silent-ok: 评论写不进去不影响评审本身 */ }
           await metaRepoPut('webhookSeen', {
             id: idem, at: new Date().toISOString(), key, noteId, base,
@@ -2053,12 +2475,10 @@ function createApi(deps) {
             }
             return out;
           })();
-          const startBody = backlink.noteBody({
-            kind: 'started', base, key, mr, jobId: primary.id, progress
-          });
-          const kicked = await mrNoteStore.upsert(mr.projectId, mr.iid, startBody);
+          const startBody = backlink.noteBody({ kind: 'started', base, key, mr, jobId: primary.id, progress });
+          const kicked = await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, startBody);
           noteId = (kicked && kicked.noteId) || null;
-          await syncMRDescription(mr.projectId, mr.iid, startBody);   // v2.21.0：描述同步
+          await syncMRDescription(instance.id, mr.projectId, mr.iid, startBody);   // v2.21.0：描述同步
         } catch (e) {
           // 评论写不进去不影响评审（平台上照常能看结果）
           try {
@@ -2067,18 +2487,31 @@ function createApi(deps) {
             }
           } catch (e2) { /* silent-ok: 日志失败不影响评审 */ }
         }
+        // ingest 成功 → 实例状态点回绿（F5 的另一半：令牌修好后不该一直红着）
+        try {
+          if (instances && typeof instances.setStatus === 'function' && instance.status && instance.status.state !== 'ok') {
+            await instances.setStatus(instance.id, 'ok', '');
+          }
+        } catch (e) { /* silent-ok: 状态点写不进去不影响本次评审 */ }
         await metaRepoPut('webhookSeen', {
           id: idem, at: new Date().toISOString(), key: primary.key, jobId: primary.id,
           jobs, noteId, base, projectId: mr.projectId, iid: mr.iid, state: 'done'
         });
         return json(res, 200, {
           ok: true, jobId: primary.id, key: primary.key, jobs: jobs.map(j => j.type), noteId,
+          instanceId: instance.id,
           // v2.22.1：把「这条 URL 上的规则」如实回显 —— 排查「为什么没跳文档」时第一眼看这里
           ...(webhookConfigSummary(wp) ? { config: webhookConfigSummary(wp), summary: require('../gitlab/webhookParams').summaryOf(wp) } : {}),
           ...(wpNotes.length ? { notes: wpNotes } : (notes.length ? { notes } : {}))
         });
       } catch (e) {
         await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试
+        // 令牌失效（401/403 或「令牌无效」类文案）→ 状态点变红 + 502 专用机器码（F5）
+        const msg = String((e && e.message) || '');
+        if (/HTTP 40[13]|令牌|PRIVATE-TOKEN|Unauthorized/i.test(msg)) {
+          await tokenInvalid(null, null, msg);
+          return json(res, 502, { ok: false, code: 'INSTANCE_TOKEN_INVALID', error: `本次未完成评审：该 GitLab 实例的访问令牌无效或权限不足（${msg.slice(0, 160)}）。请在「GitLab 集成」面板更新访问令牌后重新推送代码。` });
+        }
         return json(res, 502, { error: e.message });
       } finally {
         webhookRelease(idem);
@@ -2302,9 +2735,11 @@ function createApi(deps) {
             return !!(c && c.truncated);
           });
         });
-        if (needLive.length && store.mr && store.mr.projectId && store.mr.iid) {
+        const filesInstId = String((store.mr && store.mr.instanceId) || '');
+        const filesClient = instanceClientOf(filesInstId);
+        if (needLive.length && store.mr && store.mr.projectId && store.mr.iid && filesClient) {
           try {
-            const { diffText } = await gitlab.getMRDiff(store.mr.projectId, store.mr.iid);
+            const { diffText } = await filesClient.getMRDiff(store.mr.projectId, store.mr.iid);
             for (const f of decorateHunks(parseUnifiedDiff(String(diffText || '')))) {
               if (!needLive.includes(f.path)) continue;
               out[f.path] = {
@@ -2461,9 +2896,11 @@ function createApi(deps) {
       const skip = resolveSkip(body); // v2.9.0：估算与最终执行同口径过滤
       let est;
       if (mrParam) {
-        // MR 模式：diff 从 GitLab 拉（无本地 git）
+        // MR 模式：diff 从 GitLab 拉（无本地 git）；实例先解析（缺省按 0/1/多 规则，绝不猜）
+        const rtEst = await resolveGitlabFor(mrParam.instanceId || '');
+        if (!rtEst.ok) return json(res, rtEst.status, rtEst.body);
         try {
-          const { diffText } = await gitlab.getMRDiff(mrParam.projectId, mrParam.iid);
+          const { diffText } = await rtEst.client.getMRDiff(mrParam.projectId, mrParam.iid);
           const fr = filterFiles(decorateHunks(parseUnifiedDiff(diffText)), skip);
           est = estimateFromFiles(fr.files, kind || 'findings');
           if (fr.skipped.length) est.skipNote = skipNote(fr.skipped);
@@ -2975,7 +3412,8 @@ function createApi(deps) {
           const st = await loadStore(key);
           const m = st && st.mr;
           if (m && m.projectId && m.iid != null && typeof queue.listActiveOfMr === 'function') {
-            const ids = await queue.listActiveOfMr(`gitlab-mr:${m.projectId}!${m.iid}`);
+            // v2.23：身份串交给 identity（m 是 store.mr，已带 instanceId）；旧产物无实例段时它会给出旧串
+            const ids = await queue.listActiveOfMr(identity.mrIdentityOf(m));
             const got = [];
             for (const id of ids) {
               let j = null;
@@ -3777,10 +4215,12 @@ function createApi(deps) {
       findings: fsum && fsum.total ? fsum : null,
       progress
     });
-    const r = await mrNoteStore.upsert(mrOf.projectId, mrOf.iid, body);
+    // v2.23：实例从产物里取（唯一权威来源）；实例已被删除 → 跳过回写（历史评审仍可查看，Q2/F6）
+    const mrInst = String(mrOf.instanceId || '');
+    const r = await mrNoteStore.upsert(mrInst, mrOf.projectId, mrOf.iid, body);
     // v2.21.0：同时写进 MR 描述顶部的固定区块 —— 那里不会被后续提交记录挤走。
     // 失败只记在返回值里，不影响评论与平台上的评审。
-    const descSync = await syncMRDescription(mrOf.projectId, mrOf.iid, body);
+    const descSync = await syncMRDescription(mrInst, mrOf.projectId, mrOf.iid, body);
     return r.ok
       ? { ok: true, edited: !r.created, noteId: r.noteId, desc: descSync }
       : { ok: false, error: r.error, desc: descSync };
@@ -3818,16 +4258,23 @@ function createApi(deps) {
    * 每推一次代码就会把我们的评论往下推一格；CE 版也没有评论置顶能力。
    * 描述区在页面最上方，且只改我们自己标记之间的内容 —— 用户正文一个字都不动。
    */
-  async function syncMRDescription(projectId, iid, body) {
-    if (!gitlab || typeof gitlab.updateMRDescription !== 'function') {
-      return { ok: false, skipped: true, reason: '当前 GitLab 客户端不支持改描述' };
+  async function syncMRDescription(instanceId, projectId, iid, body) {
+    // 兼容旧签名 syncMRDescription(projectId, iid, body)：实例为空 → 走「默认解析规则」
+    if (arguments.length === 3) { body = iid; iid = projectId; projectId = instanceId; instanceId = ''; }
+    const inst = String(instanceId || '').trim();
+    const client = inst
+      ? (gitlab && typeof gitlab.forInstance === 'function' ? gitlab.forInstance(inst) : null)
+      : (gitlab && typeof gitlab.updateMRDescription === 'function' ? gitlab : null);
+    if (!client || typeof client.updateMRDescription !== 'function') {
+      // 实例被删除（Q2）或未装配：跳过，不让「描述同步」拖垮平台上的操作
+      return { ok: false, skipped: true, reason: inst ? '该 MR 所属的 GitLab 实例已不存在，跳过描述同步' : '当前 GitLab 客户端不支持改描述' };
     }
     try {
-      const cur = await gitlab.getMR(projectId, iid);
+      const cur = await client.getMR(projectId, iid);
       const before = String((cur && cur.description) || '');
       const after = mrdesc.applyBlock(before, body);
       if (after === before) return { ok: true, unchanged: true };
-      await gitlab.updateMRDescription(projectId, iid, after);
+      await client.updateMRDescription(projectId, iid, after);
       return { ok: true, unchanged: false, hadBlock: mrdesc.hasBlock(before) };
     } catch (e) {
       // 权限不足 / 网络 / 描述被锁：都不影响平台上的评审结果

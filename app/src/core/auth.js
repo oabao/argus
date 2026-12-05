@@ -76,6 +76,17 @@ const ROUTE_PERMS = {
   // GitLab 写操作：导入 MR 会触发 AI 评审（消耗配额）/ 打开 MR 需 developer；回写评论对外可见 → reviewer
   'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'developer',
   'POST /api/gitlab/push': 'reviewer',
+  // v2.23 多 GitLab 实例面板：读实例列表/Webhook 地址 → viewer（只读访客能看见「接了哪几套」）；
+  // 增删改 / 试连 / 重置 secret / 显示 secret 都会改变全站自动评审行为或吐出密钥 → developer；
+  // 审计记录里是「谁在什么时候看过密钥」→ 只有 owner 能读（PRD 6.8）。
+  'GET /api/gitlab/instances': 'viewer',
+  'GET /api/gitlab/instances/webhook-url': 'viewer',
+  'POST /api/gitlab/instances/save': 'developer',
+  'POST /api/gitlab/instances/delete': 'developer',
+  'POST /api/gitlab/instances/test': 'developer',
+  'POST /api/gitlab/instances/regenerate-secret': 'developer',
+  'POST /api/gitlab/instances/reveal-secret': 'developer',
+  'GET /api/gitlab/instances/audit': 'owner',
   // 取消任务：有副作用（会中断正在跑的生成/评审）→ developer
   'POST /api/job/cancel': 'developer',
   // 模型连通性测试：发起外部请求但只读、最小消耗 → developer

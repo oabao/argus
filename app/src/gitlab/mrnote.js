@@ -8,29 +8,72 @@
 //   ③ 平台上处置/重新生成后的自动同步。三处各自 post 就必然各刷一条（今天就是这样）。
 //   统一走这里：**第一次 post，之后一律 edit 同一条**，noteId 落盘（重启/换机器都认）。
 //
-// 落盘位置：meta 集合 `mrNote`，id = `<projectId>!<iid>`。
-//   为什么不塞进产物 store.meta：产物会被归档/删除，评论属于「MR」这个长期对象；
-//   而且回写发生在 store 可能读不到的边界上（例如产物被清理后仍想更新评论）。
+// 落盘位置：meta 集合 `mrNote`，id = `<instanceId>:<projectId>!<iid>`（v2.23 多实例后分实例）。
+//   · 为什么塞 metadata 而不是产物 store.meta：产物会被归档/删除，评论属于「MR」这个长期对象；
+//     而且回写发生在 store 可能读不到的边界上（例如产物被清理后仍想更新评论）。
+//   · 旧 id `<projectId>!<iid>` 仍可读，但**只在 legacyFallbackAllowed(instanceId) 为真时读**
+//     （恰好一个启用实例且 id 相同）。多实例下旧记录永不读取 → 表现为「第一次会新建一条评论」，
+//     这是可接受的（且不会覆盖别的实例的评论），也绝不猜归属。
+//   · 命中旧 id 后：删旧建新照常执行（用旧 noteId、该实例的 client），然后**写新 id 的记录**，
+//     旧 id 记录保留作审计 —— 不会导致第二条评论，因为新 id 一定先命中。
 'use strict';
-
 const COLLECTION = 'mrNote';
-const idOf = (projectId, iid) => `${String(projectId)}!${String(iid)}`;
+
+/** 评论记录 id：`<instanceId>:<pid>!<iid>`；实例为空时退回旧 id（读老记录用）。 */
+function idOf(instanceId, projectId, iid) {
+  const inst = String(instanceId == null ? '' : instanceId).trim();
+  const pid = String(projectId);
+  const iidStr = String(iid);
+  return inst ? `${inst}:${pid}!${iidStr}` : `${pid}!${iidStr}`;
+}
+const legacyIdOf = (projectId, iid) => `${String(projectId)}!${String(iid)}`;
 
 /**
- * @param {object} deps { meta, gitlab, log? }
- *   meta   —— 元数据仓库（get/put/delete）
- *   gitlab —— { postMRNote, editMRNote }
- *   log    —— 可选 (level, msg) => void
+ * @param {object} deps { meta, resolveClient?, legacyFallbackAllowed?, gitlab?, log? }
+ *   meta     —— 元数据仓库（get/put/delete）
+ *   resolveClient —— (instanceId) => client|null（**每次调用现解析**，保证「保存即生效」）
+ *   legacyFallbackAllowed —— (instanceId) => boolean（旧 id 记录是否可读）
+ *   gitlab   —— 旧装配方式的单实例 client（缺 resolveClient 时兜底；单测也用它）
+ *   log      —— 可选 (level, msg) => void
  */
 function createMrNoteStore(deps) {
-  const meta = deps.meta;
-  const gitlab = deps.gitlab;
-  const log = typeof deps.log === 'function' ? deps.log : () => {};
+  const d = deps || {};
+  const meta = d.meta;
+  const fallbackClient = d.gitlab || null;
+  const log = typeof d.log === 'function' ? d.log : () => {};
+  const allowsLegacy = typeof d.legacyFallbackAllowed === 'function' ? d.legacyFallbackAllowed : () => false;
 
-  async function read(projectId, iid) {
+  /** 取某个实例的 client；实例已删除返回 null（调用方跳过回写，不抛）。 */
+  function clientFor(instanceId) {
+    if (typeof d.resolveClient === 'function' && String(instanceId || '')) {
+      try {
+        const c = d.resolveClient(String(instanceId));
+        if (c) return c;
+        return null;   // 明确「实例不在了」——不许悄悄用别的实例的令牌
+      } catch (e) { return null; }
+    }
+    return fallbackClient;
+  }
+
+  async function readOne(id) {
     if (!meta || typeof meta.get !== 'function') return null;
-    try { return await meta.get(COLLECTION, idOf(projectId, iid)); }
+    try { return await meta.get(COLLECTION, id); }
     catch (e) { return null; }   // 读不到就当没有：最坏退化成「再建一条」，不让评审失败
+  }
+
+  /**
+   * 读这个 MR 的评论记录：先新 id，未命中且允许回落时再读旧 id。
+   * @returns {Promise<object|null>}
+   */
+  async function read(instanceId, projectId, iid) {
+    // 兼容旧签名 read(projectId, iid)
+    if (arguments.length === 2) return readOne(legacyIdOf(instanceId, projectId));
+    const inst = String(instanceId == null ? '' : instanceId).trim();
+    if (!inst) return readOne(legacyIdOf(projectId, iid));
+    const hit = await readOne(idOf(inst, projectId, iid));
+    if (hit) return hit;
+    if (!allowsLegacy(inst)) return null;
+    return readOne(legacyIdOf(projectId, iid));
   }
 
   async function write(row) {
@@ -41,31 +84,43 @@ function createMrNoteStore(deps) {
 
   /**
    * 把这个 MR 的智鉴评论写成 body。有旧的就改，没有就建。
-   * @returns {Promise<{ok:boolean, noteId?:number|string, created?:boolean, error?:string}>}
-   *   永不抛异常 —— 评论写不进去不该让评审/处置失败（用户要的是平台上的结果，评论只是同步出去的一份）。
-   */
-  /**
-   * 把这个 MR 的智鉴评论写成 body。
    *
    * v2.20.8（用户诉求「能不能默认显示在最上方，不然多提交几次就被刷没了」）：
    * GitLab 的 note **没有置顶能力**，唯一的办法是让它的时间戳始终最新 ——
    * 所以这里改成「**删旧建新**」：先删掉上一次那条，再发一条新的。
+   * 代价（已知并接受）：noteId 每次都变；安全网：删除失败时不硬删，退化成「编辑旧的」。
    *
-   * 代价（已知并接受）：noteId 每次都变，如果有人在别处引用了这条评论的锚点链接会失效。
-   * 安全网：删除失败（权限/网络）时**不硬删**，退化成「编辑旧的」——宁可被刷下去，
-   * 也不能出现「旧的没删掉、新的又发一条」的重复评论。
+   * v2.23：多实例 —— 记录 id 带实例段，client 由 resolveClient(instanceId) 现取。
+   * 支持两种调用形态：`upsert(instanceId, projectId, iid, body)`（新）与
+   * `upsert(projectId, iid, body)`（旧，实例为空）。
+   *
+   * @returns {Promise<{ok:boolean, noteId?:number|string, created?:boolean, error?:string}>}
+   *   永不抛异常 —— 评论写不进去不该让评审/处置失败。
    */
-  async function upsert(projectId, iid, body) {
-    const prev = await read(projectId, iid);
+  async function upsert(instanceId, projectId, iid, body) {
+    let inst, pid, mrIid, text0;
+    if (arguments.length >= 4) {
+      inst = String(instanceId == null ? '' : instanceId).trim();
+      pid = projectId; mrIid = iid; text0 = body;
+    } else {
+      inst = ''; pid = instanceId; mrIid = projectId; text0 = iid;
+    }
+    const gitlab = clientFor(inst);
+    if (!gitlab) {
+      // 实例已删除（Q2：历史评审仍可查，但不再更新评论）—— 跳过而不是抛
+      return { ok: false, error: '实例已删除', skipped: true };
+    }
+
+    const prev = await read(inst, pid, mrIid);
     // 「第 N 次 · 时间」：多条提交后读者一眼知道这条是不是最新
     const n = (prev && prev.revisions ? prev.revisions + 1 : 1);
-    const text = stripStamp(String(body || '')) + stampLine(n);
+    const text = stripStamp(String(text0 || '')) + stampLine(n);
 
     // ① 删旧的（有的话）
     let deleted = false;
     if (prev && prev.noteId && typeof gitlab.deleteMRNote === 'function') {
       try {
-        await gitlab.deleteMRNote(projectId, iid, prev.noteId);
+        await gitlab.deleteMRNote(pid, mrIid, prev.noteId);
         deleted = true;
       } catch (e) {
         // 404 = 本来就没了，等同删除成功；其它错误（权限/网络）→ 退回编辑
@@ -78,8 +133,9 @@ function createMrNoteStore(deps) {
     // ② 删不掉就更新旧的（退路，保证不会出现两条）
     if (prev && prev.noteId && !deleted) {
       try {
-        await gitlab.editMRNote(projectId, iid, prev.noteId, text);
+        await gitlab.editMRNote(pid, mrIid, prev.noteId, text);
         await write(Object.assign({}, prev, {
+          id: idOf(inst, pid, mrIid), instanceId: inst,
           updatedAt: new Date().toISOString(), edits: (prev.edits || 0) + 1, revisions: n
         }));
         return { ok: true, noteId: prev.noteId, created: false, pinned: false };
@@ -90,10 +146,11 @@ function createMrNoteStore(deps) {
 
     // ③ 建新的（时间戳最新 → 排在最上面）
     try {
-      const posted = await gitlab.postMRNote(projectId, iid, text);
+      const posted = await gitlab.postMRNote(pid, mrIid, text);
       const noteId = (posted && (posted.id || (posted.note && posted.note.id))) || null;
       const row = {
-        id: idOf(projectId, iid), projectId: String(projectId), iid: String(iid),
+        id: idOf(inst, pid, mrIid), instanceId: inst,
+        projectId: String(pid), iid: String(mrIid),
         noteId, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
         edits: prev ? (prev.edits || 0) : 0, revisions: n
       };
@@ -107,7 +164,7 @@ function createMrNoteStore(deps) {
 
   /** 去掉上一次写入留下的尾注（否则每次编辑都会叠一行）。 */
   function stripStamp(text) {
-    return String(text || '').replace(/\n\n<sub>第 \d+ 次更新 · [^<]*<\/sub>\s*$/,'').trimEnd();
+    return String(text || '').replace(/\n\n<sub>第 \d+ 次更新 · [^<]*<\/sub>\s*$/, '').trimEnd();
   }
 
   /** 评论正文要能看出「第几次 / 什么时候」，否则多条提交后读者不知道这是不是最新的。 */
@@ -118,7 +175,7 @@ function createMrNoteStore(deps) {
     return `\n\n<sub>第 ${n || 1} 次更新 · ${ts}</sub>`;
   }
 
-  return { upsert, read, stampLine, stripStamp, idOf, COLLECTION };
+  return { upsert, read, stampLine, stripStamp, idOf, legacyIdOf, COLLECTION };
 }
 
-module.exports = { createMrNoteStore };
+module.exports = { createMrNoteStore, idOf, legacyIdOf, COLLECTION };

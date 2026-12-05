@@ -47,7 +47,7 @@
         {
           "file": "07-GitLab集成.md",
           "title": "GitLab MR 集成",
-          "desc": "导入 MR、回写评论、Webhook 自动评审、merge 归档"
+          "desc": "导入 MR、回写评论、Webhook 自动评审、merge 归档、多 GitLab 实例"
         },
         {
           "file": "08-报告中心.md",

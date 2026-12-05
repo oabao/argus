@@ -42,6 +42,22 @@ function writeSeen(inst, idem, obj) {
   fs.writeFileSync(f, JSON.stringify(obj), 'utf8');
 }
 
+// v2.23（多 GitLab 实例）：幂等键从 `mr-<pid>-<iid>-<sha>` 变成 `mr-<实例ID>-<pid>-<iid>-<sha>`。
+// 本用例会**手工构造占位记录**，所以要按新键写 —— 否则构造出来的前置状态根本对不上（不是断言变了）。
+function instanceIdOf(inst) {
+  const path = require('path');
+  const fs = require('fs');
+  const dir = path.join(inst.dir, 'data', 'meta');
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.startsWith('gitlabInstance.') || !f.endsWith('.json')) continue;
+      const rec = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      if (rec && /^gli_[0-9a-f]{8}$/.test(String(rec.id))) return String(rec.id);
+    }
+  } catch (e) { /* 目录还没建（尚未播种）→ 返回空串，按旧键写 */ }
+  return '';
+}
+
 // 读 webhookSeen 落盘（隔离实例的 meta 目录），用于断言「占位记录长什么样」
 function readSeen(inst, idem) {
   const path = require('path');
@@ -100,16 +116,20 @@ function ev(commit) {
     // 带参的那条随后到达 —— 旧代码直接 deduplicated，用户配的参数全废。
     // 构造：手工写一条「已占位、没建任务」的记录，再打带参事件。
     const c1b = 'dddd4444';
-    const idem1b = 'mr-88-9-' + c1b;
+    const iid1b = instanceIdOf(inst);
+    const idem1b = 'mr-' + (iid1b ? iid1b + '-' : '') + '88-9-' + c1b;
     writeSeen(inst, idem1b, { id: idem1b, at: new Date().toISOString(), state: 'running', rich: false });
+    writeSeen(inst, 'mr-88-9-' + c1b, { id: 'mr-88-9-' + c1b, at: new Date().toISOString(), state: 'running', rich: false });
     const rich1b = await post(P, '/api/webhook/gitlab?token=' + SEC + '&skipDirs=vendor&journey=1', ev(c1b), {});
     await R.checkAsync('D1b 前一条已占位且没建任务时，带参事件不被去重（参数得以生效）',
       !(rich1b.json && rich1b.json.deduplicated),
       String(rich1b.text).slice(0, 200));
     // 反例：已经建过任务的占位，带参的不能再接管（同一 MR 不能跑两遍）
     const c1c = 'eeee5555';
-    const idem1c = 'mr-88-9-' + c1c;
+    const iid1c = instanceIdOf(inst);
+    const idem1c = 'mr-' + (iid1c ? iid1c + '-' : '') + '88-9-' + c1c;
     writeSeen(inst, idem1c, { id: idem1c, at: new Date().toISOString(), state: 'done', jobId: 'job123', rich: false });
+    writeSeen(inst, 'mr-88-9-' + c1c, { id: 'mr-88-9-' + c1c, at: new Date().toISOString(), state: 'done', jobId: 'job123', rich: false });
     const rich1c = await post(P, '/api/webhook/gitlab?token=' + SEC + '&skipDirs=vendor', ev(c1c), {});
     await R.checkAsync('D1c 已经建过任务的事件，带参的也不能接管（不会重复评审）',
       !!(rich1c.json && rich1c.json.deduplicated),

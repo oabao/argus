@@ -4,6 +4,8 @@
 // handler 按 job.payload 里自己维护的「剩余文件列表」继续，已完成部分不重跑（S-5）。
 // 企业模式的 BullMQ 实现属于后续里程碑，接口不变。
 'use strict';
+// MR 身份串的唯一真源（生成/解析/匹配都不在这里手写）
+const identity = require('../gitlab/identity');
 const crypto = require('crypto');
 
 // v2.6.30（P1-6）：progress 环形缓冲上限。此前每次 ctx.report 都重写整个 job（含 progress 全数组），
@@ -86,6 +88,10 @@ class InProcessQueue {
   // 两次并发请求都可能在产物落盘前各算一个 key → 按 key 查会互相看不见 → 去重失效
   // （用户实测：同一 MR 点两次，出现两个「AI 说明中…」任务同时跑）。
   // MR 身份是稳定的，用它查才可靠。返回 id 数组（调用方自己拿 job 对象判断类型）。
+  //
+// v2.23（多实例）：身份串新增实例段，比较**不再用字符串相等**（会漏掉跨实例/老任务的组合），
+// 改用 identity.mrMatches —— 它同时支持「新串 / 旧串 / 升级前入队的老任务（不带 instanceId）」。
+// 老地址形态 `gitlab-mr:18742!203` 仍必须可用（c46 直接这么调）。
   async listActiveOfMr(mrIdentity) {
     const id = String(mrIdentity || '');
     if (!id) return [];
@@ -97,7 +103,7 @@ class InProcessQueue {
         const p = j.payload || {};
         const mr = p.mr || {};
         if (!mr.projectId || mr.iid == null) return false;
-        if (`gitlab-mr:${mr.projectId}!${mr.iid}` !== id) return false;
+        if (!identity.mrMatches(id, mr)) return false;
         if (!['pending', 'running'].includes(j.status)) return false;
         if (j.canceled) return false;          // 已点停止的不算在跑
         return true;

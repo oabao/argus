@@ -1,0 +1,152 @@
+sequenceDiagram
+    autonumber
+    %% 多 GitLab 实例（增量）—— 时序图
+    %% 对应文档：docs/design-gitlab-multi-instances.md §3.3 / §5 / §6
+    %% 注意：docs/sequence-diagram.mermaid 是既有 MR 设计的图，本文件是本期新增，不覆盖。
+
+    participant U as 用户（浏览器）
+    participant API as http/api.js
+    participant GW as gitlab/gateway.js
+    participant ST as GitlabInstanceStore
+    participant META as MetadataRepo
+    participant GL as GitLab（实例 A）
+    participant CFG as config.yaml
+
+    %% ========== ① 首次启动：从 config.yaml 播种 ==========
+    rect rgb(245,245,245)
+    Note over ST,CFG: ① 迁移（设计 §3.3 M1–M7）
+    ST->>META: get('gitlabMeta','config-import')
+    META-->>ST: null（没播种过）
+    ST->>META: list('gitlabInstance')
+    META-->>ST: []（空）
+    ST->>CFG: 读 gitlab.baseUrl / token / webhookSecret / autoReview（只读一次）
+    ST->>META: put('gitlabInstance', {id:'gli_xxx', name:'默认', ...})
+    ST->>META: put('gitlabMeta', {id:'config-import', done:true, instanceId})
+    Note right of ST: 此后永不回写 yaml（M4）；<br/>删光实例也不再生（M5）
+    end
+
+    %% ========== ② 面板新增实例 ==========
+    rect rgb(240,248,255)
+    Note over U,GL: ② 新增实例（P0-1 / P0-7）
+    U->>API: POST /api/gitlab/instances/save {name, baseUrl, token}
+    API->>API: authGate → routePerm(developer)
+    API->>ST: save({name, baseUrl, token}, actor)
+    ST->>ST: 校验 name/baseUrl/token → 归一 → newSecret()
+    ST->>META: put('gitlabInstance', rec)（失败 → throw INSTANCE_SAVE_FAILED）
+    ST-->>API: {instance, warnings}
+    API-->>U: {ok:true, instance: dto, warnings:[]}（dto 里没有 token/secret）
+    U->>API: POST /api/gitlab/instances/test {id}
+    API->>GW: forInstance(id)
+    GW->>ST: get(id)
+    ST-->>GW: rec
+    GW->>GL: GET /api/v4/user（PRIVATE-TOKEN）
+    GL-->>GW: {username, name}
+    GW-->>API: Client
+    API->>ST: setStatus(id,'ok','')
+    API-->>U: {ok:true, state:'ok', identity:{username}}
+    end
+
+    %% ========== ③ 保存即生效（P0-2） ==========
+    rect rgb(245,255,245)
+    Note over U,GL: ③ 改令牌后立刻生效（P0-2 / P0-13）
+    U->>API: POST /api/gitlab/instances/save {id, token:'新令牌'}
+    API->>ST: save(...) → rev+1
+    ST->>META: put('gitlabInstance', rec)
+    GW->>GW: invalidate(id)（或下次按 id:rev 自然换新）
+    U->>API: POST /api/gitlab/import {instanceId, projectId, iid}
+    API->>GW: forInstance(instanceId) → 新 rev → 新 Client
+    GW->>GL: GET .../merge_requests/:iid/changes
+    GL-->>API: {mr, diffText}
+    API->>API: mr.instanceId = instanceId → identity.mrRepoId(...) → storeKey(...)
+    API-->>U: {ok:true, key, mr}
+    end
+
+    %% ========== ④ webhook 路由与验签 ==========
+    rect rgb(255,250,240)
+    Note over GL,META: ④ Webhook：按实例路由 + 恒定时间验签（P0-4/8/12）
+    GL->>API: POST /api/webhook/gitlab?gl=gli_A&project=12
+    API->>GW: resolveForWebhook(req)
+    GW->>ST: get('gli_A')
+    alt gl 合法且实例存在
+        ST-->>GW: rec（enabled=true, secret 非空）
+        GW->>GW: client = forInstance('gli_A')
+        GW->>GW: params = parseWebhookParams(?gl=…&project=…)（gl 不进 hasAny）
+        GW->>GL: verifyWebhook(req, body) → sameSecret(恒定时间)
+        alt 验签失败
+            GW-->>API: 401 {code:'WEBHOOK_BAD_SECRET'}
+            API-->>GL: 401（GitLab 侧显示失败，用户能发现贴错）
+        else 验签通过
+            GW-->>API: {ok, client, instance, params}
+        end
+    else gl 缺省 且 启用实例=1
+        ST-->>GW: 唯一实例（老地址兼容，U5）
+        GW-->>API: {ok, client, instance, params}
+    else gl 缺省 且 启用实例≥2
+        GW-->>API: 400 {code:'INSTANCE_REQUIRED', instances:[{id,name}]}
+        API-->>GL: 400（列出实例名 + 去哪里复制，不猜）
+    else 找不到实例 / gl 格式坏
+        GW-->>API: 404 {code:'INSTANCE_NOT_FOUND'}
+        API-->>GL: 404
+    end
+    end
+
+    %% ========== ⑤ 自动评审：按实例组合触发 ==========
+    rect rgb(250,245,255)
+    Note over API,GL: ⑤ 按实例的 autoReview 触发 + 组合不可用要说清（P0-5/6、P1-1/3）
+    API->>API: ar = instance.autoReview（不再读 config.gitlab.autoReview）
+    API->>GL: getMRDiff(pid, iid)（用该实例的 token）
+    alt 401/403 → 令牌失效
+        API->>ST: setStatus(id,'token_invalid',msg)
+        API->>GL: mrNote.upsert(instanceId, pid, iid, kind:'failed')「令牌无效或权限不足…」
+        API-->>GL: 502 {code:'INSTANCE_TOKEN_INVALID'}
+    else 组合是 personal（webhookCtx.user = null 解析不到）
+        API->>GL: mrNote.upsert(... kind:'failed')「组合是个人组合，自动触发无法使用…请改为团队组合」
+        Note right of API: 不降级跑默认组合，也不静默（P0-6）
+        API-->>GL: 200 {ok:false, code:'INSTANCE_PRESET_UNUSABLE'}
+    else 正常
+        API->>API: repoId = identity.mrRepoId(instanceId, pid, iid)
+        API->>API: store.mr.instanceId = instanceId；idem = gateway.idempotencyKey(ev)
+        API->>API: trigger.triggerExplain / triggerFindings（webhookCtx={user:null}）
+        API->>GL: mrNote.upsert(instanceId, pid, iid, kind:'started', jobId)
+        API-->>GL: 200 {ok:true, jobId, key}
+    end
+    end
+
+    %% ========== ⑥ 收尾回写（实例归属来自产物） ==========
+    rect rgb(240,240,240)
+    Note over API,GL: ⑥ 任务收尾回写（实例从 store.mr.instanceId 取，权威来源）
+    API->>API: webhookReviewDone({key})
+    API->>META: 读产物 → store.mr.instanceId
+    alt 实例还在
+        API->>GW: forInstance(store.mr.instanceId)
+        API->>GL: editMRNote / postMRNote（mrNoteStore.upsert 内）
+        API->>GL: updateMRDescription（argus:begin/end 区块）
+    else 实例已删（F6）
+        API->>API: 跳过回写，runlog warn「实例已删除，跳过评论回写」
+        Note right of API: 产物保留可查（Q2），不级联删除
+    end
+    end
+
+    %% ========== ⑦ 旧产物交接 ==========
+    rect rgb(255,245,245)
+    Note over API,META: ⑦ 旧数据兼容（设计 §4.4，单实例 Upgrade = U5）
+    API->>META: loadStore(storeKey(新身份, base, target))
+    META-->>API: null（旧产物在旧 key 下）
+    API->>ST: legacyFallbackAllowed(instanceId)
+    ST-->>API: true（恰好 1 个启用实例且 id 相同）
+    API->>META: loadStore(storeKey(旧身份, base, target))
+    META-->>API: 旧产物（mr.instanceId 为空）
+    API->>META: put 补写 store.mr.instanceId（幂等，不搬 key）
+    Note right of API: 同一份评审、同一条评论（旧 mrNote id 只在同条件下读）
+    end
+
+    %% ========== ⑧ 显示 secret（Q3） ==========
+    rect rgb(255,255,235)
+    Note over U,META: ⑧ secret 显示一次（Q3 / P0-11）
+    U->>API: POST /api/gitlab/instances/reveal-secret {id}
+    API->>ST: revealSecret(id, actor)（同实例 10 秒节流）
+    ST->>META: put('gitlabSecretReveal', {id, instanceId, by, at})
+    ST-->>API: secret 明文（唯一例外）
+    API-->>U: {ok:true, secret, expiresIn:30}
+    Note over U: 前端只放内存 30 秒后自动复原为掩码；不写 localStorage / URL
+    end

@@ -60,7 +60,10 @@ const LEGACY = [
   // v2.22.2：本地 agent 的端点预设与仓库绝对路径（否则 claude 回 Not logged in）
   'agent_preset_default_test.js',
   // v2.22.0：独立总览页的视图推导（四段叙事 / 主链路三问 / 角色分组 / 质量状态）
-  'journey_view_test.js'
+  'journey_view_test.js',
+  // v2.23 多 GitLab 实例（T01–T03）：身份串唯一真源 / 实例存储（字段语义两套相反 + 播种幂等）/
+  // Webhook 路由与验签矩阵（gl 不进 hasAny、secret 恒定时间比较）
+  'gitlab_identity_test.js', 'gitlab_instance_store_test.js', 'gitlab_webhook_route_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',
