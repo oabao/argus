@@ -866,8 +866,14 @@ function createTriggerService(deps) {
         rawFiles: rawDiffFiles, keptFiles: [], skipped: fr.skipped,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
       });
-      // 反向验证（临时）：只保留老的 400，去掉 noTask 这一层
-      return bad(400, (!fr.skipped.length ? '两个分支没有代码差异' : skipNote(fr.skipped) + '，没有需要生成的文件'));
+      if (via !== 'webhook') {
+        return bad(400, (!fr.skipped.length ? '两个分支没有代码差异' : skipNote(fr.skipped) + '，没有需要生成的文件'));
+      }
+      return {
+        ok: true, noTask: true, key: expectKey, scope,
+        allSkipped: scope.kind === 'all_skipped', noChanges: scope.kind === 'no_changes',
+        skipped: fr.skipped, skipNote: skipNote(fr.skipped), kind: 'explain'
+      };
     }
 
     // 高成本二次确认
@@ -1127,8 +1133,14 @@ function createTriggerService(deps) {
         rawFiles: rawDiffFiles, keptFiles: [], skipped: fr.skipped,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
       });
-      // 反向验证（临时）：只保留老的 400，去掉 noTask 这一层
-      return bad(400, (!fr.skipped.length ? '两个分支没有代码差异' : skipNote(fr.skipped) + '，没有需要检查的文件'));
+      if (via !== 'webhook') {
+        return bad(400, (!fr.skipped.length ? '两个分支没有代码差异' : skipNote(fr.skipped) + '，没有需要检查的文件'));
+      }
+      return {
+        ok: true, noTask: true, key: expectKey, scope,
+        allSkipped: scope.kind === 'all_skipped', noChanges: scope.kind === 'no_changes',
+        skipped: fr.skipped, skipNote: skipNote(fr.skipped), kind: 'findings'
+      };
     }
 
     let est = estimateFromFiles(files, 'findings');
