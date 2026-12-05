@@ -1428,7 +1428,11 @@
   async function syncLiveCoverage(force) {
     if (!state.key) return 0;
     const now = Date.now();
-    if (!force && now - liveCovAt < 1500) return 0;   // 在 1.2s 的轮询里节流，别把接口打爆
+    // v2.27：节流必须**小于**任务轮询间隔（1200ms），否则每隔一次轮询才真的拉一次数据 ——
+    // 并行度提升后（默认 3 路）多个文件几乎同时完成，可用窗口只有 1~2 秒，
+    // 隔一次才采样就会稳定错过「部分落盘」的中间态（实测：一次都没点亮过）。
+    // 这里取 800ms：比轮询密一点，能保证每次轮询都能拿到新数据，又不会把接口打爆。
+    if (!force && now - liveCovAt < 800) return 0;
     liveCovAt = now;
     let r;
     try { r = await api('/api/store/covered?key=' + state.key); } catch (e) { return 0; }

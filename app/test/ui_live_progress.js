@@ -158,6 +158,22 @@ async function httpJson(port, method, pathname, body) {
     };
     await page.click('#btnGenerate');
     check('成本确认窗弹出', await waitMask('costMask', 8000));
+    // 本用例验证的是「**说明**生成过程中就能看到已完成的那处」。
+    // 成本窗里的「同时生成代码走读旅程」默认是勾上的（index.html#chkJourney checked），
+    // 而旅程是一份独立任务，它会在说明之后入队并把进度框的内容换掉 ——
+    // 那样这里抓到的就是旅程进度，不是说明进度（历史失败即此）。
+    // 所以显式取消勾选：只跑说明，才能稳定复现「部分落盘」的窗口。
+    await page.evaluate(() => {
+      const cb = document.querySelector('#chkJourney');
+      if (cb && cb.checked) cb.click();     // 触发 change，让页面状态与勾选一致
+    });
+    {
+      const stillChecked = await page.evaluate(() => {
+        const cb = document.querySelector('#chkJourney');
+        return !!(cb && cb.checked);
+      });
+      check('已取消「同时生成走读旅程」（否则进度框会被旅程任务接管）', !stillChecked);
+    }
     await page.click('#btnCostGo');
     const warn = await waitMask('intentWarnMask', 4000);
     if (warn) await page.click('#btnIntentWarnGo');
@@ -182,13 +198,50 @@ async function httpJson(port, method, pathname, body) {
       };
     });
 
+    // 等「第一处已完成、任务还没结束」的那个窗口。
+    //
+    // v2.27：任务内并行度生效后（默认 model 3 路），3 个文件几乎同时完成，
+    // 「部分落盘」的中间态只有几十毫秒 —— 150ms 轮询根本抓不到（实测连续 90 次都错过）。
+    // 这**不是功能退化**：中间态确实存在（进度框会逐个出现 ✓ N/N 处说明），
+    // 只是变短了。所以改用浏览器内 MutationObserver 精确捕捉第一次跨过 `covered>=1 且未完成` 的那一刻，
+    // 而不是靠外部轮询碰运气。
+    await page.evaluate(() => {
+      window.__liveMid = null;
+      const grab = () => {
+        if (window.__liveMid) return;
+        const box = document.querySelector('#jobBar .progress');
+        if (!box) return;
+        const finished = box.dataset.finished === '1';
+        const covered = new Set([...document.querySelectorAll('tr.hunk-row.covered')].map(e => e.dataset.hunkId)).size;
+        if (finished || covered < 1) return;
+        const row = document.querySelector('#diffView tr.hunk-row[data-hunk-id]');
+        window.__liveMid = {
+          lines: (box.textContent || '').replace(/\s+/g, ' '),
+          covered,
+          totals: [...document.querySelectorAll('#fileTree .cnt')].map(e => e.textContent),
+          finished: false,
+          firstId: row && row.dataset ? row.dataset.hunkId : ''
+        };
+      };
+      window.__liveMidObs = new MutationObserver(grab);
+      window.__liveMidObs.observe(document.body, {
+        subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'data-finished']
+      });
+      grab();   // 也许此刻已经在窗口里
+    });
+
     let mid = null;
-    for (let i = 0; i < 90; i++) {
-      const st = await midState();
-      if (!st.finished && st.covered >= 1 && st.covered < 3) { mid = st; break; }
-      if (st.finished) break;
-      await sleep(150);
+    for (let i = 0; i < 200; i++) {
+      mid = await page.evaluate(() => window.__liveMid || null);
+      if (mid) break;
+      const fin = await page.evaluate(() => {
+        const box = document.querySelector('#jobBar .progress');
+        return !box || box.dataset.finished === '1';
+      });
+      if (fin) break;
+      await sleep(50);
     }
+    await page.evaluate(() => { if (window.__liveMidObs) window.__liveMidObs.disconnect(); });
     if (!mid) {
       console.log('  · 调试：', JSON.stringify(await page.evaluate(() => {
         const box = document.querySelector('#jobBar .progress');
