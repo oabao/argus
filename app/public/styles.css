@@ -1671,7 +1671,9 @@ tr.err-row button.expander { color: var(--sev-major); }
 .jr-head { padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .jr-head-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .jr-head-row h3 { margin: 0; font-size: 14px; }
-.jr-head-acts { margin-left: auto; display: flex; gap: 6px; }
+/* v2.24：加了「恢复 AI 顺序 / 恢复上一次人工顺序」两个按钮后，窄屏一行放不下 5 个
+   （实测 768 下挤出去、滚到可见也点不到）。允许换行 + 靠右对齐，宁可占两行也不许溢出。 */
+.jr-head-acts { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .jr-sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
 .jr-body { flex: 1 1 auto; overflow: auto; padding: var(--sp-2) var(--sp-3) var(--sp-4); min-height: 0; }
 

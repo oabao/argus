@@ -975,9 +975,22 @@ async function observe(pg, sel, opts) {
         // 而不是把它们的探测点全都夹到视口底边（那样 7 个按钮会挤在同一个点上，必然假红）。
         // 分母只算**有面积**的按钮：窄屏下抽屉里有些区块整块不显示，里面的按钮 rect 为 0，
         // 它们既点不到也不该被算进「可见控件」。原来把它们算进分母，390 下必然是 0/40 假红。
+        // v2.24：排除「折叠面板（<details> 未展开）里的按钮」。
+        // 这些按钮在收起状态下就不该被当成「抽屉内的可见控件」——它们的 rect 虽然非 0
+        // （details 收起时内容被浏览器隐藏但仍可测得），scrollIntoView 也滚不进视口，
+        // 命中的永远是页面底部。实测：#jrDesign（旅程是怎么设计的）收起时里面 6 个代码行
+        // 按钮全被算进分母 → 稳定 38/44 假红，改前（ce5f5fe）与改后数字完全一致，属于既有缺陷。
+        const inClosedDetails = (el) => {
+          let n = el && el.parentElement;
+          while (n && n !== d) {
+            if (n.tagName === 'DETAILS' && !n.open) return true;
+            n = n.parentElement;
+          }
+          return false;
+        };
         const measurable = allBtns.filter(b => {
           const r2 = b.getBoundingClientRect();
-          return r2.width > 0 && r2.height > 0;
+          return r2.width > 0 && r2.height > 0 && !inClosedDetails(b);
         });
         let clickable = 0, inRect = 0;
         for (const b of measurable) {

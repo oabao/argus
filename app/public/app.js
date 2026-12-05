@@ -12074,19 +12074,35 @@
       const hasManual = !!jr.manual;
       const hasAi = Array.isArray(j.aiOrder) && j.aiOrder.length > 0;
       const hist = Array.isArray(j.manualHistory) ? j.manualHistory : [];
-      const aiBtn = $('jrRestoreAi');
-      if (aiBtn) {
-        const show = hasManual && hasAi && jrWritable();
-        aiBtn.classList.toggle('hidden', !show);
-        aiBtn.disabled = !show;
-      }
-      const prevBtn = $('jrRestorePrev');
-      if (prevBtn) {
-        const show = hasManual && hist.length > 0 && jrWritable();
-        prevBtn.classList.toggle('hidden', !show);
-        prevBtn.disabled = !show;
-        prevBtn.title = show ? `回到上一次手动调整前的顺序（共 ${hist.length} 份历史）` : '';
-      }
+      const canWrite = jrWritable();
+      // v2.24：用 **hidden 控制显隐**，disabled 只用于「可见但不可用」。
+      // 之前两者一起用，导致隐藏的按钮同时被 disabled 且 title 为空 ——
+      // u5 的 A2 硬规则（任何禁用按钮必须说明为什么不能点）当场判红。
+      // 现在：能恢复 → 显示可点；不能恢复 → 直接不显示（不显示就不需要解释）；
+      //       有内容但没权限 → 显示但禁用，并给出「需要开发者权限」的原因。
+      const applyBtn = (btn, hasWhat, okTitle, needPermTitle) => {
+        if (!btn) return;
+        if (!hasWhat) {
+          btn.classList.add('hidden');
+          btn.disabled = false;              // 隐藏 ≠ 禁用（别让无障碍树里出现空原因的禁用按钮）
+          btn.removeAttribute('title');
+          btn.removeAttribute('aria-label');
+          return;
+        }
+        btn.classList.remove('hidden');
+        btn.disabled = !canWrite;
+        const tip = canWrite ? okTitle : needPermTitle;
+        btn.title = tip;
+        btn.setAttribute('aria-label', btn.textContent.trim() + (btn.disabled ? '（' + tip + '）' : ''));
+      };
+      applyBtn($('jrRestoreAi'),
+        hasManual && hasAi,
+        '丢掉人工顺序，回到 AI 生成的顺序（不影响任何节点说明）',
+        '需要开发者及以上权限才能调整走读顺序');
+      applyBtn($('jrRestorePrev'),
+        hasManual && hist.length > 0,
+        `回到上一次手动调整前的顺序（共 ${hist.length} 份历史，可反复来回）`,
+        '需要开发者及以上权限才能调整走读顺序');
     }
     const sub = $('jrSub');
     if (sub) {
