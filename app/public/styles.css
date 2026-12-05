@@ -100,7 +100,17 @@ header {
 header .brand { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
 /* v2.15.19：窄屏（≤980，含 768 半屏）头部不再硬撑一行 —— 实测 768 下子项合计约 950px，
    整页被撑出横向滚动条（tests/ui/u1-layout.js 的几何断言就是抓这个）。
-   做法：允许换行 + 收窄内边距 + 隐藏纯装饰的副标/版本徽标；断点不设 720，是因为 768 正好在它之外。 */
+   做法：允许换行 + 收窄内边距 + 隐藏纯装饰的副标/版本徽标；断点不设 720，是因为 768 正好在它之外。
+   v2.23：981~1100 单独一档「只瘦身、不折行」。原因：顶栏后来陆续加了「评测台」入口与
+   「本地模式」身份胶囊，1024×768（u1 的验收视口之一）下 nowrap 内容约 1055 > 1024，
+   于是 .hdr-account 被推出视口、整页横向滚动（u1 实测 1055 vs 1024）。
+   1024 是宽屏（u1 要求它 flex-wrap 保持 nowrap），所以不能整行折成两排；
+   这一档的具体做法（实测取舍）：
+     · 纯装饰项收掉（副标 / 版本徽标 / 分隔线）—— 零信息损失；
+     · 导航与工具按钮略收内边距 —— 仍是单行、字不折行（给 nav-btn 加 nowrap，
+       否则浏览器会把「发现清单」挤成「发现清/单」两行，视觉上比截断更糟）；
+     · 身份胶囊只留角色、不显示昵称前缀（本地模式下本来就只是「本地模式」四个字）。
+   实测 1024 下合计 ≈1000，单行放得下。 */
 @media (max-width: 980px) {
   header {
     height: auto; min-height: 54px; flex-wrap: wrap;
@@ -147,6 +157,24 @@ header .hdr-divider { width: 1px; height: 18px; background: rgba(255, 255, 255, 
 
 /* 工具区（小号 ghost） */
 header .hdr-tools, header .hdr-account { display: flex; align-items: center; gap: 6px; }
+
+@media (min-width: 981px) and (max-width: 1100px) {
+  /* 精确账（1024 实测）：内容 998 + 节间距 48 + 左右内边距 40 = 1086 > 1024。
+     所以这一档压的是「隐形开销」而不是继续缩文字：
+       · 内边距 16→8（左右各省 8）
+       · 节间距 12→6（4 个可见节 → 3 个间隙，省 18）
+       · 纯装饰项收掉（副标 / 版本徽标 / 分隔线）
+       · 导航与工具按钮内边距收窄，且 nowrap（否则「发现清单」会被挤成两行） */
+  header { padding: 0 8px; gap: 6px; }
+  header .sub, header .ver-badge { display: none; }
+  header .hdr-divider { display: none; }
+  header .hdr-nav, header .hdr-tools, header .hdr-account { gap: 3px; }
+  /* 导航 6 项 × 左右各 7px = 84px 内边距，收到 5px 再省 24px（1038 → 1014，进入 1024 以内）。
+     字号不动：13px 是这套顶栏的可读下限，再小就不该叫「压内边距」了。 */
+  header .nav-btn { white-space: nowrap; padding: 6px 5px; }
+  header .tool-btn { white-space: nowrap; padding: 4px 6px; }
+}
+
 header .tool-btn {
   background: transparent; color: var(--header-sub);
   border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 8px;
