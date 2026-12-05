@@ -63,7 +63,10 @@ const LEGACY = [
   'journey_view_test.js',
   // v2.23 多 GitLab 实例（T01–T03）：身份串唯一真源 / 实例存储（字段语义两套相反 + 播种幂等）/
   // Webhook 路由与验签矩阵（gl 不进 hasAny、secret 恒定时间比较）
-  'gitlab_identity_test.js', 'gitlab_instance_store_test.js', 'gitlab_webhook_route_test.js'
+  'gitlab_identity_test.js', 'gitlab_instance_store_test.js', 'gitlab_webhook_route_test.js',
+  // v2.24 旅程失败恢复（设计文档 §5.1/§5.2/§5.3 与 §8.4）：
+  // 阶段状态模型 / 六类细分降级（不误报）/ 局部重试不动其余部分 / 恢复 AI 顺序与上一次人工顺序
+  'journey_recovery_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

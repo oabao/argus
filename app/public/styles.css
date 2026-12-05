@@ -1684,6 +1684,18 @@ tr.err-row button.expander { color: var(--sev-major); }
 .jr-chip.warn { background: var(--sev-minor-soft); color: var(--sev-minor); border-color: var(--sev-minor); }
 .jr-chip.dim { background: var(--bg); color: var(--faint); border-color: var(--border); }
 
+/* v2.24（旅程 §5.3）：六类细分降级逐条展示。每天一行「哪一类 + 为什么 + 只重试这一步」，
+   让用户能只看清单就知道「这次哪几步退化了、能不能单独救」，而不是一句「部分降级」。 */
+.jr-deg-kinds { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+.jr-deg-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 11.5px; line-height: 1.6; padding: 3px 0;
+  border-top: 1px dashed var(--border);
+}
+.jr-deg-row b { color: var(--sev-minor); font-weight: 600; min-width: 68px; }
+.jr-deg-row span { color: var(--text-2); flex: 1; min-width: 140px; }
+.jr-deg-row .mini { flex: none; }
+
 /* ---- 三个可折叠分区 ---- */
 .jr-sect { margin-bottom: var(--sp-3); }
 .jr-sect > summary {

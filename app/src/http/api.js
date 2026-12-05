@@ -3069,7 +3069,24 @@ function createApi(deps) {
     // 生成：校验口径与 /api/generate 完全一致（repo 白名单 / ref 安全 / key 与比对绑定 / 过滤同源），
     // 二次确认用的是 journey 自己的计价口径（骨架 + 每 hunk）。
     if (req.method === 'POST' && pathname === '/api/journey/generate') {
-      const { repo, base, target, key, confirmCost, force, overwriteManual, paths, hunkIds } = body;
+      const { repo, base, target, key, confirmCost, force, overwriteManual, paths, hunkIds, stage } = body;
+      // v2.24（设计文档 §5.2）：六个分类重试入口。以前只有一个「重新生成」，出问题只能整份重来 ——
+      // 165 处改动重排一次要几分钟，而实际可能只是「节点文案缺了」。
+      // 因此按阶段给粒度：只重跑坏掉的那一段，其余（尤其人工顺序与已有文案）保留。
+      const RETRY_STAGES = {
+        'file-order':    '只重试文件级排序（保留已有节点文案与模块）',
+        'module':        '只重试模块聚类与知识点（不动顺序）',
+        'batch':         '只重试失败的批次（其余批次保持逻辑顺序）',
+        'node-text':     '保留当前顺序，只重新生成节点文案',
+        'full':          '重新生成完整旅程',
+        'text-only':     '保留当前顺序，只重新生成节点文案（同 node-text，兼容旧前端）'
+      };
+      const retryStage = String(stage || '').trim();
+      if (retryStage && !RETRY_STAGES[retryStage]) {
+        return json(res, 400, {
+          error: `未知的重试范围：${retryStage}。可选：${Object.keys(RETRY_STAGES).join(' / ')}`
+        });
+      }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       for (const ref of [base, target]) {
@@ -3115,9 +3132,11 @@ function createApi(deps) {
         repo, base, target, key: jkey, paths: paths || null, hunkIds: hunkIds || null,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
         force: !!force, overwriteManual: !!overwriteManual,
+        // v2.24：重试范围（空 = 完整生成，与旧行为完全一致）
+        stage: retryStage || '',
         kbBranchMap: kbPrep.branchMap || {}, kbWarnings: kbPrep.warnings || [],
         intent: String(body.intent || '').slice(0, 2000)
-      }, `走读旅程：${steps} 步`);
+      }, retryStage ? `走读旅程重试（${RETRY_STAGES[retryStage]}）：${steps} 步` : `走读旅程：${steps} 步`);
       stampOwner(job.id);                        // v2.20（T06）
       return json(res, 200, { jobId: job.id, key: jkey });
     }
@@ -3186,6 +3205,69 @@ function createApi(deps) {
       store.journey = j;
       await saveStore(key, store);
       return json(res, 200, { ok: true, manual: j.manual });
+    }
+    // v2.24（§8.4）：恢复 AI 顺序 / 恢复上一次人工顺序
+    // 设计文档要求「支持恢复 AI 顺序和恢复上一次人工顺序」—— 原来只有「拖」没有「退」，
+    // 用户拖乱了只能重新生成整份（还可能把好文案一起重写）。这里提供两条确定的回退路径。
+    if (req.method === 'POST' && pathname === '/api/journey/order-restore') {
+      const { key, to } = body;
+      if (!/^[0-9a-f]{16}$/.test(String(key || ''))) return json(res, 400, { error: 'key 不合法' });
+      const target = String(to || '').trim();
+      if (!['ai', 'prev-manual'].includes(target)) {
+        return json(res, 400, { error: '恢复目标只能是 ai（恢复 AI 顺序）或 prev-manual（恢复上一次人工顺序）' });
+      }
+      const store = ensureStoreShape(await loadStore(key) || {});
+      const j = store.journey;
+      if (!j || !Array.isArray(j.order) || !j.order.length) {
+        return json(res, 400, { error: '还没有走读旅程，无法恢复顺序' });
+      }
+      const validSet = new Set(j.order.map(String));
+      const okOrder = (arr) => Array.isArray(arr) && arr.length
+        && arr.map(String).every(id => validSet.has(id))
+        && new Set(arr.map(String)).size === arr.length;
+      let next = null;
+      let label = '';
+      if (target === 'ai') {
+        // 优先用「上一版 AI 顺序」；没有就用 order 本身（order 在生成时就是 AI 给的顺序）
+        const cand = okOrder(j.aiOrderPrev) ? j.aiOrderPrev : (j.aiOrder || null);
+        if (!okOrder(cand)) {
+          return json(res, 400, { error: '没有可恢复的 AI 顺序（这版旅程从生成起就是当前顺序）' });
+        }
+        next = cand.map(String);
+        label = 'AI 顺序';
+      } else {
+        // 上一次人工顺序：从 manualHistory 取最近一条
+        const hist = Array.isArray(j.manualHistory) ? j.manualHistory : [];
+        const cand = hist.find(h => okOrder(h && h.order));
+        if (!cand) {
+          return json(res, 400, { error: '没有可恢复的上一次人工顺序（还没被覆盖过）' });
+        }
+        next = cand.order.map(String);
+        label = '上一次人工顺序';
+      }
+      // 恢复 = 把当前 manual 换成目标顺序；若目标是 AI 顺序，表示「取消人工顺序」→ 直接删掉 manual
+      if (target === 'ai') {
+        // 保留当前 manual 到 history，方便用户反悔
+        const hist = Array.isArray(j.manualHistory) ? j.manualHistory.slice(0, 4) : [];
+        if (j.manual && Array.isArray(j.manual.order) && j.manual.order.length) {
+          hist.unshift({ order: j.manual.order.slice(), at: j.manual.at || '', by: j.manual.by || '' });
+        }
+        j.manualHistory = hist.slice(0, 5);
+        delete j.manual;
+        store.journey = j;
+        await saveStore(key, store);
+        return json(res, 200, { ok: true, restored: 'ai', order: next, manual: null });
+      }
+      // 恢复到上一次人工顺序：当前 manual 也进 history（可反复来回）
+      const hist = Array.isArray(j.manualHistory) ? j.manualHistory.slice(0, 4) : [];
+      if (j.manual && Array.isArray(j.manual.order) && j.manual.order.length) {
+        hist.unshift({ order: j.manual.order.slice(), at: j.manual.at || '', by: j.manual.by || '' });
+      }
+      j.manualHistory = hist.slice(0, 5);
+      j.manual = { order: next, at: new Date().toISOString(), restoredFrom: 'prev-manual' };
+      store.journey = j;
+      await saveStore(key, store);
+      return json(res, 200, { ok: true, restored: 'prev-manual', manual: j.manual, label });
     }
     // 阅读进度（多人共享）：visited / confirmed 与已有值求并集，永不回退
     if (req.method === 'POST' && pathname === '/api/journey/progress') {

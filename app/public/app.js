@@ -12065,6 +12065,28 @@
     }
     const manualChip = $('jrManualChip');
     if (manualChip) manualChip.classList.toggle('hidden', !jr.manual);
+    // v2.24（§8.4）：恢复入口的显隐
+    //   · 「恢复 AI 顺序」只在「当前有人工顺序」且「确实存在可恢复的 AI 顺序」时出现
+    //   · 「恢复上一次人工顺序」只在 manualHistory 有货时出现（被覆盖过才有）
+    {
+      const j = (jr && jr.journey) || {};
+      const hasManual = !!jr.manual;
+      const hasAi = Array.isArray(j.aiOrder) && j.aiOrder.length > 0;
+      const hist = Array.isArray(j.manualHistory) ? j.manualHistory : [];
+      const aiBtn = $('jrRestoreAi');
+      if (aiBtn) {
+        const show = hasManual && hasAi && jrWritable();
+        aiBtn.classList.toggle('hidden', !show);
+        aiBtn.disabled = !show;
+      }
+      const prevBtn = $('jrRestorePrev');
+      if (prevBtn) {
+        const show = hasManual && hist.length > 0 && jrWritable();
+        prevBtn.classList.toggle('hidden', !show);
+        prevBtn.disabled = !show;
+        prevBtn.title = show ? `回到上一次手动调整前的顺序（共 ${hist.length} 份历史）` : '';
+      }
+    }
     const sub = $('jrSub');
     if (sub) {
       if (jr.error) sub.textContent = '读取失败，可重试';
@@ -12080,27 +12102,61 @@
     const deg = $('jrDegraded');
     if (deg) {
       const code = total && st.degraded ? String(st.degraded) : '';
-      deg.classList.toggle('hidden', !code);
-      if (code) {
-        // v2.15.11：除了「降级了」，还要说「为什么降级」—— 后端 stats.note 是人话原因，
-        // 不给原因用户只能反复点「重新生成」（同一句「失败」重复 N 次也不会有新信息）
-        let html = '<b>降级</b><span>' + esc(JR_DEGRADED_TEXT[code] || `本次为降级生成（${code}）`);
-        const note = jrNoteText(st);
-        if (note) html += '<br>原因：' + esc(note);
-        // 连续两次都降级：再点一次大概还是失败，直接给出可行动的一步（先验配置，别原地重试）
-        if (jrDegStreakHit()) {
-          html += `<br>已经连续 ${jrDegStreak.n} 次降级，重试大概率还是失败：` +
-            '建议先在设置里「测试模型」确认可用，或改用本地 agent';
+      // v2.24（设计 §5.3）：六类细分降级。只有一句「部分降级」用户无从判断「哪一步退化了、
+      // 还能不能单独救」——所以按类列出，每类后面直接给「只重试这一步」的按钮。
+      const kinds = (total && Array.isArray(st.degradedKinds)) ? st.degradedKinds : [];
+      deg.classList.toggle('hidden', !code && !kinds.length);
+      if (code || kinds.length) {
+        let html = '';
+        if (code) {
+          // v2.15.11：除了「降级了」，还要说「为什么降级」—— 后端 stats.note 是人话原因，
+          // 不给原因用户只能反复点「重新生成」（同一句「失败」重复 N 次也不会有新信息）
+          html += '<b>降级</b><span>' + esc(JR_DEGRADED_TEXT[code] || `本次为降级生成（${code}）`);
+          const note = jrNoteText(st);
+          if (note) html += '<br>原因：' + esc(note);
+          // 连续两次都降级：再点一次大概还是失败，直接给出可行动的一步（先验配置，别原地重试）
+          if (jrDegStreakHit()) {
+            html += `<br>已经连续 ${jrDegStreak.n} 次降级，重试大概率还是失败：` +
+              '建议先在设置里「测试模型」确认可用，或改用本地 agent';
+          }
+          html += '</span>';
         }
-        html += '</span>';
+        if (kinds.length) {
+          html += jrDegradedKindsHtml(kinds);
+        }
         deg.innerHTML = html;
         const model = String((jr.journey && jr.journey.model) || '').trim();
-        deg.title = 'stats.degraded = ' + code + (model ? ' · model = ' + model : '');
+        deg.title = 'stats.degraded = ' + (code || '—')
+          + (kinds.length ? ' · degradedKinds = ' + kinds.join(', ') : '')
+          + (model ? ' · model = ' + model : '');
       } else {
         deg.innerHTML = '';
         deg.title = '';
       }
     }
+  }
+
+  // ===== v2.24（设计 §5.3 + §5.2）：六类降级逐条展示 + 对应的「只重试这一步」 =====
+  const JR_KIND_META = {
+    'file-order-fallback': { label: '文件级顺序', retry: 'file-order', why: '模型没给出可用顺序，本次按代码顺序排列' },
+    'module-fallback': { label: '模块划分', retry: 'module', why: '模型没给出可用模块，本次按目录归属划分' },
+    'batch-order-fallback': { label: '部分批次', retry: 'batch', why: '部分批次排列失败，这些改动按代码顺序（其余仍是逻辑顺序）' },
+    'node-text-fallback': { label: '节点说明', retry: 'node-text', why: '部分节点没有说明，标题回退为改动摘要、悬停无内容' },
+    'knowledge-fallback': { label: '背景知识', retry: 'module', why: '本次没有生成基础知识，走读时缺少背景' },
+    'coverage-fallback': { label: '节点覆盖', retry: 'node-text', why: '较多节点由服务端按摘要补齐，说明质量偏弱' }
+  };
+  function jrDegradedKindsHtml(kinds) {
+    const list = kinds.filter(k => JR_KIND_META[k]);
+    if (!list.length) return '';
+    const canRetry = jrWritable();
+    const rows = list.map(k => {
+      const m = JR_KIND_META[k];
+      const btn = canRetry
+        ? `<button class="mini" type="button" data-jr-retry="${esc(m.retry)}" title="只重跑这一步，不重排其余结果、不动人工顺序">只重试这一步</button>`
+        : '';
+      return `<div class="jr-deg-row"><b>${esc(m.label)}</b><span>${esc(m.why)}</span>${btn}</div>`;
+    }).join('');
+    return `<div class="jr-deg-kinds"><div class="hint">本次有 ${list.length} 处退化，可以只修其中一步：</div>${rows}</div>`;
   }
 
   function jrRenderEmpty() {
@@ -12701,6 +12757,65 @@
     return true;
   }
 
+  // ---------- v2.24（§8.4）：恢复 AI 顺序 / 恢复上一次人工顺序 ----------
+  // 与拖拽共用同一条保存链路（/api/journey/order-restore），失败回滚到操作前的状态。
+  async function jrRestore(to) {
+    if (!jrWritable()) { toast('需要开发者权限才能调整走读顺序'); return; }
+    if (!state.key || !jr.journey) return;
+    const prevOrder = jr.order.slice();
+    const prevManual = jr.manual;
+    try {
+      const r = await api('/api/journey/order-restore', { key: state.key, to });
+      // 用服务端返回的顺序重排本地视图
+      const byId = {};
+      for (const id of prevOrder) byId[id] = true;
+      const next = (r && Array.isArray(r.order)) ? r.order.filter(id => byId[id]) : null;
+      if (to === 'ai') {
+        if (next && next.length) {
+          const rest = prevOrder.filter(id => next.indexOf(id) < 0);
+          jr.order = next.concat(rest);
+        }
+        jr.manual = false;
+        toast('已恢复 AI 顺序（节点说明未改动）');
+      } else {
+        const mo = (r && r.manual && Array.isArray(r.manual.order)) ? r.manual.order : [];
+        if (mo.length) {
+          const rest = prevOrder.filter(id => mo.indexOf(id) < 0);
+          jr.order = mo.concat(rest);
+        }
+        jr.manual = true;
+        toast('已恢复到上一次人工顺序');
+      }
+      // 重新拉一次产物（history / aiOrder 可能有变化，chip 的显隐要跟着变）
+      try { await jrLoad(); } catch (e) { /* 拉不到就先用本地状态渲染 */ }
+      jrRenderAll();
+    } catch (e) {
+      jr.order = prevOrder;
+      jr.manual = prevManual;
+      jrRenderAll();
+      toast((e && e.message) || '恢复失败');
+    }
+  }
+  (function bindJrRestore() {
+    const a = $('jrRestoreAi');
+    if (a) a.addEventListener('click', () => jrRestore('ai'));
+    const p = $('jrRestorePrev');
+    if (p) p.addEventListener('click', () => jrRestore('prev-manual'));
+    // v2.24（§5.2）：降级区是动态渲染的，用事件委托接「只重试这一步」
+    const deg = $('jrDegraded');
+    if (deg && !deg.dataset.boundRetry) {
+      deg.dataset.boundRetry = '1';
+      deg.addEventListener('click', (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-jr-retry]') : null;
+        if (!btn || btn.disabled) return;
+        const stage = btn.getAttribute('data-jr-retry');
+        if (!stage) return;
+        // 局部重试**不覆盖人工顺序**（局部重试本身就不重排顺序，但保险起见显式声明）
+        jrGenerate({ stage, overwriteManual: false, force: true });
+      });
+    }
+  })();
+
   async function jrFlushOrder(prevOrder, prevManual) {
     if (!jr.journey || !state.key || JR_FIXTURE) return;
     const order = jr.order.slice();
@@ -12730,6 +12845,9 @@
     };
     if (o.overwriteManual) body.overwriteManual = true;
     if (o.replaceActive) body.replaceActive = true;   // v2.15.4：用户选择「停掉旧任务再生成」
+    // v2.24（设计 §5.2）：按阶段重试 —— 只重跑坏掉的那一段，不整份重来。
+    // 空 = 完整生成（与旧行为完全一致）。
+    if (o.stage) body.stage = String(o.stage);
     // v2.15.0：分支缺失时用户已选好的方案。旅程是「两次确认」流程（覆盖 → 成本），
     // 后续那次重发必须把方案一起带上，否则会再问一遍分支。
     if (jrKbPlan) body.kbBranchPlan = jrKbPlan;

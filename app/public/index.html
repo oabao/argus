@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.23.0">
+<link rel="stylesheet" href="/styles.css?v=2.24.0">
 </head>
 <body>
 <header>
@@ -197,6 +197,9 @@
           <!-- 服务端补齐的节点数（stats.patched > 0 才显示）：来源必须诚实，别让用户以为是模型给的 -->
           <span id="jrPatchChip" class="jr-chip warn hidden" title="模型输出漏了节点，服务端按文件与行号补齐并标为未归类">已补齐 0 处</span>
           <span id="jrManualChip" class="jr-chip warn hidden" title="你拖动过节点顺序，重新生成时会先问是否覆盖">顺序已手动调整</span>
+          <!-- v2.24（设计 §8.4）：拖乱了要能退回去。原来只能重新生成整份（连文案一起重写）。 -->
+          <button id="jrRestoreAi" class="mini hidden" type="button" title="丢掉人工顺序，回到 AI 生成的顺序（不影响任何节点说明）">恢复 AI 顺序</button>
+          <button id="jrRestorePrev" class="mini hidden" type="button" title="回到上一次手动调整前的顺序（可反复来回）">恢复上一次人工顺序</button>
           <span class="jr-head-acts">
             <!-- v2.21.2（旅程优化 §7.5.1）：总览/主链路/地图必须用独立大画布，抽屉只做导航 -->
             <button id="jrOpenFull" class="mini" type="button" title="在独立页面查看完整总览：改动思路、主链路、模块地图">完整总览</button>
@@ -1314,7 +1317,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.23.0"></script>
-<script src="/app.js?v=2.23.0"></script>
+<script src="/preview.js?v=2.24.0"></script>
+<script src="/app.js?v=2.24.0"></script>
 </body>
 </html>
