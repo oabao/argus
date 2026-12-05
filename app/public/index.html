@@ -595,17 +595,19 @@
       <p class="hint" style="margin-top:0">一次评审里有很多互相独立的请求，同时发几个能明显缩短等待。调大了会更快，但更容易被模型网关限流、或让本机同时跑太多个 CLI 变卡。</p>
       <div class="conc-grid">
         <span class="cg-l">同时请求几个<b>模型</b></span>
-        <input id="setConcModel" type="number" min="1" max="10" step="1" placeholder="3">
-        <span class="cg-h">1~10，默认 3。调高更快；网关限流（429）多半就是这里太大了</span>
+        <input id="setConcModel" type="number" min="1" step="1" placeholder="3">
+        <span class="cg-h">默认 3。不设上限：按你的机器与模型网关能力自行决定（后续分布式部署可以调大）</span>
         <span class="cg-l">同时起几个<b>本地 Agent</b></span>
-        <input id="setConcAgent" type="number" min="1" max="4" step="1" placeholder="2">
-        <span class="cg-h">1~4，默认 2。桥接是单个进程，再大只会在本机排队，不会更快</span>
+        <input id="setConcAgent" type="number" min="1" step="1" placeholder="2">
+        <span class="cg-h">默认 2。不设上限：但本机 CLI 是单个进程，压太狠只会在本机排队，不会更快</span>
         <span class="cg-l">同时打几个<b>分</b></span>
-        <input id="setConcScore" type="number" min="1" max="10" step="1" placeholder="4">
-        <span class="cg-h">1~10，默认 4。择优时每份候选要各打一次分，这里调大收益最明显</span>
+        <input id="setConcScore" type="number" min="1" step="1" placeholder="4">
+        <span class="cg-h">默认 4。不设上限：择优时每份候选各打一次分，这里调大收益最明显</span>
       </div>
       <div style="margin-top:8px"><button id="btnConcReset" class="mini" type="button">恢复默认（3 / 2 / 4）</button></div>
-      <p class="hint" style="margin-bottom:0"><b>全系统总上限由部署配置决定（当前 8 路），这里调得再大也不会超过它。</b>平台会同时跑多个评审任务，若不加这一道总闸，任务数 × 这里调的并发会相乘失控。</p>
+      <p class="hint" style="margin-bottom:0"><b>这里配的是「一个任务内最多同时跑几路」。</b>整个进程还有一道总闸（部署配置 <code>gate.llm</code> / <code>gate.agent</code>，默认 8 路），
+        所有任务的在飞请求加起来不会超过它 —— 平台会同时跑多个评审任务，没有这道总闸，任务数 × 这里调的并发会相乘失控。
+        想让整体更快，需要同时调大总闸（改部署配置后重启）和这里。</p>
     </div>
     <div class="agent-sec" id="benchSetRow" style="display:none">
       <label class="agent-switch">

@@ -6112,9 +6112,11 @@
     $('setAgentUrl').value = s.agentBridgeUrl || '';
     $('setAgentScript').value = s.agentScript || '';   // v2.15.27：桥接脚本绝对路径（留空自动探测）
     const conc = s.concurrency || {};
-    $('setConcModel').value = Math.min(10, Math.max(1, Math.round(Number(conc.model) || 3)));
-    $('setConcAgent').value = Math.min(4, Math.max(1, Math.round(Number(conc.agent) || 2)));
-    $('setConcScore').value = Math.min(10, Math.max(1, Math.round(Number(conc.score) || 4)));
+    // v2.26：不再夹到 10/4/10 —— 后续可能分布式部署，单机上限是错的约束。只保下限 1。
+    const posInt = (v, dv) => { const n = Math.round(Number(v)); return Number.isFinite(n) && n >= 1 ? n : dv; };
+    $('setConcModel').value = posInt(conc.model, 3);
+    $('setConcAgent').value = posInt(conc.agent, 2);
+    $('setConcScore').value = posInt(conc.score, 4);
     // v2.15.47：规格是静态 JSON（不触发桥接），拿到后按当前 agent 渲染专属字段
     loadAgentEnvSpecs().then(() => {
       if (!document.body.contains($('toolAgentEnvFields'))) return;
@@ -6244,11 +6246,11 @@
     const body = {
       reviewModels: collectReviewModels(),
       reviewAgents: collectReviewAgents(),
-      concurrency: {
-        model: Math.min(10, Math.max(1, Number($('setConcModel').value) || 3)),
-        agent: Math.min(4, Math.max(1, Number($('setConcAgent').value) || 2)),
-        score: Math.min(10, Math.max(1, Number($('setConcScore').value) || 4))
-      },
+      concurrency: (() => {
+        // v2.26：去掉了 10/4/10 的硬夹取（分布式部署时单机上限是错的约束），只保下限 1
+        const pos = (id, dv) => { const n = Math.round(Number($(id).value)); return Number.isFinite(n) && n >= 1 ? n : dv; };
+        return { model: pos('setConcModel', 3), agent: pos('setConcAgent', 2), score: pos('setConcScore', 4) };
+      })(),
       benchEnabled: $('setBenchOn').checked, // v2.8.0：评测台开关
       // v2.15.28：后台运行日志开关与保留天数（后端另有 owner 专属 /api/logs/config 兜底校验）
       logEnabled: $('setLogOn').checked,

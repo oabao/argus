@@ -68,24 +68,85 @@ const DEFAULT_MODEL_ID = 'main-model';          // 池里「默认模型」的�
 const DEFAULT_AGENT_ID = 'main-agent';          // 池里「默认 Agent」的固定 id
 // 并发度默认值（model 上限 10：再高基本必被网关 429；agent 上限 4：桥接是单进程，再大只是排队）
 const DEFAULT_CONCURRENCY = Object.freeze({ model: 3, agent: 2, score: 4 });
-const CONCURRENCY_RANGE = Object.freeze({ model: [1, 10], agent: [1, 4], score: [1, 10] });
+// v2.26（用户拍板）：**不再设配置上限**。
+// 原因是后续可能做成分布式部署 —— 多台机器分担时，单机"合理上限"就是错的约束，
+// 硬夹取会让用户在自己的部署环境里也调不上去。这里只保留下限 1（0/负数无意义）。
+// 真正的保护不在这一层，而在：
+//   · engine/gate.js 的进程级总闸（config.gate.llm / config.gate.agent）—— 部署方按机器能力配；
+//   · 用户自己的设置项（填多大就代表他愿意承担多大压力）。
+// 非法值（NaN / 空 / 字符串）仍静默纠正为默认值，不因性能参数让整次评审失败。
+const CONCURRENCY_MIN = 1;
+const CONCURRENCY_HARD_LIMIT = 1000;   // 仅防「填 1e9 把进程撑爆」，不是业务上限
 
 // 整数 + 区间夹取：非法值（NaN / 空 / 字符串 / 越界）一律静默纠正为「夹取后的值或默认值」。
 // 为什么不报错：并发度是性能参数，用户填错了也不该让整次评审失败（GET 会回显实际生效值）。
 function clampInt(v, lo, hi, dv) {
-  const n = Math.floor(Number(v));
+  // v2.26：空串 / 纯空白 / null 视为「没填」→ 回落默认值。
+  // 不能直接 Number('')：那是 0，会被下面夹成下限 1 —— 用户 yaml 里写 `model:` 后面留空，
+  // 本意是「用默认」，结果变成「并发 1」，整份评审慢到没法用，且完全看不出原因。
+  if (v === null || v === undefined) return dv;
+  const s = String(v).trim();
+  if (!s) return dv;
+  const n = Math.floor(Number(s));
   if (!Number.isFinite(n)) return dv;
   return Math.min(hi, Math.max(lo, n));
 }
 
-// settings.concurrency → 实际生效值（只导出、暂不接线；接线在 explainer 侧另做）
+// settings.concurrency → 实际生效值
 function clampConcurrency(raw) {
   const c = (raw && typeof raw === 'object') ? raw : {};
   return {
-    model: clampInt(c.model, CONCURRENCY_RANGE.model[0], CONCURRENCY_RANGE.model[1], DEFAULT_CONCURRENCY.model),
-    agent: clampInt(c.agent, CONCURRENCY_RANGE.agent[0], CONCURRENCY_RANGE.agent[1], DEFAULT_CONCURRENCY.agent),
-    score: clampInt(c.score, CONCURRENCY_RANGE.score[0], CONCURRENCY_RANGE.score[1], DEFAULT_CONCURRENCY.score)
+    model: clampInt(c.model, CONCURRENCY_MIN, CONCURRENCY_HARD_LIMIT, DEFAULT_CONCURRENCY.model),
+    agent: clampInt(c.agent, CONCURRENCY_MIN, CONCURRENCY_HARD_LIMIT, DEFAULT_CONCURRENCY.agent),
+    score: clampInt(c.score, CONCURRENCY_MIN, CONCURRENCY_HARD_LIMIT, DEFAULT_CONCURRENCY.score)
   };
+}
+
+// ============================================================================
+// v2.26（T4）：任务内并行度（settings.concurrency.intra）
+//
+// 用户口径（拍板原话）：所有 diff 的所有任务现在都是串行的，需要支持并行且并行度可配；
+// 已有全局（模型 / agent）并行度配置，需要**任务内部**的并行度，
+// 在不超过全局并行度的基础上跑任务，尽量跑满任务内的配置。
+//
+// 四条硬约束（改之前先读）：
+//   ① 全局是**不可突破的天花板**：生效值 = min(任务内, 全局)。用户把任务内配成 10、全局是 3 → 实际 3。
+//   ② 只有**一处**配置：任务内并行度是「全局默认参数」，**不按仓库 / 不按任务覆盖**（用户拍板：先简单实现一把）。
+//   ③ **不设业务上限**：与全局同一条口径（后续可能做分布式部署，单机"合理上限"就是错的约束），只保下限 1，
+//      上限只做防「填 1e9 撑爆进程」的兜底。
+//   ④ 非法值静默纠正为默认值，不因性能参数让整次评审失败（沿用 clampInt 口径）。
+// ============================================================================
+const DEFAULT_INTRA = Object.freeze({ model: 3, agent: 2, score: 4 });
+
+/** settings.concurrency.intra → 任务内声明的并行度（只夹下限与溢出兜底，不设业务上限） */
+function clampIntra(raw) {
+  const c = (raw && typeof raw === 'object') ? raw : {};
+  return {
+    model: clampInt(c.model, CONCURRENCY_MIN, CONCURRENCY_HARD_LIMIT, DEFAULT_INTRA.model),
+    agent: clampInt(c.agent, CONCURRENCY_MIN, CONCURRENCY_HARD_LIMIT, DEFAULT_INTRA.agent),
+    score: clampInt(c.score, CONCURRENCY_MIN, CONCURRENCY_HARD_LIMIT, DEFAULT_INTRA.score)
+  };
+}
+
+/**
+ * 任务内并发度的「三个数」：全局值 / 任务内值 / 实际生效值。
+ * runConfig 与进度都要用这一份，避免两处各算一遍导致「日志显示 5、实际跑 3」。
+ * @param {object} concurrency settings.concurrency（含 intra 子对象）
+ * @returns {{global:object, intra:object, effective:object, fileLimit:number}}
+ */
+function resolveIntraConcurrency(concurrency) {
+  const c = (concurrency && typeof concurrency === 'object') ? concurrency : {};
+  const global = clampConcurrency(c);
+  const intra = clampIntra(c.intra);
+  const effective = {
+    model: Math.min(intra.model, global.model),
+    agent: Math.min(intra.agent, global.agent),
+    score: Math.min(intra.score, global.score)
+  };
+  // 文件级并行度：一个文件可能既跑模型又跑 agent，文件级并发超过任一通道的预算
+  // 就会让该通道自己排队（等于白配）。取两条通道的较小值 = 「谁都不会被自己压爆」。
+  const fileLimit = Math.max(1, Math.min(effective.model, effective.agent));
+  return { global, intra, effective, fileLimit };
 }
 
 // 「默认模型」的那一条。
@@ -434,6 +495,13 @@ function createLlm(dataDir) {
   // —— 真正吃它的是 explainer 的三条通道（T06），别在这里提前改行为。
   function resolveConcurrency(settings) {
     return clampConcurrency((settings || loadSettings()).concurrency);
+  }
+
+  // v2.26（T4）：任务内并行度的三个数（全局 / 任务内 / 生效值）。
+  // 任务入口（explainer/detector 的 runHandler）**只调一次**，全程用这一份 ——
+  // 不在循环里重读设置，否则任务跑一半用户改设置会让同一个 job 的并发度中途变化，事后无法复现。
+  function resolveIntra(settings) {
+    return resolveIntraConcurrency((settings || loadSettings()).concurrency);
   }
 
   // v2.15.28：模型调用的日志外壳 —— 记端点主机、模型名、prompt/回答长度、耗时、失败原因，
