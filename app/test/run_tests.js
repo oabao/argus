@@ -523,7 +523,9 @@ async function okAsync(name, fn) {
       // 未配置时明确报错
       const off = createGitlab({});
       assert.strictEqual(off.configured(), false);
-      await assert.rejects(() => off.listMRs(1), /GitLab 未配置/);
+      // v2.23：多实例后错误文案不再提 config.yaml（地址与令牌来自面板里的某个实例），
+      // 断言改成「明确说清缺的是该实例的地址/令牌」—— 语义不变，措辞跟着设计 §T03 改了。
+      await assert.rejects(() => off.listMRs(1), /该 GitLab 实例的地址或访问令牌缺失/);
     } finally { globalThis.fetch = realFetch; }
   });
 

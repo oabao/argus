@@ -6,8 +6,10 @@
 // 未配置 GitLab（config 无 gitlab 段）时全平台功能不受影响（个人模式不变）。
 'use strict';
 
-// v2.22.1：Webhook URL 上的按仓库参数（skipDirs / skipNonCode / autoCritic / flowchart / journey / project / token）
+// v2.22.1：Webhook URL 上的按仓库参数（skipDirs / skipNonCode / autoCritic / flowchart / journey / project / token / gl）
 const params = require('./webhookParams');
+// 多实例：secret 比较改恒定时间（长度不等先返回 false，否则 timingSafeEqual 会抛 → webhook 500）
+const secrets = require('./secrets');
 
 // v2.6.30（P1-4）：GitLab API 调用加 AbortController 超时，默认 60s（模块级可注入，测试可调小）。
 let gitlabTimeoutMs = 60000;
@@ -25,7 +27,8 @@ function createGitlab(cfg) {
 
   function configured() { return !!(baseUrl && token); }
   function assertConfigured() {
-    if (!configured()) throw new Error('GitLab 未配置（config.yaml 的 gitlab.baseUrl / gitlab.token）');
+    // 多实例后「config.yaml 里没配」是错的说法：地址与令牌现在来自「GitLab 集成」面板里的某个实例
+    if (!configured()) throw new Error('该 GitLab 实例的地址或访问令牌缺失（请到「GitLab 集成」面板补齐后再试）');
   }
 
   async function call(apiPath, opts = {}) {
@@ -160,12 +163,13 @@ function createGitlab(cfg) {
   //   两个都带时以 URL 为准（它是这条项目专属的）。
   // 另外支持 ?project=<项目ID> 限定：一个 token 全站通用，限定后这条 webhook 只能触发它自己的项目。
   function verifyWebhook(req, body) {
-    if (!webhookSecret) return { ok: false, error: '未配置 gitlab.webhookSecret，webhook 入口关闭' };
+    if (!webhookSecret) return { ok: false, error: '该实例的平台 secret 为空' };
     const url = parseUrlOf(req);
     const p = params.parseWebhookParams(url.search ? url.search.slice(1) : '');
     const headerToken = String((req.headers && req.headers['x-gitlab-token']) || '');
     const got = p.token || headerToken;
-    if (got !== webhookSecret) return { ok: false, error: 'webhook 令牌不匹配' };
+    // 恒定时间比较（P0-4）。sameSecret 内部先判长度，长度不等直接 false，不会抛。
+    if (!secrets.sameSecret(got, webhookSecret)) return { ok: false, error: 'webhook 令牌不匹配' };
     if (body.object_kind !== 'merge_request') return { ok: false, error: null }; // 非 MR 事件：安静忽略
     const attrs = body.object_attributes || {};
     const ev = {
@@ -194,7 +198,45 @@ function createGitlab(cfg) {
   // 幂等键：同一 MR 的同一头提交只触发一次自动评审
   function idempotencyKey(ev) { return `mr-${ev.projectId}-${ev.iid}-${ev.lastCommit || 'na'}`; }
 
-  return { configured, baseUrl, listProjects, listMRs, getMR, getMR, getMRDiff, getProject, postMRNote, editMRNote, deleteMRNote, updateMRDescription, verifyWebhook, idempotencyKey };
+  // ---- 测试连接（A4）----
+  // 用 `GET /api/v4/user` 判定「地址通不通 + 令牌有没有效」：它只要 api/read_user 权限，任何角色都能调。
+  // 版本号走 `/api/v4/version`：**需要 admin**，403 时不显示版本、也不判失败（A-3）。
+  async function testConnection() {
+    const failOf = (e) => {
+      const msg = String((e && e.message) || e);
+      const m = /GitLab HTTP (\d{3})/.exec(msg);
+      if (m && (m[1] === '401' || m[1] === '403')) {
+        return { ok: false, state: 'token_invalid', message: `令牌无效或权限不足：GitLab 返回 ${m[1]}。请检查访问令牌是否有 api 权限、是否过期。` };
+      }
+      return { ok: false, state: 'unreachable', message: `地址不通：连不上 ${baseUrl || '（空地址）'}（${msg}）。请检查地址与网络。` };
+    };
+    if (!configured()) {
+      return { ok: false, state: 'unreachable', message: `地址不通：连不上 ${baseUrl || '（空地址）'}（地址或访问令牌为空）。请检查地址与网络。` };
+    }
+    try {
+      const me = await call('/api/v4/user');
+      let version = '';
+      try {
+        const v = await call('/api/v4/version');
+        version = String((v && v.version) || '');
+      } catch (e) {
+        // silent-ok: 非 admin 拿不到版本号（403）属正常，不判失败、只是不显示
+      }
+      return {
+        ok: true,
+        state: 'ok',
+        identity: {
+          username: String((me && me.username) || ''),
+          name: String((me && me.name) || ''),
+          version
+        }
+      };
+    } catch (e) {
+      return failOf(e);
+    }
+  }
+
+  return { configured, baseUrl, listProjects, listMRs, getMR, getMRDiff, getProject, postMRNote, editMRNote, deleteMRNote, updateMRDescription, verifyWebhook, idempotencyKey, testConnection };
 }
 
 module.exports = { createGitlab, setGitlabTimeoutMs, getGitlabTimeoutMs };

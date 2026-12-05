@@ -15,14 +15,20 @@
 //      超量/超长直接截断并记 note（W11：不能让一条 URL 把服务拖垮）。
 //   4. project 只接受纯数字（GitLab 项目 ID）；不匹配由调用方负责拒。
 //   5. **不传任何参数 → 返回全空**，调用方保持原行为（W9：老 URL 原样可用）。
+//   6. `gl`（实例标识）**必须解析出来**（不然用户会看到「忽略不认识的参数：gl」），
+//      但**绝不能进 hasAny** —— hasAny 会喂给 webhookClaim(idem,{rich}) 的 rich 判定，
+//      一旦恒为真，每条事件都能接管已完成的记录 → 同一事件被重跑、评论「第 N 次更新」乱跳。
 'use strict';
 
 const BOOL_KEYS = ['skipNonCode', 'autoCritic', 'flowchart', 'journey'];
-const PARAMS = ['project', 'token', 'skipDirs'].concat(BOOL_KEYS);
+// gl 是实例标识（多 GitLab 接入后每条地址都必须带）：它是「路由参数」，不是「按仓库配置参数」
+const PARAMS = ['project', 'token', 'skipDirs', 'gl'].concat(BOOL_KEYS);
+const INSTANCE_PARAM = 'gl';
 
 const MAX_DIRS = 50;          // 最多 50 个目录/文件（再多说明是用错了入口，应该用「文件树选…」）
 const MAX_DIR_LEN = 200;      // 单项长度上限（与 core/pathfilter.parseSkipDirs 一致）
 const MAX_TOKEN_LEN = 256;    // 令牌长度上限（防超长串打日志/比较拖慢）
+const MAX_GL_LEN = 40;        // 实例标识长度上限（合法形态是 gli_ + 8 hex = 12 位，留余量）
 
 // 宽松布尔：只认明确的真假写法；不认识 → null（= 没填）
 function boolOf(v) {
@@ -61,7 +67,7 @@ function cleanDirs(raw, notes) {
 /**
  * 解析 Webhook URL 上的参数。
  * @param {object|string} input URLSearchParams / query 对象 / 查询串
- * @returns {{project:string, token:string, skipDirs:string[], skipNonCode:boolean|null,
+ * @returns {{project:string, token:string, skipDirs:string[], gl:string, skipNonCode:boolean|null,
  *            autoCritic:boolean|null, flowchart:boolean|null, journey:boolean|null,
  *            hasAny:boolean, notes:string[], unknown:string[]}}
  */
@@ -107,7 +113,13 @@ function parseWebhookParams(input) {
   }
 
   const skipDirs = cleanDirs(get('skipDirs'), notes);
-  const out = { project, token, skipDirs, notes, unknown };
+  // 实例标识：只做清洗（trim + 长度上限），**格式合法性由 gateway 判定**（这里不引 identity，
+  // 保持本模块零依赖；且「gl 非法」与「gl 找不到」对用户是同一件事，统一在 gateway 出 404）。
+  const gl = (() => {
+    const raw = String(get(INSTANCE_PARAM) == null ? '' : get(INSTANCE_PARAM)).trim();
+    return raw.length > MAX_GL_LEN ? '' : raw;
+  })();
+  const out = { project, token, skipDirs, gl, notes, unknown };
   for (const k of BOOL_KEYS) {
     const raw = get(k);
     out[k] = boolOf(raw);
@@ -115,6 +127,7 @@ function parseWebhookParams(input) {
       notes.push(`${k}「${String(raw).slice(0, 20)}」不是合法开关值，按没填处理`);
     }
   }
+  // ⚠ gl 不参与 hasAny（见文件头 §6）：它是路由参数，不是「这条 URL 是否带更完整的按仓库配置」
   out.hasAny = !!(project || token || skipDirs.length ||
     BOOL_KEYS.some(k => out[k] !== null));
   return out;
@@ -136,6 +149,6 @@ function summaryOf(p) {
 }
 
 module.exports = {
-  PARAMS, BOOL_KEYS, MAX_DIRS, MAX_DIR_LEN, MAX_TOKEN_LEN,
+  PARAMS, BOOL_KEYS, MAX_DIRS, MAX_DIR_LEN, MAX_TOKEN_LEN, MAX_GL_LEN, INSTANCE_PARAM,
   boolOf, cleanDirs, parseWebhookParams, summaryOf
 };
