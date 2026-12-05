@@ -15,6 +15,8 @@ const {
   // v2.15.36 输出容错（模型/agent 的 JSON 被截断、键名被改写时的兜底）
   pickIds, salvageOrder, resolveHunkKey, normalizeNodesPayload
 } = require('../src/engine/journey');
+// v2.24（§9.1）：where 引用校验的纯函数入口
+const { normalizeKnowledge } = require('../src/engine/journey');
 
 let pass = 0, fail = 0;
 async function ok(name, fn) {
@@ -316,6 +318,43 @@ function knowledgeModel(opts) {
     assert.strictEqual(j.knowledge[0].full[0][1].length, 150, 'full 每节截到 150 字');
     assert.strictEqual(j.knowledge[0].arch.length, 4, 'arch 上限 4 层');
     assert.strictEqual(j.knowledge[1].arch, undefined, '非组件类不带 arch');
+  });
+
+  // v2.24（设计文档 §9.1「路径是否引用真实模块和 hunk」）：
+  // knowledge.where 以前原样照抄模型输出 —— 模型幻觉一个仓库里没有的路径时，
+  // 界面「在代码里」就指向不存在的文件（用户会当事实点进去）。
+  // 口径：只认本次 diff 里真实出现的文件；对不上摘掉 where，知识点本身保留。
+  await ok('normalizeJourney（§9.1）：where 指向 diff 里的真实文件 → 保留（忽略行号/相对路径/仅文件名）', () => {
+    const mk = w => ({ lv: '概念', t: 'T' + w, short: 's', full: [['定义', 'd']], why: 'w', where: w });
+    const j = normalizeJourney({
+      order: allIds, nodes: {}, edges: {}, modules: [],
+      knowledge: [mk('src/a.js:30'), mk('a.js:80'), mk('src/b.js')]
+    }, hunks5, {});
+    assert.strictEqual(j.knowledge.length, 3, '三条都应保留（知识点本身成立）');
+    assert.strictEqual(j.knowledge[0].where, 'src/a.js:30', '全路径 + 行号：保留（行号不参与比对）');
+    assert.strictEqual(j.knowledge[1].where, 'a.js:80', '只写文件名且在 diff 里：保留');
+    assert.strictEqual(j.knowledge[2].where, 'src/b.js', '无行号：保留');
+  });
+
+  await ok('normalizeJourney（§9.1）：where 指向不存在的路径 → 摘掉 where，但不删知识点', () => {
+    const j = normalizeJourney({
+      order: allIds, nodes: {}, edges: {}, modules: [],
+      knowledge: [
+        { lv: '概念', t: '幻觉路径', short: 's', full: [['定义', 'd']], why: 'w', where: 'src/不存在.js:12' },
+        { lv: '概念', t: '另一个', short: 's', full: [['定义', 'd']], why: 'w', where: 'com/foo/Bar.java:1' }
+      ]
+    }, hunks5, {});
+    assert.strictEqual(j.knowledge.length, 2, '知识点不能因为路径对不上就整条丢掉');
+    assert.strictEqual(j.knowledge[0].where, '', '不存在的路径必须摘掉（不能让界面指向幻觉文件）');
+    assert.strictEqual(j.knowledge[1].where, '', '同上：完全无关的路径也摘掉');
+    assert.strictEqual(j.knowledge[0].t, '幻觉路径', '其余字段原样保留');
+  });
+
+  await ok('normalizeJourney（§9.1）：没有 diff 上下文（hunkFiles 为空）时不误伤 where', () => {
+    // 纯函数被单独调用（例如单测/离线重排）时拿不到 hunks —— 此时不做校验，避免把对的路径也摘掉
+    const k = normalizeKnowledge([{ lv: '概念', t: 'X', short: 's', full: [['定义', 'd']], why: 'w', where: 'src/a.js:1' }]);
+    assert.strictEqual(k.length, 1);
+    assert.strictEqual(k[0].where, 'src/a.js:1', '无上下文时保留原值（宁保留不误删）');
   });
 
   // ---------- 3. gapInfo：契约 §4 的阈值 ----------

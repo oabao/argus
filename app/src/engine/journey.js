@@ -292,7 +292,27 @@ function pickArray(obj, keys) {
   return [];
 }
 
-function normalizeKnowledge(raw) {
+// v2.24（设计文档 §9.1「路径是否引用真实模块和 hunk」）：
+// knowledge.where 是模型给的「路径:行」，此前原样透传 —— 模型幻觉一个不存在的路径时，
+// 界面「在代码里」就指向了仓库里根本没有的文件（用户会当成事实去点）。
+// 口径：**只认本次 diff 里真实出现的文件**（比对时忽略行号、取 basename 或后缀匹配，
+// 因为模型常写相对路径或只写文件名）。对不上就把 where 摘掉，但知识点本身保留
+// （知识点是否成立与路径无关，删掉整条会丢信息）。
+function whereRefsHunkFiles(where, hunkFiles) {
+  const w = String(where || '').trim().replace(/:\d+([-~]\d+)?$/, '').replace(/\\/g, '/');
+  if (!w) return false;
+  const base = w.split('/').filter(Boolean).pop() || w;
+  for (const f of hunkFiles) {
+    const p = String(f || '').replace(/\\/g, '/');
+    if (!p) continue;
+    if (p === w) return true;                       // 全路径一致
+    if (p.endsWith('/' + w)) return true;           // 模型只写了后半段
+    if (p.split('/').pop() === base) return true;   // 只写了文件名（同名即认，宁宽不严）
+  }
+  return false;
+}
+
+function normalizeKnowledge(raw, hunkFiles) {
   const out = [];
   for (const it of Array.isArray(raw) ? raw : []) {
     if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
@@ -307,13 +327,17 @@ function normalizeKnowledge(raw) {
       .map(pair => [cut(pair[0], 20), cut(pair[1], FULL_SECTION_MAX)]);
     const arch = (Array.isArray(it.arch) ? it.arch : [])
       .map(x => cut(x, 100)).filter(Boolean).slice(0, 4);
+    const whereRaw = pickField(it, KNOWLEDGE_WHERE_KEYS, 120);
+    // §9.1：路径必须指向本次 diff 里真实存在的文件，否则摘掉（知识点保留，见 whereRefsHunkFiles）
+    const where = (whereRaw && Array.isArray(hunkFiles) && hunkFiles.length && !whereRefsHunkFiles(whereRaw, hunkFiles))
+      ? '' : whereRaw;
     out.push({
       lv, t,
       short: pickField(it, KNOWLEDGE_SHORT_KEYS, 40),
       full,
       ...(lv === '组件' ? { arch } : {}),
       why: cut(it.why, WHY_MAX),
-      where: pickField(it, KNOWLEDGE_WHERE_KEYS, 120),
+      where,
       link: pickField(it, KNOWLEDGE_LINK_KEYS, 60)
     });
     if (out.length >= KNOWLEDGE_MAX) break;
@@ -322,7 +346,7 @@ function normalizeKnowledge(raw) {
 }
 
 // 合并两批知识点：按 t（小写去空白）去重，先来的优先，总数仍受 KNOWLEDGE_MAX 约束
-function mergeKnowledge(base, extra) {
+function mergeKnowledge(base, extra, hunkFiles) {
   const out = [];
   const seen = new Set();
   const pushAll = (list) => {
@@ -336,7 +360,7 @@ function mergeKnowledge(base, extra) {
     }
   };
   pushAll(base);
-  pushAll(normalizeKnowledge(extra));
+  pushAll(normalizeKnowledge(extra, hunkFiles));
   return out.slice(0, KNOWLEDGE_MAX);
 }
 
@@ -542,7 +566,7 @@ function normalizeJourney(raw, hunks, meta) {
 
   // ④ modules / knowledge
   const modules = normalizeModules(r.modules, nodes);
-  const knowledge = normalizeKnowledge(r.knowledge);
+  const knowledge = normalizeKnowledge(r.knowledge, hunkList.map(h => h.file));
 
   const coversAll = order.length === ids.length && inOrder.size === ids.length;
   const j = {
@@ -1614,7 +1638,7 @@ function createJourney(deps) {
     // 容错：模型/agent 有时把单个条目当对象给（而不是数组），包一层再用，不为这种小事白丢内容
     const asList = v => (Array.isArray(v) ? v : (v && typeof v === 'object' ? [v] : []));
     return {
-      knowledge: mergeKnowledge(journey.knowledge, asList(parsed.knowledge)),
+      knowledge: mergeKnowledge(journey.knowledge, asList(parsed.knowledge), (hunks || []).map(h => h && h.file)),
       modules: normalizeModules(
         (journey.modules || []).concat(asList(parsed.modules)),
         journey.nodes
