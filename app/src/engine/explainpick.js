@@ -16,14 +16,35 @@
 const verify = require('./verify');
 const { PRICE } = require('./cost');
 
-// 在复核者的系统提示词后面补一段「本次对象不同」的口径差异，其余规则（禁编造、要命令与输出）完全复用。
-const PICK_SYSTEM = verify.VERIFY_SYSTEM + '\n\n' +
-  '【本次的复核对象不同】你要复核的不是"一条评审发现"，而是一段**代码改动说明**' +
-  '（通常是"改动逻辑 / 为什么这样改 / 影响面 / 风险点"四段）。' +
-  '请先把这段说明拆成若干条「事实性断言」（例如：调用了某函数、删掉了某个分支、该字段没有别处写入、' +
-  '这是唯一注册点），再逐条做双向举证：能证实某条断言的证据放 support，能推翻某条断言的证据放 counter。' +
-  '说明里若只是一句主观判断（"这样更清晰"）而没有可核查的事实，就不要为它编造证据。' +
-  '输出字段与之前完全一致（status / note / facts / premises / counter / support / commands），只输出 JSON。';
+// v2.25（契约 §1.2 / §3.2）：**不再复用 verify.VERIFY_SYSTEM**。
+// 原来直接拼 verify.VERIFY_SYSTEM，而那段提示词写着「你可以读取仓库里的任意文件」——
+// 但说明择优的 finder 是 llm.llmChat（纯模型，没有任何工具）。两者一矛盾，
+// 模型就会**编造命令与输出**（真实事故：它输出了 `cmd: "go test ./..."` 和一段假的
+// `undefined: Type / FAIL` 输出，而本平台根本不编译不执行）。
+// 现在改成只做它真能做的事：检查「这段说明是否被它自己给的文字/证据支撑」。
+const PICK_SYSTEM =
+  '你是一名**文本审查者**，审查对象是一段「代码改动说明」（通常是四段：' +
+  '改动逻辑 / 为什么这样改 / 影响面 / 风险点）。\n' +
+  '【你的能力边界（必须遵守）】**你没有读取仓库的能力，也没有执行命令的能力。**' +
+  '你看不到任何文件，跑不了任何命令。因此：\n' +
+  '· 禁止生成任何命令、命令输出、文件内容、行号证据；\n' +
+  '· 禁止写"我检查了仓库""我运行了测试"这类你没做过的事；\n' +
+  '· 证据只能引用**说明正文里已经出现的内容**（它自己写了什么），不能引用你想象的文件。\n' +
+  '【你只判断一件事】这段说明的论断，是否被它**自己给出**的依据支撑。具体检查：\n' +
+  '1. 有事实性断言（"不影响编译""没有其他调用方""这是唯一注册点"），但没有任何依据 → 不成立；\n' +
+  '2. 给了依据，但依据只支持局部结论，却被扩写成全局结论 → 不成立；\n' +
+  '3. 前后自相矛盾（例如说"未导出因此不影响下游"，同时又说"调用方在另一个模块"）→ 不成立；\n' +
+  '4. 把推测（"可能""应该是"）写成确定结论 → 不成立；\n' +
+  '5. 只复述代码语法，没有说明行为变化 → 可读性差（不算事实错误）。\n' +
+  '【重要】你判断的是「表达与自洽」，不是「仓库里到底有没有这件事」。' +
+  '若你觉得某个事实可疑但说明本身写得自洽，**不要**把它算成反例 —— 那是 agent 的职责。\n' +
+  '输出严格 JSON，不要 markdown 围栏，不要多余文字：\n' +
+  '{"status":"confirmed|need_confirm|refuted","note":"一句话结论（≤80字）",' +
+  '"facts":[{"text":"...","source":"说明正文里的出处或空"}],' +
+  '"premises":[{"text":"...","verified":true,"how":"（无工具：只能写『由说明正文可推出』或『无法判断』）"}],' +
+  '"counter":[{"text":"...","source":"说明正文里的哪句话"}],' +
+  '"support":[{"text":"...","source":"说明正文里的哪句话"}],' +
+  '"commands":[]}';
 
 // 每次候选核查的输出 token 量级（一句话结论 + 若干证据），用于成本估算
 const VERIFY_OUT_PER_CANDIDATE = 400;
@@ -86,6 +107,69 @@ function pickBest(scores) {
   return best;
 }
 
+// ============ v2.25（契约 §3.4）：硬门槛优先，不靠分数 ============
+// 原来直接用 `support - counter` 挑最高分，有两个硬伤（真实事故已暴露）：
+//   ① 断言不等权：「新增了一个私有结构体」是局部事实，「不影响编译」是全局结论，
+//      现在被当成同等分量计数；
+//   ② 一条错误断言等于整篇归零，而「什么都不说、只说不知道」的那份反而安全 ——
+//      方向是反的：**写得越具体越容易被扣分**。
+// 新口径：先用平台能判死的硬门槛过滤，再比较证据覆盖与可读性。
+//   · refuted（被推翻）不是"0 分"，是**硬门槛不通过**：有明确错误，不能当最终说明；
+//   · 但也不是一票否决整批 —— 若所有候选都被 refuted，取"错误最少"的那份并如实标注，
+//     而不是随便挑一份装作没问题（诚实优先于好看）。
+const HARD_GATE_WHY = {
+  badjson: '审查方输出不是合法 JSON（无法判断）',
+  refuted: '存在被推翻的断言',
+  nocountercheck: '有结论性断言但没有任何依据'
+};
+
+// 单份候选是否过硬门槛 → { pass, why }
+function gateOf(r) {
+  const x = r || {};
+  if (!x.ok) return { pass: false, why: HARD_GATE_WHY.badjson };
+  if (String(x.status) === 'refuted') return { pass: false, why: HARD_GATE_WHY.refuted };
+  // 一条支持证据都没有，却也没被判 need_confirm —— 说明是空转，不能算"合格"
+  if (!x.support && !x.counter && String(x.status) !== 'need_confirm') {
+    return { pass: false, why: HARD_GATE_WHY.nocountercheck };
+  }
+  // need_confirm = 审查方也不确定：不淘汰，但降级（下面用 rank 区分）
+  return { pass: true, why: '' };
+}
+
+// 排序键：先过硬门槛，再比证据覆盖，最后比可读性（counter 扣分）
+// 返回新数组（每项加 gate 与 rank），不修改入参
+function rankCandidates(scores) {
+  const list = Array.isArray(scores) ? scores : [];
+  return list.filter(Boolean).map(s => {
+    const gate = gateOf(s);
+    return Object.assign({}, s, { gate });
+  }).sort((a, b) => {
+    // ① 过硬门槛的永远排在被淘汰的前面
+    if (a.gate.pass !== b.gate.pass) return a.gate.pass ? -1 : 1;
+    // ② 证据覆盖率高的优先
+    const ac = Number(a.support) || 0, bc = Number(b.support) || 0;
+    if (ac !== bc) return bc - ac;
+    // ③ 被推翻少的优先
+    const ax = Number(a.counter) || 0, bx = Number(b.counter) || 0;
+    if (ax !== bx) return ax - bx;
+    // ④ 同分取先生成器（保持既有确定性口径）
+    return 0;
+  });
+}
+
+// 从排序结果里取最优，并如实告诉调用方「这份是不是真的合格」
+// status: 'ok'（过硬门槛且唯一最优）| 'degraded'（全部不过门槛，取错误最少的）
+function pickByGate(scores) {
+  const ranked = rankCandidates(scores);
+  if (!ranked.length) return null;
+  const top = ranked[0];
+  return Object.assign({}, top, {
+    gatePassed: !!top.gate.pass,
+    picked: top.id,
+    rejected: ranked.slice(1).map(s => ({ id: s.id, why: (s.gate && s.gate.why) || '分数较低' }))
+  });
+}
+
 // 核查开销估算：每份候选一次，输入 ≈ 一次生成的输入量级（同一处 diff + 说明 + 系统提示），
 // 输出 ≈ VERIFY_OUT_PER_CANDIDATE。与执行侧同口径（explainer 与 /api/estimate 都调这里）。
 function estimateVerifyCost(est, gens) {
@@ -98,6 +182,8 @@ function estimateVerifyCost(est, gens) {
 }
 
 module.exports = {
-  PICK_SYSTEM, VERIFY_OUT_PER_CANDIDATE,
-  buildPickPrompt, scoreCandidate, pickBest, estimateVerifyCost
+  PICK_SYSTEM, VERIFY_OUT_PER_CANDIDATE, HARD_GATE_WHY,
+  buildPickPrompt, scoreCandidate, pickBest, estimateVerifyCost,
+  // v2.25（契约 §3.4）：硬门槛优先的择优入口
+  gateOf, rankCandidates, pickByGate
 };

@@ -470,6 +470,18 @@
       ]
     },
     {
+      "id": "EX-01",
+      "area": "AI说明",
+      "title": "多生成器择优走硬门槛：被推翻的候选不得当选，全部不合格时如实标注",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.25（契约 §3.4）：旧算法 score=support-counter 直接比分数，导致「写得越具体越容易被扣分、只说不知道反而安全」。新口径：硬门槛优先（格式/无 refuted/有证据），全部不合格时取错误最少的并标 gatePassed=false。同时锁定 PICK_SYSTEM 不得声称能读仓库（防模型编造命令输出——真实事故里它输出了假的 go test 结果）。",
+      "cases": [
+        "app/test/explainpick_gate_test.js"
+      ]
+    },
+    {
       "id": "JR-07",
       "area": "走读旅程",
       "title": "人工顺序（拖动）+ 覆盖确认 + 位置记忆",
@@ -4191,6 +4203,18 @@
       "note": "v2.24：模型幻觉的路径会让「在代码里」指向仓库里不存在的文件。口径＝只认 diff 里的文件（忽略行号/相对路径/仅文件名），对不上摘掉 where 但保留知识点；无 diff 上下文时不校验（宁保留不误删）",
       "cases": [
         "app/test/journey_test.js"
+      ]
+    },
+    {
+      "id": "JR-06",
+      "area": "走读旅程",
+      "title": "总览页举证必须渲染出来：节点带文件路径，模块与逻辑步骤的「N 个文件」不为 0",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.25 用户报障：总览页「关联文件（0 个 / 2 处）」自相矛盾、证据栏显示「该模块的节点没有文件位置信息」、步骤头「N 处 · 0 个文件」、每条 hunk 路径行空白。根因：normalizeJourney 构造 nodes 时只写 t/why/m/k，从不写 f，而 buildModule/buildSteps 都按 nd.f 取。修法：节点补 f（文件路径）与 at（起始行）。用例走真实 normalizeJourney（原来所有用例手工塞 f，把 bug 掩盖了）。",
+      "cases": [
+        "app/test/journey_view_test.js"
       ]
     }
   ]

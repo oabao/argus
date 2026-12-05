@@ -548,7 +548,15 @@ function normalizeJourney(raw, hunks, meta) {
       t,
       ...(why ? { why } : {}),
       m: mod || '未归类',
-      k: classifyKind(h ? h.file : '', h)
+      k: classifyKind(h ? h.file : '', h),
+      // v2.25（用户报障：总览页「关联文件（0 个 / 2 处）」、步骤头「0 个文件」、
+      // 右侧证据栏「该模块的节点没有文件位置信息」、每条 hunk 路径行空白）：
+      // 下游 journeyView.buildModule / buildSteps 都按 `nd.f || nd.file` 取文件路径，
+      // 而这里从来没写过 f —— 于是所有节点都被当成"无文件"，举证全部渲染不出来。
+      // h.file 就在手边（下一行 classifyKind 就在用它），补上即可恢复四处渲染。
+      ...(h && h.file ? { f: String(h.file) } : {}),
+      // 起始行：逻辑步骤按「文件 + 行号相邻」切段，缺了它只能按 order 顺序硬切
+      ...(h && Number.isFinite(Number(h.at)) ? { at: Number(h.at) } : {})
     };
   }
 

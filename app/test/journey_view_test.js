@@ -319,5 +319,57 @@ ok('O15d 阅读序号连续（1..N）且未归类永远垫底', () => {
   assert.strictEqual(last.name, '未归类', '未归类没有排在最后：' + last.name);
 });
 
+// ============================================================
+// v2.25（用户报障，真实截图）：总览页四处举证全部渲染不出来
+//   · 右侧证据栏「关联文件（0 个 / 2 处）」→ 0 个文件却有 2 处改动，自相矛盾
+//   · 右侧证据栏显示「该模块的节点没有文件位置信息」
+//   · 逻辑步骤头「N 处 · 0 个文件」
+//   · 每条 hunk 下面的路径行空白
+// 根因：normalizeJourney 构造 nodes 时**只写 t/why/m/k，从来没写 f（文件路径）**，
+// 而 buildModule / buildSteps 都按 `nd.f || nd.file` 取 —— 取不到就当成"无文件"。
+//
+// 下面两条用例走**真实的 normalizeJourney**（不是手工构造带 f 的 node），
+// 因为本文件前面所有用例都用 node() 手工塞了 f，恰好把这个 bug 掩盖了。
+// ============================================================
+{
+  const J = require(path.join(APP, 'src/engine/journey'));
+  const hunks = [
+    { id: 'aa11bb22', file: 'field_guard.go', header: '@@ -0,0 +1,41 @@', diffText: '+package zap', at: 1, lines: 41 },
+    { id: 'cc33dd44', file: 'field_guard.go', header: '@@ -50,3 +55,4 @@', diffText: '+x', at: 55, lines: 4 },
+    { id: 'ee55ff66', file: 'field_guard_test.go', header: '@@ -0,0 +1,29 @@', diffText: '+package zap', at: 1, lines: 29 }
+  ];
+  const j = J.normalizeJourney({
+    order: ['aa11bb22', 'cc33dd44', 'ee55ff66'], nodes: {}, edges: {},
+    modules: [{ n: 'zap Field 写入校验', summary: '新增字段写入前的校验守卫。' }]
+  }, hunks, {});
+
+  ok('O16 真实 normalizeJourney 产出的节点必须带文件路径（f）', () => {
+    for (const id of j.order) {
+      const n = j.nodes[id] || {};
+      assert.ok(n.f, '节点 ' + id + ' 缺少 f 字段（文件路径），下游举证会全部失效');
+      assert.ok(/\.go$/.test(n.f), 'f 应是真实文件路径，实际：' + n.f);
+    }
+  });
+
+  const v = V.buildView(j);
+  ok('O17 视图里模块的 files 不为空，且「N 个文件 / M 处」不再自相矛盾', () => {
+    assert.ok(v.modules.length > 0, '应有模块');
+    for (const m of v.modules) {
+      assert.ok(m.files.length > 0, '模块「' + m.name + '」files 为空 —— 证据栏会显示"没有文件位置信息"');
+      assert.ok(m.files.length <= m.count, '文件数 ' + m.files.length + ' 不应大于改动数 ' + m.count);
+      // 用户看到的正是这个矛盾：0 个文件 / 2 处
+      assert.ok(!(m.count > 0 && m.files.length === 0), '出现「0 个文件却有 ' + m.count + ' 处改动」');
+    }
+  });
+
+  ok('O18 逻辑步骤的 files 也不为空（步骤头「N 处 · 0 个文件」是用户看到的问题）', () => {
+    for (const m of v.modules) {
+      for (const st of (m.steps || [])) {
+        assert.ok(st.files.length > 0, '步骤「' + st.title + '」的 files 为空');
+      }
+    }
+  });
+}
+
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

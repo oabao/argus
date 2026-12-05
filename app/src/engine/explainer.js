@@ -503,13 +503,25 @@ function createExplainer(deps) {
     toScore.forEach((h, i) => {
       const list = cands.get(h.id) || [];
       const scores = scored[i] || list.map(c => ({ id: c.id, score: 0 }));
-      const best = explainpick.pickBest(scores);
-      // 保序 + 同分取先：pickBest 拿到的是按生成器顺序排列的 scores（poolMap 保序）
+      // v2.25（契约 §3.4）：硬门槛优先，不再直接用 `support - counter` 最高分。
+      // 真实事故：agent 5 条被证实、1 条被推翻（refuted）→ 原来 0 分落选；
+      // 而"什么都没查只说不知道"的模型拿 2 分当选。方向是反的 —— 写得越具体越吃亏。
+      // 现在：被推翻 = 硬门槛不通过（不能当最终说明），但全部候选都被推翻时，
+      // 取错误最少的那份并如实标注，而不是装作没问题。
+      const picked = explainpick.pickByGate(scores);
+      const best = picked || { id: (list[0] && list[0].id) || '' };
       const win = list.find(c => c.id === best.id) || list[0];
       out.bodies[h.id] = win.body;
       out.via[h.id] = win.kind === 'agent' ? 'agent' : 'model';
       out.chosen[h.id] = win.id;
       out.scores[h.id] = scores;
+      // 如实记账：这份说明是否真的过了硬门槛（没过就是"全部候选都有问题"）
+      out.gate = out.gate || {};
+      out.gate[h.id] = { passed: !!picked && !!picked.gatePassed, rejected: (picked && picked.rejected) || [] };
+      if (picked && !picked.gatePassed) {
+        ctx.report(`  ⚠ 该处所有候选都没通过质量门槛（${(picked.gate && picked.gate.why) || '存在被推翻的断言'}），` +
+          '已取问题最少的一份并标注，建议人工确认');
+      }
     });
     // 所有生成器都漏掉的那几处（例如某处改动太短、某个生成器又只回了部分段落）：
     // 用主模型单点补一次 —— 宁可用模型补，也不要留下空说明（沿用旧路径「单点补」的语义）。
@@ -906,18 +918,28 @@ function createExplainer(deps) {
       const docSkipRemove = []; // 文档文件按设置跳过流程图 → 旧流程图（含最新 store 里的）一并声明删除
       if (wantFc) {
         try {
+          // v2.25（用户报障：进度里说"已产出流程图"，但界面上没有流程图按钮）：
+          // 流程图是**紧跟在说明之后**生成的（单次 agent 调用 20~45 秒），
+          // 而说明一落盘，前端的 /api/store/covered 轮询就会点亮这个文件 —— 用户以为全部完成，
+          // 此时流程图还没写出来，按钮自然不显示。这不是 bug，但**进度没说清**，
+          // 所以在这里显式报一句「正在生成」，让等待有解释。
+          ctx.report(`  正在生成流程图（${f.hunks.length} 处，agent 深读仓库，通常 20~45 秒）…`);
           const fc = await genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key, payload.sessionReuse === true);
+          // 先落盘 HTML，再登记 flowcharts —— 顺序反了会出现「登记了但取不到 HTML」
+          let fcSaved = 0;
           for (const [id, item] of Object.entries(fc)) {
             try {
               await artifacts.saveFlowchartHtml(key, id, item.html);
               flowcharts[id] = { file: f.path, at: item.at, agent: item.agent };
               fcTotal++;
+              fcSaved++;
             } catch (e) {
               // v2.6.32：流程图 HTML 落盘失败此前只在进度里留一行 —— 部署方接日志告警时看不到
               console.error('[argus][save-failed]', key, id, e.message);
               ctx.report(`  ⚠ 流程图保存失败（${id}）：${String(e.message).slice(0, 80)}`);
             }
           }
+          if (fcSaved) ctx.report(`  ✓ 流程图已生成 ${fcSaved} 份（可点「查看详细流程图」）`);
           // v2.6.2：说明本轮重建、但流程图按设置不生成（文档跳过）时，旧流程图一并清理，
           // 避免「新说明 + 旧流程图」错位回填（同 orphan 语义，只是原因是有意跳过）。
           // v2.6.30：合并式落盘下，旧流程图可能只在最新 store 里（本轮视图不种子）→ 统一以
