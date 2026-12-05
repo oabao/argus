@@ -23,8 +23,8 @@ const { PRICE } = require('./cost');
 // `undefined: Type / FAIL` 输出，而本平台根本不编译不执行）。
 // 现在改成只做它真能做的事：检查「这段说明是否被它自己给的文字/证据支撑」。
 const PICK_SYSTEM =
-  '你是一名**文本审查者**，审查对象是一段「代码改动说明」（通常是四段：' +
-  '改动逻辑 / 为什么这样改 / 影响面 / 风险点）。\n' +
+  '你是一名**文本审查者**，审查对象是一段「代码改动说明」（通常是五段：' +
+  '一句话结论 / 改动逻辑 / 为什么这样改 / 影响面 / 风险点，末尾可能带一个结构化证据块）。\n' +
   '【你的能力边界（必须遵守）】**你没有读取仓库的能力，也没有执行命令的能力。**' +
   '你看不到任何文件，跑不了任何命令。因此：\n' +
   '· 禁止生成任何命令、命令输出、文件内容、行号证据；\n' +
@@ -120,12 +120,19 @@ function pickBest(scores) {
 const HARD_GATE_WHY = {
   badjson: '审查方输出不是合法 JSON（无法判断）',
   refuted: '存在被推翻的断言',
-  nocountercheck: '有结论性断言但没有任何依据'
+  nocountercheck: '有结论性断言但没有任何依据',
+  // v2.27（规范 2.4 硬门槛①③④ / 契约第四章）：平台确定性校验不过关的候选，连比分数都不比。
+  platform: '平台证据校验未通过'
 };
 
 // 单份候选是否过硬门槛 → { pass, why }
+// v2.27：新增**平台校验**这一关（确定性，最优先）。evGate 由 explainer 用 engine/evidenceCheck
+// 算好后随分数一起传下来；没传（老装配 / 单测）时忽略，行为与 v2.25 逐字相同。
 function gateOf(r) {
   const x = r || {};
+  if (x.evGate && x.evGate.pass === false) {
+    return { pass: false, why: HARD_GATE_WHY.platform + '：' + (x.evGate.why || '证据不合规') };
+  }
   if (!x.ok) return { pass: false, why: HARD_GATE_WHY.badjson };
   if (String(x.status) === 'refuted') return { pass: false, why: HARD_GATE_WHY.refuted };
   // 一条支持证据都没有，却也没被判 need_confirm —— 说明是空转，不能算"合格"
@@ -138,6 +145,7 @@ function gateOf(r) {
 
 // 排序键：先过硬门槛，再比证据覆盖，最后比可读性（counter 扣分）
 // 返回新数组（每项加 gate 与 rank），不修改入参
+const CERT_RANK = { confirmed: 2, inferred: 1, unknown: 0 };
 function rankCandidates(scores) {
   const list = Array.isArray(scores) ? scores : [];
   return list.filter(Boolean).map(s => {
@@ -149,6 +157,12 @@ function rankCandidates(scores) {
     // ② 证据覆盖率高的优先
     const ac = Number(a.support) || 0, bc = Number(b.support) || 0;
     if (ac !== bc) return bc - ac;
+    // ②b v2.27（规范 §2.4 第二步）：certainty 更硬的优先（confirmed > inferred > unknown）。
+    // 它衡量的是「证据覆盖到哪一层」，不是文案水平；两侧都没这个字段时全为 0，
+    // 排序结果与 v2.25 逐字相同（老装配不受影响）。
+    const ar = CERT_RANK[String(a.evCertainty || '')] || 0;
+    const br = CERT_RANK[String(b.evCertainty || '')] || 0;
+    if (ar !== br) return br - ar;
     // ③ 被推翻少的优先
     const ax = Number(a.counter) || 0, bx = Number(b.counter) || 0;
     if (ax !== bx) return ax - bx;

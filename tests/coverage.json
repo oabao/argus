@@ -4280,6 +4280,169 @@
         "app/test/intra_concurrency_test.js",
         "app/test/concurrency_test.js"
       ]
+    },
+    {
+      "id": "EXP-23",
+      "area": "AI 说明",
+      "title": "说明产物必须带结构化证据块（certainty / source / evidence），且五段式（新增「一句话结论」）",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.27《说明与检查角色分工规范》2.2/2.3 + 契约第二章：说明原来只有四段散文，平台无法判断「这句断言有没有依据」，择优只能退回比字数。现在五段式 + 一个 ```json 证据块：certainty = confirmed（有 path:line 的代码证据）/ inferred（只从 diff 推断）/ unknown（无法确定）。硬约束：模型直连没有工具，物理上不可能 confirmed —— 自报 confirmed 一律由平台降级为 inferred 并记录违规；只降不升（inferred/unknown 永不因证据多而被抬高）。解析保留向后兼容：老四段产物（无 headline、无证据块）照旧能解析，新入口 parseHunkSectionsFull 额外返回证据；证据块从正文里剥掉（说明卡不能出现裸 JSON）；坏 JSON 不抛异常、不吞掉整节。验收点见 tests/acceptance/evidence-quality.md",
+      "cases": [
+        "app/test/explain_certainty_test.js",
+        "app/test/explainer_parse_test.js"
+      ]
+    },
+    {
+      "id": "EXP-24",
+      "area": "AI 说明",
+      "title": "平台确定性校验（第②关）：证据路径/行号必须真实，能力越界判伪证据并降级 certainty",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.27 规范第六章第②关 + 契约第四章（§4.1 证据块格式 / §4.2 能力越界 / §4.3 状态一致性）。engine/evidenceCheck.js 纯 Node 零依赖，不经模型：① evidence[].path 必须是仓库内真实存在的文件（越出根目录判 E_PATH_ESCAPE）；② line 必须在文件实际行数内、startLine ≤ endLine；③ certainty=confirmed 必须 ≥1 条带 path:line 的 kind=code 证据；④ 命令执行痕迹（go test/npm test/make/pytest/cargo test/exitCode 等）判伪证据，certainty 强制降为 unknown 并记结构化日志；⑤ source=model 却标 confirmed 降级为 inferred；附加：自述来源与平台记录不一致（E_SOURCE_LIE）、revision 与目标版本不符、quote 在文件里找不到（仅提示）。平台不编译不执行 —— 这一层就是用来拦「声称编译/测试通过」的伪证据。验收清单 tests/acceptance/evidence-quality.md（含形态矩阵）",
+      "cases": [
+        "app/test/evidence_check_test.js"
+      ]
+    },
+    {
+      "id": "EXP-25",
+      "area": "AI 说明",
+      "title": "检查侧结论来源四态：本轮重新检查 / 内容未变复用 / 未发现依赖变化暂复用 / 尚未重新验证",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.27 规范 §3.5 + 第四章（出处：《增量重生成与并行度设计》§1.4）。要防的错误只有一个：把「复用了上次的结论」显示成「本轮检查过，没问题」。四态各自独立成值（不许退化成「检查过/没检查过」的布尔）：检查真的跑完才写 fresh（文件级失败时 fileFindings 为 null，不摘 stale、不写 fresh）；复用旧结论时分「内容未变复用」与「判不出依赖变化（inconclusive）暂复用」两种，不能合并；受影响但还没跑完的写 pending（尚未重新验证，旧结论不算数）。守卫用例按源码结构锁住四态文案、悬停说明与写入条件",
+      "cases": [
+        "app/test/finding_states_test.js"
+      ]
+    },
+    {
+      "id": "TS-01",
+      "area": "任务状态管理",
+      "title": "抢占式调度：新提交到达即停止旧任务，以最新 diff 建新任务（1.1–1.4 / 铁律 1–5）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "规范第一章。旧实现是「同 key 有任务在跑就跳过不入队」—— 正是铁律 1 明令禁止的做法；现在改为发取消 → 等其退出（默认 6 秒，config.gitlab.autoReview.preemptWaitMs 可配）→ 以最新 diff 建新任务；等待超时则把旧任务标 abandoned 并照常启动新任务（铁律 4），旧 run 的迟到写入由 runId 隔离丢弃（铁律 10）。同一目标版本同类型已在跑时只推进目标版本、不重复建（A8）。决策全部由 core/taskstate.preemptDecision 给出（纯函数），路由层只负责执行。",
+      "cases": [
+        "app/test/task_state_test.js",
+        "tests/checks/c60-task-state.js"
+      ]
+    },
+    {
+      "id": "TS-02",
+      "area": "任务状态管理",
+      "title": "完成判定：8 个充分条件 + 第六章流程（3.3 / 铁律 11、12、13）",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "规范 3.3/第六章。删掉「本次没建任务就写已完成」的老逻辑：完成必须由「过滤后每一处产物都适用于当前版本」证明。「有产物 ≠ 已覆盖」—— 本次归类判为需重建的锚点即使产物还在也算缺失；产物无 sourceHeadSha 且内容指纹不可迁移时一律算来源不明（5.1），不得用来证明完成。执行结果与发布结果分开（5.3）：评论没写出去是 publication=pending，不重跑 agent。结论文案严格按 3.4 表，不确定时只写「正在评审 / 状态未知」。",
+      "cases": [
+        "app/test/task_state_test.js",
+        "tests/checks/c60-task-state.js"
+      ]
+    },
+    {
+      "id": "TS-03",
+      "area": "任务状态管理",
+      "title": "过滤顺序：先过滤再用过滤后的集合判定；过滤后为空不建任务、写「无需评审」（2.3 / 铁律 6、7）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "规范 2.3。webhook 侧 staleInfo 改用过滤后的 files 计算；过滤后为空 → 不建任务、状态 completed_with_skips、评论「本次改动共 N 个文件，全部位于跳过范围（规则：…），无需评审」；原始 diff 为空 → completed_no_changes；跳过目录命中全部代码文件时额外点名「请检查跳过目录配置」。trigger 侧过滤后为空不再返回 400（那会让 webhook 记 failures 并把评论改成「评审未能完成」），webhook 调用时返回结构化 noTask 结论，人工触发仍给可操作提示。",
+      "cases": [
+        "app/test/task_state_test.js",
+        "tests/checks/c60-task-state.js"
+      ]
+    },
+    {
+      "id": "TS-04",
+      "area": "任务状态管理",
+      "title": "状态机与一致性：说明/检查/合并三态分离、来源标识、写入隔离（3.2 / 5.1 / 5.2 / 5.3）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "规范 3.2：explanationState / inspectionState 两侧各自算（重建集合不共用），overallState 按 blocked > preempting > running > queued > partially_failed > 完成族合并，任一侧 canceled/abandoned 时不得报完成。5.1：产物（说明与检查）统一在 explainer._mergeSave 盖 sourceHeadSha；任务携带 runId / inputHeadSha / inputHunkIds / triggerSource 快照（缺 runId/triggerSource 直接失败）。5.2：_mergeSave 按 meta.currentRuns[kind] 判写入是否仍有效，旧 run 的迟到写入丢弃。",
+      "cases": [
+        "app/test/task_state_test.js",
+        "tests/checks/c60-task-state.js"
+      ]
+    },
+    {
+      "id": "TS-05",
+      "area": "任务状态管理",
+      "title": "验收：A1–A8 / B1–B12 / C1–C5 全场景用例 + 真实 GitLab 时序验证",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "规范第四章 30 个场景逐条钉成断言（app/test/task_state_test.js），并在隔离实例上跑真实 webhook 时序（tests/checks/c60-task-state.js 33 条：抢占/停止超时/A7 连续推送/只改文档/部分跳过/跳过配置命中全部/完成判定/快照/A6）。另在真实 GitLab（127.0.0.1:8929 / root/argusrepo）上按 A3 与 B5/B6 各验一次，过程与结论见 tests/acceptance/task-state.md。",
+      "cases": [
+        "app/test/task_state_test.js",
+        "tests/checks/c60-task-state.js"
+      ]
+    },
+    {
+      "id": "IJ-01",
+      "area": "增量影响判定",
+      "title": "判定单位是「函数」：1.4 四级定位降级 + 同一函数内多处改动合并 + 「改了个数字」也算影响",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "docs/增量影响判定规范.md 第一章。v2.26 的判定单位是 diff hunk，于是 `- if (retry < 3) {` → `+ if (retry < 5) {` 这类改动「没引入新符号」，被判成什么都没影响。现在：① engine/impact.locateFunction 按 1.4 四级降级定位（hunk 头上下文 → 向上扫定义行（缩进/花括号配平 + 定义行正则，带类名限定）→ 流程图产物 codeFlow.self → 退化为「文件+改动」标低置信，任何情况下都不退回 hunk 粒度）；② 同一函数的多个 hunk 合并成一个判定对象；③ 函数行为变化即视为影响，并把定位到的函数名/所属类名补进关联符号集（否则「改了个数字」的改动仍然关联不到调用方）；④ behaviorChanged：纯注释/纯格式化/仅局部变量重命名 → false（说明可复用，检查仍重建），函数改名 → true（调用方会失效）。用例含 hunk 头/向上扫/Python 缩进/单行函数/流程图/退化 六种定位形态。 端到端证明见 app/test/impact_e2e_test.js（真实 git 仓库：改一个数字 → 定位函数 → 引用方进检查集、无关文件不进）。",
+      "cases": [
+        "app/test/impact_function_test.js",
+        "app/test/impact_e2e_test.js"
+      ]
+    },
+    {
+      "id": "IJ-02",
+      "area": "增量影响判定",
+      "title": "结构化描述（第三章）：版本化 JSON + evidence，来源优先级流程图 → agent → 静态扫描 → 模型推断",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "note": "规范第三章。engine/impact.describeHunk 产出 schemaVersion=1 的完整描述（function/symbols/modules/callers/callees/bizChain/contracts/behaviorChanged/evidence/source/confidence），来源按 3.2 优先级合并（流程图产物最可信，其节点 loc 也转成代码证据）。3.3：无 evidence 的描述不参与「安全复用」—— reusable=false，来源降级为 infer、置信度压到 ≤0.4，判定时由安全阀 3 直接纳入重建。主键仍是 function/symbols/callers/callees/contracts，bizChain 只作辅助标签。",
+      "cases": [
+        "app/test/impact_function_test.js"
+      ]
+    },
+    {
+      "id": "IJ-03",
+      "area": "增量影响判定",
+      "title": "聚类中心（策略 B）：5 种算法可选、结果必须可复现、clusterMax 与饱和策略、B-4 加权相似度",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "规范第二章 B-1～B-4。engine/impactCluster.js 零依赖纯 JS：kmeans / kmeans++（默认，farthest-first 播种）/ hierarchical（平均连接 + 距离阈值切割）/ dbscan（eps=1-阈值，噪声点单独成簇）/ graph-community（带权标签传播，零依赖下用相似度图 + 稳定顺序传播实现「同族社区」）/ none。**确定性**是硬约束：所有集合先排序、输入按稳定 key 排序后再聚类、并列一律取小下标、随机数只用固定种子 LCG —— 用例锁「同输入两次逐字节一致」与「输入顺序打乱结果不变」。clusterMax 上限 + merge/full/strict 三种饱和策略；相似度按 B-4 加权（契约 4 > 符号 = 调用链 3 > 同模块 1.5 > 业务标签 1 > 文本 0.5），分母取**全权重和**，因此「同一模块」最多 0.12、「仅文本」最多 0.04，永远到不了默认阈值 0.6。",
+      "cases": [
+        "app/test/impact_cluster_test.js"
+      ]
+    },
+    {
+      "id": "IJ-04",
+      "area": "增量影响判定",
+      "title": "四种策略 + 规模闸门 E + 九条安全阀（安全阀优先于任何策略判定）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "规范第二 / 四章。strategy 可配 full / cluster / callchain / semantic；策略 E 是前置闸门（变动函数数 80 / 文件数 30 / 比例 0.35，触及公共契约无条件全量）。安全阀 9 条逐条有断言：契约、函数无法定位、描述缺证据、调用链取不全、仓库扫描截断、agent/模型失败、判定置信度低于阈值、规模超阈值、聚类命中但簇内有缺证据成员 —— 命中任一条都不得判「无影响」，判定记录里的 safeValveTriggered 逐条落账。另锁「判定记录」字段完整（repoKey / configSource / strategy / changedFunctions / changedFiles / changedRatio / contractTouched / rebuilt / safeValveTriggered / reasons），供事后核对与阈值校准。 另含回归守卫 B5：MR 检出目录可见文件很少时「变动比例」不得当闸门（否则每次增量都退化成全量）。",
+      "cases": [
+        "app/test/impact_strategy_test.js"
+      ]
+    },
+    {
+      "id": "IJ-05",
+      "area": "增量影响判定",
+      "title": "仓库复合标识 + 仓库级配置逐字段覆盖（同名仓库不许串台）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "规范第六章。新增 core/repoKey.js：`<来源>:<实例>:<全路径>`（gitlab 用 path_with_namespace 或从 web_url 解析；local 用绝对路径并在**存配置时**归一化：展开 ~ / 去尾斜杠 / 折叠重复分隔符）。于是 `team-a/payment` 与 `team-b/payment`、两个本地同名目录都是不同键 —— 用例直接锁「team-a/payment 配的 full 不会落到 team-b/payment」。配置两级逐字段合并（不是整份替换），configSource 逐字段记 'repo'/'global'/'default'；校验按 6.5：未知字段忽略并记日志、越界静默夹取、策略名非法回落、clusterMax<clusterTarget 以 clusterMax 为准、仓库键无法解析则不匹配任何仓库。",
+      "cases": [
+        "app/test/repo_key_test.js"
+      ]
     }
   ]
 }

@@ -79,7 +79,26 @@ const LEGACY = [
   // 过时标记与四态；检查侧增量不许连带删别处的发现）
   'incremental_regen_test.js',
   // v2.26：任务内并行度（全局是天花板 / 不设业务上限 / 只有一处配置 / 并发下不串、不拖垮、能取消）
-  'intra_concurrency_test.js'
+  'intra_concurrency_test.js',
+  // v2.27（说明与检查角色分工规范 §2.2/§2.3 + 契约第二章）：说明侧五段式 + 结构化证据块，
+  // certainty 只降不升；模型直连永远不可能 confirmed
+  'explain_certainty_test.js',
+  // v2.27（规范第六章第②关 + 契约第四章）：平台确定性校验 —— 路径/行号/能力越界/伪证据
+  'evidence_check_test.js',
+  // v2.27（规范 §3.5 + 第四章）：检查侧结论来源四态，不许退化成「检查过 / 没检查过」
+  'finding_states_test.js',
+  // v2.27 任务状态管理规范（docs/任务状态管理规范.md）：抢占式调度 / 完成判定 / 过滤顺序 /
+  // 三态分离与写入隔离 —— A1–A8、B1–B12、C1–C5 全场景（验收清单 tests/acceptance/task-state.md）
+  'task_state_test.js',
+  // v2.27 增量影响判定（docs/增量影响判定规范.md）：
+  //   ① 判定单位 = 函数（1.4 四级定位降级 / 同函数多处改动合并 / 「改了个数字」也算行为变化）
+  //   ② 聚类中心（5 种算法 / 确定性 / clusterMax 与饱和策略 / 阈值方向 / B-4 相似度口径）
+  //   ③ 四种策略 + 规模闸门 E + 九条安全阀 + 仓库级配置 + 判定记录（验收清单 tests/acceptance/impact-judgment.md）
+  //   ④ 仓库复合标识（同名仓库不许串台 / 本地路径归一化 / 两级配置逐字段合并）
+  'impact_function_test.js', 'impact_cluster_test.js', 'impact_strategy_test.js', 'repo_key_test.js',
+  // v2.27 增量影响判定的端到端证明：真实 git 仓库走完整链路（改一个数字 → 定位函数 →
+  // 引用方进检查集、无关文件不进；判定记录与文案一致）
+  'impact_e2e_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

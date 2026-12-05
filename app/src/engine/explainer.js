@@ -16,25 +16,52 @@ const worktree = require('../core/worktree');
 // 这两者都只依赖纯函数 + 注入，不 require 本模块，因此可以顶层 require（不会形成循环依赖）。
 const engineTools = require('./tools');
 const explainpick = require('./explainpick');
+// v2.27（规范第六章第②关）：说明侧的平台确定性校验（证据格式/路径/行号/能力越界）。
+// 纯函数 + 只读 fs，零依赖，不会与任何模块形成循环依赖，可以顶层 require。
+const evidenceCheck = require('./evidenceCheck');
 // 注意：不能顶层 require('./detector') —— detector 也 require 本模块（hunkBlock），
 // 顶层互相 require 会形成循环依赖、拿到半成品导出。extractJson 改为调用时惰性获取。
 
+// v2.27（说明与检查角色分工规范 §2.2 / §2.3 / 契约第三章）：
+// 说明从**四段式**扩为**五段式**（新增「一句话结论」在最前），并在五段之后要求一个
+// **结构化证据块**。为什么必须加证据块：只有四段散文时，平台无法判断「这句断言有没有依据」，
+// 择优只能退回比字数/比语气；有了 certainty + evidence，第②关（平台确定性校验）才能判死。
 const SYSTEM_PROMPT =
   '你是资深代码评审助手。会给你同一文件内的若干处代码变更（diff hunk），' +
   '请对每个 hunk 输出一节，格式严格为：\n' +
   '### [HUNK_ID] 文件路径 @@ 头（原样保留我给的 HUNK_ID 与位置）\n' +
-  '然后四段，每段一行：\n' +
+  '然后五段，每段一行：\n' +
+  '**一句话结论**：一句话说清这处改动做了什么、意味着什么（不超过 40 字，不要复述下文）\n' +
   '**改动逻辑**：这段代码做了什么\n' +
   '**为什么这样改**：推断改动动机，不确定就写无法确定\n' +
   '**影响面**：可能影响的调用方/模块\n' +
   '**风险点**：潜在 bug、边界、并发、安全等\n' +
+  '五段之后**再输出一个结构化证据块**（整节里唯一的结构化数据，用 ```json 围起来）：\n' +
+  '```json\n' +
+  '{"certainty":"confirmed|inferred|unknown","source":"agent|model",' +
+  '"evidence":[{"kind":"code","path":"相对仓库根的路径","line":42,"quote":"文件里真实存在的一行"}]}\n' +
+  '```\n' +
+  '【certainty 怎么填（唯一口径）】\n' +
+  '· confirmed：你**真的读过**该文件，且 evidence 里至少有 1 条 kind="code" 并带 path + line；\n' +
+  '· inferred：只根据这段 diff 推断（看不到仓库、没打开过文件）；\n' +
+  '· unknown：连 diff 也不足以判断（例如动机、影响面无法确定）。\n' +
+  '**只有 diff、没有工具可用的那一方，绝对不许填 confirmed。** ' +
+  '平台会做确定性校验：模型来源填 confirmed 一律降级为 inferred 并记录违规，' +
+  'confirmed 却给不出 path:line 也会被降级。\n' +
+  '【证据铁律】本平台只读：不编译、不执行、不跑测试、不起服务。因此：\n' +
+  '· 禁止输出任何命令、命令输出、退出码（如 go test / npm test / make / pytest）；\n' +
+  '· 禁止写「编译通过 / 编译失败 / 测试通过 / 测试失败 / 运行时如何」这类结论；' +
+  '确实涉及只能写成条件句并标 inferred 或 unknown，例：「按源码看缺少 import，需编译验证」；\n' +
+  '· evidence 的 quote 必须是文件里真实存在的片段，不许自己造句，更不许放命令输出。\n' +
   '用中文，客观、克制，不要编造 diff 中不存在的逻辑。\n' +
-  // 说明阶段同样允许看全库：写「影响面」「为什么这样改」必须去看真实调用方，
-  // 否则只能从 diff 猜（历史上出现过「按 diff 推断调用方」的错说明）。
-  '【取证范围】你可以读取仓库里的任意文件（含本次未改动、以及被「跳过目录/跳过非代码」过滤掉的文件）；' +
-  '写「影响面」时请去看真实调用方，看不出来就写「无法确定」，不要凭 diff 猜。\n' +
+  // v2.27（契约 §6 第 2 条，原为 P0 违约）：原句「你可以读取仓库里的任意文件」对
+  // **模型直连**是假的 —— 它没有任何工具，被这样授权后必然编造调用方。
+  // 现在按「有没有工具」分口径：有工具就真去读，没工具就如实标 inferred。
+  '【取证范围】如果你有工具并且真的读过仓库（拿得到 path:line），写「影响面」时请去看真实调用方，' +
+  'evidence 里给出你读到的文件与行号；如果你只看到上面这段 diff（模型直连、无工具），' +
+  '就不要假装读过仓库 ——「影响面」如实写「无法确定」，certainty 填 inferred 或 unknown。\n' +
   '输出约定（必须遵守）：第一个字符起就是 `### [HUNK_ID] …` 章节；不要输出任何思考过程、工具调用说明、前言或总结；' +
-  '我给了几个 HUNK_ID 就必须输出几节，一节都不能少；每节四段各一行，不要写大段散文。';
+  '我给了几个 HUNK_ID 就必须输出几节，一节都不能少；每节五段各一行加一个证据块，不要写大段散文。';
 
 // v2.6.1：解析器兼容 agent 实际输出的多种写法（严格按「### [id]」解析会大量漏检）：
 //   ### [5360409d] path @@ …   /  ### 5360409d path @@ …（无方括号，claude 常见）
@@ -91,7 +118,11 @@ function cleanAgentTrace(raw) {
   return s;
 }
 
-function parseHunkSections(content) {
+// v2.27（规范 §2.3 / 契约第二章）：逐处解析现在返回**正文 + 证据块**。
+// 为什么要新函数而不是改 parseHunkSections 的返回类型：parseHunkSections 在 detector / api /
+// 单测里被大量当「{id: 字符串}」用（run_tests.js 等），改类型等于悄悄改契约。
+// 因此保留旧函数（只返回正文、且已剥掉证据块，老调用方行为不变），新增 *Full 版本给本模块用。
+function parseHunkSectionsFull(content) {
   const s = String(content || '');
   const pats = [
     /^[ \t]*#{1,6}[ \t]*(?:[*`]{1,2})?[ \t]*(?:\[\s*)?([0-9a-f]{8})(?:\s*\])?(?:[*`]{1,2})?/gm,
@@ -117,10 +148,28 @@ function parseHunkSections(content) {
   const out = {};
   for (let i = 0; i < uniq.length; i++) {
     const end = i + 1 < uniq.length ? uniq[i + 1].start : s.length;
+    const raw = s.slice(uniq[i].bodyStart, end);
+    // 证据块是给平台校验的，不能留在给人看的正文里（否则说明卡里会出现一整段 JSON）
+    const ev = evidenceCheck.parseEvidenceBlock(raw);
     // v2.20.2：结构化段落里同样可能混进 agent 轨迹（不是只有兜底路径会中招）
-    const body = cleanAgentTrace(s.slice(uniq[i].bodyStart, end));
-    if (body) out[uniq[i].id] = body;
+    const body = cleanAgentTrace(evidenceCheck.stripEvidenceBlock(raw));
+    if (!body) continue;   // 与旧行为一致：没有正文 = 这一处没生成
+    out[uniq[i].id] = {
+      body,
+      certainty: ev.certainty,
+      source: ev.source,
+      evidence: ev.evidence,
+      hasEvidenceBlock: ev.hasEvidenceBlock
+    };
   }
+  return out;
+}
+
+// 向后兼容入口：只返回正文（老产物没有证据块时逐字等价于旧实现）
+function parseHunkSections(content) {
+  const full = parseHunkSectionsFull(content);
+  const out = {};
+  for (const [id, sec] of Object.entries(full)) out[id] = sec.body;
   return out;
 }
 
@@ -138,13 +187,86 @@ const hunkBlock = (hs) => hs.map(h => {
 const AGENT_MAX_HUNKS_PER_CALL = 3;
 const AGENT_MAX_CHARS_PER_CALL = 6000;
 
-// 单 hunk 调用时 agent 可能只回四段正文、不写 HUNK_ID 标题（桥接单 hunk 提示词导致）：
-// 这种输出本身是合格的说明，直接整段采纳，并从「**改动逻辑**」起截掉前面的过程叙述。
+// 单 hunk 调用时 agent 可能只回正文、不写 HUNK_ID 标题（桥接单 hunk 提示词导致）：
+// 这种输出本身是合格的说明，直接整段采纳，并从「**一句话结论**」（v2.27 五段式）或
+// 「**改动逻辑**」（老四段式）起截掉前面的过程叙述 —— 两种都要认，否则升级当天
+// 老格式的兜底路径会把「好的第一步」连同前言一起留下。
 function fallbackBody(answer) {
-  const s = cleanAgentTrace(answer);
+  const s = cleanAgentTrace(evidenceCheck.stripEvidenceBlock(answer));
   if (!s) return '';
-  const i = s.indexOf('**改动逻辑**');
+  const heads = ['**一句话结论**', '**改动逻辑**'];
+  let i = -1;
+  for (const h of heads) {
+    const k = s.indexOf(h);
+    if (k >= 0 && (i < 0 || k < i)) i = k;
+  }
   return i >= 0 ? s.slice(i).trim() : s;
+}
+
+// 兜底路径（单处、无 HUNK_ID 标题）也要带证据块 ——
+// 否则 agent 明明给了 path:line，经兜底一过就丢了，产物只能标 inferred（证据白给）。
+function fallbackSection(answer) {
+  const body = fallbackBody(answer);
+  if (!body) return null;
+  const ev = evidenceCheck.parseEvidenceBlock(answer);
+  return { body, certainty: ev.certainty, source: ev.source, evidence: ev.evidence, hasEvidenceBlock: ev.hasEvidenceBlock };
+}
+
+// 把「解析出来的一节」折成产物里的 hunk 记录（正文 + 证据元信息）。
+// 证据元信息只在真有证据块时才写，避免给老产物塞一堆空字段。
+function noteOf(file, sec, via) {
+  const body = (sec && sec.body) || '';
+  if (!body) return null;
+  const out = { file, body };
+  if (via) out.via = via;
+  if (sec && sec.hasEvidenceBlock) {
+    out.certainty = sec.certainty;
+    out.source = sec.source;
+    out.evidence = sec.evidence;
+  }
+  return out;
+}
+
+// 从产物记录里取回「待校验的证据三元组」（老产物没有证据块 → hasEvidenceBlock=false）
+function evOf(note) {
+  const n = note || {};
+  const has = !!(n.certainty || (Array.isArray(n.evidence) && n.evidence.length));
+  return {
+    certainty: n.certainty,
+    source: n.source,
+    evidence: Array.isArray(n.evidence) ? n.evidence : [],
+    hasEvidenceBlock: has
+  };
+}
+
+// 把平台校验结果写到产物记录上。
+// 只留 code/severity/message：violations 会随产物落到 store 里，不该带 fs 细节撑大体积。
+function attachCheck(note, evr) {
+  const n = note || {};
+  const r = evr || {};
+  n.certainty = r.certainty;
+  n.source = r.source;
+  n.evidence = Array.isArray(r.evidence) ? r.evidence.map(e => ({
+    kind: e.kind, path: e.path,
+    ...(e.line != null ? { line: e.line } : {}),
+    ...(e.startLine != null ? { startLine: e.startLine } : {}),
+    ...(e.endLine != null ? { endLine: e.endLine } : {}),
+    ...(e.quote ? { quote: e.quote } : {})
+  })) : [];
+  const stats = r.stats || {};
+  n.evidenceCheck = {
+    ok: !!r.ok,
+    certainty: r.certainty,
+    declared: r.declared || '',
+    downgraded: !!r.downgraded,
+    reason: r.reason || '',
+    violations: (r.violations || []).map(v => ({ code: v.code, severity: v.severity, message: v.message })),
+    stats: {
+      total: Number(stats.total) || 0, kept: Number(stats.kept) || 0,
+      code: Number(stats.code) || 0, fake: Number(stats.fake) || 0
+    }
+  };
+  return n;
 }
 
 // maxHunks 可按场景收紧：说明生成实测「3 处一批 = 稳定 0 解析（模型输出没写完就结束）」，
@@ -218,6 +340,7 @@ async function mergeSave(artifacts, key, patch, metaPatch) {
 }
 async function _mergeSave(artifacts, key, patch, metaPatch) {
   const p = patch || {};
+  const ts = require('../core/taskstate');
   // BugFix(MR)：产物身份 repo。MR 评审的产物挂在**逻辑标识**（gitlab-mr:<pid>!<iid>）下，
   // 而运行期 payload 里的 repo 是本地 clone 路径 —— 由调用方用 p.storeRepo 指明身份：
   //  · 已有产物：身份一旦是 gitlab-mr: 就永不覆盖（本地路径不能顶掉身份，否则 /api/files 的 MR 分支、
@@ -229,6 +352,13 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
     repo: identityRepo || '', base: p.base || null, target: p.target || null,
     hunks: {}, contexts: {}, threads: {}, md: '', meta: null
   });
+  // v2.27（任务状态管理规范 5.2 / 铁律 10）：写入隔离 —— 旧 run 的迟到写入直接丢弃。
+  // 抢占之后旧任务可能还卡在一次模型调用里，它若在此时落盘，就会把「基于旧 diff 的结论」
+  // 写进当前版本的产物里（比丢数据严重得多：用户会看到过期结论被当成最新）。
+  // 判定口径见 core/taskstate.runIsCurrent：没有 currentRuns（老产物）或无 runId（老任务）时放行。
+  if (p.runId && !ts.runIsCurrent(latest.meta, p.runId, p.runKind)) {
+    return latest;
+  }
   if (identityRepo != null && (p.storeRepo != null || !/^gitlab-mr:/.test(String(latest.repo || '')))) {
     latest.repo = identityRepo;
   }
@@ -258,11 +388,24 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
   for (const [id, h] of Object.entries(p.hunks || {})) {
     latest.hunks[id] = toVersionedHunk(latest.hunks[id], h);
   }
+  // v2.27（任务状态管理规范 5.1 / 铁律 9）：产物必须携带来源版本标识。
+  // 在这里统一盖章（而不是每个产出口各自写一遍）：漏盖一处，抢占之后就再也无法判定
+  // 「这份说明适不适用于新 diff」，只能当来源不明重建 —— 白花钱、还说不清原因。
+  const srcHead = String(p.sourceHeadSha || '');
+  if (srcHead) {
+    for (const id of Object.keys(p.hunks || {})) {
+      if (latest.hunks[id]) latest.hunks[id].sourceHeadSha = srcHead;
+    }
+  }
   Object.assign(latest.contexts, p.contexts || {});
   Object.assign(latest.flowcharts, p.flowcharts || {});
   if (p.findings) {
     for (const [id, list] of Object.entries(p.findings)) {
       latest.findings[id] = toVersionedFindings(latest.findings[id], list);
+      // 同「说明」：检查侧产物也必须盖章（规范 5.1「说明与检查都要」）
+      if (srcHead && Array.isArray(latest.findings[id])) {
+        for (const f of latest.findings[id]) if (f && !f.sourceHeadSha) f.sourceHeadSha = srcHead;
+      }
     }
   }
   // v2.9.5：审稿意见按 hunkId 合并（并发写保护与其它字段一致：读最新再叠加）
@@ -335,11 +478,12 @@ function createExplainer(deps) {
     }));
   }
 
-  // 一次「向某个生成器要整文件说明」：返回 {hunkId: body}
+  // 一次「向某个生成器要整文件说明」：返回 {bodies: {hunkId: 正文}, ev: {hunkId: 证据块}}
   // 模型生成器 = 整文件一次调用（与旧模型路径一致）；agent 生成器 = 逐处调用（与旧 agent 路径一致，
   // 多 hunk 批量会被 CLI 的输出预算截断，这是 v2.6.1 的既有结论）。
   async function generateWith(gen, f, env) {
     const bodies = {};
+    const ev = {};
     const wantIds = new Set(f.hunks.map(h => h.id));
     if (gen.kind === 'agent') {
       if (!agent || typeof agent.agentExplainWith !== 'function') throw new Error('本地 agent 模块不可用');
@@ -355,20 +499,22 @@ function createExplainer(deps) {
           // 桥接把 explanation 当作「已有背景」，正好用来放作者填的改动意图
           ...(env.agentExtra ? { explanation: env.agentExtra } : {})
         });
-        const got = parseHunkSections(r.answer);
-        for (const [id, body] of Object.entries(got)) {
-          if (wantIds.has(id)) bodies[id] = body;
+        const got = parseHunkSectionsFull(r.answer);
+        for (const [id, sec] of Object.entries(got)) {
+          if (!wantIds.has(id)) continue;
+          bodies[id] = sec.body;
+          ev[id] = sec;
         }
         if (!bodies[batch[0].id] && batch.length === 1) {
-          const body = fallbackBody(r.answer);
-          if (body) bodies[batch[0].id] = body;
+          const sec = fallbackSection(r.answer);
+          if (sec) { bodies[batch[0].id] = sec.body; ev[batch[0].id] = sec; }
         }
       }
       // v2.22.8：如实记下「这个文件的说明确实由本地 agent 产出」。
       // 收尾的 allAgent/mixed 原来只看「整窗 viaAgent」，择优路径下 viaAgent 恒为 false，
       // 于是一份 agent 深读出来的说明被标成「模型直连」—— 来源标注失真（INV-7）。
       env.onAgentOk && env.onAgentOk();
-      return bodies;
+      return { bodies, ev };
     }
     // 模型生成器
     const prompt = [`文件路径：${f.path}`];
@@ -379,16 +525,18 @@ function createExplainer(deps) {
       { role: 'user', content: prompt.join('\n') }
     ];
     const content = gen.cfg ? await llm.llmChatWith(gen.cfg, messages) : await llm.llmChat(messages);
-    const got = parseHunkSections(content);
-    for (const [id, body] of Object.entries(got)) {
-      if (wantIds.has(id)) bodies[id] = body;
+    const got = parseHunkSectionsFull(content);
+    for (const [id, sec] of Object.entries(got)) {
+      if (!wantIds.has(id)) continue;
+      bodies[id] = sec.body;
+      ev[id] = sec;
     }
     // 整文件只有 1 处改动时模型几乎不写 `### [HUNK_ID]` 标题（v2.6.19 的既有结论）
     if (!bodies[f.hunks[0].id] && f.hunks.length === 1) {
-      const body = fallbackBody(content);
-      if (body) bodies[f.hunks[0].id] = body;
+      const sec = fallbackSection(content);
+      if (sec) { bodies[f.hunks[0].id] = sec.body; ev[f.hunks[0].id] = sec; }
     }
-    return bodies;
+    return { bodies, ev };
   }
 
   // ---- v2.20（T06）：任务内并发 ----
@@ -417,10 +565,10 @@ function createExplainer(deps) {
     const runOne = async (gen, idx) => {
       if (ctx.isCanceled()) { genResult[idx] = { canceled: true }; return; }
       try {
-        const bodies = await generateWith(gen, f, env);
-        const n = Object.keys(bodies).length;
+        const r = await generateWith(gen, f, env);
+        const n = Object.keys(r.bodies).length;
         if (!n) throw new Error('没有返回可解析的说明');
-        genResult[idx] = { bodies, n };
+        genResult[idx] = { bodies: r.bodies, ev: r.ev || {}, n };
       } catch (e) {
         genResult[idx] = { error: String(e.message || e).slice(0, 120) };
       }
@@ -445,7 +593,7 @@ function createExplainer(deps) {
       for (const h of f.hunks) {
         if (!r0.bodies[h.id]) continue;
         const list = cands.get(h.id) || [];
-        list.push({ id: gen.id, kind: gen.kind, body: r0.bodies[h.id] });
+        list.push({ id: gen.id, kind: gen.kind, body: r0.bodies[h.id], ev: (r0.ev && r0.ev[h.id]) || null });
         cands.set(h.id, list);
       }
       if (gens.length > 1) ctx.report(`  · 生成器 ${gen.id}：${r0.n}/${f.hunks.length} 处`);
@@ -460,7 +608,14 @@ function createExplainer(deps) {
     // 事实核查方 = 主模型（temperature 0 求确定性）。主模型没配 / 核查失败时
     // scoreCandidate 会给 0 分，同分按生成器顺序取先 —— 等于退回「第一个生成器」，不会随机偏袒。
     const finder = async (prompt) => llm.llmChat([{ role: 'user', content: prompt }], { temperature: 0 });
-    const out = { bodies: {}, via: {}, chosen: {}, scores: {}, partial: 0, okGens, failed, hunks: 0 };
+    // v2.27：out.ev 保存「胜出候选」的平台校验结果（certainty / source / evidence / violations）
+    const out = { bodies: {}, via: {}, chosen: {}, scores: {}, ev: {}, partial: 0, okGens, failed, hunks: 0 };
+    // 平台确定性校验的唯一调用点（规范 2.4 硬门槛①③④ / 契约第四章）。
+    // 落盘与择优必须用**同一份**判定，否则会出现「择优时认为合规、落盘时又被降级」的自相矛盾。
+    const checkCand = (body, ev, kind) => evidenceCheck.check(
+      Object.assign({ body }, ev || {}),
+      { root: env.agentRepo || env.repo, source: kind === 'agent' ? 'agent' : 'model' }
+    );
 
     // v2.20（T06）：打分是纯读的独立 LLM 调用（每处 × 每个候选），最适合并发 —— conc.score 路。
     // 只有「候选 ≥2」的 hunk 才需要打分；单侧成功的照旧直接采用（不打分、不进 scores）。
@@ -476,6 +631,11 @@ function createExplainer(deps) {
         out.via[h.id] = list[0].kind === 'agent' ? 'agent' : 'model';
         out.chosen[h.id] = list[0].id;
         out.scores[h.id] = [{ id: list[0].id, score: 0 }];
+        const evr1 = checkCand(list[0].body, list[0].ev, list[0].kind);
+        out.ev[h.id] = { certainty: evr1.certainty, source: evr1.source, evidence: evr1.evidence, check: evr1 };
+        if (!evr1.ok) {
+          ctx.report(`  ⚠ 该处只有一方给了文案，且未通过平台证据校验（${evr1.reason}），已降级为 ${evr1.certainty}`);
+        }
         out.partial++;
         continue;
       }
@@ -486,7 +646,13 @@ function createExplainer(deps) {
       // 一处之内逐个候选打分（顺序、串行）：候选只有几个，串行不慢；
       // 并发在这里会变成 conc.score × 候选数 —— 那样「并发度」这个数字就对不上真实在飞数了。
       const scores = [];
+      const evrs = {};   // 候选 id → 平台校验完整结果（落盘要用，不进 meta）
       for (const c of list) {
+        // v2.27（规范 2.4 硬门槛①③④）：平台先判死 —— 证据格式/路径/能力越界不过关的候选，
+        // 不进入「比较分数」环节。判定与落盘共用 checkCand（同一份口径）。
+        const evr = checkCand(c.body, c.ev, c.kind);
+        evrs[c.id] = evr;
+        const evGate = { pass: evr.ok, why: evr.reason || '' };
         try {
           const r = await explainpick.scoreCandidate(finder, {
             file: f.path, diffText: h.diffText, repo: env.repo, body: c.body, lines: h.header || ''
@@ -498,18 +664,25 @@ function createExplainer(deps) {
             id: c.id, score: r.score,
             ok: r.ok, status: r.status,
             support: r.support, counter: r.counter,
-            note: r.note, error: r.error || ''
+            note: r.note, error: r.error || '',
+            // v2.27：平台校验（确定性）优先于模型审查（表达层）
+            evGate, evCertainty: evr.certainty
           });
         } catch (e) {
           // scoreCandidate 内部已兜底（失败给 0 分），这里再兜一层：单处打不了分不该让整文件失败
-          scores.push({ id: c.id, score: 0, ok: false, error: String((e && e.message) || e).slice(0, 120) });
+          scores.push({
+            id: c.id, score: 0, ok: false, evGate, evCertainty: evr.certainty,
+            error: String((e && e.message) || e).slice(0, 120)
+          });
         }
       }
-      return scores;
+      return { scores, evrs };
     });
     toScore.forEach((h, i) => {
       const list = cands.get(h.id) || [];
-      const scores = scored[i] || list.map(c => ({ id: c.id, score: 0 }));
+      const pack = scored[i] || {};
+      const scores = pack.scores || list.map(c => ({ id: c.id, score: 0 }));
+      const evrs = pack.evrs || {};
       // v2.25（契约 §3.4）：硬门槛优先，不再直接用 `support - counter` 最高分。
       // 真实事故：agent 5 条被证实、1 条被推翻（refuted）→ 原来 0 分落选；
       // 而"什么都没查只说不知道"的模型拿 2 分当选。方向是反的 —— 写得越具体越吃亏。
@@ -522,6 +695,9 @@ function createExplainer(deps) {
       out.via[h.id] = win.kind === 'agent' ? 'agent' : 'model';
       out.chosen[h.id] = win.id;
       out.scores[h.id] = scores;
+      // 胜出候选的平台校验结果（certainty 已按规则降级；evidence 只留合规的那几条）
+      const wev = evrs[win.id] || checkCand(win.body, win.ev, win.kind);
+      out.ev[h.id] = { certainty: wev.certainty, source: wev.source, evidence: wev.evidence, check: wev };
       // 如实记账：这份说明是否真的过了硬门槛（没过就是"全部候选都有问题"）
       out.gate = out.gate || {};
       out.gate[h.id] = { passed: !!picked && !!picked.gatePassed, rejected: (picked && picked.rejected) || [] };
@@ -540,12 +716,18 @@ function createExplainer(deps) {
           const content = await llm.llmChat([
             { role: 'system', content: env.sysPrompt },
             { role: 'user', content: [`文件路径：${f.path}`, env.kbBlock || '', hunkBlock([h]),
-              '\n只输出四段正文（**改动逻辑** / **为什么这样改** / **影响面** / **风险点**），不要写任何标题或 HUNK_ID。'
+              '\n只输出五段正文（**一句话结论** / **改动逻辑** / **为什么这样改** / **影响面** / **风险点**）' +
+              '加一个 ```json 证据块，不要写任何标题或 HUNK_ID。'
             ].filter(Boolean).join('\n') }
           ]);
-          const g = parseHunkSections(content);
-          const body = g[h.id] || fallbackBody(content);
-          if (body) { out.bodies[h.id] = body; out.via[h.id] = 'model'; }
+          const g = parseHunkSectionsFull(content);
+          const sec = g[h.id] || fallbackSection(content);
+          if (sec && sec.body) {
+            out.bodies[h.id] = sec.body;
+            out.via[h.id] = 'model';
+            const evr = checkCand(sec.body, sec, 'model');
+            out.ev[h.id] = { certainty: evr.certainty, source: evr.source, evidence: evr.evidence, check: evr };
+          }
         } catch (e) { /* silent-ok: 单点补失败只是少一处，下面统一 report 还剩几处没说明 */ }
       }
       const still = f.hunks.filter(h => !out.bodies[h.id]).length;
@@ -629,6 +811,15 @@ function createExplainer(deps) {
   async function runHandler(job, ctx, agentRepo) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, viaAgent } = payload;
+    // v2.27（任务状态管理规范 5.1/5.2）：本轮的「身份三件套」随每次落盘一起带上 ——
+    //   runId        写入隔离用（旧 run 的迟到写入会被 _mergeSave 丢弃）
+    //   runKind      当前有效 run 按结论侧分别记录（说明/检查互不作废）
+    //   sourceHeadSha 产物来源版本（抢占后据此判断产物是否仍适用于新 diff）
+    const snapPatch = {
+      runId: String(payload.runId || ''),
+      runKind: 'generate',
+      sourceHeadSha: String(payload.headSha || '')
+    };
     const t0 = Date.now(); // v2.8.1：生成耗时/成本估算记入 meta（评测台对比报告展示用）
     // v2.15.0：知识库 git 来源的同步结果（成功 / 用快照降级 / 本次不使用）—— 由 API 层预检+实拉后带进来
     for (const w of (payload.kbWarnings || [])) ctx.report(String(w && w.text || w));
@@ -780,7 +971,12 @@ function createExplainer(deps) {
         });
         if (pm) {
           for (const [id, body] of Object.entries(pm.bodies)) {
-            hunks[id] = { file: f.path, body, via: pm.via[id] || 'model' };
+            // v2.27：择优阶段已做过平台校验（与落盘同一口径），这里直接带下来，
+            // 不再二次校验 —— 二次校验会看到「已被剔除的伪证据」从而得出不同结论。
+            const e = pm.ev && pm.ev[id];
+            hunks[id] = Object.assign({ file: f.path, body, via: pm.via[id] || 'model' },
+              e ? { certainty: e.certainty, source: e.source, evidence: e.evidence } : {});
+            if (e && e.check) attachCheck(hunks[id], e.check);
             if (pm.via[id] === 'agent') pickAgentWins++; else pickModelWins++;
             if (pickHunks < PICK_META_LIMIT) {
               pickChosen[id] = pm.chosen[id] || '';
@@ -816,15 +1012,17 @@ function createExplainer(deps) {
               ...(agentExtra ? { explanation: agentExtra } : {})
             });
             agentNameUsed = r.agent || agentNameUsed;
-            const got = parseHunkSections(r.answer);
+            const got = parseHunkSectionsFull(r.answer);
             let n = 0;
-            for (const [id, body] of Object.entries(got)) {
-              if (batch.some(h => h.id === id)) { hunks[id] = { file: f.path, body, via: 'agent' }; gotIds.add(id); n++; }
+            for (const [id, sec] of Object.entries(got)) {
+              if (batch.some(h => h.id === id)) {
+                hunks[id] = noteOf(f.path, sec, 'agent'); gotIds.add(id); n++;
+              }
             }
             // 兜底：单 hunk 且没有任何标题 → 整段正文视为该处说明
             if (!n && batch.length === 1) {
-              const body = fallbackBody(r.answer);
-              if (body) { hunks[batch[0].id] = { file: f.path, body, via: 'agent' }; gotIds.add(batch[0].id); n = 1; }
+              const sec = fallbackSection(r.answer);
+              if (sec) { hunks[batch[0].id] = noteOf(f.path, sec, 'agent'); gotIds.add(batch[0].id); n = 1; }
             }
             const batchTag = batches.length > 1 ? ` · 第 ${bi + 1}/${batches.length} 批` : '';
             ctx.report(`  ✓ 本地 agent（${r.agent || 'agent'}，${(r.ms / 1000).toFixed(0)}s）返回 ${n}/${batch.length} 处${batchTag}`);
@@ -841,10 +1039,10 @@ function createExplainer(deps) {
                   ...(agentExtra ? { explanation: agentExtra } : {})
                 });
                 agentNameUsed = r1.agent || agentNameUsed;
-                const g1 = parseHunkSections(r1.answer);
-                const body1 = g1[h.id] || fallbackBody(r1.answer);
-                if (body1) {
-                  hunks[h.id] = { file: f.path, body: body1, via: 'agent' };
+                const g1 = parseHunkSectionsFull(r1.answer);
+                const sec1 = g1[h.id] || fallbackSection(r1.answer);
+                if (sec1 && sec1.body) {
+                  hunks[h.id] = noteOf(f.path, sec1, 'agent');
                   gotIds.add(h.id);
                   ctx.report(`    ↻ 单点补回 ${h.id}`);
                 }
@@ -861,10 +1059,10 @@ function createExplainer(deps) {
                 { role: 'system', content: sysPrompt },
                 { role: 'user', content: [`文件路径：${f.path}`, hunkBlock(still)].join('\n') }
               ]);
-              const gm = parseHunkSections(content);
+              const gm = parseHunkSectionsFull(content);
               let fixed = 0;
-              for (const [id, body] of Object.entries(gm)) {
-                if (still.some(h => h.id === id)) { hunks[id] = { file: f.path, body }; fixed++; }
+              for (const [id, sec] of Object.entries(gm)) {
+                if (still.some(h => h.id === id)) { hunks[id] = noteOf(f.path, sec, 'model'); fixed++; }
               }
               if (fixed) ctx.report(`  • 剩余 ${fixed} 处由模型直连补齐（来源如实标注为模型）`);
             } catch (e) { /* 补齐失败只影响这几处 */ }
@@ -887,16 +1085,16 @@ function createExplainer(deps) {
             { role: 'system', content: sysPrompt },
             { role: 'user', content: prompt.join('\n') }
           ]);
-          const got = parseHunkSections(content);
+          const got = parseHunkSectionsFull(content);
           const gotIds = new Set();
-          for (const [id, body] of Object.entries(got)) {
-            if (f.hunks.some(h => h.id === id)) { hunks[id] = { file: f.path, body }; gotIds.add(id); }
+          for (const [id, sec] of Object.entries(got)) {
+            if (f.hunks.some(h => h.id === id)) { hunks[id] = noteOf(f.path, sec, 'model'); gotIds.add(id); }
           }
-          // v2.6.19：整文件只有 1 处改动时，模型几乎从不写 `### [HUNK_ID]` 标题（只回四段正文），
+          // v2.6.19：整文件只有 1 处改动时，模型几乎从不写 `### [HUNK_ID]` 标题（只回正文），
           // 首轮就直接整段采纳，别再走「重试 → 单点补」白烧两次调用（新增/整文件重写的 .md 必踩）
           if (!gotIds.size && f.hunks.length === 1) {
-            const body0 = fallbackBody(content);
-            if (body0) { hunks[f.hunks[0].id] = { file: f.path, body: body0 }; gotIds.add(f.hunks[0].id); }
+            const sec0 = fallbackSection(content);
+            if (sec0) { hunks[f.hunks[0].id] = noteOf(f.path, sec0, 'model'); gotIds.add(f.hunks[0].id); }
           }
           const missing = f.hunks.filter(h => !gotIds.has(h.id));
           if (missing.length) {
@@ -910,29 +1108,30 @@ function createExplainer(deps) {
                 { role: 'system', content: sysPrompt },
                 { role: 'user', content: retryPrompt.join('\n') }
               ]);
-              const got2 = parseHunkSections(content2);
-              for (const [id, body] of Object.entries(got2)) {
-                if (missing.some(h => h.id === id)) { hunks[id] = { file: f.path, body }; gotIds.add(id); }
+              const got2 = parseHunkSectionsFull(content2);
+              for (const [id, sec] of Object.entries(got2)) {
+                if (missing.some(h => h.id === id)) { hunks[id] = noteOf(f.path, sec, 'model'); gotIds.add(id); }
               }
             } catch (e) { /* 重试失败不阻塞整体 */ }
 
             // v2.6.17：重试仍缺 → 逐处单点补。
-            // 关键：单 hunk 调用时模型经常只回四段正文、不写 `### [HUNK_ID]` 标题，
+            // 关键：单 hunk 调用时模型经常只回正文、不写 `### [HUNK_ID]` 标题，
             // 只用 parseHunkSections 会再次判为「未返回」（这就是「仍有 1 个 hunk 未返回」的主因），
-            // 因此单点补一律接受 fallbackBody（从 **改动逻辑** 起截取整段）。
+            // 因此单点补一律接受 fallbackBody（从「一句话结论」/「改动逻辑」起截取整段）。
             const still0 = f.hunks.filter(h => !gotIds.has(h.id));
             for (const h of still0.slice(0, 5)) {
               try {
                 const content3 = await askModelWith([
                   { role: 'system', content: sysPrompt },
                   { role: 'user', content: [`文件路径：${f.path}`, kbRes.block || '', hunkBlock([h]),
-                    '\n只输出四段正文（**改动逻辑** / **为什么这样改** / **影响面** / **风险点**），不要写任何标题或 HUNK_ID。'
+                    '\n只输出五段正文（**一句话结论** / **改动逻辑** / **为什么这样改** / **影响面** / **风险点**）' +
+                    '加一个 ```json 证据块，不要写任何标题或 HUNK_ID。'
                   ].filter(Boolean).join('\n') }
                 ]);
-                const g3 = parseHunkSections(content3);
-                const body3 = g3[h.id] || fallbackBody(content3);
-                if (body3) {
-                  hunks[h.id] = { file: f.path, body: body3 };
+                const g3 = parseHunkSectionsFull(content3);
+                const sec3 = g3[h.id] || fallbackSection(content3);
+                if (sec3 && sec3.body) {
+                  hunks[h.id] = noteOf(f.path, sec3, 'model');
                   gotIds.add(h.id);
                   ctx.report(`    ↻ 单点补回 ${h.id}`);
                 }
@@ -949,6 +1148,30 @@ function createExplainer(deps) {
         }
       }
       for (const h of f.hunks) contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText };
+      // v2.27（规范第六章第②关 / 契约第四章）：**落盘前的平台确定性校验**。
+      // 这是「说明侧」唯一一处把所有产物过一遍的地方，所以校验放在这里：
+      // 无论候选来自择优、agent 逐处、模型直连还是单点补，最后都要过这一关。
+      // 校验是确定性的（不经模型）：证据格式 / 路径是否存在 / 行号是否在文件内 /
+      // 能力越界（伪造命令输出、声称编译测试结论）—— 越界即降级 certainty 并记录违规。
+      const checkRoot = agentRepo || repo;
+      const badEv = [];
+      for (const h of f.hunks) {
+        const n = hunks[h.id];
+        if (!n) continue;
+        if (!n.evidenceCheck) {
+          attachCheck(n, evidenceCheck.check(
+            Object.assign({ body: n.body }, evOf(n)),
+            { root: checkRoot, source: n.via === 'agent' ? 'agent' : 'model' }
+          ));
+        }
+        if (!n.evidenceCheck.ok) badEv.push(h.id);
+      }
+      if (badEv.length) {
+        const first = (hunks[badEv[0]] || {}).evidenceCheck || {};
+        const code = ((first.violations || [])[0] || {}).code || '';
+        ctx.report(`  ⚠ ${badEv.length}/${f.hunks.length} 处说明未通过平台证据校验` +
+          `（${code || '证据不合规'}${badEv.length > 1 ? ' 等' : ''}），certainty 已按规则降级为 inferred/unknown，建议人工确认`);
+      }
       // v2.6：流程图跟说明同生命周期 —— 本文件的说明本轮被（重新）生成，其流程图也（重新）生成
       const docSkipRemove = []; // 文档文件按设置跳过流程图 → 旧流程图（含最新 store 里的）一并声明删除
       if (wantFc) {
@@ -997,12 +1220,12 @@ function createExplainer(deps) {
       // v2.6.30（P1-2）：改走 mergeSave —— 读「最新」store 合并写入，只覆盖本轮产出的 hunkId，
       // 不回滚生成期间用户/其他任务写入的 threads/comments/findings 处置
       try {
-        await mergeSave(artifacts, key, {
+        await mergeSave(artifacts, key, Object.assign({
           repo: path.resolve(repo), base, target,
           storeRepo: payload.storeRepo, mr: payload.mr,   // MR 产物身份（新建时也要挂对，见 _mergeSave）
           hunks, contexts, flowcharts,
           removeFlowchartIds: docSkipRemove
-        });
+        }, snapPatch));
       }
       catch (e) {
         // v2.6.32：落盘失败不能只留在界面进度里 —— 补一条 stderr 结构化日志，方便接告警
@@ -1080,14 +1303,14 @@ function createExplainer(deps) {
 
     // v2.6.30（P1-2）：结尾落盘同样走 mergeSave —— meta 浅合并进「最新」store 的 meta，
     // findingsModel / findingsAt 等发现任务的元信息不会被覆盖回滚（此前整份覆盖会冲掉它们）
-    const finalStore = await mergeSave(artifacts, key, {
+    const finalStore = await mergeSave(artifacts, key, Object.assign({
       repo: path.resolve(repo), base, target,
       storeRepo: payload.storeRepo, mr: payload.mr,   // 同上：产物身份以 MR 逻辑标识为准
       hunks, contexts, flowcharts,
       removeHunkIds: deadHunkIds,
       removeFlowchartIds: deadFcIds,
       md: (h, meta) => buildMarkdown(meta, h)
-    }, {
+    }, snapPatch), {
       repo: path.resolve(repo), base, target,
       model: finalModel,
       generator: finalGenerator,
@@ -1216,7 +1439,12 @@ function createExplainer(deps) {
   }
 
   queue.on('generate', handler);
-  return { handler, SYSTEM_PROMPT, parseHunkSections, hunkBlock, deriveFiles, splitHunkBatches };
+  return {
+    handler, SYSTEM_PROMPT, parseHunkSections, parseHunkSectionsFull, hunkBlock, deriveFiles, splitHunkBatches
+  };
 }
 
-module.exports = { createExplainer, mergeSave, parseHunkSections, hunkBlock, SYSTEM_PROMPT, splitHunkBatches, cleanAgentTrace, fallbackBody };
+module.exports = {
+  createExplainer, mergeSave, parseHunkSections, parseHunkSectionsFull, hunkBlock, SYSTEM_PROMPT,
+  splitHunkBatches, cleanAgentTrace, fallbackBody, fallbackSection, noteOf, evOf, attachCheck
+};
