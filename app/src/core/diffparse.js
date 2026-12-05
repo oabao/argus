@@ -8,7 +8,7 @@
 //      由 liteFile 透给前端渲染「已跳过」徽章；引擎侧（explainer/detector）自己过滤并记日志。
 'use strict';
 const crypto = require('crypto');
-const { HUNK_RE, normalizeHeader, computeHunkId } = require('./anchor');
+const { HUNK_RE, normalizeHeader, computeHunkId, contentFingerprint } = require('./anchor');
 
 // 单个 hunk 送进提示词的最大行数（超出即截断，截断事实必须显式打标）
 const MAX_DIFF_LINES = 120;
@@ -204,7 +204,187 @@ function staleInfo(store, files) {
   };
 }
 
+// ---- v2.26：orphan 的「搬家识别」（增量重生成的第二步：消灭假变化）----
+// 事故口径（用户数据，优先级最高）：hunkId 里含 hunk 头的行号，所以「在文件开头插 5 行」
+// 会让同一文件后面每一处改动都换 id —— 旧 id 变成 orphan，而 orphan 清理会连带删掉
+// 说明 / 追问线程 / 评论 / AI 发现，用户辛苦攒的处置结果全没了（实测：插 5 行，0/2 幸存）。
+//
+// 修法：清理之前先做**行号无关的内容匹配**（这一步零成本、零 LLM、确定性）。四类判定：
+//   ① moved    内容完全一致（指纹相同）→ 只是位置变了 → 数据迁到新 id
+//   ② merged   老改动的变更行是新改动的一部分（两个旧 hunk 合成一个）→ 迁到新 id
+//   ③ split    新改动的变更行是老改动的一部分（一个旧 hunk 拆成两个）→ 迁到最贴近的那个新 id
+//   ④ rewritten 有重叠但对不上（代码被改写）→ **不删**，留给调用方按「过时」处理（数据还在）
+// 都判不出来（无重叠 / 没有文件名）→ removed，调用方按既有的「改动真消失」口径清理。
+//
+// 口径细节（别按直觉改）：
+//   · 指纹吃的是 diffText（已按 MAX_DIFF_LINES 截断），因为产物 contexts 里存的就是它 ——
+//     两边取同一个来源，才不会「新 hunk 用全量行、老 hunk 用截断行」算出不同的指纹。
+//   · 重命名：`git diff -M` 能识别时解析器已置 status='R' + oldPath，这里用**旧路径**再配一次指纹
+//     （否则重命名 = 旧 hunk 全消失 + 新 hunk 全新增，说明与评论全丢）。
+//   · 目标 id 上已经有数据时（理论上不该发生）→ 保留新的、丢弃老的，并记冲突；
+//     绝不覆盖用户在新锚点上刚写的东西。
+const HUNK_DATA_SECTIONS = ['hunks', 'contexts', 'threads', 'findings', 'comments', 'flowcharts'];
+
+/** hunk（或它的 diffText 字符串）→ 位置无关的内容指纹 */
+function hunkContentId(filePath, hunkOrText) {
+  const text = typeof hunkOrText === 'string'
+    ? hunkOrText
+    : String((hunkOrText && hunkOrText.diffText) || '');
+  return contentFingerprint(filePath, text.split('\n'));
+}
+
+// 变更行（只取 +/- 行，去掉前缀与行尾空白、丢掉空行）—— 合并/拆分判定用
+function changedOnlyLines(text) {
+  return String(text || '').split('\n')
+    .filter(l => l && (l[0] === '+' || l[0] === '-'))
+    .map(l => l.slice(1).replace(/\s+$/, ''))
+    .filter(l => l.length > 0);
+}
+
+/** a 是否被 b 完全包含（按重数比较，顺序无关） */
+function linesContained(a, b) {
+  if (!a.length) return false;
+  const pool = new Map();
+  for (const x of b) pool.set(x, (pool.get(x) || 0) + 1);
+  for (const x of a) {
+    const n = pool.get(x) || 0;
+    if (!n) return false;
+    pool.set(x, n - 1);
+  }
+  return true;
+}
+
+/** 重叠比例（以 a 为分母） */
+function overlapRatio(a, b) {
+  if (!a.length) return 0;
+  const pool = new Map();
+  for (const x of b) pool.set(x, (pool.get(x) || 0) + 1);
+  let hit = 0;
+  for (const x of a) {
+    const n = pool.get(x) || 0;
+    if (!n) continue;
+    hit++;
+    pool.set(x, n - 1);
+  }
+  return hit / a.length;
+}
+
+/**
+ * 把「只是搬家 / 合并 / 拆分」的老 hunk 数据迁到新 hunkId（就地改 store）。
+ * @param {object} store 评审产物（hunks/contexts/threads/findings/comments/flowcharts 均按 hunkId 索引）
+ * @param {Array} files 本轮解析出的文件（decorateHunks 之后；rename 认 status/oldPath）
+ * @returns {{moved: Array<{from:string,to:string,file:string,kind:string}>, removed: string[],
+ *            conflicts: string[], kept: Array<{from:string,file:string,ratio:number,why:string}>}}
+ *   moved = 已迁移（kind = moved/merged/split）；removed = 确实消失（调用方清理）；
+ *   conflicts = 新锚点已有数据、老数据被丢弃；kept = 有重叠但对不上，**保留数据不删**，按过时处理
+ */
+function relocateOrphans(store, files) {
+  const out = { moved: [], removed: [], conflicts: [], kept: [] };
+  if (!store || !Array.isArray(files)) return out;
+  const currentIds = new Set(hunkIdsOf(files));
+
+  // 当前 diff 的索引：指纹 → 尚未被认领的新 hunkId；以及「旧路径 → 新路径」的重命名别名
+  const index = new Map();
+  const aliasOf = new Map();      // 新路径 → 旧路径（rename）
+  const pushIndex = (fp, item) => {
+    if (!index.has(fp)) index.set(fp, []);
+    index.get(fp).push(item);
+  };
+  const cur = [];
+  for (const f of files) {
+    if (f && f.status === 'R' && f.oldPath) aliasOf.set(String(f.path), String(f.oldPath));
+    for (const h of f.hunks || []) {
+      const item = { id: h.id, file: String(f.path), oldFile: String(f.oldPath || ''), lines: changedOnlyLines(h.diffText) };
+      cur.push(item);
+      pushIndex(hunkContentId(f.path, h), item);
+      if (item.oldFile) pushIndex(hunkContentId(item.oldFile, h), item);   // 重命名：用旧路径也登记一次
+    }
+  }
+
+  // 孤儿候选 = 任一数据段里出现、但当前 diff 已没有的 id（含只有评论/发现、没有说明的改动）
+  const orphans = [];
+  const seen = new Set();
+  for (const section of HUNK_DATA_SECTIONS) {
+    for (const id of Object.keys((store && store[section]) || {})) {
+      if (seen.has(id) || currentIds.has(id)) continue;
+      seen.add(id);
+      orphans.push(id);
+    }
+  }
+  if (!orphans.length) return out;
+
+  const claimedNew = new Set();
+  const migrate = (from, to) => {
+    let conflicted = false;
+    for (const section of HUNK_DATA_SECTIONS) {
+      const bag = store[section];
+      if (!bag || bag[from] === undefined) continue;
+      if (bag[to] === undefined) bag[to] = bag[from];
+      else conflicted = true;    // 新锚点已有数据：保留新的
+      delete bag[from];
+    }
+    if (conflicted) out.conflicts.push(from + '→' + to);
+    return conflicted;
+  };
+
+  for (const from of orphans) {
+    const ctx = (store.contexts && store.contexts[from]) || null;
+    const note = (store.hunks && store.hunks[from]) || null;
+    const file = String((ctx && ctx.file) || (note && note.file) || '');
+    const text = String((ctx && ctx.diffText) || '');
+    const oldLines = changedOnlyLines(text);
+    if (!file || !text) { out.removed.push(from); continue; }
+
+    // ① 位置移动（含重命名）：指纹完全一致
+    let hit = null;
+    for (const fp of [hunkContentId(file, text)]) {
+      const list = index.get(fp) || [];
+      hit = list.find(x => !claimedNew.has(x.id) && (x.file === file || x.oldFile === file)) || null;
+      if (hit) break;
+    }
+    if (hit) {
+      claimedNew.add(hit.id);
+      migrate(from, hit.id);
+      out.moved.push({ from, to: hit.id, file, kind: 'moved' });
+      continue;
+    }
+    // 同文件候选（供下面两条规则用）
+    const sameFile = cur.filter(x => (x.file === file || x.oldFile === file) && !claimedNew.has(x.id));
+    if (!sameFile.length) { out.removed.push(from); continue; }
+
+    // ② 合并：老改动的变更行被某个新 hunk 完全包含（两旧 → 一新）
+    const mergedInto = sameFile.find(x => x.lines.length > oldLines.length && linesContained(oldLines, x.lines));
+    if (mergedInto) {
+      claimedNew.add(mergedInto.id);
+      migrate(from, mergedInto.id);
+      out.moved.push({ from, to: mergedInto.id, file, kind: 'merged' });
+      continue;
+    }
+    // ③ 拆分：某个新 hunk 的变更行被老改动完全包含（一旧 → 两新）
+    const splitInto = sameFile.find(x => x.lines.length < oldLines.length && linesContained(x.lines, oldLines));
+    if (splitInto) {
+      claimedNew.add(splitInto.id);
+      migrate(from, splitInto.id);
+      out.moved.push({ from, to: splitInto.id, file, kind: 'split' });
+      continue;
+    }
+    // ④ 改写：有重叠但对不上 → **不删数据**，交给调用方按「过时」处理（保守，用户数据不丢）
+    let best = { ratio: 0, item: null };
+    for (const x of sameFile) {
+      const r = overlapRatio(oldLines, x.lines);
+      if (r > best.ratio) best = { ratio: r, item: x };
+    }
+    if (best.ratio >= 0.5) {
+      out.kept.push({ from, file, ratio: +best.ratio.toFixed(2), why: '内容已改写但仍有重叠，保守保留旧数据' });
+      continue;
+    }
+    out.removed.push(from);
+  }
+  return out;
+}
+
 module.exports = {
   parseUnifiedDiff, decorateHunks, liteFile, hunkIdsOf, fingerprintOf, staleInfo,
+  hunkContentId, relocateOrphans, HUNK_DATA_SECTIONS,
   MAX_DIFF_LINES, BINARY_EXT_RE
 };

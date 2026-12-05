@@ -162,10 +162,18 @@ function seedDone(artifacts, diffText, modelName) {
         decorateHunks(parseUnifiedDiff(DIFF_V2)).flatMap(f => f.hunks.map(h => [h.id, 1]))
       ));
       const expectedMissing = newIds.filter(id => !seeded.ids.includes(id));
-      await R.checkAsync('C2 增量只补新出现的改动（旧的不在本次 hunkIds 里，不会被重跑）',
-        Array.isArray(targetIds) && targetIds.length > 0 &&
-        targetIds.every(id => expectedMissing.includes(id)) && !targetIds.some(id => seeded.ids.includes(id)),
-        'hunkIds=' + JSON.stringify(targetIds) + ' 期望缺失=' + JSON.stringify(expectedMissing));
+      // v2.26 口径变更（用户拍板）：不再「只补新增」，而是「明确变化的 ∪ 依赖受影响的」，且判定必须**确定性**
+      // （符号提取 + 仓库引用扫描）。本场景新增的是 drop.go 之外的独立函数 Guard()，没有任何已存在的改动
+      // 引用它、也不和它同文件 —— 所以老改动**不该**被重跑。两个方向都要卡住：
+      //   ① 明确变化的必须在清单里；② 没被影响的别被扩大（否则等于每次都全量，增量白做）。
+      const planInfo = (genJob && genJob.payload && genJob.payload.incremental) || null;
+      await R.checkAsync('C2 增量重跑清单 = 明确变化 ∪ 依赖受影响（能判出来时不扩大；判不出来才保守）',
+        Array.isArray(targetIds) && expectedMissing.every(id => targetIds.includes(id)) &&
+        !!planInfo && Array.isArray(planInfo.explain) && Array.isArray(planInfo.check) &&
+        planInfo.inconclusive === false && seeded.ids.every(id => !targetIds.includes(id)),
+        'hunkIds=' + JSON.stringify(targetIds) + ' 期望含=' + JSON.stringify(expectedMissing) +
+        ' 不该含=' + JSON.stringify(seeded.ids) +
+        ' plan=' + JSON.stringify(planInfo && { inconclusive: planInfo.inconclusive, changed: planInfo.changed, check: planInfo.check, symbols: (planInfo.symbols || []).map(x => x.name) }));
 
       await R.checkAsync('C7 AI 检查也一并触发（不是只跑说明）', !!fndJob,
         '入队=' + JSON.stringify(env.jobs.map(j => j.type)));
@@ -238,7 +246,9 @@ function seedDone(artifacts, diffText, modelName) {
     }
 
     // ===================================================================
-    // C8：自动增量与手动「重建这 N 处」用同一判定
+    // C8：页面「重建这 N 处」仍然只跑它明确点名的那几处（不被自动增量口径带跑偏）
+    //   v2.26 口径变更后，自动路径会额外带上「agent 判定受影响」的老改动；
+    //   而用户手动点「重建这 N 处」就是明确指定 —— 必须逐字按用户给的那批跑，多跑等于偷偷花他的钱。
     // ===================================================================
     {
       const env = buildEnv(DIFF_V2, REPO_DIR);
@@ -253,9 +263,66 @@ function seedDone(artifacts, diffText, modelName) {
       const files = decorateHunks(parseUnifiedDiff(DIFF_V2));
       const manualIds = staleInfo(store, files).missing.slice().sort();
 
-      await R.checkAsync('C8 自动增量补的改动 == 页面「重建这 N 处」会给的改动（同一套判定）',
-        JSON.stringify(autoIds) === JSON.stringify(manualIds),
-        'auto=' + JSON.stringify(autoIds) + ' manual=' + JSON.stringify(manualIds));
+      const trigger = require(path.join(APP, 'src/trigger/trigger'));
+      const svc = trigger.createTriggerService({
+        artifacts: env.artifacts, queue: env.queue, meta: env.meta, llm: env.llm,
+        agent: { agentToolEntries: () => [] }, kb: {}, gitlab: env.gl,
+        config: { gitlab: { publicBaseUrl: 'http://10.0.0.9:8799' } },
+        auth: { enabled: false, userOf: () => null }, site: { getDataDir: () => env.dataDir }
+      });
+      const manual = await svc.triggerExplain({
+        mr: { projectId: '7', iid: '3', instanceId: 'gli_3f2a91c4' },
+        force: true, confirmCost: true, hunkIds: manualIds
+      }, { user: null, via: 'ui', allowRepo: () => true });
+      const manualJob = manual && manual.jobId ? env.jobs.find(j => j.id === manual.jobId) : null;
+
+      await R.checkAsync('C8 手动「重建这 N 处」仍只跑点名的那几处（不被自动增量口径扩成更多）',
+        !!manualJob && JSON.stringify((manualJob.payload.hunkIds || []).slice().sort()) === JSON.stringify(manualIds) &&
+        autoIds.length >= manualIds.length,
+        'auto=' + JSON.stringify(autoIds) + ' manualIds=' + JSON.stringify(manualIds) +
+        ' 手动任务=' + JSON.stringify(manualJob && manualJob.payload.hunkIds) + ' 入队=' + JSON.stringify(env.jobs.map(j => j.type)));
+    }
+
+    // ===================================================================
+    // C10：只是行号移动（内容没变）→ 说明/评论/发现要跟着搬，绝不当「改动消失」删掉
+    //   根因：hunkId 含 hunk 头行号，文件开头插几行 → 同一文件的改动全部换 id，
+    //   旧 id 变 orphan，清理逻辑把它们连评论与发现一起删光（用户数据）。
+    // ===================================================================
+    {
+      const env = buildEnv(DIFF_V1, REPO_DIR);
+      // 造一份「上一次的 id」：内容与 DIFF_V1 完全相同，只是 hunk 头行号不同（= 前面插了几行）
+      const shiftedDiff = DIFF_V1.replace('@@ -0,0 +1,3 @@', '@@ -0,0 +6,3 @@');
+      const oldHunkIds = decorateHunks(parseUnifiedDiff(shiftedDiff)).flatMap(f => f.hunks.map(h => h.id));
+      const curIds = decorateHunks(parseUnifiedDiff(DIFF_V1)).flatMap(f => f.hunks.map(h => h.id));
+      const key = env.artifacts.storeKey('gitlab-mr:7!3', 'main', 'feature');
+      const store = {
+        repo: 'gitlab-mr:7!3', base: 'main', target: 'feature',
+        mr: { projectId: '7', iid: '3', title: 'Add drop' },
+        hunks: {}, contexts: {}, threads: {}, findings: {}, comments: {}, flowcharts: {}, md: '',
+        meta: { model: 'm', generatedAt: '2026-01-01T00:00:00Z', diffIds: oldHunkIds, diffFingerprint: null }
+      };
+      for (const old of oldHunkIds) {
+        store.hunks[old] = { file: 'drop.go', body: '**改动逻辑**：用户攒下来的说明' };
+        store.contexts[old] = { file: 'drop.go', header: '@@ -0,0 +6,3 @@', diffText: decorateHunks(parseUnifiedDiff(shiftedDiff))[0].hunks[0].diffText };
+        store.threads[old] = [{ user: 'alice', text: '我追问过' }];
+        store.findings[old] = [{ hunkId: old, severity: 'major', title: '老发现', status: 'adopted' }];
+        store.comments[old] = [{ user: 'bob', text: '行级评论' }];
+      }
+      store.meta.diffFingerprint = require(path.join(APP, 'src/core/diffparse')).fingerprintOf(oldHunkIds);
+      env.artifacts.saveReview(key, store);
+
+      env.gl._commit = 'sha7';
+      await env.call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+      const after = env.artifacts.loadReview(key);
+      await R.checkAsync('C10 行号移动（内容没变）→ 说明/追问/评论/发现迁到新锚点，一处都没丢',
+        curIds.every(id => after.hunks[id] && /用户攒下来的说明/.test(after.hunks[id].body)) &&
+        curIds.every(id => after.threads[id] && after.threads[id].length === 1 &&
+          after.findings[id] && after.findings[id].length === 1 &&
+          after.comments[id] && after.comments[id].length === 1) &&
+        oldHunkIds.every(id => !after.hunks[id]),
+        'cur=' + JSON.stringify(curIds) + ' old=' + JSON.stringify(oldHunkIds) +
+        ' 迁移后 hunks=' + JSON.stringify(Object.keys(after.hunks || {})) +
+        ' findings=' + JSON.stringify(Object.keys(after.findings || {})));
     }
   } finally {
     repo.rm();

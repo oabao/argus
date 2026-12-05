@@ -12,7 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, isSafeRef, fileLines } = require('../core/git');
-const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo } = require('../core/diffparse');
+const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo, relocateOrphans } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { asBool, rank, atLeast } = require('../core/auth');
 const {
@@ -1303,7 +1303,10 @@ function createApi(deps) {
       s.schemaVersion = llmEngine.SCHEMA_VERSION;
       s.defaultModelId = String(s.defaultModelId || '');
       s.defaultAgentId = String(s.defaultAgentId || '');
-      s.concurrency = llmEngine.clampConcurrency(s.concurrency);
+      // v2.26（T4）：回显里带上「任务内并行度」的实际值（含 intra）—— 界面要能看到
+      // 「我填了 10，实际最多 3」这件事，否则用户会以为是设置没生效。
+      s.concurrency = Object.assign(llmEngine.clampConcurrency(s.concurrency),
+        { intra: llmEngine.clampIntra((s.concurrency || {}).intra) });
       return json(res, 200, s);
     }
     if (req.method === 'POST' && pathname === '/api/settings') {
@@ -1428,7 +1431,12 @@ function createApi(deps) {
       next.genSkipNonCode = false;
 
       // ---- 5) 并发度：非法值静默夹取（性能参数，不为它报错；GET 回显实际生效值） ----
-      if (body.concurrency !== undefined) next.concurrency = llmEngine.clampConcurrency(body.concurrency);
+      // v2.26（T4）：concurrency.intra = 任务内并行度。clampConcurrency 只认 model/agent/score，
+      // 会顺手把 intra 丢掉 —— 所以这里显式分开夹取再合回去（否则用户保存一次设置就丢配置）。
+      if (body.concurrency !== undefined) {
+        const c = body.concurrency || {};
+        next.concurrency = Object.assign(llmEngine.clampConcurrency(c), { intra: llmEngine.clampIntra(c.intra) });
+      }
 
       // 前端传回掩码 Key 时保留原值（不把 *** 写进设置）——
       // 顶层字段从此只是池里单例条目的**镜像**（真值在池子里，第 2 步已经写好了）：
@@ -1900,6 +1908,10 @@ function createApi(deps) {
         // v2.23：实例信息（工具条「实例：X · 组合：Y」与「已删除（只读）」都靠它）
         instanceId: openInstId, instanceName, instanceMissing,
         stale, findings: { total: fsum.total, bySeverity: fsum.bySeverity, open: fsum.open },
+        // v2.26（§1.4）：检查结果的四态与「过时」标记 —— 界面必须能说出
+        // 「这处是本次重新检查的 / 内容未变复用 / 尚未重新验证」，不能把旧结论冒充成本轮结论。
+        findingStates: store.findingStates || {},
+        staleIds: Object.keys(store.stale || {}),
         comments: commentsSummary(store),
         stats: { files: files.length, hunks: totalHunks }
       });
@@ -2311,12 +2323,42 @@ function createApi(deps) {
         //   · orphan    —— 已消失的改动（产物里的孤儿说明要清掉）
         // 判「变了」用指纹而不是 lastCommit：GitLab 的 update 事件在改描述时 lastCommit 也不变，
         // 但更稳的判据还是 diff 内容本身（force push / 等价改写都能覆盖）。
-        const stale = staleInfo(store, files);
+        let stale = staleInfo(store, files);
         const isIncremental = stale.hasMeta;
         store.mr = mr;
+
+        // ---- v2.26（T3，优先级最高）：先认领「只是搬了家」的改动，再做任何清理 ----
+        // 事故：hunkId 含 hunk 头行号 → 文件开头插 5 行，同文件后面每处改动都换 id，旧 id 变 orphan，
+        // 下面的清理会把说明 / 追问 / 评论 / 发现一起删掉（用户数据，只在「推新提交」这条路上丢）。
+        // 修法：清理前按「文件路径 + 变更行内容」的位置无关指纹重新配对：内容没变 = 搬家（数据迁到新 id）。
+        // ⚠ 顺序不能动：必须在重建 store.contexts 之前（老改动的内容与文件名只存在老 contexts 里）。
+        const reloc = { moved: [], removed: [], conflicts: [], kept: [] };
+        if (isIncremental && stale.orphanCount) {
+          const r = relocateOrphans(store, files);
+          reloc.moved = r.moved; reloc.removed = r.removed; reloc.conflicts = r.conflicts; reloc.kept = r.kept || [];
+          // 流程图正文是独立文件（store 之外）：跟着搬一份，搬不动只影响流程图，不阻断评审
+          for (const mv of r.moved) {
+            try {
+              if (artifacts && typeof artifacts.loadFlowchartHtml === 'function') {
+                const html = artifacts.loadFlowchartHtml(key, mv.from);
+                if (html) { artifacts.saveFlowchartHtml(key, mv.to, html); artifacts.deleteFlowchartHtml(key, mv.from); }
+              }
+            } catch (e) { /* silent-ok: 流程图搬不动就退化成没有流程图，不影响说明/发现 */ }
+          }
+          if (r.conflicts.length && runlog && typeof runlog.write === 'function') {
+            try {
+              runlog.write({ kind: 'api', level: 'warn', path: '/api/webhook/gitlab', status: 200, actor: 'gitlab-webhook',
+                res: `行号迁移时新锚点已有数据，保留新的丢弃老的：${r.conflicts.slice(0, 10).join('、')}` });
+            } catch (e) { /* silent-ok: 日志失败不影响评审 */ }
+          }
+          // 迁移改变了「覆盖了几处」，必须重算，否则会把刚认领回来的当成 missing 再跑一遍
+          stale = staleInfo(store, files);
+        }
+        store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: stale.covered, at: new Date().toISOString() };
+        if (reloc.moved.length) store.stats.relocated = reloc.moved.length;
+        // contexts 按当前 diff 重建（认领迁移已在上一步做完，这里只放「本轮真存在」的锚点）
         store.contexts = {};
         for (const f of files) for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
-        store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: 0, at: new Date().toISOString() };
 
         // 已有产物，但「没有新出现的改动」→ 这次 update 只是改描述/标签，什么都不做。
         // 为什么不用 stale.changed 单独判：changed 要求**两边都有指纹**（历史产物没指纹时为 false），
@@ -2343,18 +2385,23 @@ function createApi(deps) {
           });
           return json(res, 200, { ok: true, unchanged: true, key, reason: 'diff 指纹未变' });
         }
-        // 已消失的改动：把它们的说明从产物里剪掉（与 /api/diff 剪枝同口径），否则界面会留着幽灵说明
-        if (stale.orphanCount) {
-          for (const id of stale.orphan) {
+        // 已消失的改动：把它们的说明从产物里剪掉（与 /api/diff 剪枝同口径），否则界面会留着幽灵说明。
+        // v2.26（保守口径）：只删**确实消失**的那些（reloc.removed）。凡是「有重叠但对不上」的
+        // （reloc.kept，代码被改写）一律保留数据 —— 宁可留一条过时条目，也不静默删用户的评论与发现。
+        const deadOrphanIds = isIncremental ? reloc.removed.slice() : stale.orphan.slice();
+        if (deadOrphanIds.length) {
+          for (const id of deadOrphanIds) {
             delete store.hunks[id];
             delete store.contexts[id];
             delete store.threads[id];
             if (store.findings) delete store.findings[id];
+            if (store.comments) delete store.comments[id];
+            if (store.flowcharts) delete store.flowcharts[id];
           }
         }
         await saveStore(key, store);
 
-        // 增量时只补 missing（空数组=没有新改动，说明侧可以不跑，但检查照跑）
+        // 增量时「明确变化」的改动（没有对应说明的这几处）。空数组 = 没有新改动。
         const missingIds = (isIncremental && stale.missingCount) ? stale.missing.slice() : null;
 
         // ---- 触发前的组合守卫（T07 §5）----
@@ -2407,7 +2454,8 @@ function createApi(deps) {
         const common = { mr: mrRef, confirmCost: true, via: 'webhook' };
         if (presetRef) common.preset = presetRef;
         else if (ar.mode === 'parallel') common.mode = 'parallel';
-        // 增量：只补新出现的改动（与页面「重建这 N 处」同一套 hunkIds 语义）
+        // 增量：先只带上「明确变化」的改动。真正的重跑清单要等 agent 判完影响才定（见下面 plan）——
+        // 但 poolEmpty 分支（没配组合）不叫 trigger，那里直接用这一份。
         if (missingIds && missingIds.length) common.hunkIds = missingIds;
         // v2.22.1：把 URL 参数带进 trigger —— **只在用户真的写了才带**，
         // 不写就完全不下发（trigger 的 resolveSkip 会回落全局默认，那条默认现在是空的，
@@ -2455,6 +2503,72 @@ function createApi(deps) {
           stampOwner(job.id, 'gitlab-webhook');
           jobs.push({ type: 'findings', id: job.id, key });
         } else {
+          // ---- v2.26：分集重跑（确定性影响集，零 LLM）----
+          // 用户口径：明确变化的 diff 全量重新生成说明和检查；未变动的 diff 过一遍「有没有被影响」，
+          // 有影响就重跑（保守：怀疑有影响就重跑）。影响集由 trigger.planIncremental 用
+          // 「符号提取 + 仓库引用扫描」确定性算出来，**不经过模型**（模型没仓库，会误判）。
+          //
+          // 说明与检查的边界不同（设计文档 §1.3）：
+          //   explain = 真实变化（说明只回答「这处 diff 做了什么」）
+          //   check   = 真实变化 + 依赖受影响 + 同文件其他 hunk（检查依赖整个仓库语义）
+          let incPlan = null;
+          if (isIncremental) {
+            const pr = await trigger.planIncremental({
+              mr, key,
+              hunkIds: missingIds || [],
+              moved: reloc.moved
+            });
+            if (pr && pr.ok && pr.plan) {
+              incPlan = pr.plan;
+            } else {
+              // 规划不出来（本地仓库不可用等）→ **保守全量重跑**，绝不悄悄只跑一部分：
+              // 少跑一段 = 用户拿着过期结论以为覆盖到了，比多跑几处严重。
+              incPlan = {
+                mode: 'incremental', changed: (missingIds || []).slice(),
+                explain: [], check: [], migrated: reloc.moved, symbols: [], reasons: {},
+                inconclusive: true, error: String((pr && pr.error) || '规划失败'),
+                reason: String((pr && pr.error) || '规划失败'), scan: null
+              };
+              incPlan.summary = `增量规划失败（${incPlan.reason}）：本次按全量重新生成`;
+            }
+            // 规划结果记账：产物里也留一份（事后排查「为什么这次多跑了几处」只看产物就够）
+            store.stats = Object.assign({}, store.stats, { incremental: incPlan });
+            // 过时标记（设计文档 §1.4）：影响集里的改动在重跑完成前**不得**显示成「已确认无问题」。
+            // 检查侧重新跑完写发现时会清掉这个标记（detector 落盘时带 clearStale）。
+            const checkSet = new Set(incPlan.check || []);
+            store.stale = {};
+            store.findingStates = {};
+            for (const f of files) {
+              for (const h of f.hunks || []) {
+                if (checkSet.has(h.id)) {
+                  store.stale[h.id] = {
+                    at: new Date().toISOString(),
+                    reason: '本次改动可能影响此处，正在重新检查',
+                    why: (incPlan.reasons && incPlan.reasons[h.id]) || []
+                  };
+                  store.findingStates[h.id] = 'pending';          // 尚未重新验证
+                } else {
+                  // 没进影响集：内容未变、引用扫描也没发现依赖 → 复用旧结论（如实标注复用原因）
+                  store.findingStates[h.id] = incPlan.inconclusive ? 'reused-no-dependency' : 'reused-unchanged';
+                }
+              }
+            }
+            try { await saveStore(key, store); } catch (e) { /* silent-ok: 记账失败不影响评审 */ }
+            if (incPlan.error) {
+              wpNotes.push(`本次按全量重新生成：增量影响集没能算出来（${incPlan.reason}）`);
+            }
+            common.incremental = incPlan;
+          }
+          // 两侧各自的 hunkIds（**绝不能共用一份**：说明只看真实变化，检查要走依赖闭包）。
+          // hunkIds 为空数组在 trigger 里等于「全量」，所以只有非空时才下发。
+          const explainIds = incPlan ? (incPlan.explain || []) : (missingIds || []);
+          const checkIds = incPlan ? (incPlan.check || []) : (missingIds || []);
+          const nothingToCheck = !!(incPlan && !incPlan.error && !checkIds.length);
+          const nothingToExplain = !!(incPlan && !incPlan.error && !explainIds.length);
+          if (nothingToCheck && nothingToExplain) {
+            notes.push('本次改动没有影响任何已有说明与检查，无需重新生成');
+            anyActive = true;
+          }
           // trigger 有几种「ok 但没有 jobId」的正常短路，webhook 必须如实区分：
           //   · { reused: true }        —— 这次 diff 已有说明，跳过（说明侧不重复花钱）
           //   · { activeJob: {...} }    —— 同一份评审已有任务在跑，不叠跑
@@ -2466,10 +2580,10 @@ function createApi(deps) {
             if (r && r.ok && r.activeJob) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有任务在跑（${r.activeJob.id}）`); anyActive = true; return; }
             failures.push({ type, error: (r && r.error) || '入队失败' });
           };
-          // 增量且没有新增改动 → 说明侧不必跑（检查仍要跑：代码可能只是「改内容」而非「加改动」）
-          const needExplain = wantExplain && !(missingIds && missingIds.length === 0);
-          if (needExplain) take('generate', await trigger.triggerExplain(Object.assign({ force: true }, common), webhookCtx));
-          take('findings', await trigger.triggerFindings(Object.assign({ force: true }, common), webhookCtx));
+          const explainBody = Object.assign({ force: true }, common, explainIds.length ? { hunkIds: explainIds.slice() } : {});
+          const findingsBody = Object.assign({ force: true }, common, checkIds.length ? { hunkIds: checkIds.slice() } : {});
+          if (wantExplain && !nothingToExplain) take('generate', await trigger.triggerExplain(explainBody, webhookCtx));
+          if (!nothingToCheck) take('findings', await trigger.triggerFindings(findingsBody, webhookCtx));
         }
         // 判定失败的标准是「**确实失败了**」（failures 非空），而不是「没有新任务」：
         // 说明被复用、检查已在跑都会得到 0 个新任务，但那是正常结果，不该报错、更不该改评论。
@@ -2713,7 +2827,18 @@ function createApi(deps) {
       // v2.6.33（加固 1）：剪掉「幽灵条目」——重建 contexts 后，不在本轮 alive 集合里的
       // 说明/发现/评论/问答/流程图一并清除（语义对齐 explainer 的孤儿清理：删条目 +
       // deleteFlowchartHtml），让已消失改动的发现/评论不再计入统计。
+      // v2.26（T3）：清理之前先按「内容指纹」把只是行号移动的改动认领回来 —— 否则
+      // 「在文件开头插 5 行」会让整份产物里的说明/评论/发现被这里一次性删光（用户数据）。
       {
+        const reloc = relocateOrphans(store, files);
+        for (const mv of reloc.moved) {
+          try {
+            if (artifacts && typeof artifacts.loadFlowchartHtml === 'function') {
+              const html = artifacts.loadFlowchartHtml(key, mv.from);
+              if (html) { artifacts.saveFlowchartHtml(key, mv.to, html); artifacts.deleteFlowchartHtml(key, mv.from); }
+            }
+          } catch (e) { /* silent-ok: 流程图搬不动只影响流程图 */ }
+        }
         const alive = new Set(Object.keys(store.contexts));
         for (const id of Object.keys(store.hunks || {})) if (!alive.has(id)) delete store.hunks[id];
         for (const id of Object.keys(store.findings || {})) if (!alive.has(id)) delete store.findings[id];
@@ -2750,6 +2875,10 @@ function createApi(deps) {
         hasStore: !!store, hasReview,
         meta: store.meta || null,
         stale, findings: { total: fsum.total, bySeverity: fsum.bySeverity, open: fsum.open },
+        // v2.26（§1.4）：检查结果的四态与「过时」标记 —— 界面必须能说出
+        // 「这处是本次重新检查的 / 内容未变复用 / 尚未重新验证」，不能把旧结论冒充成本轮结论。
+        findingStates: store.findingStates || {},
+        staleIds: Object.keys(store.stale || {}),
         comments: commentsSummary(store),
         stats: { files: files.length, hunks: stale.total }
       });

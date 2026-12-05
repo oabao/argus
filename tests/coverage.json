@@ -482,6 +482,18 @@
       ]
     },
     {
+      "id": "EX-02",
+      "area": "AI说明",
+      "title": "并行度配置不设业务上限（分布式部署要能调上去），空串回落默认",
+      "type": "易用性",
+      "priority": "P1",
+      "status": "covered",
+      "note": "v2.26 用户拍板：原来 CONCURRENCY_RANGE 把并发锁死在 model[1,10]/agent[1,4]/score[1,10]，前端输入框也有 max；分布式部署时单机上限是错的约束，已全部去掉，只保下限 1 + 防 1e9 的兜底 1000。顺带修了一个真缺陷：clampInt 原来直接把空串 Number('') 当 0 → 夹成并发 1，于是 yaml 里 `model:` 留空会让整份评审慢到没法用且看不出原因，现在空串回落默认值。",
+      "cases": [
+        "app/test/concurrency_no_cap_test.js"
+      ]
+    },
+    {
       "id": "JR-07",
       "area": "走读旅程",
       "title": "人工顺序（拖动）+ 覆盖确认 + 位置记忆",
@@ -4228,6 +4240,45 @@
       "cases": [
         "tests/checks/c52-journey-mr.js",
         "app/test/journey_mr_test.js"
+      ]
+    },
+    {
+      "id": "EXP-22",
+      "area": "AI 说明",
+      "title": "增量重生成：明确变化的全量重跑；未变动的由确定性影响集判定（保守：怀疑就算受影响）；影响集标为过时",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.26 用户口径（拍板）：明确变化的 diff 全量重新生成说明和检查；未变动的 diff 过一遍本次改动对其有没有影响，有影响就重跑，采用保守逻辑；不要异步，先把影响集标为过时再全部重跑（宁愿看不到，也不要看到错的）。实现：① 位置无关指纹迁移（contentFingerprint + relocateOrphans）消灭假变化，覆盖行号移动/合并/拆分/重命名，改写则保留数据不删；② 零 LLM 静态分析（engine/impact）：从 diff 提取符号（函数/类/字段/配置键/环境变量/API 路径/表名/事件名/模块）→ 扫仓库找引用 → 命中进影响集；③ 说明重跑集 = 真实变化，检查重跑集 = 真实变化 + 依赖受影响 + 同文件其他（两侧边界不同，绝不合成一个）；④ 影响集写 store.stale 标过时、findingStates 记四态，检查成功才摘标记。判不出来（提不到符号 / 全局型符号搜不到引用 / 仓库扫不完 / 仓库不可读）一律保守扩大并写原因。验收点见 tests/acceptance/incremental-regen.md",
+      "cases": [
+        "app/test/incremental_regen_test.js",
+        "tests/checks/c34-mr-incremental.js"
+      ]
+    },
+    {
+      "id": "GL-17",
+      "area": "GitLab",
+      "title": "推新提交后只重跑该重跑的：确定性影响集 + 行号移动不删评论/发现 + 检查与说明分集",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.26：webhook 增量路径接上计划书（planIncremental）。此前 ① 说明侧只按 hunkId 判增量（内容没变只是行号变了被当成新改动重跑，真被影响的老改动从不重跑）；② 检查侧连 hunkIds 入参都没有，永远全量；③ orphan 清理连带删 threads/findings/comments（用户实测：文件开头插 5 行 → 同一文件 0/2 处说明幸存）。现在：指纹迁移先认领搬家（配不上才删、有重叠则保留）、静态分析算影响集（零 LLM）、说明与检查各跑各的重跑集。c34 的 C2/C8 锁重跑清单口径与手动入口不被扩，C10 端到端锁「行号移动不丢数据」",
+      "cases": [
+        "tests/checks/c34-mr-incremental.js",
+        "app/test/incremental_regen_test.js"
+      ]
+    },
+    {
+      "id": "CTRL-05",
+      "area": "并发与任务控制",
+      "title": "任务内并行度：全局是天花板、不设业务上限、只有一处配置；并发下不串、单点失败不拖垮、取消能及时生效",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.26 用户口径：所有 diff 的所有任务原来都是串行的，需要任务内部并行且可配；在不超过全局并行度的基础上尽量跑满；并行度是**全局默认参数**，不按仓库/任务覆盖；不设配置上限（后续可能分布式部署），只保下限 1。实现：settings.concurrency.intra（model/agent/score）→ 生效值 = min(任务内, 全局)，文件级 = min(生效 model, 生效 agent)；explainer/detector 外层逐文件循环改有界并发池（core/pool，唯一实现），入口读一次；runConfig 记 {global,intra,effective,fileLimit}；intra=1 时完全退化为串行。验收点见 tests/acceptance/intra-concurrency.md",
+      "cases": [
+        "app/test/intra_concurrency_test.js",
+        "app/test/concurrency_test.js"
       ]
     }
   ]

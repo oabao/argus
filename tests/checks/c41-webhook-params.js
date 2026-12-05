@@ -162,8 +162,12 @@ const EV = (action) => ({
       /Webhook 地址生成器/.test(page) && /把 token 从地址里删掉/.test(page), '生成器文案缺失');
 
     // ---------- 接线：参数确实被透传到 trigger（静态审计，防「解析了但没用」） ----------
+    // 窗口口径（v2.26）：原来写死 14000 字符，注释一长就把后面的「common.xxx =」挤出窗口，
+    // 于是用例红在「没有透传」这种假原因上（真实原因是被窗口截掉了）。改成切到下一个路由为止。
     const api = fs.readFileSync(path.join(APP, 'src/http/api.js'), 'utf8');
-    const body = api.slice(api.indexOf("pathname === '/api/webhook/gitlab'"), api.indexOf("pathname === '/api/webhook/gitlab'") + 14000);
+    const from = api.indexOf("pathname === '/api/webhook/gitlab'");
+    const nextRoute = api.indexOf('pathname === ', from + 10);
+    const body = api.slice(from, nextRoute > from ? nextRoute : from + 30000);
     for (const k of ['skipDirs', 'skipNonCode', 'autoCritic', 'flowchart', 'journey']) {
       await R.checkAsync(`接线：webhook 把 ${k} 透传给 trigger`, new RegExp('common\\.' + k + ' =').test(body), '没有透传');
     }

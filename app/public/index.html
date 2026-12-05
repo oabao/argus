@@ -605,6 +605,23 @@
         <span class="cg-h">默认 4。不设上限：择优时每份候选各打一次分，这里调大收益最明显</span>
       </div>
       <div style="margin-top:8px"><button id="btnConcReset" class="mini" type="button">恢复默认（3 / 2 / 4）</button></div>
+      <h5 class="adv-h" style="margin-top:16px">任务内并行度（一次评审同时处理几个文件）</h5>
+      <p class="hint" style="margin-top:0">上面那三个是<b>整个进程共享的上限</b>；这里是<b>单个评审任务内</b>最多同时处理几个文件。
+        实际生效 = 两者取小（配得比上面大也不会突破上限）。设成 1 = 与以前一样逐文件串行。</p>
+      <div class="conc-grid">
+        <span class="cg-l">同时处理几个<b>文件（模型通道）</b></span>
+        <input id="setConcIntraModel" type="number" min="1" step="1" placeholder="3">
+        <span class="cg-h">默认 3，不设上限（只保下限 1）</span>
+        <span class="cg-l">同时处理几个<b>文件（Agent 通道）</b></span>
+        <input id="setConcIntraAgent" type="number" min="1" step="1" placeholder="2">
+        <span class="cg-h">默认 2，不设上限。本机 CLI 是单进程，压太狠只会在本机排队</span>
+        <span class="cg-l">同时打几个<b>分</b></span>
+        <input id="setConcIntraScore" type="number" min="1" step="1" placeholder="4">
+        <span class="cg-h">默认 4，不设上限</span>
+      </div>
+      <p class="hint" style="margin-bottom:0">文件级实际并发取「模型通道」与「Agent 通道」的较小值 ——
+        一个文件可能既跑模型又跑 agent，超过任一通道的预算都只是让自己排队。
+        这里是<b>全局默认参数</b>：不按仓库、不按任务单独配置（先简单实现一把）。</p>
       <p class="hint" style="margin-bottom:0"><b>这里配的是「一个任务内最多同时跑几路」。</b>整个进程还有一道总闸（部署配置 <code>gate.llm</code> / <code>gate.agent</code>，默认 8 路），
         所有任务的在飞请求加起来不会超过它 —— 平台会同时跑多个评审任务，没有这道总闸，任务数 × 这里调的并发会相乘失控。
         想让整体更快，需要同时调大总闸（改部署配置后重启）和这里。</p>

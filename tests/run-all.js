@@ -70,8 +70,16 @@ const LEGACY = [
   // v2.25（AI 协作契约 §3.4）：说明择优硬门槛 —— 被推翻的候选不得当选、
   // 全部不合格时如实标 gatePassed=false；并锁定 PICK_SYSTEM 不得声称能读仓库（防编造命令输出）
   'explainpick_gate_test.js',
+  // v2.26：并行度不设业务上限（分布式部署要能调上去）+ 空串回落默认
+  // （yaml 里 `model:` 留空曾变成并发 1，整份评审慢到没法用且看不出原因）
+  'concurrency_no_cap_test.js',
   // v2.25：MR 评审的走读旅程 —— agent 读的必须是「该 MR 的源码版本」（临时检出），不动用户工作区
-  'journey_mr_test.js'
+  'journey_mr_test.js',
+  // v2.26：增量重生成（确定性影响集：指纹迁移 + 符号/引用扫描；说明与检查边界不同；
+  // 过时标记与四态；检查侧增量不许连带删别处的发现）
+  'incremental_regen_test.js',
+  // v2.26：任务内并行度（全局是天花板 / 不设业务上限 / 只有一处配置 / 并发下不串、不拖垮、能取消）
+  'intra_concurrency_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

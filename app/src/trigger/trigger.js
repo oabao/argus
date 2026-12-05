@@ -36,8 +36,8 @@ const { defaultDataDir } = require('../core/site');
 const { dirState } = require('../core/fs');
 const engineTools = require('../engine/tools');
 const explainpick = require('../engine/explainpick');
-// v2.26（增量重生成 T1）：未变动的改动要不要重跑，交给 agent 一次判一批
-const { createImpactJudge, buildPlan, summarize } = require('../engine/impact');
+// v2.26（增量重生成）：零 LLM 的确定性影响集（符号提取 + 仓库引用扫描）
+const { analyzeImpact, buildPlan, summarize } = require('../engine/impact');
 // v2.18：评审组合（纯逻辑层：解析 / 校验 / 推导 / 展开，零 IO）
 const presetCore = require('../core/presets');
 const { createIdempotency } = require('./idem');
@@ -465,6 +465,9 @@ function createTriggerService(deps) {
       backgroundFromDescription: !!o.backgroundFromDescription,
       tools
     };
+    // v2.26（T4）：任务内并行度的三个数（全局 / 任务内 / 实际生效）如实记进快照 ——
+    // 事后排查「这次为什么只跑了 2 路」时，不需要再去猜当时的设置。
+    if (o.concurrency) snap.concurrency = o.concurrency;
     // v2.18：组合身份只在**有组合**时出现 —— 无 preset 的老快照字段逐字不变（老客户端/历史页无感）。
     // 只记 id/name/scope，不存展开快照用于复现（用户决策 1）；组合被删时历史按 name 显示「X（已删除）」。
     if (o.preset) {
@@ -650,23 +653,23 @@ function createTriggerService(deps) {
   }
 
   // =========================================================================
-  // v2.26：增量重跑规划（T1）—— 「明确变化的」+「agent 判定受影响的老改动」
+  // v2.26：增量重跑规划 —— 「明确变化的」+「依赖受影响的」（确定性，零 LLM）
   // =========================================================================
-  // 为什么放在 trigger 而不是各调用方：hunkIds 是**两侧共用**的（说明 + 检查必须跑同一批），
-  // 而它要靠本地仓库的真实 diff 与 agent 深读才能算出来。放在这里，webhook / UI / MCP
-  // 谁调用都只有一份实现；让 api.js 自己算一套必然与引擎口径漂移。
+  // 为什么放在 trigger：hunkIds 是**两侧共用**的输入，而它要靠本地仓库的真实 diff 才能算出来。
+  // 放在这里，webhook / UI / MCP 谁调用都只有一份实现；让 api.js 自己算一套必然与引擎口径漂移。
   //
-  // 一次调用只判一批（成本约束）：候选是一批拼好的材料，一次 agent 调用换一份 JSON，
-  // 不逐处调用（100 处 = 100 次 × 20~45 秒，不可接受）。agent 不可用时**全部视为受影响**，
-  // 并如实把原因记进 plan（用户得知道这次是全量重跑）。
-  const impactJudge = createImpactJudge({ agent, runlog: deps.runlog });
-
+  // 口径（设计文档 §1.3）：说明与检查的边界**不同**。
+  //   · 说明只回答「这处 diff 做了什么」→ 内容没变通常仍成立 → explain = 真实变化
+  //   · 检查回答「在当前仓库状态下有没有问题」→ 依赖整个仓库语义
+  //     → check = 真实变化 + 依赖受影响 + 同文件其他 hunk
+  // 所以这里返回两个集合，绝不合成一个。
+  //
+  // 判不出来时（提取不到符号 / 仓库扫不完 / 全局型符号找不到引用）一律**保守扩大**，
+  // 并在 plan.reason 里写清原因 —— 用户要知道「为什么这次多跑了几处」。
   /**
-   * 算出「本次要重跑哪些 hunk」。
-   * @param {{repo?:string, base?:string, target?:string, mr?:object, hunkIds?:string[],
-   *          moved?:Array}} input
-   *        hunkIds = 明确变化的改动（没有说明的那几处）；其余当前 hunk 视为「内容未变」
-   *        moved   = 只是行号/位置变化、已按内容认领的处数（只用于进度与记账）
+   * @param {{repo?:string, base?:string, target?:string, mr?:object, hunkIds?:string[], moved?:Array}} input
+   *        hunkIds = 明确变化的改动；其余当前 hunk 视为「内容未变」的候选
+   *        moved   = 只是行号变化、已按内容认领的处数（只用于进度与记账）
    * @returns {Promise<{ok:boolean, plan?:object, error?:string}>}
    */
   async function planIncremental(input) {
@@ -696,25 +699,17 @@ function createTriggerService(deps) {
     }
     const known = new Set(allHunks.map(x => x.id));
     const changed = changedIn.filter(id => known.has(id));
-    const changedSet = new Set(changed);
-    const unchangedItems = allHunks.filter(x => !changedSet.has(x.id));
-    const changedItems = allHunks.filter(x => changedSet.has(x.id));
-
-    const judged = await impactJudge.judge({
-      repoPath: localRepo,
-      changed: changedItems,
-      candidates: unchangedItems
-    });
+    const analysis = analyzeImpact({ hunks: allHunks, changedIds: changed, repoPath: localRepo });
     const plan = buildPlan({
       changed,
-      unchanged: unchangedItems.map(x => x.id),
-      affected: judged.affected,
-      judged: judged.ok && !judged.degraded,
-      degraded: judged.degraded,
-      reason: judged.reason,
-      skipped: judged.skipped,
-      why: judged.why,
-      moved: body.moved || []
+      explain: analysis.explain,
+      check: analysis.check,
+      migrated: body.moved || [],
+      symbols: analysis.symbols,
+      reasons: analysis.reasons,
+      inconclusive: analysis.inconclusive,
+      reason: analysis.reason,
+      scan: analysis.scan
     });
     return { ok: true, plan };
   }
@@ -934,6 +929,9 @@ function createTriggerService(deps) {
     const runConfig = buildRunConfigSnapshot(payload, {
       kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap,
       mr: storeMr, backgroundFromDescription,
+      // v2.26（T4）：任务内并行度的三个数（全局/任务内/生效）——
+      // 读不到（老装配 / 单测注入的 llm 没这个方法）就不记，老快照字段逐字不变。
+      concurrency: (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null,
       // v2.18：只记组合身份（id/name/scope），不存展开快照用于复现（用户决策 1）；
       // 说明侧被截断时额外记 {total,used}，历史里能查到「当时只用了前 3 个」
       preset: presetMeta, presetTruncated
@@ -1131,7 +1129,7 @@ function createTriggerService(deps) {
 
     const payload = {
       repo: localRepo || null, base: localBase, target: localTarget, key: expectKey,
-      paths: paths || null, hunkIds: hunkIds || null, useKb: !!useKb,
+      paths: paths || null, useKb: !!useKb,
       mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
       tools: checkIds ? { check: checkIds } : null,
       autoVerify: !!autoVerify,
@@ -1149,6 +1147,8 @@ function createTriggerService(deps) {
     // v2.18：仲裁开关只在**有组合时**才进 payload（保持老 payload 形状逐字不变）。
     // detector 的判定：payload.arbitrator 存在 → 组合说了算；不存在 → 读全局 settings（老行为）。
     if (presetArbitrator !== null) payload.arbitrator = presetArbitrator;
+    // v2.26（T2）：增量时只检查这一批改动；不传就是全量（老 payload 形状因此逐字不变）
+    if (hunkIds && hunkIds.length) payload.hunkIds = hunkIds;
     // v2.19（T02）：仲裁者（工具 id）与会话复用同样是组合属性，一起透传。
     if (presetArbitratorTool !== null) payload.arbitratorTool = presetArbitratorTool;
     if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
@@ -1165,6 +1165,7 @@ function createTriggerService(deps) {
       pickedCheck, models: checkIds ? null : models, agentRunners: checkIds ? null : agentRunners,
       intentInput, kbBranchMap,
       mr: storeMr, backgroundFromDescription,
+      concurrency: (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null,
       preset: presetMeta
     });
     await appendRun(expectKey, { jobId: job.id, runConfig, mr: storeMr });

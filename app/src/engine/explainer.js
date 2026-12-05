@@ -238,6 +238,17 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
   if (p.base != null) latest.base = p.base;
   if (p.target != null) latest.target = p.target;
   if (!latest.flowcharts) latest.flowcharts = {}; // ensureStoreShape 只兜底 v2 契约字段，flowcharts 在此补
+  // v2.26（增量重生成 §1.4）：产物「过时状态」的维护点都在这里 ——
+  //   · clearStale：本轮真的重新检查过的锚点，清掉「过时/正在重新检查」标记；
+  //   · findingStates：检查结果的四态（fresh / reused-unchanged / reused-no-dependency / pending）。
+  // 放在 mergeSave 里（而不是各调用方自己抢着写），是因为产物写入本来就串行在这一层。
+  if (p.clearStale) {
+    if (latest.stale) for (const id of p.clearStale) delete latest.stale[id];
+    if (latest.stale && !Object.keys(latest.stale).length) latest.stale = {};
+  }
+  if (p.findingStates && typeof p.findingStates === 'object') {
+    latest.findingStates = Object.assign(latest.findingStates || {}, p.findingStates);
+  }
   // 有意删除（如「清理已消失锚点」的删除语义）：先删，再叠加本次产出
   for (const id of p.removeHunkIds || []) { delete latest.hunks[id]; delete latest.contexts[id]; }
   for (const id of p.removeFindingIds || []) delete latest.findings[id];
@@ -384,21 +395,9 @@ function createExplainer(deps) {
   // 极简并发池（零依赖）：按 limit 路同时跑 fn，**结果顺序与输入下标一一对应**。
   // 为什么必须保序：择优的「同分取先生成器」是 explainpick.pickBest 的既定口径，
   // 谁先返回就排前面会让同一份输入在不同网络条件下选出不同答案（不可复现）。
-  async function poolMap(items, limit, fn) {
-    const list = items || [];
-    const cap = Math.max(1, Math.min(Number(limit) || 1, list.length || 1));
-    const out = new Array(list.length);
-    let next = 0;
-    const worker = async () => {
-      while (true) {
-        const i = next++;
-        if (i >= list.length) return;
-        out[i] = await fn(list[i], i);
-      }
-    };
-    await Promise.all(Array.from({ length: cap }, worker));
-    return out;
-  }
+  // v2.26（T4）：并发池改为 core/pool 的唯一实现（说明/检查两侧共用一份，
+  // 避免「一份能及时取消、另一份不能」这种只能靠猜的漂移）。
+  const poolMap = require('../core/pool').poolMap;
 
   // 多生成器择优（本文件的逐处生成 + 打分）
   // 返回 null = 所有生成器都失败（交给调用方走旧的「整文件失败 → 退回模型/降级」路径）。
@@ -715,6 +714,14 @@ function createExplainer(deps) {
         + '：逐处各写一份，按事实核查择优');
     }
 
+    // v2.26（增量重生成 T4）：先说清这次是「全量」还是「增量」、为什么重跑这几处。
+    // 用户看不到这句就只能猜「怎么又跑了一遍 / 怎么没跑」。
+    if (payload.incremental) {
+      try {
+        const { summarize } = require('./impact');   // 惰性：impact 也在惰性引用本模块的解析器
+        ctx.report(String(payload.incremental.summary || summarize(payload.incremental)));
+      } catch (e) { /* silent-ok: 文案拼不出来不影响生成 */ }
+    }
     const files = deriveFiles(payload, ctx);
     if (!files.length) {
       // v2.6.32：全是二进制/纯模式变更时，说「已经不存在了」会误导用户
@@ -726,9 +733,29 @@ function createExplainer(deps) {
     payload.remaining = files.map(f => f.path);
     ctx.touch();
 
-    for (let i = 0; i < files.length; i++) {
-      if (ctx.isCanceled()) { ctx.report(`已取消：剩余 ${files.length - i} 个文件未处理，可重新发起续跑`); return; }
-      const f = files[i];
+    // v2.26（T4）：**任务入口读一次**任务内并行度（v2.20 T06 口径：不在循环里重读设置）。
+    // 读不到（老装配 / 单测注入的 llm 没这个方法）→ 1 = 逐文件串行（老行为）。
+    const intra = (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null;
+    const outerLimit = Math.max(1, Number(intra && intra.fileLimit) || 1);
+    if (intra && outerLimit > 1) {
+      ctx.report(`任务内并行度 ${outerLimit} 路（任务内 ${intra.intra.model}/${intra.intra.agent} · ` +
+        `全局 ${intra.global.model}/${intra.global.agent} → 生效 ${intra.effective.model}/${intra.effective.agent}）`);
+    }
+    if (typeof job === 'object' && job && intra) job.concurrency = intra;
+
+    // v2.26（T4）：外层逐文件循环 → 有界并发池（设计文档 §2.4）。
+    // 四条保证：产物写入走 mergeSave（key 级串行锁已有）；进度谁先完成谁先说；
+    // 取消用停止标记（不再取新文件，在飞调用跑完即止）；单文件失败只计一次失败、不拖垮整体。
+    // limit=1 时完全退化成旧的串行行为（P1 验收）。
+    const donePaths = new Set();
+    let canceled = false;
+    const workerOf = async (f, i) => {
+      if (canceled) return;
+      if (ctx.isCanceled()) {
+        canceled = true;
+        ctx.report(`已取消：剩余 ${files.length - donePaths.size} 个文件未处理，可重新发起续跑`);
+        return;
+      }
       const tFile = Date.now();
       ctx.report(`(${i + 1}/${files.length}) 解读 ${f.path} …${multi ? `（多生成器择优：${gens.length} 个）` : (viaAgent ? '（本地 agent 深读仓库）' : '')}`);
       const diffAll = f.hunks.map(h => h.diffText).join('\n');
@@ -983,9 +1010,13 @@ function createExplainer(deps) {
         ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续生成后面的文件`);
       }
       // 断点续跑：完成一个文件就更新剩余清单并落盘
-      payload.remaining = files.slice(i + 1).map(x => x.path);
+      donePaths.add(f.path);
+      payload.remaining = files.filter(x => !donePaths.has(x.path)).map(x => x.path);
       ctx.touch();
-    }
+    };
+    await poolMap(files, outerLimit, workerOf);
+    // 取消与旧行为一致：不再写结尾汇总（已逐文件落盘的结果保留）
+    if (canceled) return;
 
     // 当前完整 diff 指纹：下次打开时判断「生成之后代码有没有变」
     let allIds = [];

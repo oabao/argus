@@ -23,6 +23,7 @@ const { ensureStoreShape, validateFindings, findingsSummary } = require('../core
 const { filterFiles, skipNote } = require('../core/pathfilter');
 const { materializeAgentCtx } = require('./agentctx');
 const { hunkBlock, mergeSave } = require('./explainer');
+const { poolMap } = require('../core/pool');   // v2.26（T4）：有界并发池（唯一实现）
 const worktree = require('../core/worktree');
 const engineTools = require('./tools');
 
@@ -298,6 +299,14 @@ function createDetector(deps) {
     }
     let files = decorateHunks(parseUnifiedDiff(diffText));
     if (payload.paths && payload.paths.length) files = files.filter(f => payload.paths.includes(f.path));
+    // v2.26（增量重生成 T2）：检查侧支持只跑一批改动（与说明侧 payload.hunkIds 同一语义）。
+    // 增量时这批 id = 「明确变化的」∪「agent 判定受影响的老改动」，两侧必须是同一份 —— 否则
+    // 会出现「说明说这处变了、检查还按旧代码给结论」的错位。
+    if (payload.hunkIds && payload.hunkIds.length) {
+      const wantIds = new Set(payload.hunkIds);
+      files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => wantIds.has(h.id)) }))
+        .filter(f => f.hunks.length);
+    }
     // v2.9.0：目录/非代码文档过滤（与说明生成同口径）；payload 未带则不过滤
     if (payload.skipNonCode || (payload.skipDirs && payload.skipDirs.length)) {
       const fr = filterFiles(files, payload);
@@ -737,6 +746,14 @@ function createDetector(deps) {
       ctx.report(`已启用 LLM 仲裁去重（近似重复将由「${(arbiter && arbiter.label) || '默认工具'}」终审合并）`);
     }
 
+    // v2.26（增量重生成 T4）：先说清这次是「全量」还是「增量」、为什么重跑这几处。
+    // 用户看不到这句就只能猜「怎么又跑了一遍 / 怎么没跑」。
+    if (payload.incremental) {
+      try {
+        const { summarize } = require('./impact');   // 惰性：与 impact→detector 的惰性依赖对称
+        ctx.report(String(payload.incremental.summary || summarize(payload.incremental)));
+      } catch (e) { /* silent-ok: 文案拼不出来不影响检查 */ }
+    }
     const files = deriveFiles(payload, ctx);
     if (!files.length) {
       // v2.6.32：全是二进制/纯模式变更时，「已经不存在了」会误导用户
@@ -744,6 +761,18 @@ function createDetector(deps) {
         ? `这些改动只有二进制/纯模式变更（${files.skippedCount} 个文件），没有可检查的代码内容`
         : '这些改动已经不存在了（或已全部完成），无需检查');
       return;
+    }
+    // v2.26（T4）：**任务入口读一次**任务内并行度（沿用 v2.20 T06 口径：不在循环里重读设置，
+    // 否则任务跑一半用户改设置会让同一个 job 的并发度中途变化，事后无法复现）。
+    // 读不到（老装配 / 单测注入的 llm 没这个方法）→ 1 = 完全退化成逐文件串行（老行为）。
+    const intra = (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null;
+    const outerLimit = Math.max(1, Number(intra && intra.fileLimit) || 1);
+    if (intra) {
+      job.concurrency = intra;
+      if (outerLimit > 1) {
+        ctx.report(`任务内并行度 ${outerLimit} 路（任务内 ${intra.intra.model}/${intra.intra.agent} · ` +
+          `全局 ${intra.global.model}/${intra.global.agent} → 生效 ${intra.effective.model}/${intra.effective.agent}）`);
+      }
     }
     // v2.10.0：把意图挂到每个文件对象上（buildPrompt 读取；detectBatched 的浅拷贝会一起带上）
     if (intent) files.forEach(f => { f.intent = intent; f.intentFile = intentFile; });
@@ -811,14 +840,24 @@ function createDetector(deps) {
       if (filePath) fileFailures.push({ path: filePath, reasons: texts });
     }
 
-    for (let i = 0; i < files.length; i++) {
+    // v2.26（T4）：外层逐文件循环 → 有界并发池。
+    // 并发下的四条保证（设计文档 §2.4）：
+    //   ① 产物写入走 mergeSave（key 级串行锁，已有）；
+    //   ② 进度按「谁先完成谁先说」如实上报（不假装有序，也不丢行）；
+    //   ③ 取消用停止标记：**不再取新文件**，在飞的调用跑完即止（不会等全部文件）；
+    //   ④ 单文件失败只计一次失败（既有 fileErr/failCount 语义），不影响其它文件。
+    const donePaths = new Set();
+    let canceled = false;
+    const workerOf = async (f, i) => {
+      if (canceled) return;
       if (ctx.isCanceled()) {
+        canceled = true;
         // v2.16.0：中途取消也要把已发生的失败回给前端（否则契约字段缺失，界面回退成「未发现问题」）
         job.failedPaths = failedPaths;
         // unchecked = 本次压根没跑到的文件数（i = 已处理完的文件数）—— 当场路径也能说准「还有几个没检查到」，
         // 不必等刷新后才从 meta 拿到精确值。放在 failureSummary 里是因为 /api/job 对它整包透出（无需改白名单）。
         job.failureSummary = {
-          total: files.length, failed: failCount, unchecked: files.length - i, reasons: reasonsNow()
+          total: files.length, failed: failCount, unchecked: files.length - donePaths.size, reasons: reasonsNow()
         };
         // 同步落盘：前端会用 meta.findingsFailures 水合「刷新后的失败面板」，
         // 取消时不写就会留下上一轮的旧记录（甚至是被这次取消推翻的「全成功」）。
@@ -831,7 +870,7 @@ function createDetector(deps) {
               total: files.length,
               failed: failCount,
               canceled: true,
-              unchecked: files.length - i,
+              unchecked: files.length - donePaths.size,
               reasons: reasonsNow(),
               files: fileFailures.slice(0, 300)
             }
@@ -839,10 +878,9 @@ function createDetector(deps) {
         } catch (e) {
           console.error('[argus][save-failed]', key, 'cancel-meta', e.message);
         }
-        ctx.report(`已取消：剩余 ${files.length - i} 个文件未检查，可重新发起续跑`);
+        ctx.report(`已取消：剩余 ${files.length - donePaths.size} 个文件未检查，可重新发起续跑`);
         return;
       }
-      const f = files[i];
       ctx.report(`(${i + 1}/${files.length}) 检查 ${f.path} …`);
       let fileFindings = null; // 该文件本轮最终发现；null = 检查没成功（旧发现不动）
       try {
@@ -920,22 +958,33 @@ function createDetector(deps) {
           repo: repo ? path.resolve(repo) : '', base, target,
           storeRepo: payload.storeRepo, mr: payload.mr,   // MR 产物身份（新建时也要挂对，见 explainer._mergeSave）
           contexts,
-          ...(fileFindings ? { removeFindingIds: f.hunks.map(h => h.id), findings: fileFindings } : {})
+          ...(fileFindings ? { removeFindingIds: f.hunks.map(h => h.id), findings: fileFindings } : {}),
+          // v2.26（§1.4）：检查成功跑完的锚点才能摘掉「过时」标记、标成本轮重新检查。
+          // 文件级失败时 fileFindings 为 null → 不摘标记（旧结论仍然不作数，界面继续显示「尚未重新验证」）。
+          ...(fileFindings ? { clearStale: f.hunks.map(h => h.id), findingStates: Object.fromEntries(f.hunks.map(h => [h.id, 'fresh'])) } : {})
         });
       } catch (e) {
         // v2.6.32：落盘失败不能只在界面进度里留一行（进程无人看时等于不可观测）
         console.error('[argus][save-failed]', key, f.path, e.message);
         ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续检查后面的文件`);
       }
-      payload.remaining = files.slice(i + 1).map(x => x.path);
+      donePaths.add(f.path);
+      payload.remaining = files.filter(x => !donePaths.has(x.path)).map(x => x.path);
       ctx.touch();
-    }
+    };
+    await poolMap(files, outerLimit, workerOf);
+    // 取消发生在 worker 内：与旧行为一致，取消后不再写结尾汇总（已写过的逐文件结果保留）
+    if (canceled) return;
 
     // 清理已消失 hunk 的发现（GitLab MR 模式以本轮解析到的 hunk 为准）。
     // 以「最新 store ∪ 本地视图」为准：合并式落盘下 latest 可能含本轮之外的写入。
     let alive = new Set();
     try {
-      alive = new Set(deriveFiles({ ...payload, remaining: null, paths: payload.paths }).flatMap(f => f.hunks.map(h => h.id)));
+      // v2.26（T2 必读）：算「还活着」的锚点必须用**全量 diff**，绝不能带上本轮的 hunkIds ——
+      // 带上就等于「本轮没检查的那些改动都算死了」，下面一句会把它们的发现全删掉
+      // （用户数据丢失，且只丢在增量路径上，最难发现）。这里显式清掉 hunkIds。
+      const fullView = Object.assign({}, payload, { remaining: null, paths: payload.paths, hunkIds: null });
+      alive = new Set(deriveFiles(fullView).flatMap(f => f.hunks.map(h => h.id)));
     } catch (e) {
       // 取不到 diff 时不能把已有发现误判为「锚点已消失」
       const latestIds = Object.keys(((await artifacts.loadReview(key)) || {}).findings || {});

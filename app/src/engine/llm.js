@@ -599,7 +599,7 @@ function createLlm(dataDir) {
     loadSettings, saveSettings, resolveLLM, pickDefaultModel, resolveReviewModel, llmChat, llmChatWith,
     reviewModelsInUse, reviewAgentsInUse, modelToolEntries, setRoot, PROVIDERS,
     // v2.19（T01）：统一工具池的读侧工具（api 层垫片 / 派生字段 / 并发度）
-    defaultModelEntry, defaultAgentEntry, resolveConcurrency
+    defaultModelEntry, defaultAgentEntry, resolveConcurrency, resolveIntra
   };
 }
 
@@ -608,7 +608,8 @@ module.exports = {
   // v2.20（T06）：全局并发闸门注入点（server.js 装配时 setLlmGate(createGate(...))）
   setLlmGate,
   // v2.19（T01）：纯函数导出（不依赖 dataDir，便于单测直接断言）
-  SCHEMA_VERSION, DEFAULT_CONCURRENCY, DEFAULT_MODEL_ID, DEFAULT_AGENT_ID,
-  clampInt, clampConcurrency, defaultModelEntry, defaultAgentEntry, derivedAgentEnabled,
+  SCHEMA_VERSION, DEFAULT_CONCURRENCY, DEFAULT_INTRA, DEFAULT_MODEL_ID, DEFAULT_AGENT_ID,
+  clampInt, clampConcurrency, clampIntra, resolveIntraConcurrency,
+  defaultModelEntry, defaultAgentEntry, derivedAgentEnabled,
   applyDerivedSettings, migrateSettings
 };

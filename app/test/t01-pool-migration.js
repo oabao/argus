@@ -258,13 +258,15 @@ console.log('T01 统一工具池 + 迁移');
   ok('默认并发度 = {model:3, agent:2, score:4}', () => {
     assert.deepStrictEqual(llm.resolveConcurrency(), { model: 3, agent: 2, score: 4 });
   });
-  ok('非法值静默夹取：{model:99, agent:-1, score:"x"} → {10, 1, 4}', () => {
+  // v2.26（用户拍板）：并发度**不再设业务上限**（后续可能分布式部署，单机上限是错的约束），
+  // 只保下限 1；非法值仍然静默回落默认值。这里的期望值随之改成「原样保留」。
+  ok('非法值静默纠正：负数夹到下限 1，非数字回落默认（正常值不再被削顶）', () => {
     assert.deepStrictEqual(llm.resolveConcurrency({ concurrency: { model: 99, agent: -1, score: 'x' } }),
-      { model: 10, agent: 1, score: 4 });
+      { model: 99, agent: 1, score: 4 });
   });
-  ok('小数 / 数字字符串按整数处理（2.9 → 2，\'5\' → 5）', () => {
+  ok('小数 / 数字字符串按整数处理（2.9 → 2，\'5\' → 5；0 夹到 1）', () => {
     assert.deepStrictEqual(llm.resolveConcurrency({ concurrency: { model: 2.9, agent: '5', score: 0 } }),
-      { model: 2, agent: 4, score: 1 });
+      { model: 2, agent: 5, score: 1 });
   });
 }
 

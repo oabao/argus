@@ -110,6 +110,20 @@
   const CAT_LABEL = { bug: '缺陷', security: '安全', performance: '性能', concurrency: '并发', style: '风格', design: '设计', 'test-missing': '缺测试' };
   // v2.7.0：状态词统一 —— 原来的「待处理」「草稿」「AI 草稿」是同一件事的三种叫法，统一成「待处置（草稿）」
   const ST_LABEL = { draft: '待处置（草稿）', adopted: '已采纳', dismissed: '已驳回' };
+  // v2.26（增量重生成 §1.4）：这条检查结论是怎么来的 —— 四种状态必须分开说，
+  // 否则「复用了上次的结论」会被读成「本轮检查过，没问题」。
+  const FSTATE_LABEL = {
+    fresh: '本次重新检查',
+    'reused-unchanged': '内容未变复用',
+    'reused-no-dependency': '未发现依赖变化暂复用',
+    pending: '尚未重新验证'
+  };
+  const FSTATE_TIP = {
+    fresh: '这处在本轮任务里真的重新检查过',
+    'reused-unchanged': '这处改动内容没有变，沿用了上一轮的检查结论',
+    'reused-no-dependency': '这处改动内容没有变，引用扫描也没发现依赖变化，暂时沿用上一轮结论',
+    pending: '这处可能受本次提交影响，还没重新检查完 —— 旧的结论不算数'
+  };
 
   // 全部发现（拍平），按严重度排序；附带 _hid/_li 便于处置时定位原条目
   // opts.includeSuppressed：连被自动复核过滤掉的一起取（详情面板与「已过滤」区要用它定位）
@@ -6117,6 +6131,11 @@
     $('setConcModel').value = posInt(conc.model, 3);
     $('setConcAgent').value = posInt(conc.agent, 2);
     $('setConcScore').value = posInt(conc.score, 4);
+    // v2.26（T4）：任务内并行度（同时处理几个文件）。老设置文件没有 intra → 用默认 3/2/4。
+    const intra = (conc.intra && typeof conc.intra === 'object') ? conc.intra : {};
+    $('setConcIntraModel').value = posInt(intra.model, 3);
+    $('setConcIntraAgent').value = posInt(intra.agent, 2);
+    $('setConcIntraScore').value = posInt(intra.score, 4);
     // v2.15.47：规格是静态 JSON（不触发桥接），拿到后按当前 agent 渲染专属字段
     loadAgentEnvSpecs().then(() => {
       if (!document.body.contains($('toolAgentEnvFields'))) return;
@@ -6157,8 +6176,12 @@
     $('setConcModel').value = 3;
     $('setConcAgent').value = 2;
     $('setConcScore').value = 4;
+    // v2.26（T4）：任务内并行度一起恢复默认（否则「恢复默认」只恢复了一半，用户会以为没生效）
+    $('setConcIntraModel').value = 3;
+    $('setConcIntraAgent').value = 2;
+    $('setConcIntraScore').value = 4;
     // 已经是默认值时三个框看不出任何变化 —— 必须给一句反馈，否则用户以为按钮坏了
-    toast('已恢复默认（同时 3 / 2 / 4），点「保存」后生效');
+    toast('已恢复默认（同时 3 / 2 / 4；任务内也是 3 / 2 / 4），点「保存」后生效');
   });
 
   // ---------- ② 评审组合列表（与工具池同构：类型 | 名称 | 摘要 | 状态 | 编辑/删除） ----------
@@ -6249,7 +6272,11 @@
       concurrency: (() => {
         // v2.26：去掉了 10/4/10 的硬夹取（分布式部署时单机上限是错的约束），只保下限 1
         const pos = (id, dv) => { const n = Math.round(Number($(id).value)); return Number.isFinite(n) && n >= 1 ? n : dv; };
-        return { model: pos('setConcModel', 3), agent: pos('setConcAgent', 2), score: pos('setConcScore', 4) };
+        return {
+          model: pos('setConcModel', 3), agent: pos('setConcAgent', 2), score: pos('setConcScore', 4),
+          // v2.26（T4）：任务内并行度（同时处理几个文件）。实际生效 = min(这里, 上面)。
+          intra: { model: pos('setConcIntraModel', 3), agent: pos('setConcIntraAgent', 2), score: pos('setConcIntraScore', 4) }
+        };
       })(),
       benchEnabled: $('setBenchOn').checked, // v2.8.0：评测台开关
       // v2.15.28：后台运行日志开关与保留天数（后端另有 owner 专属 /api/logs/config 兜底校验）
@@ -9059,7 +9086,11 @@
       (state.sevFilter
         ? `<span class="risk-chip none sev-clear" title="清除筛选，显示全部等级">✕ 只看「${SEV_LABEL[state.sevFilter]}」· 清除筛选</span>`
         : '') +
-      (open.length < all.length ? `<span class="risk-chip none">已处置 ${all.length - open.length}</span>` : '');
+      (open.length < all.length ? `<span class="risk-chip none">已处置 ${all.length - open.length}</span>` : '') +
+      // v2.26（§1.4）：影响集里还没重新检查完的处数 —— 在跑完之前，这些处的旧结论不算数
+      ((state.store && (state.store.staleIds || []).length)
+        ? `<span class="risk-chip none" title="这些改动可能受本次提交影响，正在重新检查；跑完之前旧结论不算数">重新检查中 <b>${state.store.staleIds.length}</b> 处</span>`
+        : '');
     head.querySelectorAll('.sev-chip:not(.off)').forEach(chip => {
       chip.addEventListener('click', () => {
         state.sevFilter = (state.sevFilter === chip.dataset.sev) ? null : chip.dataset.sev;
@@ -9081,6 +9112,12 @@
           `<span class="sev-tag">${esc(SEV_LABEL[f.severity] || f.severity)}</span>` +
           `<span class="cat-tag">${esc(CAT_LABEL[f.category] || f.category)}</span>` +
           `<span class="conf-tag">置信 ${esc(f.confidence)}</span>` +
+          // v2.26（§1.4）：结论来源（本次重新检查 / 内容未变复用 / 尚未重新验证）
+          (() => {
+            const fst = ((state.store && state.store.findingStates) || {})[f._hid];
+            if (!fst || fst === 'fresh' || !FSTATE_LABEL[fst]) return '';
+            return `<span class="st-tag ${fst === 'pending' ? 'draft' : 'adopted'}" title="${esc(FSTATE_TIP[fst] || '')}">${esc(FSTATE_LABEL[fst])}</span>`;
+          })() +
           `<span class="st-tag ${f.status}">${esc(ST_LABEL[f.status] || f.status)}</span>` +
         '</div>' +
         `<div class="fi-title">${esc(f.title)}</div>` +
