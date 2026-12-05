@@ -2342,6 +2342,9 @@ function createJourney(deps) {
       payload.agentRepo = ws.dir || repo;
       return await runCore(job, ctx);
     } finally {
+      // 摘掉这个临时路径：它只在本次运行内有意义，留在 payload 里会把一个已删目录的绝对路径
+      // 带进任务记录（队列若把 payload 落盘，用户/日志里看到的就是一个不存在的目录）。
+      if (payload.agentRepo) delete payload.agentRepo;
       if (ws) {
         // 释放失败不该把已经生成好的旅程判成失败（目录由 worktree.gc 兜底回收）
         try { await worktree.releaseAgentWorkspace(ws); } catch (e) { /* silent-ok: 临时目录回收失败不影响产物 */ }
