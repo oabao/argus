@@ -22,6 +22,11 @@ const { ensureStoreShape } = require('../core/contract');
 // 是**孤岛** —— 写好了但没有任何地方引用，导致「按阶段重试」「按类降级」「质量指标」全都落不了地。
 // 这里把它真正接进生成流程：阶段状态旁路记录，不改变现有编排（改逻辑风险远大于收益）。
 const journeyPipeline = require('./journeyPipeline');
+// v2.25：让本地 agent 读到的代码 = 这次要走读的那个提交（MR 模式下就是该 MR 的 source 提交）。
+// 依据与说明侧完全相同（core/worktree.js 头注释 / explainer.js 的 v2.6.29 修复）：
+// 取 diff 是 ref 语义，而 agent 用 cwd 读工作区 —— 不备好临时检出，agent 读到的是默认分支那份代码，
+// 「为什么现在读这里」就会基于一个用户根本没在看的版本得出。全程不动用户工作区。
+const worktree = require('../core/worktree');
 
 // ---- 契约常量（与 doc §2/§4 对齐；不新增「看起来合理」的阈值） ----
 const JOURNEY_VERSION = 1;
@@ -1117,6 +1122,15 @@ function createJourney(deps) {
     } catch (e) { return false; }
   }
 
+  // v2.25：agent 到底该在哪个目录里读代码。
+  // 正常情况就是 payload.repo（本地仓库评审：工作区/临时检出由 runHandler 决定是否要备）；
+  // MR 模式下 runHandler 已经为该 MR 的 source 提交备好临时检出，把路径写在 payload.agentRepo，
+  // 这里优先用它 —— 否则 agent 会去读检出目录的默认分支，得出与用户眼前 diff 不一致的结论。
+  function agentRepoOf(payload) {
+    const override = payload && payload.agentRepo ? String(payload.agentRepo) : '';
+    return override || String((payload && payload.repo) || '');
+  }
+
   // 一次结构化 JSON 调用：本地 agent 优先（能深读仓库），失败/未开启退回模型直连。
   // raw 一并带出：失败时要靠它区分「JSON 被截断」与「根本不是 JSON」，并且要能说明开头内容。
   async function askJson({ system, user, repoPath, filePath, ctx }) {
@@ -1241,7 +1255,7 @@ function createJourney(deps) {
       cacheBlock,
       SKELETON_SHAPE
     ].filter(Boolean).join('\n');
-    const r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: payload.repo, ctx });
+    const r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
     // 解析失败时把原因一并带出（旧版这里什么都不说，任务日志里只剩一句「逻辑顺序生成失败」）
     const bad = !r.json || typeof r.json !== 'object' || !Array.isArray(r.json.order);
     if (bad) {
@@ -1313,7 +1327,7 @@ function createJourney(deps) {
       let stage1Ok = false;
       let failReason = '';
       try {
-        r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: payload.repo, ctx });
+        r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
       } catch (e) {
         failReason = `调用失败（${reasonText(e.message)}）`;
         r = null;
@@ -1396,7 +1410,7 @@ function createJourney(deps) {
       let r = null;
       let batchErr = '';
       try {
-        r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: payload.repo, ctx });
+        r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
       } catch (e) {
         r = null;
         batchErr = reasonText(e.message);
@@ -1423,7 +1437,7 @@ function createJourney(deps) {
             user: user + '\n\n注意：只输出 JSON，形如 ' + SKELETON_BATCH_SHAPE.split('\n').pop() +
               '。order 必须包含上面每一个 hunkId（共 ' + batch.length + ' 个），不要输出任何解释文字、' +
               '不要读取或搜索工作区文件。',
-            repoPath: payload.repo, ctx
+            repoPath: agentRepoOf(payload), ctx
           });
           if (batchOrderOf(r2).length > batchOrderOf(r).length) { r = r2; batchErr = ''; }
         } catch (e) { /* 重试失败保留首轮结果 */ }
@@ -1547,7 +1561,7 @@ function createJourney(deps) {
       ].filter(Boolean).join('\n');
       let r = null;
       try {
-        r = await askJson({ system: MEAT_SYSTEM, user, repoPath: payload.repo, ctx });
+        r = await askJson({ system: MEAT_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
       } catch (e) {
         if (ctx) ctx.report(`  ⚠ 第 ${bi + 1}/${total} 批生成失败（${reasonText(e.message)}），该批回退为 header 摘要`);
         continue;
@@ -1562,7 +1576,7 @@ function createJourney(deps) {
           const r2 = await askJson({
             system: MEAT_SYSTEM,
             user: user + '\n\n注意：上一次输出不是合法 JSON 或漏了部分 hunkId。请只输出一个 JSON 对象，本批每个 hunkId 都必须出现在 nodes 里，不要输出其他文字。',
-            repoPath: payload.repo, ctx
+            repoPath: agentRepoOf(payload), ctx
           });
           if (r2 && r2.json && countNodes(r2.json) >= countNodes(parsed)) { parsed = r2.json; r = r2; }
         } catch (e) { /* 重试失败保留首轮结果 */ }
@@ -1638,7 +1652,7 @@ function createJourney(deps) {
       '',
       PATCH_SHAPE
     ].filter(Boolean).join('\n');
-    const r = await askJson({ system: PATCH_SYSTEM, user, repoPath: payload.repo, ctx });
+    const r = await askJson({ system: PATCH_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
     const parsed = r.json;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { error: jsonReason(r.raw) };
@@ -1938,7 +1952,7 @@ function createJourney(deps) {
     return null;
   }
 
-  async function runHandler(job, ctx) {
+  async function runCore(job, ctx) {
     const payload = job.payload || {};
     const { repo, base, target, key } = payload;
     const at = new Date().toISOString();
@@ -2294,6 +2308,42 @@ function createJourney(deps) {
       (journey.model ? ` ${journey.model}` : '') + '）' +
       (journey.stats.degraded ? `；本次降级：${journey.stats.degraded}` : '') +
       (journey.stats.note ? `（原因：${journey.stats.note}）` : '') + '，已保存');
+  }
+
+  /**
+   * v2.25：MR 评审的旅程，agent 必须读「该 MR 的源码版本」。
+   *
+   * 为什么需要这一层：MR 的 repo 是服务端刚克隆下来的检出目录，工作区停在默认分支；
+   * 而这次要走读的改动在 source 分支上（`git diff target_branch...source_branch`）。
+   * 取 diff 是 ref 语义不受影响，但本地 agent 是按 cwd 读工作区的 —— 不给它备临时检出，
+   * 它读到的就是默认分支那份代码，「为什么现在读这里」会基于用户根本没在看的版本得出。
+   * 说明侧早就按同一口径修过（explainer.js v2.6.29），旅程这一层此前漏了。
+   *
+   * 边界（刻意收窄）：只有 payload.mr 存在（MR 任务）才做，本地仓库评审的行为一字不改。
+   * 建不出临时检出（只读仓库 / 磁盘 / 权限）时退回原目录，并把这一事实播报给用户 ——
+   * 宁可如实说「读的是工作区」，也不能让用户以为 agent 读了 MR 的版本。
+   */
+  async function runHandler(job, ctx) {
+    const payload = job.payload || {};
+    const repo = String(payload.repo || '');
+    if (!payload.mr || !repo || !agentReady()) return runCore(job, ctx);
+    let ws = null;
+    try {
+      ws = await worktree.prepareAgentWorkspace({
+        repo, ref: payload.target || payload.base || 'HEAD', key: payload.key
+      });
+      if (ws.warning) ctx.report(`⚠ ${ws.warning}`);
+      else if (ws.mode === 'worktree') {
+        ctx.report(`✓ 已把该 MR 的 ${String(payload.target || 'HEAD')} 提交检出到临时目录给 agent 读（不会动你的工作区）`);
+      }
+      payload.agentRepo = ws.dir || repo;
+      return await runCore(job, ctx);
+    } finally {
+      if (ws) {
+        // 释放失败不该把已经生成好的旅程判成失败（目录由 worktree.gc 兜底回收）
+        try { await worktree.releaseAgentWorkspace(ws); } catch (e) { /* silent-ok: 临时目录回收失败不影响产物 */ }
+      }
+    }
   }
 
   async function handler(job, ctx) {

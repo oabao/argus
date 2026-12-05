@@ -22,6 +22,7 @@ const crypto = require('crypto');
 
 const { validateRepo, isSafeRef, cloneRepo, fetchRepo, ensureLocalBranch, repoNameFromUrl } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
+const { normalizeHeader } = require('../core/anchor');
 const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（与 http/api.js 共用）
 const identity = require('../gitlab/identity');                // MR 身份串的唯一真源（P0-9）
 const { estimateFromFiles, PRICE } = require('../engine/cost');
@@ -35,6 +36,8 @@ const { defaultDataDir } = require('../core/site');
 const { dirState } = require('../core/fs');
 const engineTools = require('../engine/tools');
 const explainpick = require('../engine/explainpick');
+// v2.26（增量重生成 T1）：未变动的改动要不要重跑，交给 agent 一次判一批
+const { createImpactJudge, buildPlan, summarize } = require('../engine/impact');
 // v2.18：评审组合（纯逻辑层：解析 / 校验 / 推导 / 展开，零 IO）
 const presetCore = require('../core/presets');
 const { createIdempotency } = require('./idem');
@@ -647,6 +650,76 @@ function createTriggerService(deps) {
   }
 
   // =========================================================================
+  // v2.26：增量重跑规划（T1）—— 「明确变化的」+「agent 判定受影响的老改动」
+  // =========================================================================
+  // 为什么放在 trigger 而不是各调用方：hunkIds 是**两侧共用**的（说明 + 检查必须跑同一批），
+  // 而它要靠本地仓库的真实 diff 与 agent 深读才能算出来。放在这里，webhook / UI / MCP
+  // 谁调用都只有一份实现；让 api.js 自己算一套必然与引擎口径漂移。
+  //
+  // 一次调用只判一批（成本约束）：候选是一批拼好的材料，一次 agent 调用换一份 JSON，
+  // 不逐处调用（100 处 = 100 次 × 20~45 秒，不可接受）。agent 不可用时**全部视为受影响**，
+  // 并如实把原因记进 plan（用户得知道这次是全量重跑）。
+  const impactJudge = createImpactJudge({ agent, runlog: deps.runlog });
+
+  /**
+   * 算出「本次要重跑哪些 hunk」。
+   * @param {{repo?:string, base?:string, target?:string, mr?:object, hunkIds?:string[],
+   *          moved?:Array}} input
+   *        hunkIds = 明确变化的改动（没有说明的那几处）；其余当前 hunk 视为「内容未变」
+   *        moved   = 只是行号/位置变化、已按内容认领的处数（只用于进度与记账）
+   * @returns {Promise<{ok:boolean, plan?:object, error?:string}>}
+   */
+  async function planIncremental(input) {
+    const body = input || {};
+    const changedIn = Array.isArray(body.hunkIds) ? body.hunkIds.map(String) : [];
+    let localRepo = body.repo, localBase = body.base, localTarget = body.target;
+    if (body.mr) {
+      const resolved = await resolveMrRepo(body.mr);
+      if (!resolved.ok) return { ok: false, error: resolved.error || '拉取 MR 源码失败' };
+      localRepo = resolved.repo;
+      localBase = resolved.base;
+      localTarget = resolved.target;
+    }
+    if (!localRepo || !localBase || !localTarget) return { ok: false, error: '缺少 repo / base / target' };
+
+    let files = [];
+    try {
+      files = diffFilesCached(localRepo, localBase, localTarget);
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+    const allHunks = [];
+    for (const f of files) {
+      for (const h of f.hunks || []) {
+        allHunks.push({ id: h.id, file: f.path, header: normalizeHeader(h.header), diffText: String(h.diffText || '') });
+      }
+    }
+    const known = new Set(allHunks.map(x => x.id));
+    const changed = changedIn.filter(id => known.has(id));
+    const changedSet = new Set(changed);
+    const unchangedItems = allHunks.filter(x => !changedSet.has(x.id));
+    const changedItems = allHunks.filter(x => changedSet.has(x.id));
+
+    const judged = await impactJudge.judge({
+      repoPath: localRepo,
+      changed: changedItems,
+      candidates: unchangedItems
+    });
+    const plan = buildPlan({
+      changed,
+      unchanged: unchangedItems.map(x => x.id),
+      affected: judged.affected,
+      judged: judged.ok && !judged.degraded,
+      degraded: judged.degraded,
+      reason: judged.reason,
+      skipped: judged.skipped,
+      why: judged.why,
+      moved: body.moved || []
+    });
+    return { ok: true, plan };
+  }
+
+  // =========================================================================
   // 触发说明（等价于 POST /api/generate）
   // =========================================================================
   async function triggerExplain(input, ctx) {
@@ -846,6 +919,9 @@ function createTriggerService(deps) {
     // v2.19（T02）：会话复用只在**有组合时**才进 payload（老 payload 形状逐字不变）。
     // 说明侧会把它透传给 agent（逐处调用与 genFlowchartsForFile 都读 payload.sessionReuse）。
     if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
+    // v2.26（增量重生成 T4）：增量规划随 payload 下发，引擎要在进度与产物里如实记账。
+    // 只在真带规划时写，老 payload 形状一个字都不变。
+    if (body.incremental) payload.incremental = body.incremental;
     // v2.22.6：把「这批生成器是从哪个组合展开的」记进 payload —— 进度文案要如实说明来源，
     // 否则用户选了组合、日志却说「已勾选 N 个生成器」，看起来像平台自作主张加了主模型。
     // 只在真有组合时写，老 payload 形状不变。
@@ -881,7 +957,7 @@ function createTriggerService(deps) {
     const user = (ctx && ctx.user) || { username: 'local', displayName: '本地模式', role: 'owner' };
     const allowRepo = (ctx && typeof ctx.allowRepo === 'function') ? ctx.allowRepo : () => true;
     const via = (ctx && ctx.via) || 'ui';
-    const { repo, base, target, key, paths, useKb, confirmCost, mode, autoVerify } = body;
+    const { repo, base, target, key, paths, hunkIds, useKb, confirmCost, mode, autoVerify } = body;
 
     // v2.18：组合优先 —— 解析 + 互斥 + 失效校验（入队之前；PRESET_STALE 不产生空任务）
     const px = await presetExpansion(body, ctx, 'check');
@@ -976,6 +1052,14 @@ function createTriggerService(deps) {
       files = files.filter(f => paths.includes(f.path));
       if (!files.length) return bad(400, '所选文件没有代码差异');
     }
+    // v2.26（T2）：检查侧也要能只跑一批改动 —— 与 triggerExplain 同一套过滤逻辑，
+    // 增量的 hunkIds 由调用方（webhook / UI）给，检查与说明跑**同一批**（用户口径：两侧一致）。
+    if (hunkIds && hunkIds.length) {
+      const want = new Set(hunkIds);
+      files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
+        .filter(f => f.hunks.length);
+      if (!files.length) return bad(400, '这些改动已经不存在了，请刷新差异');
+    }
     const skip = resolveSkip(body);
     const fr = filterFiles(files, skip);
     files = fr.files;
@@ -1047,7 +1131,7 @@ function createTriggerService(deps) {
 
     const payload = {
       repo: localRepo || null, base: localBase, target: localTarget, key: expectKey,
-      paths: paths || null, useKb: !!useKb,
+      paths: paths || null, hunkIds: hunkIds || null, useKb: !!useKb,
       mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
       tools: checkIds ? { check: checkIds } : null,
       autoVerify: !!autoVerify,
@@ -1068,6 +1152,8 @@ function createTriggerService(deps) {
     // v2.19（T02）：仲裁者（工具 id）与会话复用同样是组合属性，一起透传。
     if (presetArbitratorTool !== null) payload.arbitratorTool = presetArbitratorTool;
     if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
+    // v2.26（增量重生成 T4）：与说明侧同一份增量规划（谁重跑、为什么）
+    if (body.incremental) payload.incremental = body.incremental;
     const label = `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
       (checkIds
         ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
@@ -1412,7 +1498,17 @@ function createTriggerService(deps) {
     triggerExplain, triggerFindings,
     jobStatus, findingsQuery, historyQuery, reviewVersion, estimate,
     presetExpansion, listPresets,
-    repoAllowed, storeKey, versionStamp
+    // v2.26（增量重生成 T1）：算出「本次要重跑哪几处」—— 说明与检查共用同一份 hunkIds，
+    // agent 不可用时按保守口径全部视为受影响（结果里如实带 degraded/reason）
+    planIncremental,
+    repoAllowed, storeKey, versionStamp,
+    // v2.25：MR 模式的三个实体对外暴露 —— 「只生成走读旅程」也要按同一口径
+    // ① 把 gitlab-mr:<pid>!<iid> 解析成本地检出路径（clone / fetch / 补分支，绝不动用户工作区）；
+    // ② 算出「用户眼前那份 MR 产物」的 key（不用本地检出路径的 key）；
+    // ③ MR 身份串（生成口径，唯一真源在 gitlab/identity.js）。
+    // 暴露而不是在 http/api.js 再写一套：两条链路各写一份必然漂移，
+    // 一旦漂移就是「旅程写进另一份产物」（现象：任务显示完成，抽屉里还是空的）。
+    resolveMrRepo, mrExpectKey, mrRepoIdOf
   };
 }
 

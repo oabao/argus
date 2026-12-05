@@ -12015,6 +12015,13 @@
     return name ? `${JR_MODE_TEXT[mode]}（${name}）` : JR_MODE_TEXT[mode];
   }
 
+  // v2.25：MR 评审没有本地工作区 —— 旅程由 agent 读「该 MR 源码版本的临时检出」生成。
+  // 来源标注不能沿用「本地 agent 深读本地仓库」那套话术（用户会以为读的是自己机器上的代码），
+  // 所以 MR 态额外给一句实话；非 MR 返回空串，副标题一字不变。
+  function jrMrSourceNote() {
+    return state.mr ? '读的是该 MR 源码版本的临时检出，不是本地工作区' : '';
+  }
+
   // 后端给的人话原因（stats.note，≤200 字，可能为空）：只做去空白 + 兜底截断，不改写内容
   function jrNoteText(st) {
     const s = st && st.note != null ? String(st.note).trim() : '';
@@ -12112,6 +12119,8 @@
         const parts = [`过滤后 ${total} 处改动 = ${total} 个节点，全量渲染，按逻辑顺序串起来`];
         const src = jrModeText(jr.journey);
         if (src) parts.push(src);
+        const mrNote = jrMrSourceNote();
+        if (mrNote) parts.push(mrNote);
         sub.textContent = parts.join(' · ');
       }
     }
@@ -12333,6 +12342,9 @@
     }
     html += '<div class="jr-design-sub">来源与批次</div>';
     html += `<p class="jr-design-p">${esc(src)}${batchHtml}</p>`;
+    // v2.25：MR 态补一句「读的是哪份代码」，别让用户以为 agent 读了本地工作区
+    const mrSrcNote = jrMrSourceNote();
+    if (mrSrcNote) html += `<p class="jr-design-p">${esc(mrSrcNote)}</p>`;
     html += '<div class="jr-design-sub">知识点</div>';
     html += `<p class="jr-design-p">${knowN} 条${knowN ? '' : '（为什么是 0 条见下方「基础知识点」）'}</p>`;
 
@@ -12855,9 +12867,13 @@
     const o = opts || {};
     if (!state.key) { toast('先加载差异，再生成走读旅程'); return; }
     if (!roleAllows('POST /api/journey/generate')) { toast('需要开发者权限才能生成走读旅程'); return; }
+    const mr = mrPayload();
     const body = {
       repo: state.repo, base: state.base, target: state.target, key: state.key,
       confirmCost: !!o.confirmCost,
+      // MR 模式：必须带 mr（服务端据此把该 MR 的源码拉到本地检出再生成），repo 仍是 MR 逻辑标识。
+      // 不带的后果：服务端只能拿 gitlab-mr:<pid>!<iid> 当仓库路径校验 → 400「仓库无效」。
+      ...(mr ? { mr } : {}),
       // force：用户点「只生成旅程 / 重新生成」就是要重做一遍。服务端只在「force 且已存在人工顺序」时
       // 返回 needOverwriteConfirm（契约 §6），所以这里必须如实带上 force，覆盖保护才有机会触发。
       force: o.force !== false
@@ -13064,12 +13080,13 @@
   // ---------- 入口可用性（走既有 syncActionAvailability：viewer 不可点） ----------
   function jrSyncAvailability() {
     const hasKey = !!state.key;
-    // 走读旅程在 MR 态**真不支持**：/api/journey/generate 没有 mr 分支，会拿 gitlab-mr:<pid>!<iid>
-    // 当仓库路径校验 → 必吃 400。三个入口统一 !state.mr（此前 jrRegen 漏了，MR 态可点但点了必失败）。
-    setActionAvail('btnJourney', hasKey && !state.mr, 'POST /api/journey/generate');
-    setActionAvail('jrRegen', hasKey && !state.mr, 'POST /api/journey/generate');
+    // v2.25：MR 评审也能生成走读旅程了 —— /api/journey/generate 新增 mr 分支：
+    // 服务端把该 MR 的源码拉到本地检出再走原有旅程流程，key 仍用这份 MR 产物的 key。
+    // 之前三个入口统一 !state.mr 是「服务端没有 mr 分支、点了必吃 400」的临时禁用，现已不成立。
+    setActionAvail('btnJourney', hasKey, 'POST /api/journey/generate');
+    setActionAvail('jrRegen', hasKey, 'POST /api/journey/generate');
     const emptyGen = $('jrEmptyGen');
-    if (emptyGen) setActionAvail('jrEmptyGen', hasKey && !state.mr, 'POST /api/journey/generate');
+    if (emptyGen) setActionAvail('jrEmptyGen', hasKey, 'POST /api/journey/generate');
     const prev = $('jrPrev');
     const next = $('jrNext');
     if (prev) prev.disabled = jrPosOf(jr.cur) <= 0 || !jr.order.length;

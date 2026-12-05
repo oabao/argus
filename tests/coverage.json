@@ -4216,6 +4216,19 @@
       "cases": [
         "app/test/journey_view_test.js"
       ]
+    },
+    {
+      "id": "JR-25",
+      "area": "走读旅程",
+      "title": "MR 评审也能生成走读旅程，且 agent 读的是该 MR 源码版本、结果落回眼前这份 MR 产物",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "v2.25 用户报障：MR 里「只生成旅程」按钮是灰的。根因＝/api/journey/generate 没有 mr 分支，拿 gitlab-mr:<pid>!<iid> 当仓库路径校验必 400「仓库无效」，前端只好禁用三个入口。修法：带 mr 时先把该 MR 源码拉到本地检出（clone/fetch/补分支，不动用户工作区），再用检出当 repo、以 base=目标分支/target=源分支走原流程；key 仍用 MR 产物 key（不落到本地检出路径的命名空间）。另修：MR 任务的 agent 必须读源分支提交的临时检出（此前读检出目录的默认分支）。验收点见 tests/acceptance/journey-mr.md",
+      "cases": [
+        "tests/checks/c52-journey-mr.js",
+        "app/test/journey_mr_test.js"
+      ]
     }
   ]
 }

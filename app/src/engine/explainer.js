@@ -1125,7 +1125,10 @@ function createExplainer(deps) {
           repo, base, target, key,
           paths: payload.paths || null, hunkIds: payload.hunkIds || null,
           skipDirs: payload.skipDirs || [], skipNonCode: !!payload.skipNonCode,
-          intent, overwriteManual: false
+          intent, overwriteManual: false,
+          // v2.25：MR 评审要把 MR 身份一起带下去 —— 旅程任务据此把 agent 指向该 MR source 提交的
+          // 临时检出（否则读的是检出目录的默认分支），并在产物副标题里如实标注来源。
+          ...(payload.mr ? { mr: payload.mr } : {})
         }, `走读旅程：${totalHunks} 步`);
         ctx.report('已入队「代码走读旅程」，说明完成后自动生成（逻辑顺序 + 逐处一句为什么）');
       } catch (e) {

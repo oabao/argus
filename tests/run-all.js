@@ -69,7 +69,9 @@ const LEGACY = [
   'journey_recovery_test.js',
   // v2.25（AI 协作契约 §3.4）：说明择优硬门槛 —— 被推翻的候选不得当选、
   // 全部不合格时如实标 gatePassed=false；并锁定 PICK_SYSTEM 不得声称能读仓库（防编造命令输出）
-  'explainpick_gate_test.js'
+  'explainpick_gate_test.js',
+  // v2.25：MR 评审的走读旅程 —— agent 读的必须是「该 MR 的源码版本」（临时检出），不动用户工作区
+  'journey_mr_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

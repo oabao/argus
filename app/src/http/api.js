@@ -705,6 +705,9 @@ function createApi(deps) {
   const MR_NO_LOCAL_REPO_MSG = '这是 GitLab MR 评审（repo 为逻辑标识 gitlab-mr:<projectId>!<iid>），没有本地仓库；本操作用不到它';
   const MR_OPEN_HINT_MSG = 'MR 评审请用「从 GitLab 打开」进入（POST /api/gitlab/open），不支持按仓库路径重新比对';
   const MR_ESTIMATE_HINT_MSG = 'MR 评审的估算请带上 mr:{projectId,iid}（服务端据此从 GitLab 取 diff 估算）';
+  // v2.25：走读旅程同样吃 mr 参数（服务端据此把该 MR 的源码拉到本地检出再生成）。
+  // 漏带时给可操作提示，不回「仓库无效」——那句话对用户没有下一步。
+  const MR_JOURNEY_HINT_MSG = 'MR 评审生成走读旅程请带上 mr:{projectId,iid}（repo 是逻辑标识，本机没有这个仓库；服务端会拉该 MR 的源码）';
 
   // 从产物 contexts 还原 hunk 正文 —— 输出结构与 /api/files 本地分支完全一致：
   // { files: { [path]: { path, hunks: [{ id, header, lines }] } } }
@@ -3069,7 +3072,10 @@ function createApi(deps) {
     // 生成：校验口径与 /api/generate 完全一致（repo 白名单 / ref 安全 / key 与比对绑定 / 过滤同源），
     // 二次确认用的是 journey 自己的计价口径（骨架 + 每 hunk）。
     if (req.method === 'POST' && pathname === '/api/journey/generate') {
-      const { repo, base, target, key, confirmCost, force, overwriteManual, paths, hunkIds, stage } = body;
+      const { key, confirmCost, force, overwriteManual, paths, hunkIds, stage } = body;
+      // v2.25：MR 模式下 repo/base/target 由「解析出来的本地检出」覆盖（见下方 mr 分支）
+      let { repo, base, target } = body;
+      let mr = null;
       // v2.24（设计文档 §5.2）：六个分类重试入口。以前只有一个「重新生成」，出问题只能整份重来 ——
       // 165 处改动重排一次要几分钟，而实际可能只是「节点文案缺了」。
       // 因此按阶段给粒度：只重跑坏掉的那一段，其余（尤其人工顺序与已有文案）保留。
@@ -3087,19 +3093,52 @@ function createApi(deps) {
           error: `未知的重试范围：${retryStage}。可选：${Object.keys(RETRY_STAGES).join(' / ')}`
         });
       }
+      // v2.25（用户报障：MR 里「只生成旅程」按钮是灰的）：MR 评审也要能生成走读旅程。
+      // 口径与 /api/generate 完全一致 —— 传了 mr 就把源码拉到本地检出（resolveMrRepo 内部做
+      // clone / fetch / 补分支，**绝不动用户工作区**），再用该检出当 repo 走原有旅程流程。
+      // 不做这件事的后果（修复前）：repo 是逻辑标识 gitlab-mr:<pid>!<iid>，validateRepo 必判否 →
+      // 永远 400「仓库无效」，前端只好把三个入口统一禁用。
+      if (body.mr) {
+        const resolved = await trigger.resolveMrRepo(body.mr);
+        if (!resolved || !resolved.ok) {
+          return json(res, (resolved && resolved.code) || 400, {
+            error: (resolved && resolved.error) || '拉取该 MR 的源码失败，请重试'
+          });
+        }
+        repo = resolved.repo;
+        base = resolved.base;      // = mr.target_branch（基准）
+        target = resolved.target;  // = mr.source_branch（评审对象）
+        mr = resolved.mr || null;
+      } else if (isLogicalRepoId(repo)) {
+        // 逻辑标识却没带 mr：给出可操作的一步，而不是回一句「仓库无效」让用户无从下手
+        return json(res, 400, { error: MR_JOURNEY_HINT_MSG });
+      }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
       }
-      // 安全：key 必须与 (repo, base, target) 绑定（服务端重算，防拿别的评审的 key 写盘）
-      const expectKey = storeKey(repo, base, target);
-      if (key && key !== expectKey) return json(res, 400, { error: 'key 与本次比对的仓库/分支不匹配' });
+      // 安全：key 必须与 (repo, base, target) 绑定（服务端重算，防拿别的评审的 key 写盘）。
+      // MR 模式例外且必须例外：repo 是本地检出路径，用它算 key 会算到**另一个命名空间**上去
+      // （本地某个真实仓库评审的 key），用户眼前这份 MR 产物永远是空的。
+      // 所以 MR 一律走「MR 产物 key」（gitlab-mr:<pid>!<iid> 参与哈希，见 core/mrstores.js）。
+      let expectKey = storeKey(repo, base, target);
+      if (mr) expectKey = await trigger.mrExpectKey(mr, base, target, key);
+      if (key && key !== expectKey) {
+        return json(res, 400, { error: mr ? 'key 与本次比对的 MR 不匹配' : 'key 与本次比对的仓库/分支不匹配' });
+      }
       const jkey = expectKey;
       // v2.15.0：知识库 git 来源（旅程本身不用知识库文档，但同一个仓库的评审口径要一致；
       // 且「每次生成前强制先拉」对旅程同样成立 —— 否则旅程引用的术语解释会落后于文档）
-      const kbPrep = await prepareKb({ repo, target, body });
-      if (kbPrep.need) return json(res, 200, { needKbBranch: kbPrep.need });
+      // MR 模式跳过：源码刚刚拉过，本地已有真实分支（与 trigger.triggerExplain 的 mr 分支同口径）
+      let kbBranchMap = {};
+      let kbWarnings = [];
+      if (!mr) {
+        const kbPrep = await prepareKb({ repo, target, body });
+        if (kbPrep.need) return json(res, 200, { needKbBranch: kbPrep.need });
+        kbBranchMap = kbPrep.branchMap || {};
+        kbWarnings = kbPrep.warnings || [];
+      }
       // 估算与执行同口径：过滤后的文件集（跳过目录 / 跳过非代码文档）
       const skip = resolveSkip(body);
       let files = diffFilesCached(repo, base, target);
@@ -3134,11 +3173,16 @@ function createApi(deps) {
         force: !!force, overwriteManual: !!overwriteManual,
         // v2.24：重试范围（空 = 完整生成，与旧行为完全一致）
         stage: retryStage || '',
-        kbBranchMap: kbPrep.branchMap || {}, kbWarnings: kbPrep.warnings || [],
-        intent: String(body.intent || '').slice(0, 2000)
+        kbBranchMap, kbWarnings,
+        intent: String(body.intent || '').slice(0, 2000),
+        // v2.25：MR 模式 —— 任务要知道自己跑的是哪个 MR 的源码：
+        //   · 引擎据此把本地 agent 指向「该 MR source 提交」的临时检出（不是默认分支的工作区）；
+        //   · 产物副标题据此如实标注来源（agent 读的是该 MR 源码版本的临时检出）。
+        // 非 MR 时这个键不出现 —— 老 payload 形状一字不变。
+        ...(mr ? { mr } : {})
       }, retryStage ? `走读旅程重试（${RETRY_STAGES[retryStage]}）：${steps} 步` : `走读旅程：${steps} 步`);
       stampOwner(job.id);                        // v2.20（T06）
-      return json(res, 200, { jobId: job.id, key: jkey });
+      return json(res, 200, mr ? { jobId: job.id, key: jkey, mr: true } : { jobId: job.id, key: jkey });
     }
     // v2.22.0（旅程优化 §7.5.1）：独立总览页的数据接口 —— 一次返回四段叙事、主链路、
     // 角色分组、影响面与质量状态，全部由 journeyView 的纯函数从真实产物推导。
