@@ -25,6 +25,8 @@ const {
   validateOrder, SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS, SKELETON_BATCH
 } = require('../engine/journey');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
+// v2.27：任务状态管理规范（docs/任务状态管理规范.md）的确定性实现 —— 调度/范围/状态与结论
+const ts = require('../core/taskstate');
 const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（api 与 trigger 共用）
 const { createIntentPreparer } = require('../engine/intent');
 const { createKbSource } = require('../engine/kbsource');   // v2.15.0：知识库的 git 来源
@@ -793,6 +795,38 @@ function createApi(deps) {
       await new Promise(r => setTimeout(r, 150));
     }
     return false;
+  }
+
+  /**
+   * v2.27（任务状态管理规范 1.3/1.4）：批量取消并等待退出 —— **共享一个截止时间**。
+   * 为什么不能逐个 cancelAndWait：webhook 有对端超时（GitLab 默认 10 秒）。两个任务各等
+   * 6 秒 = 12 秒，必然超时，表现为 GitLab 侧「internal error / 空响应」，而服务端其实还在跑
+   * （实测踩到：新任务压根没建出来，MR 上什么都没发生）。
+   * @returns {{exited:string[], timedOut:string[]}}
+   */
+  async function cancelAndWaitMany(ids, ms) {
+    const list = [...new Set((ids || []).map(String).filter(Boolean))];
+    const out = { exited: [], timedOut: [] };
+    if (!list.length) return out;
+    // 先全部发取消（协作式停止：让每个 handler 在下一个检查点就退出，而不是排队等）
+    for (const id of list) {
+      try { await queue.cancel(id); } catch (e) { /* silent-ok: 单个取消失败仍继续等其余任务 */ }
+    }
+    const deadline = Date.now() + (ms || 6000);
+    const left = new Set(list);
+    while (left.size && Date.now() < deadline) {
+      for (const id of [...left]) {
+        let j = null;
+        try { j = await queue.get(id); } catch (e) { j = null; }
+        if (!j || j.done || ['canceled', 'failed', 'done', 'abandoned'].includes(j.status)) {
+          left.delete(id); out.exited.push(id);
+        }
+      }
+      if (!left.size) break;
+      await new Promise(r => setTimeout(r, 150));
+    }
+    out.timedOut = [...left];
+    return out;
   }
 
   // 预检 + 实拉：返回 { need:[缺分支] } 或 { branchMap, warnings }
@@ -2305,16 +2339,67 @@ function createApi(deps) {
         const { mr, diffText } = await client.getMRDiff(ev.projectId, ev.iid);
         // 实例身份由解析结果注入：产物落盘后，「回写评论用哪套令牌」只认 store.mr.instanceId
         mr.instanceId = instance.id;
-        if (!diffText.trim()) {
-          await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
-          return json(res, 200, { ok: true, empty: true });
-        }
-        const files = decorateHunks(parseUnifiedDiff(diffText));
         const repoId = mrRepoIdOf(instance.id,
           mr.projectId === undefined || mr.projectId === '' ? ev.projectId : mr.projectId,
           mr.iid === undefined || mr.iid === '' ? ev.iid : mr.iid);
         const key = storeKey(repoId, mr.targetBranch, mr.sourceBranch);
+        // v2.27（任务状态管理规范 2.3 / 3.4）：原始 diff 为空 = completed_no_changes，
+        // 评论写「本次没有可评审的代码改动」。之前这里什么都不写，评论会永远停在上一轮的话术里。
+        if (!diffText.trim()) {
+          const concl = ts.conclusionText(ts.STATE.COMPLETED_NO_CHANGES);
+          try {
+            const emptyBody = backlink.noteBody({ state: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl, base, key, mr });
+            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, emptyBody);
+            await syncMRDescription(instance.id, mr.projectId, mr.iid, emptyBody);
+          } catch (e) { /* silent-ok: 评论写不进去不影响「没有改动」这个事实 */ }
+          await metaRepoPut('webhookSeen', {
+            id: idem, at: new Date().toISOString(), state: 'done', key,
+            taskState: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl
+          });
+          return json(res, 200, { ok: true, empty: true, key, taskState: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl });
+        }
+        const files = decorateHunks(parseUnifiedDiff(diffText));
         let store = await loadStore(key) || { repo: repoId, base: mr.targetBranch, target: mr.sourceBranch, hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
+
+        // ---- v2.27（任务状态管理规范 2.3 / 铁律 6）：**先过滤，再用过滤后的集合判定待处理** ----
+        // 之前是拿全量 diff 算缺失（staleInfo(store, files)），再把全量丢给 trigger 让它自己过滤：
+        // 于是「只改了 docs/ 下的文档」会被判成「有 N 处新改动要生成」→ 建任务 → trigger 过滤后
+        // 发现没东西可做 → 400 → webhook 记失败 → 评论写「评审未能完成」（用户实测踩到）。
+        // 现在的顺序固定为：解析 → 应用跳过规则 → **用过滤后的集合**判定。
+        const skipBody = {};
+        if (Array.isArray(wp.skipDirs) && wp.skipDirs.length) skipBody.skipDirs = wp.skipDirs;
+        if (typeof wp.skipNonCode === 'boolean') skipBody.skipNonCode = wp.skipNonCode;
+        const skip = resolveSkip(skipBody);
+        const fr = filterFiles(files, skip);
+        const filesKept = fr.files;
+        // 当前目标版本（来源比对基准）：GitLab 的 /changes 里 mr.sha 或 diff_refs.head_sha
+        const headSha = String(mr.lastCommit || '');
+        const keptIds = filesKept.reduce((acc, f) => acc.concat((f.hunks || []).map(h => h.id)), []);
+        const scopeV = ts.scopeVerdict({
+          rawFiles: files, keptFiles: filesKept, skipped: fr.skipped,
+          skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
+        });
+        // 过滤后为空 / 原始 diff 为空 → **不建任务**（铁律 7）：状态与结论按规范写，绝不写失败。
+        if (scopeV.kind !== 'kept') {
+          try {
+            const noteB = backlink.noteBody({
+              state: scopeV.state, conclusion: scopeV.conclusion, base, key, mr,
+              detail: scopeV.configSuspicion ? '如确认这些改动应当评审，请在 webhook URL 上调整 skipDirs / skipNonCode 参数' : ''
+            });
+            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, noteB);
+            await syncMRDescription(instance.id, mr.projectId, mr.iid, noteB);
+          } catch (e) { /* silent-ok: 评论写不进去不影响「没有需要评审的改动」这个事实 */ }
+          await metaRepoPut('webhookSeen', {
+            id: idem, at: new Date().toISOString(), state: 'done', key,
+            taskState: scopeV.state, conclusion: scopeV.conclusion,
+            skipped: fr.skipped.map(s => s.path).slice(0, 200)
+          });
+          return json(res, 200, {
+            ok: true, key, jobs: [], taskState: scopeV.state, conclusion: scopeV.conclusion,
+            skipped: fr.skipped.length, configSuspicion: !!scopeV.configSuspicion,
+            ...(webhookConfigSummary(wp) ? { config: webhookConfigSummary(wp), summary: require('../gitlab/webhookParams').summaryOf(wp) } : {})
+          });
+        }
 
         // ---- v2.20.3：增量判定（复用页面上已有的 staleInfo，不另造逻辑） ----
         // 三件事一次算出来：
@@ -2323,7 +2408,9 @@ function createApi(deps) {
         //   · orphan    —— 已消失的改动（产物里的孤儿说明要清掉）
         // 判「变了」用指纹而不是 lastCommit：GitLab 的 update 事件在改描述时 lastCommit 也不变，
         // 但更稳的判据还是 diff 内容本身（force push / 等价改写都能覆盖）。
-        let stale = staleInfo(store, files);
+        // v2.27（铁律 6）：增量判定用**过滤后**的集合 —— 被跳过的文件既不参与「缺什么」，
+        // 也不参与「覆盖了几处」，否则「只改文档」会永远判成「有改动没生成」。
+        let stale = staleInfo(store, filesKept);
         const isIncremental = stale.hasMeta;
         store.mr = mr;
 
@@ -2352,7 +2439,7 @@ function createApi(deps) {
             } catch (e) { /* silent-ok: 日志失败不影响评审 */ }
           }
           // 迁移改变了「覆盖了几处」，必须重算，否则会把刚认领回来的当成 missing 再跑一遍
-          stale = staleInfo(store, files);
+          stale = staleInfo(store, filesKept);
         }
         store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: stale.covered, at: new Date().toISOString() };
         if (reloc.moved.length) store.stats.relocated = reloc.moved.length;
@@ -2370,20 +2457,62 @@ function createApi(deps) {
           await saveStore(key, store);          // 只更新 mr 元信息（标题可能变了），不动说明
           // v2.20.9：「不重跑」不等于「评论不用管」—— 评论可能停在「进行中/已开始」，
           // 而那两个任务其实早就跑完了（实测：评论卡在「第 5/5 个文件」）。
-          // 这里刷新一次，让它反映当前真实状态；失败不影响返回。
+          // v2.27（规范 4.1 A6「保持原状态」/ 3.3）：刷新时**按状态机判定**，不再无条件写「已完成」。
+          // 指纹未变 = 该重建的锚点是空集；剩下要看的就是「产物是否适用于当前版本」与「有没有任务在跑」。
+          let stateUnchanged = ts.STATE.COMPLETED;
+          let conclusionUnchanged = ts.conclusionText(ts.STATE.COMPLETED);
+          try {
+            const activeU = [];
+            try {
+              if (typeof queue.listByKey === 'function') {
+                for (const j of (await queue.listByKey(key, { activeOnly: true })) || []) activeU.push(ts.stateFromTask(j));
+              }
+            } catch (e) { /* silent-ok: 列任务失败按「没有在跑的」处理（下面仍按产物判定） */ }
+            const storeU = ensureStoreShape(store);
+            // 走到这里的前提是「过滤后一处都没变」（missing/orphan 都为 0）：那当前版本的每一处
+            // 改动都与产物内容一致 —— 按规范 2.1 ⑤「内容指纹存在且一致」就是来源可证，
+            // 不能因为「产物是上一次提交生成的」就判成来源不明（那会让每次改描述都显示「正在评审」）。
+            const expU = ts.sideFacts({ kind: 'explain', hunkIds: keptIds, store: storeU, currentHeadSha: headSha, rebuildIds: [], migratable: keptIds });
+            const insU = ts.sideFacts({ kind: 'check', hunkIds: keptIds, store: storeU, currentHeadSha: headSha, rebuildIds: [], migratable: keptIds });
+            const vU = ts.judge({
+              targetHeadSha: headSha, scopeEvaluated: true,
+              rawHunkCount: files.reduce((n, f) => n + (f.hunks || []).length, 0),
+              keptHunkIds: keptIds, skippedCount: fr.skipped.length,
+              explanation: { facts: expU, taskStates: activeU },
+              inspection: { facts: insU, taskStates: activeU },
+              activeStates: activeU, failedCount: 0, targetAdvanced: false, commentOk: true
+            });
+            // 「保持原状态」的另一半：状态机判出来仍是 queued（有产物来源不明等）时，
+            // 说明上一轮并未真正完成，此时不能借「指纹未变」把它写成已完成。
+            if (vU.state === ts.STATE.COMPLETED || vU.state === ts.STATE.COMPLETED_WITH_SKIPS) {
+              stateUnchanged = vU.state;
+              conclusionUnchanged = ts.conclusionText(vU.state, { skippedCount: fr.skipped.length });
+            } else if (ts.ACTIVE_STATES.includes(vU.state)) {
+              stateUnchanged = vU.state;
+              conclusionUnchanged = ts.conclusionText(vU.state);
+            } else {
+              stateUnchanged = vU.state;
+              conclusionUnchanged = ts.conclusionText(vU.state, { skippedCount: fr.skipped.length });
+            }
+          } catch (e) { /* silent-ok: 判定失败时退回「已完成」以外的最保守结论 */ }
           try {
             const fs4 = findingsSummary(ensureStoreShape(store));
             const prog4 = await taskProgressOf(key);
             // v2.21.0：描述区块也要一起刷新（否则第一次之后的同步永远不写描述）
-            const body4 = backlink.noteBody({ kind: 'done', base, key, mr, findings: fs4 && fs4.total ? fs4 : null, progress: prog4 });
+            const body4 = backlink.noteBody({
+              state: stateUnchanged, conclusion: conclusionUnchanged, base, key, mr,
+              findings: fs4 && fs4.total ? fs4 : null, progress: prog4,
+              detail: [fr.skipped.length ? ts.skippedNote(fr.skipped, skip) : '', '本次提交未改动代码内容（diff 指纹未变），未重跑评审'].filter(Boolean).join('；')
+            });
             await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, body4);
             await syncMRDescription(instance.id, mr.projectId, mr.iid, body4);
           } catch (e) { /* silent-ok: 评论/描述刷新失败不影响「没变化」的结论 */ }
           await metaRepoPut('webhookSeen', {
             id: idem, at: new Date().toISOString(), key, state: 'done',
+            taskState: stateUnchanged,
             note: 'diff 指纹未变（仅描述/标签变化），不重跑'
           });
-          return json(res, 200, { ok: true, unchanged: true, key, reason: 'diff 指纹未变' });
+          return json(res, 200, { ok: true, unchanged: true, key, reason: 'diff 指纹未变', taskState: stateUnchanged, conclusion: conclusionUnchanged });
         }
         // 已消失的改动：把它们的说明从产物里剪掉（与 /api/diff 剪枝同口径），否则界面会留着幽灵说明。
         // v2.26（保守口径）：只删**确实消失**的那些（reloc.removed）。凡是「有重叠但对不上」的
@@ -2445,13 +2574,85 @@ function createApi(deps) {
         // 深链点进去直接定位到这次任务，而不是只打开这份评审。
         let noteId = null;
 
+        // ---- v2.27（规范第一章 / 铁律 1、4、5）：抢占式调度 ----
+        // 规范 1.1 的原话：新提交到达时**旧任务必须停止**，立即以最新 diff 开始新任务。
+        // 之前的实现是「同 key 有任务在跑就跳过、不入队」——正好是规范明令禁止的那种做法。
+        // 这里把决策交给 core/taskstate.preemptDecision（纯函数，可单测），执行部分只做三件事：
+        //   发取消 → 等它退出（默认 6 秒）→ 超时标 abandoned 并放行新任务。
+        const preemptedIds = [];
+        const abandonedIds = [];
+        const activeJobRows = async () => {
+          const byId = new Map();
+          try {
+            if (mrIdentity && typeof queue.listActiveOfMr === 'function') {
+              for (const id of await queue.listActiveOfMr(mrIdentity)) {
+                const j = await queue.get(id);
+                if (j) byId.set(j.id, j);
+              }
+            }
+          } catch (e) { /* silent-ok: 按 MR 身份列失败时下面还有按 key 的一次机会 */ }
+          try {
+            if (typeof queue.listByKey === 'function') {
+              for (const j of (await queue.listByKey(key, { activeOnly: true })) || []) if (j) byId.set(j.id, j);
+            }
+          } catch (e) { /* silent-ok: 列任务失败按「没有在跑的」处理，会让新任务照常启动 */ }
+          return [...byId.values()].map(j => ({
+            id: j.id, type: j.type, status: j.status, canceled: !!j.canceled,
+            headSha: String((j.payload && (j.payload.headSha || j.payload.inputHeadSha)) || '')
+          }));
+        };
+        // 停止等待上限：规范 1.4「默认 6 秒，可配」。配置项 gitlab.autoReview.preemptWaitMs ——
+        // 大 MR 的取消检查点可能落在一次长调用之后，6 秒不够时用户可以调；测试用它把等待压到毫秒级。
+        const preemptWaitMs = (() => {
+          const n = Number(config && config.gitlab && config.gitlab.autoReview && config.gitlab.autoReview.preemptWaitMs);
+          return Number.isFinite(n) && n > 0 ? n : ts.DEFAULT_PREEMPT_WAIT_MS;
+        })();
+        // 一次算清两类任务的抢占决策，**旧任务只停一次**。
+        // 逐个类型分别停会把等待时间翻倍（说明等 6 秒 + 检查再等 6 秒），直接撞上 GitLab
+        // 的 10 秒 webhook 超时 —— GitLab 侧显示 internal error、MR 上什么都没发生（实测）。
+        let preemptJoin = { generate: false, findings: false };
+        const preemptPass = async () => {
+          const actives = await activeJobRows();
+          const dg = ts.preemptDecision({ activeJobs: actives, type: 'generate', targetHeadSha: headSha });
+          const df = ts.preemptDecision({ activeJobs: actives, type: 'findings', targetHeadSha: headSha });
+          preemptJoin = { generate: dg.action === 'join', findings: df.action === 'join' };
+          const stop = [...dg.stop, ...df.stop];
+          const byId = new Map();
+          for (const st of stop) if (!byId.has(st.id)) byId.set(st.id, st);
+          if (!byId.size) return;
+          // 规范 1.3：**必须等旧任务真的退出**再建新任务 —— 取消是协作式的（在文件/处的边界
+          // 检查取消标记），不等它退出就建新的，会短暂出现两个任务同时往同一份产物里写。
+          let r = { exited: [], timedOut: [] };
+          try { r = await cancelAndWaitMany([...byId.keys()], preemptWaitMs); }
+          catch (e) { r = { exited: [], timedOut: [...byId.keys()] }; }
+          for (const id of r.exited) preemptedIds.push({ id, type: (byId.get(id) || {}).type || '', why: (byId.get(id) || {}).why || '' });
+          for (const id of r.timedOut) {
+            // 规范 1.4 / C4：停止超时 → 标记 abandoned，新任务照常启动；
+            // 旧 run 的迟到写入由 runId 隔离（5.2）在落盘处丢弃，所以这里可以放心放行。
+            try {
+              if (typeof queue.abandon === 'function') queue.abandon(id, '停止超时未退出，已由新一轮提交取代');
+              else await queue.cancel(id);
+            } catch (e) { /* silent-ok: 放弃旧任务失败不阻断新任务（写入隔离仍会拦住迟到写入） */ }
+            abandonedIds.push({ id, type: (byId.get(id) || {}).type || '', why: (byId.get(id) || {}).why || '' });
+          }
+        };
+
         const jobs = [];
         const failures = [];
         const notes = [];
+        // trigger 若回报「过滤后为空」（noTask），把它的范围结论存这里，收尾时按它写评论
+        let scopeNoTask = null;
         const webhookCtx = { user: null, via: 'webhook', allowRepo: () => true };
         // mr 必须带实例标识（trigger 侧也断言一次；漏了就会算到旧 key 上串台）
         const mrRef = { projectId: mr.projectId, iid: mr.iid, instanceId: instance.id };
+        // 稳定的 MR 身份（key 会因分支名/检出路径漂移，去重与抢占都靠它）
+        const mrIdentity = identity.mrIdentityOf(Object.assign({}, mrRef));
         const common = { mr: mrRef, confirmCost: true, via: 'webhook' };
+        // v2.27（规范 5.1）：把本次目标版本一起下发 —— 任务快照的 inputHeadSha 由此而来，
+        // 产物（sourceHeadSha）与调度（抢占判定）都以它为基准。
+        common.headSha = headSha;
+        // 人工与 webhook 同时到达时只建一个任务（A8）：两边都用同一个幂等键占位，
+        // 后到的那个在 webhookClaim 处就被 deduplicated 挡掉了。
         if (presetRef) common.preset = presetRef;
         else if (ar.mode === 'parallel') common.mode = 'parallel';
         // 增量：先只带上「明确变化」的改动。真正的重跑清单要等 agent 判完影响才定（见下面 plan）——
@@ -2486,6 +2687,13 @@ function createApi(deps) {
         // 只要走 poolEmpty 分支（没配评审组合/工具池为空），就必然 ReferenceError → 502。
         // 声明提到两个分支共同的外层，两个分支都能正确判定。
         let anyActive = false;
+        // v2.27：增量规划提到分支外声明 —— 收尾的完成判定要读它（否则「本次没建任务」那一段
+        // 算不出「还有哪几处该重建」，只能退化成猜「已完成」）。
+        let incPlan = null;
+        // 「两侧本轮是否还有活要干」：也提到外层 —— 收尾的完成判定要用，
+        // 而它们原本是 else 分支里的 const（poolEmpty 路径下引用会 ReferenceError，实测踩到）。
+        let nothingToExplain = false;
+        let nothingToCheck = false;
         const poolEmpty = (() => {
           try {
             const ms = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
@@ -2495,11 +2703,23 @@ function createApi(deps) {
         })();
 
         if (poolEmpty) {
+          // v2.27（规范 5.1/5.2）：这条路径不经过 trigger，快照与「当前有效 run」要在这里补上，
+          // 否则它写出的产物没有来源标识（事后一律算「来源不明」）、也无法被抢占隔离。
+          const runId = ts.makeRunId('whf');
           const job = queue.enqueue('findings', {
             repo: null, base: mr.targetBranch, target: mr.sourceBranch, key,
             paths: null, useKb: false, mode: (ar.mode === 'parallel' ? 'parallel' : 'single'),
-            diffText, mr, remaining: null, via: 'webhook'
+            diffText, mr, remaining: null, via: 'webhook',
+            runId, headSha, inputHunkIds: keptIds.slice(), triggerSource: 'webhook'
           }, `webhook 自动评审：MR !${mr.iid}`);
+          try {
+            store.meta = Object.assign({}, store.meta || {}, {
+              currentRuns: Object.assign({}, (store.meta && store.meta.currentRuns) || {}, { findings: runId }),
+              headSha: headSha || ((store.meta && store.meta.headSha) || ''),
+              runSnapshot: { runId, inputHeadSha: headSha, inputHunkIds: keptIds.slice(), triggerSource: 'webhook', kind: 'findings', jobId: job.id }
+            });
+            await saveStore(key, store);
+          } catch (e) { /* silent-ok: 记账失败不影响评审（产物仍会带 sourceHeadSha） */ }
           stampOwner(job.id, 'gitlab-webhook');
           jobs.push({ type: 'findings', id: job.id, key });
         } else {
@@ -2511,7 +2731,6 @@ function createApi(deps) {
           // 说明与检查的边界不同（设计文档 §1.3）：
           //   explain = 真实变化（说明只回答「这处 diff 做了什么」）
           //   check   = 真实变化 + 依赖受影响 + 同文件其他 hunk（检查依赖整个仓库语义）
-          let incPlan = null;
           if (isIncremental) {
             const pr = await trigger.planIncremental({
               mr, key,
@@ -2563,8 +2782,8 @@ function createApi(deps) {
           // hunkIds 为空数组在 trigger 里等于「全量」，所以只有非空时才下发。
           const explainIds = incPlan ? (incPlan.explain || []) : (missingIds || []);
           const checkIds = incPlan ? (incPlan.check || []) : (missingIds || []);
-          const nothingToCheck = !!(incPlan && !incPlan.error && !checkIds.length);
-          const nothingToExplain = !!(incPlan && !incPlan.error && !explainIds.length);
+          nothingToCheck = !!(incPlan && !incPlan.error && !checkIds.length);
+          nothingToExplain = !!(incPlan && !incPlan.error && !explainIds.length);
           if (nothingToCheck && nothingToExplain) {
             notes.push('本次改动没有影响任何已有说明与检查，无需重新生成');
             anyActive = true;
@@ -2575,15 +2794,40 @@ function createApi(deps) {
           // 把这两种当失败会得到「入队失败」这种假错误（实测踩过：说明被复用 + 检查正在跑，
           // 结果 MR 评论被改成「评审未能完成」，而实际上两边都正常）。
           const take = (type, r) => {
+            const who = type === 'generate' ? '说明' : '检查';
             if (r && r.ok && r.jobId) { jobs.push({ type, id: r.jobId, key: r.key || key }); return; }
-            if (r && r.ok && r.reused) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有结果，本次复用`); anyActive = true; return; }
-            if (r && r.ok && r.activeJob) { notes.push(`${type === 'generate' ? '说明' : '检查'}：已有任务在跑（${r.activeJob.id}）`); anyActive = true; return; }
+            // v2.27（规范 2.3 / 铁律 7）：过滤后为空 —— 不是失败，不写「未能完成」。
+            // 走到这里说明 trigger 的跳过规则比 webhook 更严（例如组合里另有排除项），
+            // 按 scopeVerdict 的结论如实记账，绝不能落进下面的 failures。
+            if (r && r.ok && r.noTask && r.scope) {
+              notes.push(`${who}：${r.scope.conclusion || '本次改动全部在跳过范围，无需评审'}`);
+              scopeNoTask = r.scope;
+              anyActive = true;
+              return;
+            }
+            if (r && r.ok && r.reused) { notes.push(`${who}：已有结果，本次复用`); anyActive = true; return; }
+            // 抢占之后仍然「有任务在跑」只有一种可能：那是**同一目标版本**的任务（A8 原子 claim /
+            // 同一份 diff 的重复事件）。此时不重复建任务，也不写失败 —— 只推进目标版本。
+            if (r && r.ok && r.activeJob) {
+              notes.push(`${who}：同一版本的任务已在跑（${r.activeJob.id}），本次不重复建`);
+              anyActive = true;
+              return;
+            }
             failures.push({ type, error: (r && r.error) || '入队失败' });
           };
           const explainBody = Object.assign({ force: true }, common, explainIds.length ? { hunkIds: explainIds.slice() } : {});
           const findingsBody = Object.assign({ force: true }, common, checkIds.length ? { hunkIds: checkIds.slice() } : {});
-          if (wantExplain && !nothingToExplain) take('generate', await trigger.triggerExplain(explainBody, webhookCtx));
-          if (!nothingToCheck) take('findings', await trigger.triggerFindings(findingsBody, webhookCtx));
+          // 建任务之前先做一次抢占（规范 1.3：只保留最新目标版本，中间版本不单独执行）
+          const willCreate = (wantExplain && !nothingToExplain) || !nothingToCheck;
+          if (willCreate) await preemptPass();
+          if (wantExplain && !nothingToExplain) {
+            if (preemptJoin.generate) { notes.push('说明：同一版本的任务已在跑，本次不重复建'); anyActive = true; }
+            else take('generate', await trigger.triggerExplain(Object.assign({}, explainBody, { replaceActive: true }), webhookCtx));
+          }
+          if (!nothingToCheck) {
+            if (preemptJoin.findings) { notes.push('检查：同一版本的任务已在跑，本次不重复建'); anyActive = true; }
+            else take('findings', await trigger.triggerFindings(Object.assign({}, findingsBody, { replaceActive: true }), webhookCtx));
+          }
         }
         // 判定失败的标准是「**确实失败了**」（failures 非空），而不是「没有新任务」：
         // 说明被复用、检查已在跑都会得到 0 个新任务，但那是正常结果，不该报错、更不该改评论。
@@ -2596,26 +2840,83 @@ function createApi(deps) {
         // 有「已在跑/已复用」但没有任何新任务：稍等那一轮跑完会回调收尾，
         // 但若它其实是上一次的遗留（早已 done），就再也不会回调 —— 所以这里主动写一次结论。
         if (!jobs.length) {
-          // 全部是「复用 / 已在跑」：评审本身没问题，如实告诉调用方发生了什么。
-          // v2.20.4：这种情况下**必须有收尾回调**才会把评论从「已开始」改成「结论」，
-          // 而此刻没有新任务 → 没人回调 → 评论会永远停在「已开始」（实测踩到）。
-          // 所以这里直接把评论写成「按当前产物算出的结论」。
+          // ---- v2.27（规范 3.3 / 铁律 11、13）：**「本次没建任务」不构成完成条件** ----
+          // 之前的实现是：只要本次没建任务，就把评论写成「已完成」。那条路正是规范点名的错法：
+          // 「没有创建任务」既可能是「全都已适用于当前版本」，也可能是「还有该处理的改动没产物」
+          // 「上一轮的产物来源不明」。所以这里改成按状态机判（第六章），判不出来就写「正在评审」。
+          const st = await loadStore(key);
+          const store2 = st ? ensureStoreShape(st) : null;
+          // 本轮归类要求重建的锚点（增量规划里 explain/check 两侧各自的清单）——
+          // 有产物的也必须算缺失（铁律 2、3：内容没变不代表结论仍成立）。
+          const rebuildExplain = (incPlan && !incPlan.error && incPlan.explain) ? incPlan.explain
+            : (missingIds && missingIds.length ? missingIds : []);
+          const rebuildCheck = (incPlan && !incPlan.error && incPlan.check) ? incPlan.check
+            : (missingIds && missingIds.length ? missingIds : []);
+          const migratable = (reloc.moved || []).map(m => m.to);
+          const expFacts = ts.sideFacts({
+            kind: 'explain', hunkIds: keptIds, store: store2, currentHeadSha: headSha,
+            rebuildIds: nothingToExplain ? [] : rebuildExplain, migratable
+          });
+          const insFacts = ts.sideFacts({
+            kind: 'check', hunkIds: keptIds, store: store2, currentHeadSha: headSha,
+            rebuildIds: nothingToCheck ? [] : rebuildCheck, migratable
+          });
+          // 当前 key 上还有没有活跃任务（抢占之后本该没有；有就是「正在跑」，不能写完成）
+          const stillActive = (await activeJobRows()).map(j => ts.stateFromTask(j));
+          const v = ts.judge({
+            targetHeadSha: headSha, scopeEvaluated: true,
+            rawHunkCount: files.reduce((n, f) => n + (f.hunks || []).length, 0),
+            keptHunkIds: keptIds, skippedCount: fr.skipped.length,
+            explanation: { facts: expFacts, taskStates: stillActive },
+            inspection: { facts: insFacts, taskStates: stillActive },
+            activeStates: stillActive, failedCount: 0,
+            targetAdvanced: false,
+            commentOk: true
+          });
+          const concl2 = scopeNoTask
+            ? String(scopeNoTask.conclusion || '')
+            : ts.conclusionText(v.state, { skippedCount: fr.skipped.length, failedCount: 0 });
+          let publicOk = false;
           try {
-            const st = await loadStore(key);
-            const fs2 = st ? findingsSummary(ensureStoreShape(st)) : null;
+            const fs2 = store2 ? findingsSummary(store2) : null;
             // v2.20.8：带上两类任务的真实进度 —— 否则会一直显示「进行中」，
             // 即使它们其实早就 done 了（实测：评论卡在「第 5/5 个文件」不动）。
             const prog = await taskProgressOf(key);
-            const body2 = backlink.noteBody({ kind: 'done', base, key, mr, findings: fs2 && fs2.total ? fs2 : null, progress: prog });
-            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, body2);
+            const detailBits = notes.slice();
+            if (fr.skipped.length) detailBits.push(ts.skippedNote(fr.skipped, skip));
+            if (abandonedIds.length) detailBits.push(`上一轮任务未能正常退出（${abandonedIds.length} 个），已由最新版本取代`);
+            const body2 = backlink.noteBody({
+              state: scopeNoTask ? scopeNoTask.state : v.state,
+              conclusion: concl2, base, key, mr,
+              findings: fs2 && fs2.total ? fs2 : null, progress: prog,
+              detail: detailBits.filter(Boolean).join('；')
+            });
+            const up = await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, body2);
             await syncMRDescription(instance.id, mr.projectId, mr.iid, body2);   // v2.21.0：描述同步
-          } catch (e) { /* silent-ok: 评论写不进去不影响评审本身 */ }
+            publicOk = true;
+            noteId = (up && up.noteId) || noteId;
+          } catch (e) {
+            // 规范 5.3：执行完成但评论没发出去 → publication=pending（重试发布，不重跑 agent）
+            try {
+              if (runlog && typeof runlog.write === 'function') {
+                runlog.write({ kind: 'api', level: 'warn', path: '/api/webhook/gitlab', status: 200, actor: 'gitlab-webhook', res: '结论评论写入失败（已记录待重试）：' + e.message });
+              }
+            } catch (e2) { /* silent-ok: 日志失败不影响评审 */ }
+          }
           await metaRepoPut('webhookSeen', {
             id: idem, at: new Date().toISOString(), key, noteId, base,
-            projectId: mr.projectId, iid: mr.iid, state: 'done', notes
+            projectId: mr.projectId, iid: mr.iid, state: 'done', notes,
+            taskState: scopeNoTask ? scopeNoTask.state : v.state,
+            publication: publicOk ? 'done' : 'pending',
+            preempted: preemptedIds, abandoned: abandonedIds
           });
           return json(res, 200, {
             ok: true, key, jobs: [], noteId, notes,
+            taskState: scopeNoTask ? scopeNoTask.state : v.state,
+            conclusion: concl2,
+            execution: v.execution, publication: publicOk ? 'done' : 'pending',
+            ...(preemptedIds.length ? { preempted: preemptedIds.map(x => x.id) } : {}),
+            ...(abandonedIds.length ? { abandoned: abandonedIds.map(x => x.id) } : {}),
             ...(webhookConfigSummary(wp) ? { config: webhookConfigSummary(wp), summary: require('../gitlab/webhookParams').summaryOf(wp) } : {}),
             ...(wpNotes.length ? { webhookNotes: wpNotes } : {})
           });
@@ -2634,7 +2935,19 @@ function createApi(deps) {
             }
             return out;
           })();
-          const startBody = backlink.noteBody({ kind: 'started', base, key, mr, jobId: primary.id, progress });
+          // v2.27（规范 3.4）：入队后这条只写「正在评审（当前版本）」——
+          // 抢占过就写「检测到新提交，正在切换到最新版本」（preempting），绝不提前写「已完成」。
+          const startState = preemptedIds.length ? ts.STATE.PREEMPTING : ts.STATE.RUNNING;
+          const startDetail = [
+            ...notes,
+            ...(fr.skipped.length ? [ts.skippedNote(fr.skipped, skip)] : []),
+            ...(preemptedIds.length ? [`已停止基于旧版本的 ${preemptedIds.length} 个任务，按最新提交重新开始`] : []),
+            ...(abandonedIds.length ? [`${abandonedIds.length} 个旧任务未能正常退出（已标记为 abandoned），其迟到写入会被丢弃`] : [])
+          ].filter(Boolean).join('；');
+          const startBody = backlink.noteBody({
+            state: startState, conclusion: ts.conclusionText(startState),
+            base, key, mr, jobId: primary.id, progress, detail: startDetail
+          });
           const kicked = await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, startBody);
           noteId = (kicked && kicked.noteId) || null;
           await syncMRDescription(instance.id, mr.projectId, mr.iid, startBody);   // v2.21.0：描述同步
@@ -2654,11 +2967,21 @@ function createApi(deps) {
         } catch (e) { /* silent-ok: 状态点写不进去不影响本次评审 */ }
         await metaRepoPut('webhookSeen', {
           id: idem, at: new Date().toISOString(), key: primary.key, jobId: primary.id,
-          jobs, noteId, base, projectId: mr.projectId, iid: mr.iid, state: 'done'
+          jobs, noteId, base, projectId: mr.projectId, iid: mr.iid, state: 'done',
+          // v2.27（规范 5.1）：这次事件的目标版本与调度动作 —— 事后排查「为什么停了那个任务」只看这里
+          headSha, triggerSource: 'webhook',
+          taskState: preemptedIds.length ? ts.STATE.PREEMPTING : ts.STATE.RUNNING,
+          preempted: preemptedIds, abandoned: abandonedIds,
+          inputHunkIds: common.hunkIds || []
         });
         return json(res, 200, {
           ok: true, jobId: primary.id, key: primary.key, jobs: jobs.map(j => j.type), noteId,
           instanceId: instance.id,
+          // 当前版本的状态与调度动作：抢占过就是 preempting，否则 running
+          taskState: preemptedIds.length ? ts.STATE.PREEMPTING : ts.STATE.RUNNING,
+          headSha,
+          ...(preemptedIds.length ? { preempted: preemptedIds.map(x => x.id) } : {}),
+          ...(abandonedIds.length ? { abandoned: abandonedIds.map(x => x.id) } : {}),
           // v2.22.1：把「这条 URL 上的规则」如实回显 —— 排查「为什么没跳文档」时第一眼看这里
           ...(webhookConfigSummary(wp) ? { config: webhookConfigSummary(wp), summary: require('../gitlab/webhookParams').summaryOf(wp) } : {}),
           ...(wpNotes.length ? { notes: wpNotes } : (notes.length ? { notes } : {}))
@@ -4537,9 +4860,13 @@ function createApi(deps) {
       const rows = await queue.listByKey(key);
       const pick = (type) => {
         const list = (rows || []).filter(j => j && j.type === type);
-        // 优先「正在跑」的那条，否则取最新一条
-        const running = list.find(j => j.status === 'running');
+        // 优先「正在跑」，其次「排队中」，否则取最新一条。
+        // v2.27：抢占之后旧任务会留下 canceled/abandoned 记录，若按「最新一条」直接取，
+        // 刚入队的新任务反而看不到 —— 评论会显示上一轮「已取消」，与实际正在跑的事矛盾。
+        const running = list.find(j => j.status === 'running' && !j.canceled && !j.abandoned);
         if (running) return running;
+        const queued = list.find(j => j.status === 'pending');
+        if (queued) return queued;
         return list.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || null;
       };
       const t1 = backlink.taskView(pick('generate'));

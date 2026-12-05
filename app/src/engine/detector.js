@@ -619,6 +619,13 @@ function createDetector(deps) {
   }
 
   async function runHandler(job, ctx, state) {
+    // v2.27（与 explainer 同口径，任务状态管理规范 5.1/5.2）：三个身份字段随每次落盘带上 ——
+    //   runId 写入隔离 / runKind 按结论侧记「当前有效 run」 / sourceHeadSha 产物来源版本。
+    const snapPatch = {
+      runId: String((job.payload && job.payload.runId) || ''),
+      runKind: 'findings',
+      sourceHeadSha: String((job.payload && job.payload.headSha) || '')
+    };
     const payload = job.payload;
     const { repo, base, target, key, useKb, mode } = payload;
     const t0 = Date.now(); // v2.8.1：检查耗时/成本估算记入 meta（评测台对比报告展示用）
@@ -954,7 +961,7 @@ function createDetector(deps) {
       // 发现永久丢失；现在每个文件处理完就（合并式）保存一次，与 explainer 的逐文件节奏对齐。
       // 检查抛异常时不动该文件的旧发现（fileFindings 仍为 null → 不传 findings 段）。
       try {
-        await mergeSave(artifacts, key, {
+        await mergeSave(artifacts, key, Object.assign({
           repo: repo ? path.resolve(repo) : '', base, target,
           storeRepo: payload.storeRepo, mr: payload.mr,   // MR 产物身份（新建时也要挂对，见 explainer._mergeSave）
           contexts,
@@ -962,7 +969,7 @@ function createDetector(deps) {
           // v2.26（§1.4）：检查成功跑完的锚点才能摘掉「过时」标记、标成本轮重新检查。
           // 文件级失败时 fileFindings 为 null → 不摘标记（旧结论仍然不作数，界面继续显示「尚未重新验证」）。
           ...(fileFindings ? { clearStale: f.hunks.map(h => h.id), findingStates: Object.fromEntries(f.hunks.map(h => [h.id, 'fresh'])) } : {})
-        });
+        }, snapPatch));
       } catch (e) {
         // v2.6.32：落盘失败不能只在界面进度里留一行（进程无人看时等于不可观测）
         console.error('[argus][save-failed]', key, f.path, e.message);
@@ -1010,7 +1017,7 @@ function createDetector(deps) {
 
     // v2.6.30（P1-2）：结尾落盘走 mergeSave —— findings 只覆盖本轮处理过的 hunkId，
     // 未处理文件/其他任务的发现与处置原样保留；meta 浅合并（不冲掉说明任务的元信息）
-    const finalStore = await mergeSave(artifacts, key, {
+    const finalStore = await mergeSave(artifacts, key, Object.assign({
       repo: repo ? path.resolve(repo) : '', base, target,
       storeRepo: payload.storeRepo, mr: payload.mr,   // 同上：产物身份以 MR 逻辑标识为准
       contexts,
@@ -1021,7 +1028,7 @@ function createDetector(deps) {
         kbUsed: 0, files: 0, totalHunks: 0, diffIds: [], diffFingerprint: '',
         generatedAt: new Date().toISOString()
       }
-    }, {
+    }, snapPatch), {
       findingsModel: detectorNames.join(' + '),
       findingsModels: detectorNames,
       findingsMode: effectiveMode,

@@ -262,8 +262,11 @@ const FIVE = {
     assert.deepStrictEqual(Object.keys(p).sort(), [
       'autoCritic', 'base', 'baseSha', 'flowchart', 'hunkIds', 'intent', 'intentFile', 'intentRaw',
       'journey', 'kbBranchMap', 'kbWarnings', 'key', 'mr', 'mrBackground', 'paths', 'remaining',
-      'repo', 'skipDirs', 'skipNonCode', 'storeRepo', 'target', 'targetSha', 'tools', 'useKb', 'via', 'viaAgent'
-    ].sort(), '老 payload 的键集合不许因为本次改动变化');
+      'repo', 'skipDirs', 'skipNonCode', 'storeRepo', 'target', 'targetSha', 'tools', 'useKb', 'via', 'viaAgent',
+      // v2.27（任务状态管理规范 5.1）：任务不可变快照 —— 每个任务都必须带，与「有没有组合」无关。
+      //   这四个键是**规范要求**，不是本里程碑的副作用；加它们不改变任何既有键的含义。
+      'runId', 'headSha', 'inputHunkIds', 'triggerSource'
+    ].sort(), '老 payload 的键集合不许因为本次改动变化（新增仅限规范 5.1 的快照字段）');
     assert.strictEqual(p.arbitrator, undefined, 'arbitrator 只在有组合时出现');
     assert.strictEqual(p.tools, null);
     assert.strictEqual(p.viaAgent, false);

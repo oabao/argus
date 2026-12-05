@@ -56,7 +56,10 @@ function reviewUrl(base, key, opts) {
  * @returns {string}
  */
 // 状态图标：一眼能看出「跑完了没」，不必读文字
-const ICON = { done: '✅', running: '🟡', queued: '⏳', failed: '⚠️', skipped: '⏭️' };
+// v2.27（任务状态管理规范 3.4）：canceled / abandoned 必须与 failed 分开。
+// 抢占时旧任务会被取消/放弃 —— 那是**正常调度**，把它显示成「未能完成」等于把
+// 「我们按规范换了目标版本」说成了故障（用户会去查一个不存在的错误）。
+const ICON = { done: '✅', running: '🟡', queued: '⏳', failed: '⚠️', skipped: '⏭️', canceled: '⏹️', abandoned: '↩️' };
 
 /**
  * 把队列里的任务记录压成评论用的一行（v2.20.8）。
@@ -70,8 +73,12 @@ function taskView(job) {
   // 取「最近一条 (i/n) 步骤行」，这样进度数字是当前值而不是最早那条
   const stepLine = [...prog].reverse().find((l) => /^\(\d+\/\d+\)/.test(String(l).trim())) || '';
   const m = /^\((\d+)\/(\d+)\)\s*(.*)$/.exec(String(stepLine).trim());
-  const state = st === 'running' ? 'running'
-    : (st === 'done' ? 'done' : ((st === 'failed' || st === 'canceled') ? 'failed' : 'queued'));
+  const state = (job.abandoned || st === 'abandoned') ? 'abandoned'
+    : st === 'running' ? 'running'
+      : st === 'done' ? 'done'
+        : st === 'failed' ? 'failed'
+          : st === 'canceled' ? 'canceled'
+            : 'queued';
   return {
     state,
     label: job.label || '',
@@ -84,6 +91,8 @@ function taskView(job) {
 function progressText(t) {
   if (!t || !t.state) return '';
   if (t.state === 'done') return '已完成';
+  if (t.state === 'canceled') return '已取消（当前版本未完成）';
+  if (t.state === 'abandoned') return '已被新一轮取代';
   if (t.state === 'failed') return '未能完成';
   if (t.state === 'queued') return '排队中';
   return t.step ? `进行中（第 ${t.step} 个文件${t.doing ? '：' + t.doing : ''}）` : '进行中…';
@@ -106,6 +115,22 @@ function progressText(t) {
  *   reason    失败原因
  * @returns {string}
  */
+// v2.27（任务状态管理规范 3.4）：状态 → 评论标题。
+// 为什么标题要由状态决定：用户先看标题。把 completed_with_skips 写成「完成」、
+// 或把 canceled 写成「完成」，等于用一句假话替掉了本来能自证的状态（铁律 13）。
+const STATE_TITLE = {
+  completed: ['**【智鉴 Argus】AI 评审完成** ✅', ''],
+  completed_with_skips: ['**【智鉴 Argus】AI 评审完成（部分文件按规则未处理）** ✅', ''],
+  completed_no_changes: ['**【智鉴 Argus】本次没有可评审的代码改动** ✅', ''],
+  running: ['**【智鉴 Argus】AI 评审进行中** 🟡', ''],
+  queued: ['**【智鉴 Argus】AI 评审排队中** ⏳', ''],
+  preempting: ['**【智鉴 Argus】检测到新提交，正在切换到最新版本** 🟡', ''],
+  partially_failed: ['**【智鉴 Argus】AI 评审部分完成** ⚠️', ''],
+  canceled: ['**【智鉴 Argus】AI 评审已取消** ⏹️', ''],
+  abandoned: ['**【智鉴 Argus】上一轮未能正常退出，已由新一轮取代** ⚠️', ''],
+  blocked: ['**【智鉴 Argus】AI 评审无法完成** ⚠️', '']
+};
+
 function noteBody(o) {
   const x = o || {};
   const link = reviewUrl(x.base, x.key, { jobId: x.jobId });
@@ -134,6 +159,22 @@ function noteBody(o) {
     rows.push(`- ${ICON[t.state] || '•'} **${pair[1]}**：${progressText(t)}`);
   }
   const progressBlock = rows.join('\n');
+
+  // ---- v2.27（任务状态管理规范 3.3/3.4）：状态优先 ----
+  // 调用方给了 state 就用状态说话：标题与结论都来自状态机（core/taskstate.js），
+  // 不再由调用方各自拼一句话 —— 否则「已完成」这条会被三处各写一遍再漂移。
+  if (x.state) {
+    const t = STATE_TITLE[String(x.state)] || ['**【智鉴 Argus】状态未知** ⚠️', ''];
+    const lines = [t[0], ''];
+    if (x.conclusion) lines.push(`> ${String(x.conclusion).slice(0, 300)}`);
+    if (x.findings && x.findings.total) {
+      lines.push('> AI 发现仅辅助判断，采纳 / 驳回由评审人决定。');
+    }
+    if (progressBlock) lines.push('', progressBlock);
+    if (x.detail) lines.push('', `> ${String(x.detail).slice(0, 300)}`);
+    lines.push('', where);
+    return lines.join('\n');
+  }
 
   if (x.kind === 'failed') {
     return [

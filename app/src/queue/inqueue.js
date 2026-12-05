@@ -16,7 +16,10 @@ const PROGRESS_CAP = 200;
 // jobs 表会随时间无限膨胀（webhook 自动评审每个 MR 至少留一条）；重启恢复时顺带剔除
 // 超过 7 天的终态记录 —— 只清 jobs 集合里的记录，不影响 reviews 产物与报告归档。
 const JOB_TTL_MS = 7 * 24 * 3600 * 1000;
-const TERMINAL_STATUSES = ['done', 'failed', 'canceled'];
+// v2.27（任务状态管理规范 3.1 / 1.4）：abandoned 也是终态 —— 停止超时未退出、
+// 已被新一轮取代的任务。它必须能被重启恢复跳过（否则重启后又把过期任务跑一遍），
+// 也必须参与 7 天清理（否则永久占着 jobs 表）。
+const TERMINAL_STATUSES = ['done', 'failed', 'canceled', 'abandoned'];
 
 // v2.22.6：取消的宽限期。handler 在文件边界检查 isCanceled，给 10 秒让它自己收尾
 // （能保住已生成的部分）；超时说明它卡在某次调用里，强制终结并释放并发槽。
@@ -207,6 +210,42 @@ class InProcessQueue {
     return true;
   }
 
+  // v2.27（任务状态管理规范 1.4 / 铁律 4、5）：抢占时「等不到旧任务退出」的兜底。
+  // 语义与 cancel 的区别（别混用）：
+  //   cancel     —— 用户明确要停，等它自己收尾，收尾后用它的产出；
+  //   abandon    —— 新任务已经接管，这个任务**不再算数**，它的迟到写入必须被丢弃（5.2 的 runId 隔离兜住）。
+  // 必须把状态从 running 摘出去并归还并发槽：否则「旧任务卡住 → 新任务永远起不来」（规范 1.4 末句）。
+  // 产物不回滚：已落盘的部分保留（规范 1.2「停止不等于丢弃」）。
+  abandon(id, reason) {
+    const job = this.known.get(id);
+    if (!job) return false;
+    if (['done', 'failed', 'canceled', 'abandoned'].includes(job.status)) return false;
+    if (job.status === 'pending') {
+      job.status = 'abandoned';
+      job.abandoned = true;
+      job.canceled = false;
+      job.updatedAt = new Date().toISOString();
+      job.finishedAt = job.updatedAt;
+      job.abandonReason = String(reason || '').slice(0, 200);
+      this.waiting = this.waiting.filter(x => x !== id);
+      this._persist(job);
+      return true;
+    }
+    job.status = 'abandoned';
+    job.abandoned = true;
+    job.done = true;
+    job.canceled = true;
+    job.forced = true;
+    job.updatedAt = new Date().toISOString();
+    job.finishedAt = job.updatedAt;
+    job.abandonReason = String(reason || '').slice(0, 200);
+    this.report(job, `已放弃：${job.abandonReason || '停止超时未退出，已由新一轮取代'}（已生成的部分保留）`);
+    this._persist(job);
+    this._clearCancelWatchdog(id);
+    this._runFinished(id);     // 手工归还槽位：那条 promise 可能永远不 resolve
+    return true;
+  }
+
   // 正常结束后清掉看门狗（否则 10 秒后会去处理一个已经结束的任务）
   _clearCancelWatchdog(id) {
     if (!this._cancelTimers) return;
@@ -237,6 +276,7 @@ class InProcessQueue {
       this._persist(job);
       this.active++;
       this._run(job).catch(e => {
+        if (job.abandoned) return;      // 已被新任务取代：失败与否都不再影响当前版本（铁律 5、10）
         job.error = e.message || String(e);
         job.status = 'failed';
         job.canceled = false;   // v2.22.2：失败不是「用户取消」，别让标记串到下一次运行
@@ -256,6 +296,9 @@ class InProcessQueue {
       isCanceled: () => !!job.canceled
     };
     await handler(job, ctx);
+    // 被放弃的任务：handler 迟到返回也不得把状态改回 done/canceled ——
+    // 否则「abandoned」这条结论会被迟到的那次 return 悄悄抹掉（用户看到的仍是「已完成」）。
+    if (job.abandoned) return;
     if (job.canceled) job.status = 'canceled';
     else job.status = 'done';
     // v2.22.2：取消标记只属于「这一次运行」。留着它，之后任何重新入队（重启续跑 / 手动重跑）

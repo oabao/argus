@@ -112,7 +112,11 @@ async function waitUp(child, port) {
     fs.mkdirSync(DATA, { recursive: true });
     fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({
       provider: 'custom', baseUrl: 'http://127.0.0.1:' + fake.port, apiKey: 'k', model: 'stub',
-      reviewModels: [], reviewAgents: []
+      reviewModels: [], reviewAgents: [],
+      // v2.26（任务内并行度）：本用例的主题是**断点续跑**，不是并发。并发下「杀进程那一刻还在飞的文件」
+      // 重启后会重跑（幂等，属预期），而本用例断言的是「已完成的不重跑」，两者混在一起会变成时序运气。
+      // 所以这里显式把任务内并行度设成 1（= 逐文件串行，P1 口径：与以前完全一致）。
+      concurrency: { model: 3, agent: 2, score: 4, intra: { model: 1, agent: 1, score: 1 } }
     }, null, 2), 'utf8');
 
     for (let p = WANT_PORT; p < WANT_PORT + 12; p++) {

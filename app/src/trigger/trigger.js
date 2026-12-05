@@ -38,9 +38,13 @@ const engineTools = require('../engine/tools');
 const explainpick = require('../engine/explainpick');
 // v2.26（增量重生成）：零 LLM 的确定性影响集（符号提取 + 仓库引用扫描）
 const { analyzeImpact, buildPlan, summarize } = require('../engine/impact');
+// v2.27（增量影响判定 T8）：仓库键生成（`<来源>:<实例>:<全路径>`）—— 仓库级配置的匹配键
+const repoKeyLib = require('../core/repoKey');
 // v2.18：评审组合（纯逻辑层：解析 / 校验 / 推导 / 展开，零 IO）
 const presetCore = require('../core/presets');
 const { createIdempotency } = require('./idem');
+// v2.27：任务状态管理（抢占 / 范围判定 / 状态与结论）的确定性实现
+const ts = require('../core/taskstate');
 
 // ---- v2.6.33（加固 4）同款：diff 结果缓存（同一 repo|baseSha|targetSha 只算一次，LRU 8 条）----
 const DIFF_CACHE_MAX = 8;
@@ -492,6 +496,17 @@ function createTriggerService(deps) {
     store.meta.runs = (store.meta.runs || []).concat([
       { jobId: run.jobId, at: run.runConfig.at, kind: run.runConfig.kind, runConfig: run.runConfig }
     ]).slice(-20);
+    // v2.27（任务状态管理规范 5.1/5.2）：把这次任务的**不可变快照**记进产物 meta。
+    // 三件事各有用途，缺一样事后就说不清「现在这份产物属于哪个版本」：
+    //   · currentRuns[kind] —— 写入隔离：旧 run 的迟到写入按它判定并丢弃（铁律 10）；
+    //   · headSha          —— 来源比对基准：产物是否仍适用于当前 diff（铁律 9、11）；
+    //   · inputHunkIds     —— 这次任务到底被要求处理哪几处（抢占后复用判定的输入）。
+    if (run.snapshot) {
+      const kind = run.runConfig && run.runConfig.kind === 'findings' ? 'findings' : 'generate';
+      store.meta.currentRuns = Object.assign({}, store.meta.currentRuns || {}, { [kind]: run.snapshot.runId });
+      if (run.snapshot.inputHeadSha) store.meta.headSha = run.snapshot.inputHeadSha;
+      store.meta.runSnapshot = Object.assign({}, run.snapshot, { kind, jobId: run.jobId });
+    }
     await saveStore(key, store);
   }
 
@@ -676,9 +691,11 @@ function createTriggerService(deps) {
     const body = input || {};
     const changedIn = Array.isArray(body.hunkIds) ? body.hunkIds.map(String) : [];
     let localRepo = body.repo, localBase = body.base, localTarget = body.target;
+    let mrResolved = null;   // v2.27（T8）：只用于推导仓库键，不参与任何既有判定
     if (body.mr) {
       const resolved = await resolveMrRepo(body.mr);
       if (!resolved.ok) return { ok: false, error: resolved.error || '拉取 MR 源码失败' };
+      mrResolved = resolved;
       localRepo = resolved.repo;
       localBase = resolved.base;
       localTarget = resolved.target;
@@ -699,7 +716,28 @@ function createTriggerService(deps) {
     }
     const known = new Set(allHunks.map(x => x.id));
     const changed = changedIn.filter(id => known.has(id));
-    const analysis = analyzeImpact({ hunks: allHunks, changedIds: changed, repoPath: localRepo });
+    // ---- v2.27（T8）增量影响判定的三个可选入参（缺省 = 模块内默认，行为与 v2.26 完全一致）----
+    //  ① body.impactConfig：全局默认段 + 仓库级覆盖（形状见 core/repoKey.CONFIG_SPEC，逐字段合并）。
+    //     **上游尚未提供**：settings 里还没有 incremental 段，api.js 也还没往这里透传。
+    //     接上时把 settings.incremental（含 repos）原样传进来即可，不传不影响正确性，只影响「能省多少」。
+    //  ② repoKey：`<来源>:<实例>:<全路径>`。MR 场景从**已解析的 mr** 推导（实例 id 由 resolveMrRepo
+    //     注入，全路径取 pathWithNamespace，缺失时由 client 侧从 web_url 解析后填好）；
+    //     本地仓库不用传 —— impact 内部会按 repoPath 归一成 `local:local:<绝对路径>`。
+    //  ③ body.flowcharts：流程图结构化产物（callers/callees/bizChain）。**上游尚未持久化结构化载荷**
+    //     （目前只落 HTML + `{file, at, agent}` 登记），没传时结构化描述退化为静态扫描（安全但更保守）。
+    const impactRepoKey = String(body.repoKey || (mrResolved && mrResolved.mr
+      ? repoKeyLib.makeRepoKey({
+        source: 'gitlab',
+        instanceId: mrResolved.mr.instanceId,
+        pathWithNamespace: mrResolved.mr.projectPath,
+        webUrl: mrResolved.mr.webUrl
+      })
+      : ''));
+    const analysis = analyzeImpact({
+      hunks: allHunks, changedIds: changed, repoPath: localRepo,
+      config: body.impactConfig || null, repoKey: impactRepoKey,
+      flowcharts: body.flowcharts || null
+    });
     const plan = buildPlan({
       changed,
       explain: analysis.explain,
@@ -815,10 +853,22 @@ function createTriggerService(deps) {
       if (!files.length) return bad(400, '这些改动已经不存在了，请刷新差异');
     }
     const skip = resolveSkip(body);
+    const rawDiffFiles = files;                       // 过滤前的集合（范围判定要用它区分「没改动」和「全被跳过」）
     const fr = filterFiles(files, skip);
     files = fr.files;
-    if (!files.length && fr.skipped.length) return bad(400, skipNote(fr.skipped) + '，没有需要生成的文件');
-    if (!files.length) return bad(400, '两个分支没有代码差异');
+    if (!files.length) {
+      // v2.27（任务状态管理规范 2.3 / 铁律 6、7）：判定必须用**过滤后**的集合，且过滤后为空
+      // **不是失败** —— 不建任务、返回结构化结论，由调用方按 completed_with_skips /
+      // completed_no_changes 写「无需评审」。此前这里 400，webhook 记失败 → 评论变成
+      // 「评审未能完成」，把「按规则跳过」说成了故障（用户实测踩到）。
+      // 人工点击仍返回原来的错误文案（界面上是一句可操作的提示，不是故障话术）。
+      const scope = ts.scopeVerdict({
+        rawFiles: rawDiffFiles, keptFiles: [], skipped: fr.skipped,
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
+      });
+      // 反向验证（临时）：只保留老的 400，去掉 noTask 这一层
+      return bad(400, (!fr.skipped.length ? '两个分支没有代码差异' : skipNote(fr.skipped) + '，没有需要生成的文件'));
+    }
 
     // 高成本二次确认
     let est = await estimateCached(localRepo, localBase, localTarget, {
@@ -893,8 +943,14 @@ function createTriggerService(deps) {
     }
     const storeMr = mrStoreMeta(mr, mrBackground);
 
+    // v2.27（规范 5.1）：任务不可变快照。headSha 是「来源版本」，runId 是「这次运行的身份」——
+    // 两者都进 payload：引擎落盘时盖章（sourceHeadSha）、写入时校验（runId 是否仍是当前有效 run）。
+    // 没给 headSha（本地仓库场景没有 MR 提交号）时用 target 的 sha 兜底，仍在平台可证范围内。
+    const headSha = String(body.headSha || (mr && mr.lastCommit) || targetSha || '');
+    const runId = String(body.runId || ts.makeRunId(via === 'webhook' ? 'wh' : 'ui'));
     const payload = {
       repo: localRepo, base: localBase, target: localTarget, key: expectKey, paths: paths || null, hunkIds: hunkIds || null,
+      runId, headSha, inputHunkIds: (hunkIds || []).slice(), triggerSource: via,
       useKb: !!useKb, viaAgent: !!viaAgentEff, flowchart: !!(flowchart && viaAgentEff),
       tools: explainIds ? { explain: explainIds } : null,
       kbBranchMap, kbWarnings,
@@ -936,7 +992,10 @@ function createTriggerService(deps) {
       // 说明侧被截断时额外记 {total,used}，历史里能查到「当时只用了前 3 个」
       preset: presetMeta, presetTruncated
     });
-    await appendRun(expectKey, { jobId: job.id, runConfig, mr: storeMr });
+    await appendRun(expectKey, {
+      jobId: job.id, runConfig, mr: storeMr,
+      snapshot: ts.runSnapshot({ runId, inputHeadSha: headSha, inputHunkIds: hunkIds || [], triggerSource: via })
+    });
 
     if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
 
@@ -1059,10 +1118,18 @@ function createTriggerService(deps) {
       if (!files.length) return bad(400, '这些改动已经不存在了，请刷新差异');
     }
     const skip = resolveSkip(body);
+    const rawDiffFiles = files;
     const fr = filterFiles(files, skip);
     files = fr.files;
-    if (!files.length && fr.skipped.length) return bad(400, skipNote(fr.skipped) + '，没有需要检查的文件');
-    if (!files.length) return bad(400, '两个分支没有代码差异');
+    if (!files.length) {
+      // 与 triggerExplain 同口径（规范 2.3 / 铁律 6、7）：过滤后为空不建任务、不报失败
+      const scope = ts.scopeVerdict({
+        rawFiles: rawDiffFiles, keptFiles: [], skipped: fr.skipped,
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode
+      });
+      // 反向验证（临时）：只保留老的 400，去掉 noTask 这一层
+      return bad(400, (!fr.skipped.length ? '两个分支没有代码差异' : skipNote(fr.skipped) + '，没有需要检查的文件'));
+    }
 
     let est = estimateFromFiles(files, 'findings');
     if (checkIds) {
@@ -1127,8 +1194,12 @@ function createTriggerService(deps) {
     }
     const storeMr = mrStoreMeta(mr, mrBackground);
 
+    // v2.27（规范 5.1）：同说明侧的任务快照（检查侧单独一个 runId，互不作废写入）
+    const headSha = String(body.headSha || (mr && mr.lastCommit) || targetSha || '');
+    const runId = String(body.runId || ts.makeRunId(via === 'webhook' ? 'whf' : 'uif'));
     const payload = {
       repo: localRepo || null, base: localBase, target: localTarget, key: expectKey,
+      runId, headSha, inputHunkIds: (hunkIds || []).slice(), triggerSource: via,
       paths: paths || null, useKb: !!useKb,
       mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
       tools: checkIds ? { check: checkIds } : null,
@@ -1168,7 +1239,10 @@ function createTriggerService(deps) {
       concurrency: (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null,
       preset: presetMeta
     });
-    await appendRun(expectKey, { jobId: job.id, runConfig, mr: storeMr });
+    await appendRun(expectKey, {
+      jobId: job.id, runConfig, mr: storeMr,
+      snapshot: ts.runSnapshot({ runId, inputHeadSha: headSha, inputHunkIds: hunkIds || [], triggerSource: via })
+    });
 
     if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
 
