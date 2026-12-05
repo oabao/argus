@@ -70,7 +70,7 @@ function cfgWith(extra) {
   return Object.assign({
     gitlab: {
       baseUrl: 'http://gitlab.corp:8929',
-      token: 'glpat-from-yaml-0001',
+      token: 'FAKE-TOKEN-from-yaml-0001',
       webhookSecret: 'bf38aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       publicBaseUrl: 'http://192.168.1.10:8799',
       autoReview: { mode: 'parallel', explain: 'false', onActions: ['open', 'reopen'] }
@@ -88,7 +88,7 @@ function cfgWith(extra) {
     eq(rows.length, 1);
     eq(rows[0].name, '默认');
     eq(rows[0].baseUrl, 'http://gitlab.corp:8929');
-    eq(rows[0].token, 'glpat-from-yaml-0001');
+    eq(rows[0].token, 'FAKE-TOKEN-from-yaml-0001');
     eq(rows[0].autoReview.mode, 'parallel');
     eq(rows[0].autoReview.explain, false, 'config 里 explain: false（字符串）必须读成 false');
     assert.deepStrictEqual(rows[0].autoReview.onActions, ['open', 'reopen']);
@@ -364,12 +364,12 @@ function cfgWith(extra) {
   await ok('★ toDto 序列化后不含 token / webhookSecret / 明文 secret（白名单断言）', async () => {
     const store = createGitlabInstanceStore({ meta: memMeta(), config: {}, presets: fakePresets([TEAM]) });
     const r = await store.save({
-      name: 'n', baseUrl: 'http://a:1', token: 'glpat-super-secret-token', webhookSecret: 'secret-hex-1234567890'
+      name: 'n', baseUrl: 'http://a:1', token: 'FAKE-TOKEN-super-secret', webhookSecret: 'secret-hex-1234567890'
     }, OWNER);
     const rec = await store.get(r.instance.id);
     const dto = store.toDto(rec, await store.dtoCtx({ origin: 'http://h:8799' }));
     const text = JSON.stringify(dto);
-    assert.ok(!/glpat-super-secret-token/.test(text), 'DTO 里出现了令牌明文：' + text);
+    assert.ok(!/FAKE-TOKEN-super-secret/.test(text), 'DTO 里出现了令牌明文：' + text);
     assert.ok(!/secret-hex-1234567890/.test(text), 'DTO 里出现了 secret 明文：' + text);
     assert.ok(!('token' in dto) && !('webhookSecret' in dto), 'DTO 不许有 token / webhookSecret 字段');
     assert.ok(dto.tokenMasked && dto.tokenMasked.endsWith('***'));
