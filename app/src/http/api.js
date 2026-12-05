@@ -3178,8 +3178,10 @@ function createApi(deps) {
         // v2.25：MR 模式 —— 任务要知道自己跑的是哪个 MR 的源码：
         //   · 引擎据此把本地 agent 指向「该 MR source 提交」的临时检出（不是默认分支的工作区）；
         //   · 产物副标题据此如实标注来源（agent 读的是该 MR 源码版本的临时检出）。
-        // 非 MR 时这个键不出现 —— 老 payload 形状一字不变。
-        ...(mr ? { mr } : {})
+        // storeRepo 是「产物身份 repo」（gitlab-mr:<pid>!<iid>）：万一份产物还不存在（外部 API 先跑旅程），
+        // 新建的产物也要挂在 MR 逻辑标识下，而不是把本地检出路径写成身份。
+        // 非 MR 时这两个键都不出现 —— 老 payload 形状一字不变。
+        ...(mr ? { mr, storeRepo: trigger.mrRepoIdOf(mr) } : {})
       }, retryStage ? `走读旅程重试（${RETRY_STAGES[retryStage]}）：${steps} 步` : `走读旅程：${steps} 步`);
       stampOwner(job.id);                        // v2.20（T06）
       return json(res, 200, mr ? { jobId: job.id, key: jkey, mr: true } : { jobId: job.id, key: jkey });

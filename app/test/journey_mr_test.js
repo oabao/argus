@@ -54,10 +54,10 @@ function makeRepo() {
 }
 
 function memArtifacts() {
-  let mem = {};
+  let mem = null;
   return {
     current: () => mem,
-    loadReview: async () => JSON.parse(JSON.stringify(mem)),
+    loadReview: async () => (mem == null ? null : JSON.parse(JSON.stringify(mem))),
     saveReview: async (k, s) => { mem = JSON.parse(JSON.stringify(s)); }
   };
 }
@@ -83,8 +83,9 @@ function recordingAgent(sink) {
 
 async function runOnce(payload, sink) {
   let handler = null;
+  const art = memArtifacts();
   createJourney({
-    artifacts: memArtifacts(),
+    artifacts: art,
     llm: { loadSettings: () => ({}), resolveLLM: () => { throw new Error('no key'); }, llmChat: async () => '' },
     agent: recordingAgent(sink),
     queue: { on: (t, h) => { if (t === 'journey') handler = h; } }
@@ -92,6 +93,7 @@ async function runOnce(payload, sink) {
   assert.ok(handler, 'journey handler 未注册');
   const ctx = { report: () => {}, touch: () => {}, isCanceled: () => false };
   await handler({ payload }, ctx);
+  return art;
 }
 
 (async () => {
@@ -154,6 +156,34 @@ async function runOnce(payload, sink) {
       for (const d of new Set(sink.map(s => s.dir))) assert.strictEqual(d, repo2.dir, '本地仓库评审被改成了别的目录：' + d);
     });
   } finally { repo2.rm(); }
+
+  // ---------------- M6 / M7：新建产物的身份 ----------------
+  // 场景：这个 MR 还没有产物（外部 API / MCP 先跑旅程）→ 新建的产物必须挂在 MR 逻辑标识下，
+  // 不能把服务端 clone 出来的本地检出路径写成身份（否则按 MR 查产物永远查不到这份旅程）。
+  console.log('\n-- M6/M7 新建产物的身份（外部 API 先跑旅程的情形） --');
+  const repo3 = makeRepo();
+  try {
+    const art = await runOnce({
+      repo: repo3.dir, base: 'main', target: 'feature', key: 'm'.repeat(16),
+      mr: { projectId: '7', iid: '9', sourceBranch: 'feature', targetBranch: 'main' },
+      storeRepo: 'gitlab-mr:7!9'
+    }, []);
+    await ok('M6 MR 旅程新建的产物挂着 MR 逻辑标识（不是本地检出路径）', () => {
+      const st = art.current();
+      assert.ok(st && st.journey, '产物没写出来');
+      assert.strictEqual(st.repo, 'gitlab-mr:7!9', '产物身份写成了：' + JSON.stringify(st.repo));
+    });
+  } finally { repo3.rm(); }
+
+  const repo4 = makeRepo();
+  try {
+    const art = await runOnce({ repo: repo4.dir, base: 'main', target: 'feature', key: 'n'.repeat(16) }, []);
+    await ok('M7 非 MR 的落盘口径一字不变（不因本次改动多写身份字段）', () => {
+      const st = art.current();
+      assert.ok(st && st.journey, '产物没写出来');
+      assert.ok(st.repo === '' || st.repo == null, '本地仓库评审的产物身份被改了：' + JSON.stringify(st.repo));
+    });
+  } finally { repo4.rm(); }
 
   console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
   if (fail) console.log('失败项：\n  - ' + failed.join('\n  - '));

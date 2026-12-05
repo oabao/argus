@@ -2295,7 +2295,10 @@ function createJourney(deps) {
     // 落盘：重新 load 最新 store，只改 journey 字段（不回滚并发生成的说明/评论/发现）
     // 注意：**必须显式传 key**。saveJourney 不再从 journey 里猜 key ——
     // 之前这里漏传，导致 key 为空、产物存到空 key 下，GET /api/journey 读回来 order 为 0。
-    await saveJourney(journey, { key });
+    // v2.25：MR 任务带 storeRepo（gitlab-mr:<pid>!<iid>）时一并传下去 —— 它只在「产物还不存在、
+    // 需要新建」时生效，作用是别把本地检出路径写成产物身份（否则 /api/files、历史记录按身份查不到它）。
+    // 非 MR（payload 没有 storeRepo）的落盘口径一字不变。
+    await saveJourney(journey, payload.storeRepo ? { key, repo: payload.storeRepo } : { key });
 
     const modes = { agent: '本地 agent', model: '模型直连', rule: '本地规则（无模型）' };
     // 降级时来源必须如实写「本地规则」，不能声称是模型产出的（INV-7 来源真实）
