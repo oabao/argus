@@ -571,9 +571,11 @@ const KB = (n) => (n / 1024).toFixed(0) + 'KB';
       const jr = await inst.api('GET', '/api/journey?key=' + state.key);
       const order = (jr.json && jr.json.journey && jr.json.journey.order) || [];
       R.check(`6.3 旅程节点数 = 改动数（${state.totalHunks}），没有漏节点`,
-        order.length === state.totalHunks, { order: order.length, total: state.totalHunks });
+        order.length === state.totalHunks, { order: order.length, total: state.totalHunks, 进度: snip({ text: txt }, 400) });
       R.check('6.4 旅程每个节点都有文案（t / why 非空）',
-        !!jr.json && order.every(id => {
+        // v2.24：加 order.length > 0 —— 原来是空数组 every() 恒真，
+        // 6.3 报「一个节点都没有」时 6.4 照样绿，属于假绿（实测踩过）
+        !!jr.json && order.length > 0 && order.every(id => {
           const n = (jr.json.journey.nodes || {})[id];
           return n && String(n.t || '').trim() && String(n.why || '').trim();
         }), order.slice(0, 3));

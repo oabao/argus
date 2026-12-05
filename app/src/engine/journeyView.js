@@ -187,6 +187,23 @@ function buildSteps(m, nodes) {
       hunks: segs[bestI - 1].hunks.concat(segs[bestI].hunks)
     });
   }
+  // v2.24（§6.1「3~10 个逻辑步骤」）：少于 3 步时按「文件内连续 hunk」再拆细。
+  // 为什么值得拆：一段 12 处改动的步骤，用户看到的还是「一个黑盒」，等于没聚合。
+  // 但只在「拆得动」时拆（至少 3 个 hunk），且**不跨文件**（跨文件拆出来的步骤没有共同语义）。
+  while (segs.length < 3) {
+    // 找「hunk 数最多且 ≥2」的段来拆
+    let cand = -1;
+    let candN = 1;
+    for (let i = 0; i < segs.length; i++) {
+      if (segs[i].hunks.length > candN) { candN = segs[i].hunks.length; cand = i; }
+    }
+    if (cand < 0) break;              // 没有可拆的（都是单处）→ 如实保持 1~2 步
+    const seg = segs[cand];
+    const half = Math.ceil(seg.hunks.length / 2);
+    segs.splice(cand, 1,
+      { file: seg.file, hunks: seg.hunks.slice(0, half) },
+      { file: seg.file, hunks: seg.hunks.slice(half) });
+  }
   return segs.map((s, i) => {
     const files = [...new Set(s.hunks.map(id => String((nd[id] || {}).f || (nd[id] || {}).file || '')))];
     const first = nd[s.hunks[0]] || {};

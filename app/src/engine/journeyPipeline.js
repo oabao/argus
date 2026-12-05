@@ -337,7 +337,10 @@ function qualityStats(order, modules, stageMap, extra) {
     const m = mods.find(x => (x.hunks || []).map(String).includes(id));
     return m && m.source === 'rule';
   }).length;
-  const pct = (n, d) => (d > 0 ? Math.round(n / d * 100) : 100);
+  // v2.24（§9.3「重点不是只看任务成功」）：分母为 0 时返回 **null（不适用）**，
+  // 不能返回 100。100 会被读成「完美」，而实际是「什么都没有，没法算」——
+  // 一个空旅程报「覆盖率 100%」正是最误导人的那种指标。
+  const pct = (n, d) => (d > 0 ? Math.round(n / d * 100) : null);
   const stageOk = (name) => !!(st[name] && st[name].status === 'success');
   const stageAny = (name) => !!(st[name] && ['success', 'partial'].includes(st[name].status));
 

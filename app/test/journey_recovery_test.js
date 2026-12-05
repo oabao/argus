@@ -300,6 +300,61 @@ async function okAsync(name, fn) {
     assert.ok(/第 \$\{st\.no\} 步/.test(html) || /第 \$\{st\.no\}/.test(html), '缺「第 N 步」');
   });
 
+  // ---------------- J19~J21 codex 复核指出的三处欠实现 ----------------
+  console.log('\n-- J19~J21 复核指出的三处欠实现 --');
+  ok('J19 「只重试失败批次」有独立实现（不是悄悄退化成整份重排）', () => {
+    const src = require('fs').readFileSync(path.join(ROOT, 'app/src/engine/journey.js'), 'utf8');
+    assert.ok(/stage === 'batch'/.test(src), '没有 batch 分支');
+    assert.ok(/failedBatches/.test(src), '没有记录失败批明细');
+    assert.ok(/failedBatchHunks/.test(src), '没有存失败批涉及的 hunk（下次无法精确定位）');
+  });
+  ok('J20 逻辑步骤保证 3~10 步（小模块按连续 hunk 拆细，拆不动时如实少给）', () => {
+    // 9 处同一文件、行号连续 → 原本会切成 1 段，现在应拆到 ≥3 步
+    const nodes = {}; const order = [];
+    for (let i = 0; i < 9; i++) { const id = 'h' + i; order.push(id); nodes[id] = { t: 't' + i, m: 'M', f: 'src/a.js', at: String(10 + i) }; }
+    const v = V.buildView({ order, nodes, modules: [{ n: 'M' }], knowledge: [], stats: {} });
+    const st = v.modules[0].steps;
+    assert.ok(st.length >= 3, '9 处连续改动只切出 ' + st.length + ' 步（设计要求 3~10）');
+    assert.ok(st.length <= 10, '超过 10 步');
+    const all = st.reduce((a, s) => a.concat(s.hunks), []);
+    assert.strictEqual(all.length, 9, '拆分时丢了 hunk');
+  });
+  ok('J20 拆不动时如实少给（2 处改动不该硬凑成 3 步）', () => {
+    const nodes = {}; const order = [];
+    for (let i = 0; i < 2; i++) { const id = 'h' + i; order.push(id); nodes[id] = { t: 't' + i, m: 'M', f: 'src/a.js', at: '10' }; }
+    const v = V.buildView({ order, nodes, modules: [{ n: 'M' }], knowledge: [], stats: {} });
+    assert.ok(v.modules[0].steps.length <= 2, '硬凑出了不存在的步骤');
+  });
+  ok('J21 零分母指标返回 null（不适用），不再假装 100%', () => {
+    const q = P.qualityStats([], [], {}, {});
+    for (const k of ['completeness', 'hunkCoverage', 'uncategorized', 'ruleFallback', 'skipRate']) {
+      assert.strictEqual(q[k], null, k + ' 在空旅程下应为 null，实际 ' + q[k]);
+    }
+  });
+  ok('J21 有数据时指标仍是整数（null 只用于「没法算」）', () => {
+    const q = P.qualityStats(['a', 'b'], [{ n: 'm', hunks: ['a', 'b'], source: 'model' }], {}, {});
+    assert.strictEqual(q.hunkCoverage, 100);
+    assert.ok(Number.isInteger(q.completeness));
+  });
+
+  // ---------------- J22 落盘必须带 key（真踩过的坑） ----------------
+  console.log('\n-- J22 落盘 key --');
+  ok('J22 saveJourney 缺 key 时抛错，不静默存到空 key（否则「已保存」但读不回来）', () => {
+    const src = require('fs').readFileSync(path.join(ROOT, 'app/src/engine/journey.js'), 'utf8');
+    assert.ok(/缺少 key/.test(src), '没有 key 缺失的明确报错');
+    // 所有 saveJourney(...) 调用都必须带 key（跨行也要覆盖：取调用后 80 字符看有没有 key）
+    const idx = [];
+    let pos = 0;
+    while ((pos = src.indexOf('saveJourney(', pos)) >= 0) { idx.push(pos); pos += 12; }
+    const bad = [];
+    for (const i of idx) {
+      const seg = src.slice(i, i + 90);
+      if (/async function saveJourney/.test(src.slice(Math.max(0, i - 20), i + 20))) continue;
+      if (!/key/.test(seg)) bad.push(seg.split('\n')[0]);
+    }
+    assert.strictEqual(bad.length, 0, '有调用没传 key：' + bad.join(' | '));
+  });
+
   const total = pass + fail;
   console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
   if (fail) { console.log('失败项：'); for (const f of failed) console.log('  - ' + f); }

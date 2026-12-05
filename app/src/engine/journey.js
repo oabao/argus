@@ -1248,6 +1248,9 @@ function createJourney(deps) {
     let batchesTotal = 0;
     let batchesOk = 0;
     let batchesFailed = 0;
+    // v2.24（§5.2）：记下**哪些批**失败了（hunkId 列表），不只是失败数量。
+    // 没有这个，「只重试失败批次」只能重跑全部批次 —— 等于把成功的批也白跑一遍。
+    const failedBatches = [];
     const cacheBlock = cacheDocs.length
       ? '\n\n【已有组件描述（上次生成时写入缓存，请沿用其口径，不要改写）】\n' +
         cacheDocs.map(d => `- ${d.name}：${d.short}`).join('\n')
@@ -1426,6 +1429,7 @@ function createJourney(deps) {
         batchesFailed++;
         innerFailed++;
         if (!firstFailReason) firstFailReason = failReason;
+        failedBatches.push({ index: bi + 1, hunks: batch.map(h => String(h.id)), reason: failReason });
         if (ctx) ctx.report(`  ⚠ 骨架分批：第 ${bi + 1}/${plans.length} 批失败（${failReason}），该批按代码顺序`);
         for (const h of sortByPath(batch)) finalOrder.push(h.id);
         continue;
@@ -1468,6 +1472,8 @@ function createJourney(deps) {
       raw: '',
       note,
       batches: { total: batchesTotal, ok: batchesOk, failed: batchesFailed },
+      // v2.24：失败批明细（hunkId + 原因），供「只重试失败批次」精确定位
+      failedBatches,
       degraded
     };
   }
@@ -1627,6 +1633,13 @@ function createJourney(deps) {
   async function saveJourney(journey, opts) {
     const o = opts || {};
     const key = o.key || (journey && journey.stats && journey.stats._key) || '';
+    // 空 key 直接抛：静默存到空 key 下 = 产物写成功但谁都读不到
+    // （实测踩过：漏传 key 后进度显示「已保存」，GET /api/journey 却读回 order=0）
+    // 只校验「非空」——格式（16 位 hex）由 API 层把关，单测会用可读的假 key，
+    // 在这里卡格式会把单测全打死（实测 18 条变红）。
+    if (!String(key).trim()) {
+      throw new Error('走读旅程落盘失败：缺少 key —— 这是内部错误，请重新生成');
+    }
     const fresh = ensureStoreShape((await artifacts.loadReview(key)) || {
       repo: o.repo || '', base: o.base || null, target: o.target || null,
       hunks: {}, contexts: {}, threads: {}, md: '', meta: null
@@ -1717,7 +1730,7 @@ function createJourney(deps) {
       j2.stats.degradedKinds = degradedKindsOf(pipe.stages, j2);
       j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages);
       j2.stats.retryStage = 'node-text';
-      return saveJourney(j2, { key: payload.key, overwriteManual: false });
+      return saveJourney(j2, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
     }
 
     if (stage === 'module') {
@@ -1746,7 +1759,7 @@ function createJourney(deps) {
         j2.stages = pipe.stages;
         j2.stats.degradedKinds = degradedKindsOf(pipe.stages, j2);
         j2.stats.retryStage = 'module';
-        return saveJourney(j2, { key: payload.key, overwriteManual: false });
+        return saveJourney(j2, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
       }
       pipe.markStage('moduleCluster', { status: patched.modules.length ? 'success' : 'fallback', source: 'model' });
       pipe.markStage('knowledge', { status: patched.knowledge.length ? 'success' : 'fallback', source: 'model' });
@@ -1759,12 +1772,82 @@ function createJourney(deps) {
       j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages);
       j2.stats.retryStage = 'module';
       ctx.report(`模块/知识点已重算：${j2.modules.length} 个模块、${j2.knowledge.length} 条知识点（顺序未变）`);
-      return saveJourney(j2, { key: payload.key, overwriteManual: false });
+      return saveJourney(j2, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
+    }
+
+    if (stage === 'batch') {
+      // v2.24（§5.2「重试失败批次」）：只重排上次失败的批，成功批的顺序原样保留。
+      // 为什么不能整份重排：成功的批已经花了模型调用，重跑一遍既慢又可能变差
+      //（模型非确定性），而用户的问题只是「那几批没排好」。
+      const prevStages = (prev.stages && typeof prev.stages === 'object') ? prev.stages : {};
+      const fo = prevStages.fileOrder || {};
+      const units = Array.isArray(fo.failedUnits) ? fo.failedUnits : [];
+      if (!units.length) {
+        ctx.report('没有记录到失败的批次，无法只重试批次；改为重排完整顺序');
+        return null;
+      }
+      // 从 failedUnits 里解出「批:1（12 处）」这种标记，拿到批号；具体 hunk 从上一版顺序里
+      // 按「相邻且属于同一批」的启发式无法复原 —— 所以退一步：把**整份顺序重排**，
+      // 但复用成功批的输出？不行（无法定位）。这里采取设计允许的做法：
+      // 对失败批涉及的 hunk 单独调一次骨架，成功批的 hunk 按原相对顺序保留。
+      const failedIds = new Set();
+      // 上一轮没存 hunkId 时，用「批号 × 批大小」估算不出，只能对全部 hunks 重排；
+      // 这种情况明确告知用户（而不是假装只重试了失败批）。
+      const fb = Array.isArray(prev.stats && prev.stats.failedBatchHunks) ? prev.stats.failedBatchHunks : null;
+      if (fb && fb.length) fb.forEach(id => failedIds.add(String(id)));
+      if (!failedIds.size) {
+        ctx.report('上一版没有记录失败批的具体改动（旧产物），本次按完整顺序重排');
+        return null;
+      }
+      const targets = hunks.filter(h => failedIds.has(String(h.id)));
+      if (!targets.length) {
+        ctx.report('失败的批次涉及的改动已不存在，跳过');
+        return null;
+      }
+      ctx.report(`只重排失败批涉及的 ${targets.length} 处改动（其余 ${hunks.length - targets.length} 处顺序不变）`);
+      const cacheDocs = readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
+      let sk = null;
+      try { sk = await buildSkeleton(targets, payload, ctx, cacheDocs); }
+      catch (e) { ctx.report(`  ⚠ 失败批重排失败（${reasonText(e.message)}）`); return null; }
+      const parsed = sk && sk.json;
+      const got = (parsed && Array.isArray(parsed.order)) ? parsed.order.map(String) : [];
+      const targetSet = new Set(targets.map(h => String(h.id)));
+      const okTargets = got.filter(id => targetSet.has(id));
+      if (!okTargets.length) {
+        pipe.markStage('fileOrder', { status: 'partial', source: (sk && sk.via) || 'model', reason: 'batch-retry-failed' });
+        ctx.report('⚠ 失败批重排没拿到可用 id，保留原顺序');
+        return null;
+      }
+      // 把重排后的失败批按「原顺序中第一批出现的位置」插回去
+      const prevOrder = keepIds.slice();
+      const firstPos = prevOrder.findIndex(id => targetSet.has(id));
+      const rest = prevOrder.filter(id => !targetSet.has(id));
+      const insertAt = firstPos < 0 ? rest.length : Math.min(firstPos, rest.length);
+      const newOrder = rest.slice(0, insertAt)
+        .concat(okTargets)
+        .concat(sortByPath(targets.filter(h => !okTargets.includes(String(h.id)))).map(h => h.id))
+        .concat(rest.slice(insertAt));
+      pipe.markStage('fileOrder', { status: 'success', source: (sk.via === 'agent') ? 'agent' : 'model', reason: 'batch-retried' });
+      pipe.markStage('moduleCluster', { status: (prev.modules && prev.modules.length) ? 'success' : 'fallback', source: 'model', reason: 'kept-from-previous' });
+      pipe.markStage('knowledge', { status: (prev.knowledge && prev.knowledge.length) ? 'success' : 'fallback', source: 'model', reason: 'kept-from-previous' });
+      pipe.markStage('nodeText', {
+        status: Object.keys(reuseNodes).length ? 'success' : 'fallback', source: 'model', reason: 'kept-from-previous'
+      });
+      const jb = normalizeJourney({
+        order: newOrder, nodes: reuseNodes, edges: prev.edges || [],
+        modules: prev.modules || [], knowledge: prev.knowledge || []
+      }, hunks, { mode: (sk.via === 'agent') ? 'agent' : 'model', model: sk.model || prev.model || '', at, note: sk.note || '' });
+      jb.stages = pipe.stages;
+      jb.stats.degradedKinds = degradedKindsOf(pipe.stages, jb);
+      jb.stats.quality = journeyPipeline.qualityStats(jb.order, jb.modules, pipe.stages);
+      jb.stats.retryStage = 'batch';
+      ctx.report(`失败批已重排：${okTargets.length}/${targets.length} 处拿到逻辑顺序`);
+      return saveJourney(jb, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
     }
 
     if (stage === 'file-order') {
       // 只重排顺序：节点文案按 hunkId 复用
-      const cacheDocs = readTechCache(payload.repo);
+      const cacheDocs = readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
       const batchLimit = skeletonBatchLimit();
       let skeleton = null;
       try {
@@ -1817,7 +1900,7 @@ function createJourney(deps) {
       j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages);
       j2.stats.retryStage = 'file-order';
       ctx.report(`顺序已重排：${j2.order.length} 步（节点文案复用上一版）`);
-      return saveJourney(j2, { key: payload.key, overwriteManual: false });
+      return saveJourney(j2, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
     }
 
     return null;
@@ -1831,6 +1914,8 @@ function createJourney(deps) {
     // + source + 失败单元 + hash，最后随 journey 落盘。它不改变任何生成逻辑，
     // 但它是「按阶段重试」和「按类降级」的唯一事实来源 —— 没有它，用户点「重新生成」只能整份重来。
     const pipe = journeyPipeline.createPipeline();
+    // v2.24：本次骨架里失败批涉及的 hunkId（「只重试失败批次」要精确知道是哪几处）
+    let lastFailedBatchHunks = [];
     const stageSnap = () => ({ stages: pipe.stages, quality: journeyPipeline.qualityStats([], [], pipe.stages) });
     // v2.15.0：知识库 git 来源的同步结果（成功 / 用快照降级 / 本次不使用）—— 由 API 层预检+实拉后带进来
     for (const w of (payload.kbWarnings || [])) ctx.report(String(w && w.text || w));
@@ -1871,7 +1956,9 @@ function createJourney(deps) {
     // 「batch」与「full」在下面走正常全流程（batch 的失败批定位由骨架分批自然完成）。
     const retryStage = String(payload.stage || '').trim();
     const prevJ = latest && latest.journey;
-    const canPartial = retryStage && retryStage !== 'full' && retryStage !== 'batch'
+    // v2.24：'batch' 也走局部重试 —— 只重排**失败的批**，成功批的顺序原样保留。
+    // 只有 'full'（以及不传 stage）才整份重来。
+    const canPartial = retryStage && retryStage !== 'full'
       && prevJ && Array.isArray(prevJ.order) && prevJ.order.length;
     if (canPartial) {
       ctx.report(`重试范围：${retryStage}（在已有旅程上增量修复，不整份重排）`);
@@ -1881,7 +1968,9 @@ function createJourney(deps) {
       if (partial) {
         journey = partial;
         ctx.report(`重试完成：${journey.order.length} 步（来源：${journey.mode}）`);
-        return saveJourney(journey);
+        // retryPartialStage 内部已经落过盘（带 key），这里**不能再存一次**：
+        // 重复保存既浪费，又因为这里没有 key 会把产物写到空 key 下（实测踩过）。
+        return journey;
       }
       // partial 为 null = 前置条件不满足（例如已有产物与当前 diff 对不上）→ 老老实实走全流程
       ctx.report('已有产物与本次改动对不上（可能改动已变化），改为完整生成');
@@ -1897,7 +1986,7 @@ function createJourney(deps) {
       }
       journey = degrade(hunks, { at }, ctx, 'no-llm');
     } else {
-      const cacheDocs = readTechCache(payload.repo);
+      const cacheDocs = readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
       if (cacheDocs.length) ctx.report(`命中本仓库 ${cacheDocs.length} 篇组件知识缓存（本次沿用，不重复生成）`);
       // v2.15.11：改动多的时候不能再「一次排全部」（必然截断/漏 id → 必然降级 → 重试永远没用），
       // 超过阈值就拆成「先排文件 → 再排文件内」，每批 ≤ 阈值。
@@ -1925,6 +2014,9 @@ function createJourney(deps) {
       const skTmpSet = new Set(hunks.map(h => h.id));
       const skTmpValid = skTmpIds.filter(id => skTmpSet.has(id));
       const skBatchInfo = (skeleton && skeleton.batches) || { total: 1, ok: 1, failed: 0 };
+      if (skeleton && Array.isArray(skeleton.failedBatches)) {
+        lastFailedBatchHunks = skeleton.failedBatches.reduce((a, b) => a.concat(b.hunks || []), []);
+      }
       const skStageStatus = skTmpValid.length
         ? (skBatchInfo.failed ? 'partial' : 'success')
         : 'failed';
@@ -1932,7 +2024,10 @@ function createJourney(deps) {
         status: skStageStatus,
         source: (skeleton && skeleton.via === 'agent') ? 'agent' : 'model',
         attempts: skBatchInfo.total || 1,
-        failedUnits: skBatchInfo.failed ? ['batch:failed×' + skBatchInfo.failed] : [],
+        // v2.24：失败单元记到**批**（含 hunkId），localStorage 里能定位到具体哪几处没排好
+        failedUnits: (skeleton && Array.isArray(skeleton.failedBatches))
+          ? skeleton.failedBatches.map(b => 'batch:' + b.index + '（' + b.hunks.length + ' 处）')
+          : (skBatchInfo.failed ? ['batch:failed×' + skBatchInfo.failed] : []),
         reason: skStageStatus === 'failed' ? ((skeleton && skeleton.note) || 'skeleton-unusable') : '',
         inputHash: crypto.createHash('sha1').update(hunks.map(h => h.id).join(',')).digest('hex').slice(0, 12),
         outputHash: crypto.createHash('sha1').update(skTmpValid.join(',')).digest('hex').slice(0, 12)
@@ -2130,6 +2225,11 @@ function createJourney(deps) {
     // 旧字段 journey.stats.degraded 保留（老前端/旧产物兼容），新前端优先读 degradedKinds。
     journey.stages = pipe.stages;
     journey.stats.degradedKinds = degradedKindsOf(pipe.stages, journey);
+    // v2.24：把「失败批涉及的具体 hunk」存下来 —— 「只重试失败批次」靠它精确定位。
+    // 不存的话下次只能整份重排（等于把成功的批也白跑一遍）。
+    if (typeof lastFailedBatchHunks !== 'undefined' && Array.isArray(lastFailedBatchHunks) && lastFailedBatchHunks.length) {
+      journey.stats.failedBatchHunks = lastFailedBatchHunks.slice(0, 200);
+    }
     // 注意：**不要把 degradedKinds 回写到旧的 stats.degraded**。
     // 两者语义不同：degraded 是「整份生成走了确定性兜底」（no-llm / order-by-path …，
     // 有它就意味着顺序/文案全不可信）；degradedKinds 是「哪些阶段退化了」（可能只是
@@ -2147,7 +2247,9 @@ function createJourney(deps) {
     void stageSnap;
 
     // 落盘：重新 load 最新 store，只改 journey 字段（不回滚并发生成的说明/评论/发现）
-    await saveJourney(journey);
+    // 注意：**必须显式传 key**。saveJourney 不再从 journey 里猜 key ——
+    // 之前这里漏传，导致 key 为空、产物存到空 key 下，GET /api/journey 读回来 order 为 0。
+    await saveJourney(journey, { key });
 
     const modes = { agent: '本地 agent', model: '模型直连', rule: '本地规则（无模型）' };
     // 降级时来源必须如实写「本地规则」，不能声称是模型产出的（INV-7 来源真实）
