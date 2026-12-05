@@ -2624,7 +2624,13 @@ function createApi(deps) {
           // 检查取消标记），不等它退出就建新的，会短暂出现两个任务同时往同一份产物里写。
           let r = { exited: [], timedOut: [] };
           try { r = await cancelAndWaitMany([...byId.keys()], preemptWaitMs); }
-          catch (e) { r = { exited: [], timedOut: [...byId.keys()] }; }
+          catch (e) {
+            // 不能静默吞：抢占失败意味着旧任务可能还在跑。按「全部超时未退出」处理
+            // （下面会逐个标 abandoned 并放行新任务，runId 隔离保证旧 run 的迟到写入被丢弃），
+            // 同时记一条日志，避免事后无从判断这次抢占到底成功了没有。
+            r = { exited: [], timedOut: [...byId.keys()] };
+            console.error('[argus][preempt-failed] 等待旧任务退出时出错，按超时处理：' + String((e && e.message) || e).slice(0, 200));
+          }
           for (const id of r.exited) preemptedIds.push({ id, type: (byId.get(id) || {}).type || '', why: (byId.get(id) || {}).why || '' });
           for (const id of r.timedOut) {
             // 规范 1.4 / C4：停止超时 → 标记 abandoned，新任务照常启动；

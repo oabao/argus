@@ -96,7 +96,9 @@ const FENCE_RE = /```([A-Za-z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
 function tryParseJson(raw) {
   const s = String(raw || '').trim();
   if (!s) return null;
-  try { return JSON.parse(s); } catch (e) { /* 继续尝试去尾逗号 */ }
+  // 第一遍解析失败是**预期的**（下一步要试「去尾逗号」），不是吞异常：
+  // 第二遍仍失败就返回 null 交给调用方判「无证据块」。这里显式标注，避免守卫误判为静默失败。
+  try { return JSON.parse(s); } catch (e) { /* silent-ok: 第一遍失败是预期，下面还有一遍带清理的解析 */ }
   try { return JSON.parse(s.replace(/,\s*([}\]])/g, '$1')); } catch (e) { return null; }
 }
 
@@ -209,7 +211,7 @@ const DEFAULT_LOG = (level, code, payload) => {
   try {
     // 结构化一行，方便接告警（与 explainer 的 [argus][save-failed] 同一风格）
     console.error(`[argus][evidence-${level}] ${code} ${JSON.stringify(payload || {})}`);
-  } catch (e) { /* 日志失败不能影响校验 */ }
+  } catch (e) { /* silent-ok: 日志输出失败不能反过来让校验本身失败（否则校验器成了故障源） */ }
 };
 
 // ---------------------------------------------------------------------------
