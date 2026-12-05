@@ -44,7 +44,19 @@ function startFakeGitlab(tag, noteBase, opts) {
       }
       if (/\/api\/v4\/version$/.test(u)) return res.end(JSON.stringify({ version: '16.0.0' }));
       if (/\/merge_requests\/\d+\/changes$/.test(u)) return res.end(JSON.stringify(mr));
-      if (/\/notes$/.test(u)) { seq++; notes.push({ id: seq }); return res.end(JSON.stringify({ id: seq })); }
+      if (/\/notes$/.test(u)) {
+        // 收下请求体，把正文一起记下来（T16 要断言评论里写明了「未按预期评审」的原因）
+        let raw = '';
+        req.on('data', d => { raw += d; });
+        req.on('end', () => {
+          seq++;
+          let body = '';
+          try { body = String((JSON.parse(raw) || {}).body || ''); } catch (e) { body = ''; }
+          notes.push({ id: seq, body });
+          res.end(JSON.stringify({ id: seq }));
+        });
+        return;
+      }
       if (/\/merge_requests\/\d+$/.test(u)) {
         if (req.method === 'PUT') return res.end(JSON.stringify(Object.assign({}, mr, { description: 'x' })));
         return res.end(JSON.stringify(mr));
@@ -378,11 +390,22 @@ const MR_EVENT = (commit) => ({
       mk('ps_11112222', '我的私人组合', 'personal', 'argus_qa');
       mk('ps_33334444', '团队严格评审', 'team', '');
 
+      const revBefore = ((await api('GET', '/api/gitlab/instances')).json.instances || []).find(x => x.id === A.id).rev;
       const bad = await api('POST', '/api/gitlab/instances/save', { id: A.id, autoReview: { preset: 'ps_11112222' } });
-      await R.checkAsync('P0-6 personal 组合被后端拒绝（4xx +「只能用团队组合」）',
+      await R.checkAsync('P0-6 personal 组合被后端拒绝（400 +「只能用团队组合」）',
         bad.status === 400 && (bad.json || {}).code === 'INSTANCE_PRESET_NOT_TEAM' &&
         /只能用团队组合：请到「评审组合」里把该组合改为团队可见，或另选一个团队组合/.test((bad.json || {}).error || ''),
         `status=${bad.status} body=${JSON.stringify(bad.json || {}).slice(0, 240)}`);
+      const revAfter = ((await api('GET', '/api/gitlab/instances')).json.instances || []).find(x => x.id === A.id).rev;
+      await R.checkAsync('T15 保存被拒时 rev 不变（校验在落盘之前，没有半成品写入）',
+        revBefore === revAfter, `before=${revBefore} after=${revAfter}`);
+
+      // T15：组合不存在 → 404 专用码（与 personal 的 400 分开，文案也不同）
+      const gone = await api('POST', '/api/gitlab/instances/save', { id: A.id, autoReview: { preset: 'ps_deadbeef' } });
+      await R.checkAsync('T15 组合不存在 → 404 INSTANCE_PRESET_NOT_FOUND（「可能已被删除，请重新选择」）',
+        gone.status === 404 && (gone.json || {}).code === 'INSTANCE_PRESET_NOT_FOUND' &&
+        /可能已被删除，请重新选择/.test((gone.json || {}).error || ''),
+        `status=${gone.status} body=${JSON.stringify(gone.json || {}).slice(0, 240)}`);
 
       const ok = await api('POST', '/api/gitlab/instances/save', { id: A.id, autoReview: { preset: 'ps_33334444' } });
       // 注意：本用例的工具池是空的 → 组合里的模型必然「引用失效」→ state 会是 stale（不是 ok）。
@@ -392,6 +415,39 @@ const MR_EVENT = (commit) => ({
         ok.status === 200 && st.scope === 'team' && ['ok', 'stale'].includes(st.state) &&
         ((ok.json || {}).instance || {}).presetInvalid === '',
         JSON.stringify(st).slice(0, 240));
+    }
+
+    // ================= 11. T16：历史遗留 personal 组合 → 不跑 + 写明原因（不回落 mode） =================
+    {
+      // 造「历史遗留」状态：直接把落盘记录改成 personal 组合 + 标记（相当于 upgrade 时 M2b 的结果）
+      const f = path.join(dataDir, 'meta', `gitlabInstance.${A.id}.json`);
+      const rec = JSON.parse(fs.readFileSync(f, 'utf8'));
+      rec.autoReview.preset = 'ps_11112222';
+      rec.presetInvalid = 'personal';
+      fs.writeFileSync(f, JSON.stringify(rec));
+
+      const dto = ((await api('GET', '/api/gitlab/instances')).json.instances || []).find(x => x.id === A.id) || {};
+      await R.checkAsync('T16 历史遗留 personal 组合：DTO 明确标出 presetInvalid=personal',
+        dto.presetInvalid === 'personal' && (dto.presetStatus || {}).state === 'personal',
+        JSON.stringify({ pi: dto.presetInvalid, st: dto.presetStatus }));
+
+      const notesBefore = fakeA.notes.length;
+      const wh = await httpJsonAs(P, 'POST', `/api/webhook/gitlab?gl=${A.id}&token=${secretA}`, MR_EVENT('legacy-personal-1'));
+      const j = wh.json || {};
+      await R.checkAsync('T16 personal 组合 → 200 + ok:false + code INSTANCE_PRESET_NOT_TEAM（明确拒绝，不静默）',
+        wh.status === 200 && j.ok === false && j.code === 'INSTANCE_PRESET_NOT_TEAM',
+        `status=${wh.status} body=${JSON.stringify(j).slice(0, 240)}`);
+      await R.checkAsync('T16 没有入队任何任务（不回落 mode 跑一遍）',
+        !j.jobId && !(j.jobs || []).length, JSON.stringify(j).slice(0, 200));
+      const newNotes = fakeA.notes.slice(notesBefore);
+      await R.checkAsync('T16 MR 评论写明「实例配置的组合是个人组合，团队模式下不可用」',
+        newNotes.some(n => /个人组合/.test(n.body) && /团队模式下不可用/.test(n.body)),
+        JSON.stringify(newNotes.map(n => String(n.body).slice(0, 80))));
+
+      // 复原：把组合改回团队组合（后面的「删除实例」断言依赖正常状态）
+      rec.autoReview.preset = 'ps_33334444';
+      rec.presetInvalid = '';
+      fs.writeFileSync(f, JSON.stringify(rec));
     }
 
     // ================= 10. 已删除实例的产物：可看、不可回写（Q2 / F6） =================

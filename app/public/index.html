@@ -27,7 +27,7 @@
   <div class="hdr-tools">
     <button id="btnKb" class="tool-btn" title="为本仓库导入设计文档，帮助 AI 结合上下文解读，避免瞎猜">知识库</button>
     <button id="btnRules" class="tool-btn" title="评审规则库：启用/停用检查维度，添加团队自定义规则（会注入 AI 评审提示词）">评审规则</button>
-    <button id="btnGitlab" class="tool-btn hidden" title="从 GitLab 导入 Merge Request 并评审（需在 config.yaml 配置 gitlab）">GitLab MR</button>
+    <button id="btnGitlab" class="tool-btn hidden" title="从 GitLab 导入 Merge Request 并评审；在这里接入一套或多套 GitLab">GitLab MR</button>
     <!-- v2.7.0：原来分散在顶栏（导出报告 / 导出说明）与「更多」（归档报告）的出口收敛成一个「报告」分组 -->
     <details class="more-menu report-menu" id="reportMenu">
       <summary class="tool-btn" title="报告：导出即时报告 / 导出 AI_REVIEW.md / 归档快照到报告中心">报告</summary>
@@ -110,6 +110,8 @@
   <div class="rb-row rb-status">
     <button id="rbRepoCtx" class="rb-repo-ctx" title="当前评审对象：点击展开配置区，换仓库 / 换分支">—</button>
     <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request；点击回到 GitLab 那个 MR"></span>
+    <!-- v2.23（P1-2）：这个 MR 来自哪套 GitLab + 用的是哪个组合；点一下打开该实例的配置 -->
+    <span id="mrInstanceChip" class="chip hidden" title="这个 MR 来自哪个 GitLab 实例；点击打开该实例的配置"></span>
     <span id="reviewMeta" class="rb-meta"></span>
     <!-- v2.18：当前评审组合（只读徽章）。正常态显示「组合：X · 并行×N」（说明/检查不同则两个都显示），
          异常态变红并直达修复/新建 —— 置灰按钮的原因必须出现在按钮旁边，不能只藏在没打开的弹窗里 -->
@@ -1237,6 +1239,19 @@
   <div class="modal wide">
     <h3>GitLab Merge Request</h3>
     <div id="gitlabStatus" class="hint"></div>
+    <!-- ===== v2.23：已接入的 GitLab 实例（多实例面板，P0-1/2/3/4/5/7/11、P1-1/3/4/5/6）===== -->
+    <div id="glInstPanel" class="gl-inst-panel">
+      <div class="gl-inst-head">
+        <span class="gl-inst-title">已接入的 GitLab</span>
+        <span id="glInstCount" class="hint"></span>
+        <button id="btnGlInstAdd" class="mini primary" type="button" title="新增一套 GitLab 接入（地址 + 访问令牌）">＋ 新增 GitLab</button>
+      </div>
+      <div id="glInstRoNote" class="gl-inst-ro hidden">需要开发者及以上权限才能修改</div>
+      <div id="glInstErr" class="msg hidden"></div>
+      <div id="glInstLegacyNote" class="hint hidden"></div>
+      <div id="glInstList" class="gl-inst-list"></div>
+      <div id="glInstEmpty" class="gl-inst-empty hidden"></div>
+    </div>
     <div id="gitlabSearchRow" class="row">
       <input id="glSearch" type="text" placeholder="搜索项目名…">
       <button id="btnGlSearch" class="ghost">搜项目</button>
@@ -1299,7 +1314,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.22.8"></script>
-<script src="/app.js?v=2.22.8"></script>
+<script src="/preview.js?v=2.23.0"></script>
+<script src="/app.js?v=2.23.0"></script>
 </body>
 </html>

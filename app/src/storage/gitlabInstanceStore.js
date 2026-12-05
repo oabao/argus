@@ -49,7 +49,13 @@ const ERR = {
   tokenRequired: () => fail('INSTANCE_TOKEN_REQUIRED', 400, '请填写访问令牌（在 GitLab 的「用户设置 → 访问令牌」里创建，需要 api 权限）。'),
   badMode: () => fail('INSTANCE_BAD_MODE', 400, 'mode 只能是 single 或 parallel。'),
   // 口径变更（用户拍板，比 PRD 新）：实例的组合**只能用团队组合**，personal 一律不允许。
-  // 「不存在 / 不可见 / 是 personal」对用户是同一件事：这个组合不能用于自动评审。
+  // 两个错误码必须分开（T15）：
+  //   · 组合不存在 → 404「可能已被删除，请重新选择」；
+  //   · 组合存在但不是团队 → 400「只能用团队组合…」。
+  // 合成一个码的后果（实测过）：判定用 resolve/visibleTo 时，**别人建的个人组合**会被判成「不存在」，
+  // 于是用户看到「可能已被删除，请重新选择」，转头去重选一个其实存在、只是别人私有的组合 —— 越走越远。
+  presetNotFound: (ref) => fail('INSTANCE_PRESET_NOT_FOUND', 404,
+    `组合不存在（${String(ref || '').slice(0, 40)}）：可能已被删除，请重新选择一个团队组合`),
   presetNotTeam: () => fail('INSTANCE_PRESET_NOT_TEAM', 400,
     '只能用团队组合：请到「评审组合」里把该组合改为团队可见，或另选一个团队组合'),
   revealTooFast: () => fail('INSTANCE_REVEAL_TOO_FREQUENT', 429, '显示太频繁，请 10 秒后再试'),
@@ -125,6 +131,10 @@ function shapeRecord(raw) {
       explain: backlink.onOff(ar.explain, true),
       onActions: cleanOnActions(ar.onActions)
     },
+    // 组合不可用的**落盘标记**（T15/T16）：'' | 'personal' | 'missing'。
+    // 为什么落盘而不是每次从组合表现算：组合表读不到（存储抖动 / 迁移中途）时，
+    // 现算会把「这实例的组合坏了」这条事实抹成「没问题」，用户以为修好了、实际还是坏组合。
+    presetInvalid: ['personal', 'missing'].includes(str(one.presetInvalid)) ? str(one.presetInvalid) : '',
     enabled: one.enabled !== false,
     status: {
       state,
@@ -236,6 +246,16 @@ function createGitlabInstanceStore(deps) {
 
       const cfgAr = (cfgGl.autoReview && typeof cfgGl.autoReview === 'object') ? cfgGl.autoReview : {};
       const at = clock();
+      // M2b（T16）：老配置里的组合可能根本不能用于自动评审。
+      // 保留原值（用户的配置不能被我们偷偷改掉），但把「它不可用」这件事落成标记 ——
+      // 之后 webhook 侧据此**不跑**并写明原因，而不是静默按默认组合跑（那等于骗人）。
+      const seededPreset = str(cfgAr.preset);
+      let seededInvalid = '';
+      if (seededPreset) {
+        const found = await findPresetRaw(seededPreset);
+        if (!found) seededInvalid = 'missing';
+        else if (found.scope !== 'team') seededInvalid = 'personal';
+      }
       const record = shapeRecord({
         id: await freshId(existing),
         name: '默认',
@@ -246,13 +266,14 @@ function createGitlabInstanceStore(deps) {
         tokenUpdatedAt: at,
         publicBaseUrl: cleanPublicBaseUrl(cfgGl.publicBaseUrl),
         autoReview: {
-          // ⚠ 这里**故意不做 team 校验**：config 里可能是 personal 组合，保留原值，
-          // 由 toDto 标记 presetInvalid='personal'，该实例的自动评审不按该组合跑（升级兜底）。
-          preset: str(cfgAr.preset),
+          // ⚠ 这里**故意不抛错也不清空**：config 里可能是 personal / 已被删除的组合，
+          // 保留原值 + 标 presetInvalid（M2b），由 webhook 侧拒绝执行并写清原因。
+          preset: seededPreset,
           mode: str(cfgAr.mode) || 'single',
           explain: backlink.onOff(cfgAr.explain, true),
           onActions: cleanOnActions(cfgAr.onActions)
         },
+        presetInvalid: seededInvalid,
         enabled: true,
         status: { state: 'untested', message: '', at: null },
         projectOverrides: {},
@@ -455,8 +476,12 @@ function createGitlabInstanceStore(deps) {
         onActions: rec.autoReview.onActions.slice()
       },
       presetStatus,
-      // 升级兜底标记：'personal' = config 里带来的是个人组合，自动评审不按它跑（口径变更）
-      presetInvalid: presetStatus.state === 'personal' ? 'personal' : (presetStatus.state === 'missing' ? 'missing' : ''),
+      // 组合不可用标记（T15）：组合表现在说「可用」→ 清掉（用户已经把组合改成团队组合了）；
+      // 否则**优先用落盘标记**（组合表读不到时它才是唯一可信的那条信息）。
+      presetInvalid: presetStatus.state === 'ok'
+        ? ''
+        : (rec.presetInvalid
+          || (presetStatus.state === 'personal' ? 'personal' : (presetStatus.state === 'missing' ? 'missing' : ''))),
       enabled: rec.enabled,
       status: {
         state: rec.status.state, message: rec.status.message, at: rec.status.at,
@@ -492,22 +517,36 @@ function createGitlabInstanceStore(deps) {
    * @returns {Promise<{preset:object}>}
    * @throws {Error} presetNotTeam
    */
-  async function assertTeamPreset(presetId, actor) {
+  async function findPresetRaw(presetId) {
     const key = str(presetId);
-    if (!key) return { preset: null };
-    let hit = null;
-    if (presets && typeof presets.resolve === 'function') {
-      let r = null;
-      try { r = await presets.resolve(key, actor || null); }
-      catch (e) { /* silent-ok: 组合存储抖动按「解析失败」处理 → 走下面的「只能用团队组合」拒绝，不会误放行 */ r = null; }
-      hit = r && r.preset ? r.preset : null;
-    } else {
-      const raw = await meta.get(PRESET_COLLECTION, key);
-      hit = (raw && typeof raw === 'object') ? raw : null;
+    if (!key) return null;
+    // ★ 必须用 get（按 id 直查，**不过可见性**），不能用 resolve / listVisible / visibleTo：
+    //   自动评审没有「当前用户」，用可见性判定会把「别人的个人组合」误判成「不存在」。
+    if (presets && typeof presets.get === 'function') {
+      try {
+        const one = await presets.get(key);
+        if (one) return one;
+      } catch (e) { /* silent-ok: 组合表抖动时退回直接读集合，不把「读不到」当成「不存在」 */ }
     }
-    if (!hit) throw ERR.presetNotTeam();
+    try {
+      const raw = await meta.get(PRESET_COLLECTION, key);
+      return (raw && typeof raw === 'object') ? raw : null;
+    } catch (e) { /* silent-ok: 读不到就按不存在处理（下面会明确报 NOT_FOUND） */ }
+    return null;
+  }
+
+  /**
+   * 保存时校验组合：必须存在且是团队组合。
+   * @returns {Promise<{preset:object|null, presetInvalid:string}>}
+   * @throws {Error} INSTANCE_PRESET_NOT_FOUND(404) / INSTANCE_PRESET_NOT_TEAM(400)
+   */
+  async function assertTeamPreset(presetId) {
+    const key = str(presetId);
+    if (!key) return { preset: null, presetInvalid: '' };
+    const hit = await findPresetRaw(key);
+    if (!hit) throw ERR.presetNotFound(key);
     if (hit.scope !== 'team') throw ERR.presetNotTeam();
-    return { preset: hit };
+    return { preset: hit, presetInvalid: '' };
   }
 
   // ---------- 写 ----------
@@ -587,13 +626,20 @@ function createGitlabInstanceStore(deps) {
     // ⑥ autoReview.preset：缺省 = 不修改；**空串 = 清空**；传值必须是可见的团队组合
     let presetId = arPrev.preset;
     let presetChanged = false;
+    // 组合不可用标记：**只在显式传了 preset 时重算**（T15）。
+    // 只改名字/地址/令牌的保存必须原样带走旧标记 —— 否则用户「改了个名字」就把
+    // presetInvalid:'personal' 洗掉了，界面上看着修好了、实际自动评审还是跑不了。
+    let presetInvalid = prev ? prev.presetInvalid : '';
     if (arIn && Object.prototype.hasOwnProperty.call(arIn, 'preset')) {
       presetId = str(arIn.preset);
       presetChanged = true;
-    }
-    if (presetId) {
-      const r = await assertTeamPreset(presetId, actor);
-      presetId = r.preset ? str(r.preset.id) : presetId;
+      if (!presetId) {
+        presetInvalid = '';            // 传空串 = 清空组合 → 标记必须复位
+      } else {
+        const r = await assertTeamPreset(presetId);   // 校验在 meta.put 之前：拒绝时不落盘、rev 不变
+        presetId = r.preset ? str(r.preset.id) : presetId;
+        presetInvalid = r.presetInvalid;
+      }
     }
 
     // ⑦ autoReview.mode：缺省 = 不修改；空串视为 single；只认 single/parallel
@@ -624,6 +670,7 @@ function createGitlabInstanceStore(deps) {
       id: isNew ? await freshId(await rawList()) : prev.id,
       name, baseUrl, token, webhookSecret, tokenUpdatedAt, publicBaseUrl,
       autoReview: { preset: presetId, mode, explain, onActions },
+      presetInvalid,
       enabled,
       // 用户手工「测试连接」后状态由 A4 刷新；保存不改状态（换了地址/令牌旧状态就不可信）
       status: (!isNew && (prev.baseUrl === baseUrl) && (prev.token === token))

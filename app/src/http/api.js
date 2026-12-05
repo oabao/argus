@@ -445,6 +445,31 @@ function createApi(deps) {
   const instances = deps.instances || null;
 
   /**
+   * 这个实例配置的组合「能不能用于自动评审」（T16）。返回 'personal' | 'missing' | 'stale' | ''。
+   *
+   * 两条信息源要一起看，缺一不可：
+   *   · 现算（presets.get，不过可见性）：权威 —— 用户把组合改成团队可见后**立刻**恢复可用；
+   *   · 落盘标记 `instance.presetInvalid`：组合表读不到（存储抖动 / 迁移中途）时的唯一依据 ——
+   *     没有它，「读不到」会被当成「没问题」，历史遗留的 personal 组合就会静默按默认组合跑（PRD 明令禁止）。
+   *
+   * @param {object} instance 实例实体
+   * @param {string} presetRef 实例配置里的组合 id
+   * @returns {Promise<'personal'|'missing'|'stale'|''>}
+   */
+  async function presetProblemOf(instance, presetRef) {
+    const ref = String(presetRef == null ? '' : presetRef).trim();
+    if (!ref) return '';
+    const marked = String((instance && instance.presetInvalid) || '');
+    const ps = await presetStateOf(ref);
+    if (ps.state === 'personal') return 'personal';
+    if (ps.state === 'missing') return marked === 'personal' ? 'personal' : 'missing';
+    if (ps.state === 'stale') return 'stale';
+    if (ps.state === 'ok') return '';
+    // 组合表读不到（unknown）：只能信落盘标记
+    return marked === 'personal' ? 'personal' : (marked === 'missing' ? 'missing' : '');
+  }
+
+  /**
    * 按 instanceId 取 GitLab client（REST / trigger 的实例解析，规则与 webhook 同口径，**绝不猜**）：
    *   传了 id → 必须存在（404）；没传 → 0 个启用实例 502 / 恰好 1 个用它 / ≥2 个 400。
    * @returns {Promise<{ok:true, client:object, instance:object|null}|{ok:false, status:number, body:object}>}
@@ -2203,13 +2228,16 @@ function createApi(deps) {
         } catch (e) { /* silent-ok: 评论写不进去也要如实返回 502（用户至少能在 GitLab 的 webhook 日志里看到） */ }
       };
       // 组合不可用的统一处置（F3/F4）：**不静默降级成默认组合**，写清原因后 200 返回
-      const presetUnusable = async (key, mr, why) => {
+      const presetUnusable = async (key, mr, why, code) => {
         try {
           if (key && mr) {
-            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, backlink.noteBody({ kind: 'failed', base, key, reason: why }));
+            const failBody = backlink.noteBody({ kind: 'failed', base, key, reason: why });
+            // 评论 + 描述顶部都写清原因（用户可能先看描述区；只写一处等于半途而废）
+            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, failBody);
+            await syncMRDescription(instance.id, mr.projectId, mr.iid, failBody);
           }
         } catch (e) { /* silent-ok: 评论写不进去不影响「没跑」这个事实 */ }
-        return json(res, 200, { ok: false, code: 'INSTANCE_PRESET_UNUSABLE', error: why });
+        return json(res, 200, { ok: false, code: code || 'INSTANCE_PRESET_UNUSABLE', error: why });
       };
 
       // ---- M6：MR 合并 → 自动归档评审报告（快照留痕，与手动「归档报告」同一入口） ----
@@ -2331,22 +2359,29 @@ function createApi(deps) {
         // 但**绝不静默降级成默认组合**（用户会以为跑的是自己配的组合）。
         const presetRef = String(ar.preset || '').trim();
         if (presetRef) {
-          const ps = await presetStateOf(presetRef);
-          if (ps.state === 'personal') {
+          const problem = await presetProblemOf(instance, presetRef);
+          // T16（历史遗留 personal 组合的可见降级）：**不入队任何任务、不回落 mode**，
+          // 写清原因后 200 返回。为什么不能「退回按 mode 跑」：用户配了组合就是要那个组合的评审质量，
+          // 悄悄换一套跑等于给他一份他不知道来源的结论（PRD P0-6 / 口径变更都明令禁止）。
+          if (problem === 'personal') {
             return await presetUnusable(key, mr,
-              `本次未执行自动评审：该 GitLab 实例指定的组合「${ps.name || presetRef}」是你的个人组合，` +
-              '只有你自己在平台上触发时才生效，GitLab 自动触发无法使用它。请把该实例的组合改为团队组合。');
+              '本次未按预期评审：实例配置的组合是个人组合，团队模式下不可用。' +
+              '请到「评审组合」把该组合改为团队可见，或在「GitLab 集成」面板给这个实例另选一个团队组合。',
+              'INSTANCE_PRESET_NOT_TEAM');
           }
-          if (ps.state === 'missing') {
+          if (problem === 'missing') {
             return await presetUnusable(key, mr,
               `本次未按预期评审：评审组合「${presetRef}」已失效（组合不存在）。` +
-              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。');
+              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。',
+              'INSTANCE_PRESET_UNUSABLE');
           }
-          if (ps.state === 'stale') {
+          if (problem === 'stale') {
+            const ps = await presetStateOf(presetRef);   // 只为拿「缺了哪几个」给用户看
             const miss = (ps.missing || []).map(m => (m.label || m.id)).join('、');
             return await presetUnusable(key, mr,
               `本次未按预期评审：评审组合「${ps.name || presetRef}」已失效（缺少：${miss || '模型或 agent 已删除'}）。` +
-              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。');
+              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。',
+              'INSTANCE_PRESET_UNUSABLE');
           }
         }
 

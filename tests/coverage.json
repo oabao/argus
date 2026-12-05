@@ -3874,7 +3874,8 @@
       "status": "covered",
       "cases": [
         "tests/checks/c47-gitlab-multi-instance.js",
-        "app/test/gitlab_instance_store_test.js"
+        "app/test/gitlab_instance_store_test.js",
+        "tests/checks/c48-instance-panel-ui.js"
       ],
       "note": "c47 走真实 HTTP 建两个实例并断言刷新后仍在；store 单测覆盖落盘与 rev"
     },
@@ -3887,7 +3888,8 @@
       "status": "covered",
       "cases": [
         "tests/checks/c47-gitlab-multi-instance.js",
-        "app/test/gitlab_webhook_route_test.js"
+        "app/test/gitlab_webhook_route_test.js",
+        "tests/checks/c48-instance-panel-ui.js"
       ],
       "note": "c47 验证「令牌留空不改」与改名；gateway 单测用 id:rev 缓存证明「保存即生效」"
     },
@@ -3900,7 +3902,8 @@
       "status": "covered",
       "cases": [
         "tests/checks/c47-gitlab-multi-instance.js",
-        "app/test/gitlab_instance_store_test.js"
+        "app/test/gitlab_instance_store_test.js",
+        "tests/checks/c48-instance-panel-ui.js"
       ],
       "note": "c47 删除后产物仍可打开（instanceMissing）；store 单测断言不级联删 mrNote/webhookSeen"
     },
@@ -3926,7 +3929,8 @@
       "status": "covered",
       "cases": [
         "tests/checks/c47-gitlab-multi-instance.js",
-        "app/test/gitlab_instance_store_test.js"
+        "app/test/gitlab_instance_store_test.js",
+        "tests/checks/c48-instance-panel-ui.js"
       ],
       "note": "store 单测覆盖「preset 空串=清空 / 传值必须是团队组合」；c47 覆盖 personal 被拒"
     },
@@ -3939,7 +3943,8 @@
       "status": "covered",
       "cases": [
         "tests/checks/c47-gitlab-multi-instance.js",
-        "app/test/gitlab_instance_store_test.js"
+        "app/test/gitlab_instance_store_test.js",
+        "tests/checks/c48-instance-panel-ui.js"
       ],
       "note": "后端在保存时拒绝 personal 组合（口径变更），升级兜底标 presetInvalid=personal 且 webhook 不按它跑并写评论原因"
     },
@@ -3990,7 +3995,8 @@
       "priority": "P0",
       "status": "covered",
       "cases": [
-        "tests/checks/c47-gitlab-multi-instance.js"
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "tests/checks/c48-instance-panel-ui.js"
       ],
       "note": "ROUTE_PERMS 8 条登记 + c6-wiring 的「写操作必须有显式权限」；403 文案沿用统一 authGate"
     },
@@ -4003,7 +4009,8 @@
       "status": "covered",
       "cases": [
         "tests/checks/c47-gitlab-multi-instance.js",
-        "app/test/gitlab_instance_store_test.js"
+        "app/test/gitlab_instance_store_test.js",
+        "tests/checks/c48-instance-panel-ui.js"
       ],
       "note": "c47 断言保存响应里没有明文令牌；store 单测对 DTO 做白名单断言；唯一明文出口是 reveal-secret（写审计 + 10s 节流）"
     },
@@ -4108,6 +4115,19 @@
         "tests/checks/c47-gitlab-multi-instance.js"
       ],
       "note": "store 单测覆盖 M1–M7：播种幂等、删光不再长回、已有实例不播种"
+    },
+    {
+      "id": "ACC-GM-20",
+      "area": "多 GitLab 实例",
+      "title": "实例的组合只能选团队组合（保存硬闸门 + 历史遗留 personal 的可见降级）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/gitlab_instance_store_test.js"
+      ],
+      "note": "T15：保存时 assertTeamPreset 用 presets.get（不过可见性），组合不存在→404 INSTANCE_PRESET_NOT_FOUND、存在但非团队→400 INSTANCE_PRESET_NOT_TEAM，且被拒时 rev 不变；presetInvalid 只在显式传 preset 时重算。T16：历史遗留 personal 不入队、不回落 mode，写 MR 评论 + 描述并返回 200 INSTANCE_PRESET_NOT_TEAM"
     }
   ]
 }

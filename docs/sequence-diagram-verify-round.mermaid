@@ -1,0 +1,103 @@
+sequenceDiagram
+    autonumber
+    %% 追问读仓库 + 检查侧强制复核 —— 时序图
+    %% 对应文档：docs/design-ask-and-findings-agent.md §4 / §5 / §7
+    %% 注意：docs/sequence-diagram.mermaid 是既有 MR 设计的图，本文件为新增，不覆盖。
+
+    participant U as 用户
+    participant API as http/api.js
+    participant DET as engine/detector.js
+    participant VR as engine/verifyRound.js
+    participant VE as engine/verify.js
+    participant AG as 本地 agent（读仓库）
+    participant LLM as 模型（无仓库）
+    participant ST as 产物 store
+
+    %% ========== ① 强制复核：无 agent（整份标未复核） ==========
+    rect rgb(245,245,245)
+    Note over DET,ST: ① no_agent（整份性质，逐条不标）
+    DET->>DET: 复核入口（不再看 payload.autoVerify）
+    DET->>DET: 探测可用 agent
+    alt 没有可用 agent
+        DET->>ST: meta.verify = { state:'no_agent', notAttemptedReason:'no_agent' }
+        Note right of ST: 发现照常发布；不给任何 finding 写 verification
+        DET-->>U: 进度「本次无可用本地 agent，未做复核（原因：…）」
+        Note over U: 页头 + MR 评论都出现「未复核（无可用本地 agent）」，逐条不标
+    end
+    end
+
+    %% ========== ② 检查整体出错 ==========
+    rect rgb(250,240,240)
+    Note over DET,ST: ② job_error（检查本身失败，不进复核）
+    DET->>ST: meta.verify = { state:'job_error', jobError:'…' }
+    DET-->>U: 页头「本次检查未成功，未做复核（原因）」——不是「复核失败」
+    end
+
+    %% ========== ③ 第一轮 + 回问 + 第二轮 ==========
+    rect rgb(240,248,255)
+    Note over DET,AG: ③ 两轮（上限唯一真源 VERIFY_MAX_ROUNDS=2）
+    DET->>DET: 候选 = 模型发现（detectedBy≠agent）且 draft 且无终态 verification
+    DET->>DET: 排序 blocker→info，取前 VERIFY_LIMIT(20)，其余标 skipped(over_limit)
+    loop 每条候选
+        DET->>VE: verifyOne(finding, ctx, {}) —— 第 1 轮
+        VE->>AG: buildChallengePrompt + VERIFY_SYSTEM
+        AG-->>VE: {status, note, facts, premises, counter, support}
+        VE->>VE: judgeByRule → R1/R2/R3/R4
+        alt R4
+            VE-->>DET: confirmed（rounds=1）
+        else R1
+            VE-->>DET: refuted（写 suppressed.reason='refuted'）
+        else R0（解析失败/agent 异常）
+            VE-->>DET: insufficient + badShape / failed
+            Note right of DET: 兜底方向 = failed（绝不 refuted）
+        else R2 / R3
+            VE-->>DET: insufficient（缺信息）
+            DET->>VR: gapOf(verdict) → '前提未验证' / '证据不足'
+            DET->>VR: buildAskPrompt(finding, gap) + assertClean(禁止词自检)
+            Note right of VR: 只拼 finding 原始字段 + gap 枚举<br/>不含 agent 结论/检索过程/仓库内容
+            DET->>LLM: 回问（无仓库）：缺哪个文件/符号/调用链/依据的前提
+            LLM-->>DET: {file,symbol,chain,premise}
+            DET->>VR: parseAskReply（全空或重复 → replied=false）
+            alt replied=false
+                DET->>ST: unlocated（suppressed.reason='unlocated'，rounds=2）
+            else replied=true
+                DET->>VE: verifyOne(finding, ctx, {locator}) —— 第 2 轮
+                VE->>AG: 带 locator 的检索请求（标注「仅供检索，不作为证据」）
+                AG-->>VE: 证据
+                VE-->>DET: R4→confirmed(rounds=2) / R1→refuted / R2→premise_unverified / R3→unlocated / R0→failed
+            end
+        end
+        DET-->>U: 进度「复核 i/n：…」+「第 2 轮：等模型补充定位信息」
+    end
+    DET->>VR: summarize(entries)
+    DET->>ST: meta.verify = { state:'ran', X/Y/failed/skipped/roundTwo… }（与发现同一次落盘）
+    end
+
+    %% ========== ④ 外发 ==========
+    rect rgb(245,255,245)
+    Note over U,ST: ④ 三处外发都从 meta.verify 读（唯一真源）
+    ST->>U: 结果页头「已复核 X 条（成立 A / 不成立 B / 复核失败 Z）」
+    ST->>U: MR 评论同一行（长度受限时优先保留）
+    ST->>U: 导出报告：头部统计 + 「判定不成立」独立小节
+    end
+
+    %% ========== ⑤ 追问读仓库 ==========
+    rect rgb(255,250,240)
+    Note over U,AG: ⑤ 追问必须真读仓库（P0-1）
+    U->>API: POST /api/ask {key, hunkId, question}
+    API->>API: withAgentRepo(store)
+    alt store.repo 是 gitlab-mr: 且 store.mr.localRepo 有效
+        API->>AG: aiAnswer(repoPath=localRepo) 直接读
+    else localRepo 缺失/被清理
+        API->>API: trigger.prepareMrRepo(store.mr)（clone/fetch，带目录锁）
+        alt 准备成功
+            API->>API: 写回 store.mr.localRepo
+            API->>AG: aiAnswer(repoPath=新目录)
+        else 准备失败 / 无 agent / 缺密钥
+            API->>LLM: 降级：只给 diff
+            Note right of API: readRepo='model'，<br/>readRepoReason ∈ bridge_down / no_credential / repo_prepare_failed
+        end
+    end
+    API->>U: { answer, readRepo, readRepoReason, files }
+    Note over U: 答案上方：成功→「已读仓库（本地 agent）」<br/>降级→「本次未读仓库，仅基于 diff 回答，可能有误 — 原因」
+    end

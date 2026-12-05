@@ -30,6 +30,14 @@
     // v2.18：评审组合（Review Preset）—— 生成/检查各自选一个组合并各自记忆
     //（允许「说明用轻组合、检查用严组合」，这是刻意保留的灵活性；工具条徽章必须同时展示两者）
     presets: [],                 // 可见组合 DTO 缓存（GET /api/presets 的 presets）
+    // v2.23：多 GitLab 实例（面板数据只在内存里，不进 settingsCache / localStorage）
+    glInstances: [],             // GET /api/gitlab/instances 的 instances
+    glInstancesLoaded: false,    // 拉过一次（面板打开时 force 刷）
+    glInstancesError: null,      // 拉取失败留痕 —— 面板顶部红条，绝不静默成空列表
+    glInstanceEditing: '',       // 展开编辑中的实例 id（空 = 都折叠）
+    glSecret: null,              // { id, value, until } —— **唯一**允许短暂持有明文的地方（30 秒后清）
+    glLegacyAllowed: true,       // 老地址（不带 gl）现在还能不能用（多实例时为 false）
+    glActiveInstanceId: '',      // 面板里「项目搜索 / 回链模板」针对哪个实例（多实例必须带 instanceId）
     presetsLoaded: false,        // 拉过一次（打开确认窗时先 await，避免空下拉闪一下）
     presetsError: null,          // 拉取失败留痕（不阻塞主流程，落空态兜底）
     genPresetId: '',             // 本次说明用哪个组合（id）
@@ -3977,6 +3985,8 @@
         else { delete mrB.dataset.link; mrB.title = '当前评审对象是 GitLab Merge Request'; }
       }
     }
+    // v2.23（P1-2）：这个 MR 来自哪套 GitLab + 用的是哪个组合（点击直达该实例配置）
+    renderMrInstanceChip();
     // 「更多」菜单里的「回写」小节只对 MR 评审显示（整段一起显隐，避免留下空标题）
     const pushWrap = $('moreMrWrap');
     if (pushWrap) pushWrap.classList.toggle('hidden', !state.mr);
@@ -9266,6 +9276,10 @@
     'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
     'POST /api/comments/add': 'developer',
     'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'developer',
+    // v2.23：GitLab 实例管理（与服务端 core/auth.js 的 ROUTE_PERMS 同源 —— 两边必须一起改）
+    'POST /api/gitlab/instances/save': 'developer', 'POST /api/gitlab/instances/delete': 'developer',
+    'POST /api/gitlab/instances/test': 'developer', 'POST /api/gitlab/instances/regenerate-secret': 'developer',
+    'POST /api/gitlab/instances/reveal-secret': 'developer', 'GET /api/gitlab/instances/audit': 'owner',
     'POST /api/job/cancel': 'developer', 'POST /api/llm/test': 'developer',
     'POST /api/agent/status': 'developer',
     'POST /api/findings/generate': 'reviewer', 'POST /api/findings/act': 'reviewer',
@@ -10554,8 +10568,11 @@
       const r = await api('/api/gitlab/status');
       glConfigured = !!r.configured;
       glStatus = r;                       // v2.20：回链是否可用 / 自动评审配置（面板里只读展示）
-      $('btnGitlab').classList.toggle('hidden', !glConfigured);
     } catch (e) { glConfigured = false; }
+    // v2.23：入口**常显**。原来按「config.yaml 里有没有配置」决定显隐 ——
+    // 多实例时代配置改到面板里做了，再按它隐藏就等于「没配过的人永远进不去面板」（死锁）。
+    // 只读访客仍然看不到（applyReadonlyGuest 的 READONLY_HIDDEN 负责），这里不替身份做决定。
+    if (!isReadonlyGuest()) $('btnGitlab').classList.remove('hidden');
   }
 
   // =========================================================================
@@ -10615,7 +10632,9 @@
     const box = $('glBacklinkBody');
     if (!box) return;
     let t = null;
-    try { t = await api('/api/gitlab/badge-template'); } catch (e) { box.textContent = '读取回链配置失败：' + e.message; return; }
+    const instId = state.glActiveInstanceId || ((state.glInstances || []).find(x => x.enabled) || {}).id || '';
+    try { t = await api('/api/gitlab/badge-template' + (instId ? '?instanceId=' + encodeURIComponent(instId) : '')); }
+    catch (e) { box.textContent = '读取回链配置失败：' + e.message; return; }
     const rows = (t.fields || []).map(f =>
       `<div class="bl-row"><span class="bl-k">${esc(f.label)}</span>` +
       `<code class="bl-v">${esc(f.value || '（未配置）')}</code>` +
@@ -10644,10 +10663,16 @@
   // 平台不给全局开关（全局会让 A 项目的规则串到 B 项目）。一条 GitLab 项目一条 Webhook URL，
   // 参数跟着 URL 走，天然按仓库隔离。
   function webhookGenHtml(t) {
-    const base = String((t && t.webhookUrl) || '').trim() || (location.origin + '/api/webhook/gitlab');
-    return `<div class="wh-box" id="whBox" data-base="${esc(base)}">
+    // v2.23：地址基址来自**该实例**（后端 badge-template 已按 instanceId 给出）；
+    // `gl`（实例标识）是只读的第一参数 —— 它决定这条事件属于哪套 GitLab，删了整条地址就失效。
+    const gl = String((t && t.gl) || '');
+    const baseNoQ = String((t && t.webhookUrl) || '').trim() || (location.origin + '/api/webhook/gitlab');
+    const base = gl ? baseNoQ + '?gl=' + encodeURIComponent(gl) : baseNoQ;
+    return `<div class="wh-box" id="whBox" data-base="${esc(base)}" data-gl="${esc(gl)}">
       <h5>Webhook 地址生成器（按仓库配置，不影响别的项目）</h5>
       <div class="hint">勾选/填写后，把下面这条地址填进 GitLab 项目 → 设置 → Webhook，并勾选 Merge request events。</div>
+      ${gl ? `<div class="wh-gl"><span class="lab">实例标识（只读，不可删）</span>` +
+        `<code>gl=${esc(gl)}</code><span class="wh-note">实例标识，请勿删除 —— 删掉后事件不知道该归哪套 GitLab。</span></div>` : ''}
       <div class="wh-grid">
         <label for="whProject">项目 ID（可选）</label>
         <input id="whProject" type="text" placeholder="如 12；填了就只接受这个项目的 MR 事件">
@@ -10699,7 +10724,7 @@
       if (chk('whAutoCritic')) q.push('autoCritic=1');
       if (chk('whFlowchart')) q.push('flowchart=1');
       if (chk('whJourney')) q.push('journey=1');
-      const url = q.length ? base + '?' + q.join('&') : base;
+      const url = q.length ? base + (base.indexOf('?') >= 0 ? '&' : '?') + q.join('&') : base;
       const el = box.querySelector('#whUrl');
       if (el) el.textContent = url;
       const note = box.querySelector('#whNote');
@@ -10728,22 +10753,609 @@
     build();
   }
 
-  $('btnGitlab').addEventListener('click', openGitlab);
+  // =========================================================================
+  // v2.23：多 GitLab 实例面板（P0-1/2/3/4/5/7/11、P1-1/3/4/5/6）
+  //
+  // 为什么面板单独一段而不是塞进 renderBacklinkPanel：
+  //   回链配置是「配一次就不动」的说明文字，实例是「日常会改」的配置对象。
+  //   两者的刷新时机、错误处理、只读态完全不同，混在一起必然互相拖累
+  //   （实测过的坑：回链接口一失败，整块内容都被替换成一句红色错误）。
+  //
+  // 三条硬约束（都在下面的代码里落成具体写法）：
+  //   ① 明文 token / secret **绝不**进 DOM：列表里只有后端给的掩码；secret 只在用户显式点「显示」
+  //      后进 state.glSecret 活 30 秒（不写 localStorage、不进 URL、不打日志）。
+  //   ② token 输入框的 value 恒为空、placeholder 写「留空表示不修改」：留空就是不改，
+  //      服务端也按「空串 = 不修改」处理 —— 两边口径必须一致，否则一次改名就把令牌清空。
+  //   ③ 只读（viewer）不靠「点了才 403」：所有输入与按钮 disabled + title 写明原因。
+  // =========================================================================
+  const GL_INST_RO_TITLE = '需要开发者及以上权限才能修改';
+  const GL_SECRET_MS = 30000;          // 与后端 secrets.SECRET_REVEAL_MS 同值（两处必须一致）
+
+  function glCanWrite() { return roleAllows('POST /api/gitlab/instances/save'); }
+
+  function glDotClass(one) {
+    const st = (one && one.status && one.status.state) || 'untested';
+    return st === 'ok' ? 'ok' : (st === 'token_invalid' ? 'bad' : (st === 'unreachable' ? 'warn' : 'none'));
+  }
+  function glStatusText(one) {
+    const st = (one && one.status) || {};
+    const ver = (st.identity && st.identity.version) ? ' · GitLab ' + st.identity.version : '';
+    const who = (st.identity && st.identity.username) ? '认到 ' + st.identity.username + ver : '';
+    if (st.state === 'ok') return who || '正常';
+    if (st.state === 'token_invalid') return '令牌无效或权限不足：请更新访问令牌' + (st.message ? '（' + st.message + '）' : '');
+    if (st.state === 'unreachable') return '地址不通：检查 GitLab 地址与网络' + (st.message ? '（' + st.message + '）' : '');
+    return '未测试';
+  }
+  function glInstanceById(id) { return (state.glInstances || []).find(x => x.id === id) || null; }
+  function glTeamPresets() { return (state.presets || []).filter(p => p.scope === 'team'); }
+  function glMyPersonalPresets() { return (state.presets || []).filter(p => p.scope !== 'team'); }
+
+  // ---------- 读取 ----------
+  // 失败**绝不**静默成空列表：面板顶部一条红条 + 空态里说明，否则用户会以为「实例被删了」。
+  async function loadInstances(force) {
+    if (!force && state.glInstancesLoaded) return state.glInstances;
+    try {
+      const r = await api('/api/gitlab/instances');
+      state.glInstances = Array.isArray(r && r.instances) ? r.instances : [];
+      state.glInstancesError = null;
+      state.glLegacyAllowed = !!(r && r.legacyAddressAllowed);
+    } catch (e) {
+      state.glInstances = [];
+      state.glInstancesError = (e && e.message) || String(e);
+    }
+    state.glInstancesLoaded = true;
+    return state.glInstances;
+  }
+
+  // ---------- 组合下拉（实例专用：**只列团队组合**）----------
+  // 为什么不复用 renderPresetPicker：它绑死了 genPresetSelect/fndPresetSelect 与
+  // state.genPresetId/fndPresetId，实例卡片用了会互相踩（设计 §7.3）。
+  // 而「生成确认窗」里的 personal 组合仍然合法、**一个字都不改**（team-only 只作用于实例）。
+  function presetTeamOptionsHtml(list, selectedId, one) {
+    const team = (Array.isArray(list) ? list : []).filter(p => p.scope === 'team');
+    const curId = String(selectedId || '');
+    const curMissing = curId && !team.some(p => p.id === curId);
+    const head = [];
+    if (!team.length) {
+      head.push('<option value="">当前没有团队组合</option>');
+    } else {
+      head.push('<option value="">（不指定：按模式跑）</option>');
+      for (const p of team) {
+        const issues = Array.isArray(p.issues) ? p.issues.length : 0;
+        const tail = issues ? ` · 引用失效 ${issues}` : '';
+        head.push(`<option value="${esc(p.id)}"${p.id === curId ? ' selected' : ''}>[团队] ${esc(p.name)}${esc(tail)}</option>`);
+      }
+    }
+    // 存量值不是团队组合（历史遗留 personal / 已删除）→ 单独一条「当前值」，让用户看见问题而不是被静默改掉
+    if (curId && curMissing) {
+      const why = (one && one.presetInvalid === 'personal') ? '个人组合，团队模式下不可用' : '组合已失效';
+      head.push(`<option value="${esc(curId)}" selected>[当前] ${esc(curId)}（${esc(why)}）</option>`);
+    }
+    return head.join('');
+  }
+
+  // 组合下拉为空时，把「为什么空」说清楚 —— 用户手上唯一一个组合常常是 personal，
+  // 只给一个空下拉等于让他在面板里卡住（这是本轮最容易被忽略的体验缺口）。
+  function glPresetEmptyHintHtml(readonly) {
+    if (glTeamPresets().length) return '';
+    const ro = readonly ? ` disabled title="${esc(GL_INST_RO_TITLE)}"` : '';
+    const mine = glMyPersonalPresets();
+    if (mine.length) {
+      const names = mine.slice(0, 3).map(p => `「${esc(p.name)}」`).join('、');
+      return `<div class="gl-inst-hintbad">
+        当前没有团队组合。你的组合${names}是个人组合，团队模式下不能用于自动评审 ——
+        请到「评审组合」把它改为团队可见。
+        <button class="mini" type="button" data-gl-inst-gopreset="1"${ro}>去「评审组合」</button>
+      </div>`;
+    }
+    return `<div class="gl-inst-hintbad">
+      还没有团队组合：自动评审需要一个团队组合（个人组合在 GitLab 自动触发时用不了）。
+      <button class="mini" type="button" data-gl-inst-gopreset="1"${ro}>去「评审组合」新建团队组合</button>
+    </div>`;
+  }
+
+  // ---------- 失效 / 状态红条（写在卡片上，不弹 toast）----------
+  function presetInvalidBanner(one, readonly) {
+    const bad = String((one && one.presetInvalid) || '');
+    if (!bad) return '';
+    const ro = readonly ? ` disabled title="${esc(GL_INST_RO_TITLE)}"` : '';
+    if (bad === 'personal') {
+      return `<div class="gl-inst-banner bad">该组合是个人组合，团队模式下不可用，请改选团队组合
+        <button class="mini" type="button" data-gl-inst-expand="${esc(one.id)}"${ro}>选组合</button></div>`;
+    }
+    const st = (one && one.presetStatus) || {};
+    return `<div class="gl-inst-banner bad">评审组合已失效${st.error ? '：' + esc(st.error) : ''}
+      <button class="mini" type="button" data-gl-inst-gopreset="1"${ro}>去修复</button></div>`;
+  }
+
+  // ---------- 卡片 ----------
+  function instanceCardHtml(one, opts) {
+    const o = opts || {};
+    const readonly = !!o.readonly;
+    const expanded = !!o.expanded;
+    const dis = readonly ? ' disabled' : '';
+    const roTitle = readonly ? ` title="${esc(GL_INST_RO_TITLE)}"` : '';
+    const idq = esc(one.id);
+    const secretNow = (state.glSecret && state.glSecret.id === one.id && Date.now() < state.glSecret.until)
+      ? String(state.glSecret.value || '') : '';
+    const secretCell = secretNow
+      ? `<code class="gl-inst-secret">${esc(secretNow)}</code>
+         <span class="hint" data-gl-secret-left="${esc(one.id)}">${Math.max(0, Math.round((state.glSecret.until - Date.now()) / 1000))} 秒后自动隐藏</span>
+         <button class="mini" type="button" data-gl-inst-hidesecret="1"${roTitle}>立即隐藏</button>`
+      : (one.secretConfigured
+        ? `<code class="gl-inst-mask">${esc(one.secretMasked || '***')}</code>
+           <button class="mini" type="button" data-gl-inst-reveal="${idq}"${dis}${roTitle}>显示</button>
+           <button class="mini" type="button" data-gl-inst-regen="${idq}"${dis}${roTitle}>重新生成</button>`
+        : `<span class="bad-text">未配置</span>
+           <button class="mini" type="button" data-gl-inst-regen="${idq}"${dis}${roTitle}>重新生成</button>`);
+    const presetSel = presetTeamOptionsHtml(glTeamPresets(), (one.autoReview || {}).preset, one);
+    return `<div class="gl-inst${one.enabled ? '' : ' off'}${presetInvalidBanner(one, readonly) ? ' invalid' : ''}" data-gl-inst-card="${idq}">
+  <div class="gl-inst-row">
+    <span class="gl-inst-dot ${glDotClass(one)}" title="${esc(glStatusText(one))}"></span>
+    <b class="gl-inst-name">${esc(one.name || '（未命名）')}</b>
+    <label class="gl-inst-switch" title="关掉后这个 GitLab 的 MR 事件会被安静忽略（其它实例照常）">
+      <input type="checkbox" data-gl-inst-enabled="${idq}"${one.enabled ? ' checked' : ''}${dis}${roTitle}> 自动评审
+    </label>
+    <span class="gl-inst-state">${esc(glStatusText(one))}</span>
+  </div>
+  <div class="gl-inst-field"><span class="k">地址</span><code class="gl-inst-addr">${esc(one.baseUrl || '')}</code></div>
+  <div class="gl-inst-field"><span class="k">令牌</span>
+    <span>${one.tokenConfigured ? '已配置（' + esc(one.tokenMasked || '') + '）' : '未配置'}</span>
+    ${one.tokenUpdatedAt ? `<span class="hint">更新于 ${esc(String(one.tokenUpdatedAt).slice(0, 16).replace('T', ' '))}</span>` : ''}
+  </div>
+  <div class="gl-inst-field"><span class="k">Secret</span>${secretCell}</div>
+  <div class="gl-inst-field"><span class="k">组合</span>
+    <select data-gl-inst-preset="${idq}" title="只列团队组合：GitLab 自动触发时没有「你」这个人，个人组合用不了"${dis}${roTitle}>${presetSel}</select>
+  </div>
+  <div class="gl-inst-field"><span class="k">Webhook</span>
+    <code class="gl-inst-url">${esc(one.webhookUrl || '')}</code>
+    <button class="mini" type="button" data-gl-inst-copy="${idq}"${dis}${roTitle}>复制地址</button>
+  </div>
+  ${glPresetEmptyHintHtml(readonly)}
+  ${presetInvalidBanner(one, readonly)}
+  ${expanded ? instanceExpandedHtml(one, readonly) : ''}
+  <div class="gl-inst-acts">
+    <button class="mini" type="button" data-gl-inst-test="${idq}"${dis}${roTitle}>测试连接</button>
+    <button class="mini" type="button" data-gl-inst-copy="${idq}"${dis}${roTitle}>复制 Webhook 地址</button>
+    <button class="mini" type="button" data-gl-inst-expand="${idq}"${dis}${roTitle}>${expanded ? '收起' : '展开编辑'}</button>
+    <button class="mini danger" type="button" data-gl-inst-delete="${idq}"${dis}${roTitle}>删除</button>
+  </div>
+</div>`;
+  }
+
+  // 展开态（编辑表单）。令牌框 value 恒为空 —— 「留空表示不修改」不是提示语，是硬口径。
+  function instanceExpandedHtml(one, readonly) {
+    const dis = readonly ? ' disabled' : '';
+    const roTitle = readonly ? ` title="${esc(GL_INST_RO_TITLE)}"` : '';
+    const idq = esc(one.id);
+    return `<div class="gl-inst-edit">
+  <div class="gl-inst-edit-grid">
+    <label>名称</label>
+    <input type="text" data-gl-f="name" value="${esc(one.name || '')}" maxlength="40"${dis}${roTitle}>
+    <label>GitLab 地址</label>
+    <input type="text" data-gl-f="baseUrl" value="${esc(one.baseUrl || '')}" placeholder="http://gitlab.example.com:8929"${dis}${roTitle}>
+    <label>访问令牌</label>
+    <input type="text" data-gl-f="token" value="" placeholder="留空表示不修改" autocomplete="off"${dis}${roTitle}>
+    <label>回链基址</label>
+    <input type="text" data-gl-f="publicBaseUrl" value="${esc(one.publicBaseUrl || '')}" placeholder="留空则用请求地址（同事浏览器能打开的地址）"${dis}${roTitle}>
+  </div>
+  <div class="hint">令牌只写不读：界面只显示掩码，留空保存不会改动已有令牌。</div>
+  <div class="gl-inst-edit-acts">
+    <button class="mini primary" type="button" data-gl-inst-save="${idq}"${dis}${roTitle}>保存</button>
+    <button class="mini" type="button" data-gl-inst-cancel="${idq}"${dis}${roTitle}>取消</button>
+    <span class="msg" data-gl-inst-msg="${idq}"></span>
+  </div>
+</div>`;
+  }
+
+  // ---------- 渲染 ----------
+  function renderInstancePanel() {
+    const panel = $('glInstPanel');
+    if (!panel) return;
+    const list = state.glInstances || [];
+    const readonly = !glCanWrite();
+    const err = $('glInstErr');
+    if (err) {
+      err.classList.toggle('hidden', !state.glInstancesError);
+      err.textContent = state.glInstancesError ? ('读取 GitLab 实例失败：' + state.glInstancesError + '（点「＋ 新增 GitLab」可重试）') : '';
+    }
+    if ($('glInstCount')) {
+      const en = list.filter(x => x.enabled).length;
+      $('glInstCount').textContent = list.length ? `${list.length} 个（启用 ${en} 个）` : '';
+    }
+    if ($('glInstRoNote')) $('glInstRoNote').classList.toggle('hidden', !readonly);
+    const addBtn = $('btnGlInstAdd');
+    if (addBtn) {
+      addBtn.disabled = readonly;
+      addBtn.title = readonly ? GL_INST_RO_TITLE : '新增一套 GitLab 接入（地址 + 访问令牌）';
+    }
+    // 多实例提示：老地址（不带 gl）会被拒 —— 让用户知道「为什么以前那条地址不灵了」
+    const legacy = $('glInstLegacyNote');
+    if (legacy) {
+      const show = list.length > 1 && state.glLegacyAllowed === false;
+      legacy.classList.toggle('hidden', !show);
+      legacy.textContent = show
+        ? `已接入 ${list.length} 个 GitLab：Webhook 地址必须带实例标识（?gl=…），老的不带标识的地址会被拒绝。`
+        : '';
+    }
+    const box = $('glInstList');
+    if (box) {
+      box.innerHTML = list.map(one => instanceCardHtml(one, {
+        // 只读（viewer）时**默认展开**：按钮虽然禁用，字段值仍要能看（否则他连地址都核对不了）
+        readonly, expanded: readonly || state.glInstanceEditing === one.id
+      })).join('');
+    }
+    // 空态三件套：标题 + 主按钮 + 「没有 GitLab 也能用个人模式评审」
+    const empty = $('glInstEmpty');
+    if (empty) {
+      const show = !list.length && !state.glInstancesError;
+      empty.classList.toggle('hidden', !show);
+      if (show) {
+        empty.innerHTML = `<div class="gl-inst-empty-t">还没有接入 GitLab</div>
+          <div class="hint">接入后，GitLab 上的 Merge Request 会自动评审，结论回写到 MR 讨论区与描述顶部。</div>
+          <div class="gl-inst-empty-acts">
+            <button class="mini primary" type="button" data-gl-inst-add="1"${readonly ? ` disabled title="${esc(GL_INST_RO_TITLE)}"` : ''}>新增 GitLab</button>
+            <span class="hint">没有 GitLab 也能用个人模式评审：直接用本地目录 / Git 地址建立比对。</span>
+          </div>`;
+      }
+    }
+    bindInstancePanel();
+    tickSecretCountdown();
+  }
+
+  // secret 显示的倒计时标签（每秒只改文字，不重渲染整块，避免输入框被打断）
+  let glSecretTimer = null;
+  function tickSecretCountdown() {
+    if (glSecretTimer) { clearInterval(glSecretTimer); glSecretTimer = null; }
+    if (!state.glSecret) return;
+    glSecretTimer = setInterval(() => {
+      const s = state.glSecret;
+      if (!s) { clearInterval(glSecretTimer); glSecretTimer = null; return; }
+      const left = Math.round((s.until - Date.now()) / 1000);
+      if (left <= 0) { clearSecret(); return; }
+      const el = document.querySelector(`[data-gl-secret-left="${s.id}"]`);
+      if (el) el.textContent = left + ' 秒后自动隐藏';
+    }, 1000);
+  }
+  function clearSecret() {
+    if (glSecretTimer) { clearInterval(glSecretTimer); glSecretTimer = null; }
+    if (!state.glSecret) return;
+    state.glSecret = null;
+    renderInstancePanel();     // 立刻回到掩码（不留任何明文残影）
+  }
+
+  // ---------- 事件委托 ----------
+  function bindInstancePanel() {
+    const box = $('glInstList');
+    const empty = $('glInstEmpty');
+    if (empty && empty.dataset.bound !== '1') {
+      empty.dataset.bound = '1';
+      empty.addEventListener('click', (ev) => {
+        const t = ev.target.closest('[data-gl-inst-add]');
+        if (t) startAddInstance();
+      });
+    }
+    if (!box || box.dataset.bound === '1') return;
+    box.dataset.bound = '1';
+
+    box.addEventListener('click', async (ev) => {
+      const t = ev.target.closest('button, [data-gl-inst-gopreset]');
+      if (!t) return;
+      const d = t.dataset || {};
+      if (d.glInstGopreset) { openPresetManager({ view: 'list' }); return; }
+      if (d.glInstExpand) {
+        const id = d.glInstExpand;
+        state.glInstanceEditing = (state.glInstanceEditing === id) ? '' : id;
+        renderInstancePanel();
+        return;
+      }
+      if (d.glInstSave) return saveInstance(d.glInstSave);
+      if (d.glInstCancel) { state.glInstanceEditing = ''; renderInstancePanel(); return; }
+      if (d.glInstDelete) return deleteInstance(d.glInstDelete);
+      if (d.glInstTest) return testInstance(d.glInstTest);
+      if (d.glInstRegen) return confirmRegenerate(d.glInstRegen);
+      if (d.glInstReveal) return revealSecretOnce(d.glInstReveal);
+      if (d.glInstHidesecret) { clearSecret(); return; }
+      if (d.glInstCopy) return copyInstanceWebhook(d.glInstCopy);
+      if (d.glInstAdd) return startAddInstance();
+    });
+
+    box.addEventListener('change', async (ev) => {
+      const el = ev.target;
+      if (!el || !el.dataset) return;
+      if (el.dataset.glInstEnabled) return toggleInstanceEnabled(el.dataset.glInstEnabled, el.checked);
+      if (el.dataset.glInstPreset) return changeInstancePreset(el.dataset.glInstPreset, el.value);
+    });
+  }
+
+  // ---------- 写操作 ----------
+  async function startAddInstance() {
+    if (!glCanWrite()) { toast(GL_INST_RO_TITLE); return; }
+    // 新增用一个临时空壳卡片（不落盘）：保存成功才有 id
+    state.glInstances = (state.glInstances || []).concat([{
+      id: '', name: '', baseUrl: '', tokenConfigured: false, tokenMasked: '',
+      secretConfigured: false, secretMasked: '', publicBaseUrl: '',
+      autoReview: { preset: '', mode: 'single', explain: true, onActions: ['open', 'update', 'reopen'] },
+      presetStatus: { state: 'none', ok: true, name: '', scope: '', issues: [], error: '' },
+      presetInvalid: '', enabled: true, status: { state: 'untested', message: '', at: null },
+      webhookUrl: '', _draft: true
+    }]);
+    state.glInstanceEditing = '__draft__';
+    const list = $('glInstList');
+    const draft = instanceCardHtml(Object.assign({}, state.glInstances[state.glInstances.length - 1], {
+      id: '__draft__', name: '（新实例）'
+    }), { readonly: false, expanded: true });
+    if (list) {
+      list.insertAdjacentHTML('afterbegin', draft.replace('data-gl-secret-left="__draft__"', ''));
+      list.firstElementChild.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  async function saveInstance(id) {
+    const card = document.querySelector(`[data-gl-inst-card="${id}"]`);
+    if (!card) return;
+    const val = (f) => {
+      const el = card.querySelector(`[data-gl-f="${f}"]`);
+      return el ? String(el.value || '').trim() : '';
+    };
+    const msg = card.querySelector('[data-gl-inst-msg]');
+    const body = { name: val('name'), baseUrl: val('baseUrl') };
+    // ★ 令牌：留空 = 不放进 body（服务端也按「空串 = 不修改」处理）。
+    //   写错这一行，用户改个名字就会把令牌清空 —— 这是 PRD 6.1 的硬要求。
+    const tk = val('token');
+    if (tk) body.token = tk;
+    // 回链基址：空串 = 清空（与令牌相反，这是刻意的两套语义）
+    body.publicBaseUrl = (() => {
+      const el = card.querySelector('[data-gl-f="publicBaseUrl"]');
+      return el ? String(el.value || '').trim() : '';
+    })();
+    const draft = String(id) === '__draft__';
+    if (!draft) body.id = id;
+    if (msg) msg.textContent = '保存中…';
+    try {
+      const r = await api('/api/gitlab/instances/save', body);
+      const inst = (r && r.instance) || null;
+      state.glInstanceEditing = '';
+      // 草稿保存成功 → 把临时卡片换成真实实例
+      if (draft) state.glInstances = (state.glInstances || []).filter(x => !x._draft);
+      await loadInstances(true);
+      renderInstancePanel();
+      toast('已保存');
+      const warns = (r && r.warnings) || [];
+      if (warns.length) {
+        const el = document.querySelector('#gitlabMsg');
+        if (el) el.textContent = warns.join('；');
+      }
+      if (inst && inst.id) state.glInstanceEditing = '';
+    } catch (e) {
+      // 按 code 定位到字段（前端不预先弹错，直接显示接口文案 + 高亮对应输入框）
+      if (msg) msg.textContent = '';
+      const code = (e && (e.code || (e.data && e.data.code))) || '';
+      const target = code === 'INSTANCE_BASEURL_INVALID' ? 'baseUrl'
+        : (code === 'INSTANCE_TOKEN_REQUIRED' ? 'token'
+          : (code === 'INSTANCE_NAME_REQUIRED' ? 'name'
+            : (code === 'INSTANCE_PRESET_NOT_TEAM' || code === 'INSTANCE_PRESET_NOT_FOUND' ? 'preset' : '')));
+      if (msg) msg.textContent = (e && e.message) || '保存失败';
+      if (target === 'preset') {
+        const sel = card.querySelector('[data-gl-inst-preset]');
+        if (sel) { sel.classList.add('bad'); sel.focus(); }
+      } else if (target) {
+        const el = card.querySelector(`[data-gl-f="${target}"]`);
+        if (el) { el.classList.add('bad'); el.focus(); }
+      }
+      // v2.23：草稿保存失败**绝不能销毁草稿**。以前这里会立刻 loadInstances + 重渲染，
+      // 结果用户填了一半的名称/地址/令牌全丢，刚写入的错误提示也随卡片一起消失 ——
+      // 用户只看到卡片凭空没了，完全不知道自己填错了什么（实测：空填保存后页面无任何提示）。
+      // 失败时保留草稿、保留已填内容、保留错误文案；下次点保存能直接改完再试。
+      // 令牌框仍留空即可（服务端按「空 = 不修改」处理，草稿本来也没提交成功）。
+      if (msg) msg.classList.add('bad');
+      toast('保存失败：' + ((e && e.message) || '请检查填写内容'));
+    }
+  }
+
+  async function toggleInstanceEnabled(id, on) {
+    try {
+      await api('/api/gitlab/instances/save', { id, enabled: !!on });
+      await loadInstances(true);
+      renderInstancePanel();
+      toast(on ? '已开启自动评审' : '已关闭自动评审（这个 GitLab 的 MR 事件会被安静忽略）');
+    } catch (e) {
+      toast('保存失败：' + (e.message || ''));
+      await loadInstances(true);
+      renderInstancePanel();
+    }
+  }
+
+  // 换组合：面板与 MR 页走**同一份数据**（实例级默认），所以必须二次确认并说明影响范围。
+  async function changeInstancePreset(id, presetId) {
+    const one = glInstanceById(id);
+    const nextName = (glTeamPresets().find(p => p.id === presetId) || {}).name || '（不指定）';
+    if (!confirm(`这会改变这个 GitLab 上所有 MR 的自动评审组合。\n\n改用「${nextName}」？`)) {
+      renderInstancePanel();       // 取消 → 下拉回到原值
+      return;
+    }
+    try {
+      await api('/api/gitlab/instances/save', { id, autoReview: { preset: String(presetId || '') } });
+      await loadInstances(true);
+      renderInstancePanel();
+      renderMrInstanceChip();
+      toast('已切换组合：' + nextName);
+    } catch (e) {
+      // 后端拒绝时**直接显示接口文案**（例如「只能用团队组合…」），前端不自己编
+      toast(e.message || '切换组合失败');
+      await loadInstances(true);
+      renderInstancePanel();
+    }
+  }
+
+  async function testInstance(id) {
+    const card = document.querySelector(`[data-gl-inst-card="${id}"]`);
+    const stateEl = card ? card.querySelector('.gl-inst-state') : null;
+    if (stateEl) stateEl.textContent = '测试中…';
+    try {
+      const r = await api('/api/gitlab/instances/test', { id });
+      const idt = (r && r.identity) || {};
+      await loadInstances(true);
+      renderInstancePanel();
+      if (idt.username) toast(`连得上：认到 ${idt.username}${idt.version ? ' · GitLab ' + idt.version : ''}`);
+      else toast('连得上');
+    } catch (e) {
+      await loadInstances(true);
+      renderInstancePanel();
+      const st = (e && e.data && e.data.state) || '';
+      // 三选一结论的文案由后端给（它才知道 401 还是连不上），这里只补一句「该改哪个字段」
+      const hint = st === 'token_invalid' ? '请更新访问令牌' : (st === 'unreachable' ? '请检查地址与网络' : '');
+      toast((e.message || '测试失败') + (hint && !new RegExp(hint.slice(2)).test(e.message || '') ? '（' + hint + '）' : ''));
+    }
+  }
+
+  // 重新生成 secret：三段确认（旧地址立即失效 / 去 GitLab 换地址 / 过渡期会被拒）
+  async function confirmRegenerate(id) {
+    const one = glInstanceById(id) || {};
+    const ok = confirm(
+      '重新生成这个实例的平台 secret？\n\n' +
+      '① 旧地址立即失效；\n' +
+      '② 需要去 GitLab 项目 → 设置 → Webhook 换成新地址；\n' +
+      '③ 换之前这段时间的 MR 事件会被拒绝（自动评审不会跑）。'
+    );
+    if (!ok) return;
+    try {
+      const r = await api('/api/gitlab/instances/regenerate-secret', { id });
+      await loadInstances(true);
+      renderInstancePanel();
+      const url = (r && (r.webhookUrl || (r.instance || {}).webhookUrl)) || '';
+      toast('新的 Webhook 地址已生效，请尽快贴到 GitLab' + (url ? '' : '（地址在卡片上）'));
+      void one;
+    } catch (e) { toast('重新生成失败：' + (e.message || '')); }
+  }
+
+  // 「显示」secret：唯一允许把明文放进 DOM 的入口，30 秒后自动复原，可随时立即隐藏
+  async function revealSecretOnce(id) {
+    try {
+      const r = await api('/api/gitlab/instances/reveal-secret', { id });
+      const sec = String((r && r.secret) || '');
+      const ttl = Number((r && r.expiresIn) || 30) * 1000;
+      state.glSecret = { id, value: sec, until: Date.now() + ttl };
+      renderInstancePanel();
+      clearTimeout(revealSecretOnce._t);
+      revealSecretOnce._t = setTimeout(() => clearSecret(), ttl);
+    } catch (e) { toast('显示失败：' + (e.message || '')); }
+  }
+
+  async function copyInstanceWebhook(id) {
+    const one = glInstanceById(id);
+    const url = String((one && one.webhookUrl) || '');
+    if (!url) { toast('还没有 Webhook 地址（先保存地址与令牌）'); return; }
+    try { await navigator.clipboard.writeText(url); toast('已复制 Webhook 地址'); }
+    catch (e) { toast('复制失败，请手动选中复制'); }
+  }
+
+  // 删除：三段确认（自动评审停止 / 地址立即失效 / 历史与评论保留可查看）
+  async function deleteInstance(id) {
+    const one = glInstanceById(id) || {};
+    const ok = confirm(
+      `删除实例「${one.name || ''}」？\n\n` +
+      '① 这个 GitLab 上的自动评审会停止；\n' +
+      '② 该实例的 Webhook 地址立即失效；\n' +
+      '③ 历史评审记录与 MR 上已有的评论会保留、可继续查看，但不再更新。'
+    );
+    if (!ok) return;
+    try {
+      await api('/api/gitlab/instances/delete', { id });
+      state.glInstanceEditing = '';
+      if (state.glSecret && state.glSecret.id === id) state.glSecret = null;
+      await loadInstances(true);
+      renderInstancePanel();
+      renderMrInstanceChip();
+      toast('已删除（历史评审仍可查看）');
+    } catch (e) { toast('删除失败：' + (e.message || '')); }
+  }
+
+  // ---------- MR 工具条：这个 MR 来自哪套 GitLab + 用的是哪个组合（P1-2）----------
+  function renderMrInstanceChip() {
+    const chip = $('mrInstanceChip');
+    if (!chip) return;
+    const mr = state.mr || null;
+    if (!mr) { chip.classList.add('hidden'); chip.textContent = ''; return; }
+    const instId = String(mr.instanceId || '');
+    // 深链直接进评审时面板还没打开过 → 先给一句占位，再拉一次实例表把名称/组合补上
+    if (instId && !state.glInstancesLoaded) {
+      chip.textContent = '实例：读取中…';
+      chip.classList.remove('hidden');
+      loadInstances().then(() => renderMrInstanceChip()).catch(() => { /* silent-ok: 读不到就停在「读取中…」，不阻断评审浏览 */ });
+      return;
+    }
+    const one = instId ? glInstanceById(instId) : null;
+    const instName = instId ? ((one && one.name) || mr.instanceName || '未知实例') : '';
+    let presetName = '';
+    if (one) {
+      const pid = String((one.autoReview || {}).preset || '');
+      if (pid) presetName = ((one.presetStatus || {}).name) || pid;
+      else presetName = '按模式跑（未指定组合）';
+    }
+    if (!instId) {
+      // 旧产物（升级前建的、且当时有多实例）—— 如实说，不猜
+      chip.textContent = '实例：旧产物（未记录）';
+      chip.title = '这份评审创建于旧版本，未记录所属 GitLab 实例';
+    } else if (!one) {
+      chip.textContent = `实例：${instName}（已删除）`;
+      chip.title = '这个 GitLab 实例已被删除：评审仍可查看，但不会再用它回写评论';
+    } else {
+      chip.textContent = `实例：${instName} · 组合：${presetName}`;
+      chip.title = '点击打开这个实例的配置（地址、令牌、组合、自动评审开关）';
+      chip.dataset.instId = instId;
+    }
+    chip.classList.remove('hidden');
+  }
+
+  (function bindMrInstanceChip() {
+    const chip = $('mrInstanceChip');
+    if (!chip) return;
+    chip.addEventListener('click', () => {
+      const id = chip.dataset.instId || '';
+      if (!id) { toast('这份评审没有记录所属实例（旧产物或实例已删除）'); return; }
+      openGitlab(id);
+    });
+  })();
+
+  $('btnGlInstAdd').addEventListener('click', () => startAddInstance());
+
+  // 注意：不能直接写 addEventListener('click', openGitlab) —— 那样 openGitlab(event) 的第一个参数
+  // 会是 PointerEvent，被当成 focusInstanceId 拼进 ?instanceId=[object PointerEvent]（实测踩到：
+  // 项目搜索与回链模板都变成 404）。必须包一层。
+  $('btnGitlab').addEventListener('click', () => openGitlab());
   $('btnGitlabClose').addEventListener('click', () => closeModal($('gitlabMask')));
-  async function openGitlab() {
-    $('gitlabStatus').textContent = glConfigured ? '' : 'GitLab 未配置：在 config.yaml 里填写 gitlab.baseUrl 与 gitlab.token 后重启。';
+  async function openGitlab(focusInstanceId) {
+    // v2.23：面板独立于「有没有配置」—— 没接入任何实例时也要能打开（空态里新增）
+    $('gitlabStatus').textContent = '';
     $('glProjects').innerHTML = '';
     $('glMrsWrap').classList.add('hidden');
     $('gitlabMsg').textContent = '';
     openModal($('gitlabMask'));
-    if (glConfigured) await searchProjects('');
+    if (focusInstanceId) state.glInstanceEditing = String(focusInstanceId);
+    // 先出面板（用户打开面板的第一诉求是「我接的是哪几套 GitLab」），再去搜项目
+    await loadInstances(true);
+    // 组合表要最新：下拉里「哪些是团队组合」直接决定用户能不能配组合
+    try { await loadPresets(); } catch (e) { /* silent-ok: 组合读不到时下拉落空态，面板其余部分照常可用 */ }
+    state.glActiveInstanceId = String(focusInstanceId || '')
+      || ((state.glInstances || []).find(x => x.enabled) || {}).id || '';
+    renderInstancePanel();
+    renderMrInstanceChip();
+    if (focusInstanceId) {
+      const card = document.querySelector(`#glInstList [data-gl-inst-card="${focusInstanceId}"]`);
+      if (card && card.scrollIntoView) { try { card.scrollIntoView({ block: 'nearest' }); } catch (e) { /* ignore */ } }
+    }
+    // 有启用实例才去搜项目：一个都没有时调 /api/gitlab/projects 只会拿到 NO_INSTANCE 的红字
+    if ((state.glInstances || []).some(x => x.enabled)) await searchProjects('');
     renderBacklinkPanel();   // 回链说明（不依赖是否配置了 token，用户可能先想看怎么配）
   }
   async function searchProjects(text) {
     const el = $('glProjects');
     el.innerHTML = '<div class="empty">读取中…</div>';
     try {
-      const r = await api('/api/gitlab/projects?search=' + encodeURIComponent(text));
+      const instId = state.glActiveInstanceId || ((state.glInstances || []).find(x => x.enabled) || {}).id || '';
+      const r = await api('/api/gitlab/projects?search=' + encodeURIComponent(text)
+        + (instId ? '&instanceId=' + encodeURIComponent(instId) : ''));
       el.innerHTML = (r.projects || []).slice(0, 20).map(p =>
         `<div class="gl-item"><b>${esc(p.name_with_namespace || p.name)}</b>` +
           `<span class="hint">${esc(p.web_url || '')}</span>` +
@@ -10758,11 +11370,14 @@
   $('glSearch').addEventListener('keydown', e => { if (e.key === 'Enter') searchProjects($('glSearch').value.trim()); });
 
   async function listMRs(projectId) {
+    // v2.23：多实例下必须指明「看哪套 GitLab 的 MR」（后端不猜实例）
+    const _mrInstId = state.glActiveInstanceId || ((state.glInstances || []).find(x => x.enabled) || {}).id || '';
     const el = $('glMrs');
     el.innerHTML = '<div class="empty">读取中…</div>';
     $('glMrsWrap').classList.remove('hidden');
     try {
-      const r = await api('/api/gitlab/mrs?projectId=' + encodeURIComponent(projectId));
+      const r = await api('/api/gitlab/mrs?projectId=' + encodeURIComponent(projectId)
+        + (_mrInstId ? '&instanceId=' + encodeURIComponent(_mrInstId) : ''));
       $('glMrsTitle').textContent = `打开的 Merge Request（${(r.mrs || []).length}）`;
       el.innerHTML = (r.mrs || []).map(m =>
         `<div class="gl-item">` +
@@ -10774,7 +11389,10 @@
         btn.addEventListener('click', async () => {
           btn.disabled = true;
           try {
-            const r = await api('/api/gitlab/import', { projectId: btn.dataset.glImport, iid: btn.dataset.iid });
+            const r = await api('/api/gitlab/import', {
+              projectId: btn.dataset.glImport, iid: btn.dataset.iid,
+              ...(_mrInstId ? { instanceId: _mrInstId } : {})
+            });
             closeModal($('gitlabMask'));
             await loadMr(r.key);
           } catch (e) { $('gitlabMsg').textContent = e.message; btn.disabled = false; }

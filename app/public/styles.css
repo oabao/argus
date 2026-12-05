@@ -1128,6 +1128,65 @@ body.split-dragging * { cursor: col-resize !important; }
 .rep-acts { margin-top: 6px; display: flex; gap: 8px; }
 
 /* GitLab */
+/* ===== v2.23：多 GitLab 实例面板 ===== */
+/* 卡片用 grid，地址列 minmax(0,1fr) —— 不加这个，长地址会把卡片顶宽（窄屏横向滚动条就是这么来的） */
+.gl-inst-panel { margin: 8px 0 12px; }
+.gl-inst-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gl-inst-title { font-weight: 600; font-size: 13px; }
+.gl-inst-head .hint { flex: 1; min-width: 80px; }
+.gl-inst-ro { color: var(--warn, #b26a00); font-size: 12px; margin: 4px 0; }
+.gl-inst-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; max-height: 46vh; overflow: auto; }
+.gl-inst {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px;
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--bg2, #fff);
+}
+.gl-inst.off { opacity: 0.72; }
+.gl-inst.invalid { border-color: #d9534f; }
+.gl-inst-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gl-inst-name { font-size: 13px; }
+.gl-inst-state { font-size: 12px; color: var(--muted, #666); flex: 1; min-width: 120px; }
+.gl-inst-dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: #b0b0b0; }
+.gl-inst-dot.ok { background: #2e9e4f; }
+.gl-inst-dot.bad { background: #d9534f; }
+.gl-inst-dot.warn { background: #e0a800; }
+.gl-inst-dot.none { background: #b0b0b0; }
+.gl-inst-switch { font-size: 12px; display: inline-flex; align-items: center; gap: 4px; }
+.gl-inst-field { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: 12px; min-width: 0; }
+.gl-inst-field > .k { color: var(--muted, #666); min-width: 46px; }
+.gl-inst-field code { word-break: break-all; white-space: normal; min-width: 0; }
+/* 地址/URL 一律允许换行：截断会让用户没法核对「是不是贴错了实例」 */
+.gl-inst-addr, .gl-inst-url { font-family: var(--mono, ui-monospace, monospace); }
+.gl-inst-mask, .gl-inst-secret { font-family: var(--mono, ui-monospace, monospace); }
+.gl-inst-secret { background: #fff6d6; padding: 0 4px; border-radius: 3px; }
+.gl-inst-field select { max-width: 100%; }
+.gl-inst-hintbad { font-size: 12px; color: #b26a00; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gl-inst-banner { font-size: 12px; border-radius: 6px; padding: 4px 6px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gl-inst-banner.bad { background: #fdecea; color: #a12622; border: 1px solid #f5c6c2; }
+.gl-inst-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.gl-inst-acts button, .gl-inst-field button { flex: 0 0 auto; }
+.gl-inst-edit { border-top: 1px dashed var(--border); margin-top: 6px; padding-top: 6px; }
+.gl-inst-edit-grid { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 6px 8px; align-items: center; }
+.gl-inst-edit-grid label { font-size: 12px; color: var(--muted, #666); }
+.gl-inst-edit-grid input { width: 100%; min-width: 0; box-sizing: border-box; }
+.gl-inst-edit-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.gl-inst-empty { border: 1px dashed var(--border); border-radius: 8px; padding: 14px; margin-top: 8px; text-align: center; }
+.gl-inst-empty-t { font-weight: 600; margin-bottom: 4px; }
+.gl-inst-empty-acts { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.gl-inst .bad-text { color: #a12622; }
+.gl-inst input.bad, .gl-inst select.bad { border-color: #d9534f !important; }
+#mrInstanceChip { cursor: pointer; }
+
+@media (max-width: 900px) {
+  /* 窄屏：字段竖排、不横向溢出；「复制 / 删除」只换行，绝不 display:none */
+  .gl-inst { grid-template-columns: 1fr; padding: 8px; }
+  .gl-inst-edit-grid { grid-template-columns: 1fr; }
+  .gl-inst-acts { flex-wrap: wrap; }
+  .gl-inst-acts button { flex: 1 1 auto; }
+  .gl-inst-row { align-items: flex-start; }
+  .gl-inst-state { min-width: 0; flex: 1 1 100%; }
+  .gl-inst-list { max-height: none; }
+}
+
 .gl-list { margin: 10px 0; max-height: 300px; overflow: auto; }
 .gl-item {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;

@@ -234,18 +234,76 @@ function cfgWith(extra) {
     );
   });
 
-  await ok('★ 口径变更：组合不存在 / 不可见 → 同一份 4xx（不泄漏存在性）', async () => {
+  await ok('★ T15：组合不存在 → 404 INSTANCE_PRESET_NOT_FOUND（文案「可能已被删除，请重新选择」）', async () => {
     const store = createGitlabInstanceStore({ meta: memMeta(), config: {}, presets: fakePresets([TEAM, MINE]) });
     await assert.rejects(
       () => store.save({ name: 'n', baseUrl: 'http://a:1', token: 't', autoReview: { preset: 'ps_deadbeef' } }, OWNER),
-      (e) => e.code === 'INSTANCE_PRESET_NOT_TEAM'
+      (e) => e.code === 'INSTANCE_PRESET_NOT_FOUND' && e.status === 404 && /可能已被删除，请重新选择/.test(e.message)
     );
-    // 别人看不到的 personal 组合（不是自己的）也算「不存在」
+  });
+
+  await ok('★ T15：别人建的个人组合 → 400 INSTANCE_PRESET_NOT_TEAM（**不能**当成「不存在」）', async () => {
+    // 判定必须用 presets.get（不过可见性）。若误用 resolve/listVisible，非 owner 会拿到 404「可能已被删除」，
+    // 于是他去重选一个其实存在的组合 —— 这就是 T15 特别点名要避免的误导。
+    const store = createGitlabInstanceStore({ meta: memMeta(), config: {}, presets: fakePresets([TEAM, MINE]) });
     const other = { username: 'lisi', role: 'developer' };
     await assert.rejects(
       () => store.save({ name: 'n', baseUrl: 'http://a:1', token: 't', autoReview: { preset: MINE.id } }, other),
-      (e) => e.code === 'INSTANCE_PRESET_NOT_TEAM'
+      (e) => e.code === 'INSTANCE_PRESET_NOT_TEAM' && e.status === 400
     );
+  });
+
+  await ok('★ T15：保存被拒时**不落盘、rev 不变**（校验在 meta.put 之前）', async () => {
+    const meta = memMeta();
+    const store = createGitlabInstanceStore({ meta, config: {}, presets: fakePresets([TEAM, MINE]) });
+    const r = await store.save({ name: 'n', baseUrl: 'http://a:1', token: 't' }, OWNER);
+    const before = await store.get(r.instance.id);
+    await assert.rejects(() => store.save({ id: r.instance.id, name: '改名了', autoReview: { preset: MINE.id } }, OWNER),
+      (e) => e.code === 'INSTANCE_PRESET_NOT_TEAM');
+    const after = await store.get(r.instance.id);
+    eq(after.rev, before.rev, 'rev 不该变（没落盘）');
+    eq(after.name, 'n', '被拒的保存不许部分生效');
+    eq(after.autoReview.preset, '', '组合也不许被写进去');
+  });
+
+  await ok('★ T15：presetInvalid 只在显式传 preset 时重算 —— 只改 name 时标记仍在', async () => {
+    const meta = memMeta();
+    const store = createGitlabInstanceStore({ meta, config: {}, presets: fakePresets([TEAM, MINE]) });
+    const r = await store.save({ name: 'n', baseUrl: 'http://a:1', token: 't' }, OWNER);
+    // 直接造一个「历史遗留 personal」的落盘记录（模拟 config.yaml 带过来的老配置）
+    const rec = meta.get('gitlabInstance', r.instance.id);
+    rec.autoReview.preset = MINE.id;
+    rec.presetInvalid = 'personal';
+    meta.put('gitlabInstance', rec);
+    const d0 = await store.getDto(r.instance.id, {});
+    eq(d0.presetInvalid, 'personal', '前提：标记是 personal');
+    // 只改名字 → 标记必须原样保留（否则用户「改了个名字」就以为修好了）
+    const r2 = await store.save({ id: r.instance.id, name: '改了名字' }, OWNER);
+    eq(r2.instance.name, '改了名字');
+    eq(r2.instance.presetInvalid, 'personal', '只改 name 不许洗掉标记');
+    eq((await store.get(r.instance.id)).presetInvalid, 'personal', '落盘标记也要在');
+    // 传空串（清空组合）→ 标记复位
+    const r3 = await store.save({ id: r.instance.id, autoReview: { preset: '' } }, OWNER);
+    eq(r3.instance.autoReview.preset, '');
+    eq(r3.instance.presetInvalid, '', '清空组合时标记必须复位');
+  });
+
+  await ok('★ T16/M2b：播种时 config 里的 personal 组合 → 保留原值 + 标 personal；查不到 → 标 missing', async () => {
+    const cfgPersonal = cfgWith();
+    cfgPersonal.gitlab.autoReview.preset = MINE.id;
+    const storeA = createGitlabInstanceStore({ meta: memMeta(), config: cfgPersonal, presets: fakePresets([TEAM, MINE]) });
+    const rowsA = await storeA.list();
+    eq(rowsA[0].autoReview.preset, MINE.id, '值必须保留（不偷偷改用户配置）');
+    eq(rowsA[0].presetInvalid, 'personal');
+    const dtoA = (await storeA.listDtos(OWNER, {}))[0];
+    eq(dtoA.presetInvalid, 'personal');
+
+    const cfgMissing = cfgWith();
+    cfgMissing.gitlab.autoReview.preset = 'ps_deadbeef';
+    const storeB = createGitlabInstanceStore({ meta: memMeta(), config: cfgMissing, presets: fakePresets([TEAM]) });
+    const rowsB = await storeB.list();
+    eq(rowsB[0].autoReview.preset, 'ps_deadbeef');
+    eq(rowsB[0].presetInvalid, 'missing');
   });
 
   await ok('autoReview.mode 只认 single/parallel（其它 → 400 INSTANCE_BAD_MODE）', async () => {

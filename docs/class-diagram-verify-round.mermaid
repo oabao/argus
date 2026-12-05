@@ -1,0 +1,142 @@
+classDiagram
+    %% 追问读仓库 + 检查侧强制复核 —— 类图
+    %% 对应文档：docs/design-ask-and-findings-agent.md §3 / §4 / §5
+    %% 注意：docs/class-diagram.mermaid 是既有 MR 设计的图，本文件为新增，不覆盖。
+
+    class Finding {
+        +string hunkId
+        +string severity
+        +string category
+        +string confidence
+        +string title
+        +string evidence
+        +string detectedBy
+        +Verification verification
+        +Suppressed suppressed
+        +string status
+        +string foundAt
+    }
+
+    class Verification {
+        +string status
+        +string rule
+        +string note
+        +int rounds
+        +RoundStep[] roundLog
+        +string originalSeverity
+        +string finalSeverity
+        +object verifier
+        +object judgedBy
+        +object[] facts
+        +object[] premises
+        +object[] counter
+        +object[] support
+        +object[] commands
+        +string error
+        +string skippedReason
+        +string groupId
+        +string verifiedAt
+        +int ms
+    }
+
+    class RoundStep {
+        +int round
+        +string gap
+        +string askedFor
+        +bool replied
+        +string result
+    }
+
+    class Suppressed {
+        +string by
+        +string reason
+        +string rule
+        +string note
+        +string at
+    }
+
+    class StoreMetaVerify {
+        +string state
+        +string at
+        +int limit
+        +object participants
+        +int candidates
+        +int attempted
+        +int confirmed
+        +int refuted
+        +int unlocated
+        +int premiseUnverified
+        +int failed
+        +int skippedOverLimit
+        +int roundTwo
+        +int roundTwoConfirmed
+        +int roundTwoUnlocated
+        +int roundTwoPremise
+        +string notAttemptedReason
+        +string jobError
+        +int elapsedMs
+    }
+
+    class VerifyRound {
+        <<pure>>
+        +string VERIFY_MAX_ROUNDS
+        +object VERIFY_REASON_TEXT
+        +string[] GAPS
+        +RegExp FORBIDDEN_ASK_RE
+        +mapVerdictToTerminal(verdict) string
+        +gapOf(verdict) string
+        +buildAskPrompt(finding, gap) string
+        +parseAskReply(text, prevReply) AskReply
+        +assertClean(prompt) void
+        +buildRoundLog(round, gap, replied, result) RoundStep
+        +summarize(entries) StoreMetaVerify
+    }
+
+    class AskReply {
+        +string file
+        +string symbol
+        +string chain
+        +string premise
+        +bool replied
+        +bool repeated
+    }
+
+    class VerifyEngine {
+        <<verify.js>>
+        +string VERIFY_SYSTEM
+        +buildChallengePrompt(finding, ctx, locator) string
+        +normalizeVerdict(raw) Verdict
+        +judgeByRule(finding, verdict) Judged
+        +verifyOne(deps, finding, ctx, opts) Verification
+    }
+
+    class Detector {
+        <<detector.js>>
+        +bool VERIFY_GROUP_SIMILAR
+        +int VERIFY_LIMIT
+        +autoVerifyFindings(store, key, repo, limit, ctx) Summary
+        -candidatesOf(store) Candidate[]
+    }
+
+    class ApiRepoPrep {
+        <<api.js>>
+        +withAgentRepo(store, fn) string
+        +classifyAskDegrade(err, settings) string
+    }
+
+    class TriggerRepoPrep {
+        <<trigger.js>>
+        +resolveMrRepo(mr) PrepareResult
+        +prepareMrRepo(mr) PrepareResult
+    }
+
+    Finding --> Verification
+    Finding --> Suppressed
+    Verification --> RoundStep
+    VerifyRound --> AskReply : parseAskReply
+    VerifyRound --> StoreMetaVerify : summarize
+    Detector --> VerifyRound : 编排
+    Detector --> VerifyEngine : 单轮取证判定
+    Detector --> StoreMetaVerify : 落 store.meta.verify
+    ApiRepoPrep --> TriggerRepoPrep : MR 产物准备仓库
+    TriggerRepoPrep --> Finding : 写 store.mr.localRepo
