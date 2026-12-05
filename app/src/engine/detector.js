@@ -945,13 +945,23 @@ function createDetector(deps) {
           }
         }
       } catch (e) {
-        failCount++; // P1-5：真实失败计入统计（此前只写进度，全失败仍报「完成」）
-        // v2.16.0：抛出到这里的失败同样要脱敏 + 归类（此前直接拼 e.message，可能把 Key 带进界面）
-        const msg = redactErr(e);
-        const cls = classifyError(msg);
-        ctx.report(`  ✗ ${f.path} 检查失败：${cls.code === 'other' ? (msg || '未知错误') : cls.text}` +
-          (cls.code !== 'other' && msg ? `（${msg}）` : ''));
-        noteFailure(f.path, [{ label: runnerLabelOf(runners[0]), error: msg }]);
+        // v2.27：**取消之后到达的失败不能算「这个文件检查失败」**。
+        // 并行执行下（poolMap，默认 2 路），用户点停止时多个文件正在飞；
+        // 它们的请求被中断 → 必然抛错。若照旧 failCount++，取消瞬间两个文件都被记成 failed，
+        // 「1 份真失败 + 1 份没跑到」就变成「2 份都失败」，重试范围被放大到全部文件
+        // （用户看到「重试这 2 个文件」，其实只有一个真的坏）。
+        // 判定口径：已取消 → 该文件属于「没检查到」，交给 failureSummary.unchecked 表达，不计失败。
+        if (canceled || ctx.isCanceled()) {
+          ctx.report(`  · ${f.path} 已随任务停止（未计入失败）`);
+        } else {
+          failCount++; // P1-5：真实失败计入统计（此前只写进度，全失败仍报「完成」）
+          // v2.16.0：抛出到这里的失败同样要脱敏 + 归类（此前直接拼 e.message，可能把 Key 带进界面）
+          const msg = redactErr(e);
+          const cls = classifyError(msg);
+          ctx.report(`  ✗ ${f.path} 检查失败：${cls.code === 'other' ? (msg || '未知错误') : cls.text}` +
+            (cls.code !== 'other' && msg ? `（${msg}）` : ''));
+          noteFailure(f.path, [{ label: runnerLabelOf(runners[0]), error: msg }]);
+        }
       }
       // 同步 contexts（追问/说明兜底可用）
       for (const h of f.hunks) {
@@ -1013,7 +1023,13 @@ function createDetector(deps) {
     // count = 因此原因失败的「文件数」（同文件多评审器同因只算 1）；runners = 撞到该原因的评审器名（可选，前端拼在括号里）
     // unchecked = 本次没跑到的文件数（正常跑完恒为 0；取消时才非 0）—— 让当场文案与刷新后同样精确
     job.failedPaths = failedPaths;
-    job.failureSummary = { total: files.length, failed: failCount, unchecked: 0, reasons };
+    // v2.27：**不能无条件把 unchecked 写 0、把 canceled 写 false**。
+    // 取消路径（workerOf 里）已经写过一份精确的 {failed, unchecked} 并把 canceled 落进 meta；
+    // 任务收尾时若在这里硬重置成 unchecked:0，刷新后就再也说不出「还有 N 个没检查到」，
+    // 「被用户停止」也会退化成「检查未成功」——用户会以为是模型坏了。
+    const wasCanceled = canceled === true || ctx.isCanceled() === true;
+    const notRun = wasCanceled ? Math.max(0, files.length - donePaths.size) : 0;
+    job.failureSummary = { total: files.length, failed: failCount, unchecked: notRun, canceled: wasCanceled, reasons };
 
     // v2.6.30（P1-2）：结尾落盘走 mergeSave —— findings 只覆盖本轮处理过的 hunkId，
     // 未处理文件/其他任务的发现与处置原样保留；meta 浅合并（不冲掉说明任务的元信息）
@@ -1043,8 +1059,10 @@ function createDetector(deps) {
         at: new Date().toISOString(),
         total: files.length,
         failed: failCount,
-        canceled: false,
-        unchecked: 0,
+        // 同 job.failureSummary：取消语义必须**如实落盘**，否则刷新后分不出
+        // 「被用户停止（还有文件没检查）」与「跑完了但全失败」。
+        canceled: wasCanceled,
+        unchecked: notRun,
         reasons,
         files: fileFailures.slice(0, 300)
       },

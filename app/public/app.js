@@ -9054,8 +9054,18 @@
         ' —— 结果不代表没有问题。点「运行 AI 检查」可继续（已完成的发现会保留）。</div>';
     }
     if (last && last.total > 0 && last.failed >= last.total) {
-      return '<div class="empty err">本次检查未成功（原因见进度框），不代表没有问题。' +
-        '修好模型/agent 后点进度框下方的「重试这 N 个文件」只重跑没成功的文件。</div>';
+      // v2.27：**取消也要说「中途停止」**。
+      // 并行执行下（poolMap 默认 2 路），用户点停止时多个文件正在飞、一起抛错，
+      // 于是走到这里时 failed 已经等于 total ——「全部未成功」把「被用户停止」这件事吞掉了，
+      // 用户看到的是「本次检查未成功」，误以为模型/agent 坏了。
+      // 另外这里原来把 `N` 写成了字面量，界面会直接显示「重试这 N 个文件」（占位符没替换）。
+      const stopped = last.canceled === true;
+      const head = stopped
+        ? '本次检查被中途停止（原因见进度框）'
+        : '本次检查未成功（原因见进度框）';
+      return '<div class="empty err">' + head + '，不代表没有问题。' +
+        (stopped ? '点「运行 AI 检查」可继续（已完成的发现会保留）。' : '') +
+        '修好模型/agent 后点进度框下方的「重试这 ' + last.total + ' 个文件」只重跑没成功的文件。</div>';
     }
     // 部分失败：别把「其余文件没发现问题」说成「整次检查没问题」
     if (last && last.total > 0 && last.failed > 0) {

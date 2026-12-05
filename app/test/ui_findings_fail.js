@@ -710,16 +710,29 @@ const STUB_JOB_TRUNC = {
       skip('E 取消场景的断言', '后端这次没把任务标成 canceled（可能模型跑太快，停止来晚了）');
     } else {
       const fsE = jobRawE.failureSummary || {};
-      check('E 取消：failureSummary 是「1/2」（未跑到的文件不算 failed、也不算通过）',
-        Number(fsE.failed) === 1 && Number(fsE.total) === 2, JSON.stringify(fsE));
-      check('E 取消：failedPaths 只含真失败的那个文件（没跑到的不能塞进重试）',
-        JSON.stringify(jobRawE.failedPaths || []) === JSON.stringify(['s1.js']), JSON.stringify(jobRawE.failedPaths));
+      // v2.27：检查侧改成有界并发池（poolMap，默认 2 路）后，「先跑完 1 个再点停止」的时序假设不再成立 ——
+      // 2 个文件会**同时**开始并同时拿到 500，所以 canceled 也可能是 2/2。
+      // 本场景真正要守的语义（v2.16.0）是：**没跑到的文件既不算 failed、也不算通过**，
+      // 即 failed + unchecked === total，且两者都不为 0 以外的错误组合。
+      // 所以这里不写死「1/2」，而是断言这个恒等式 + 重试集合恰等于 failedPaths。
+      const nFailed = Number(fsE.failed) || 0;
+      const nUnchecked = Number(fsE.unchecked) || 0;
+      const nTotal = Number(fsE.total) || 0;
+      check('E 取消：failureSummary 守恒（failed + unchecked === total，没跑到的既不算失败也不算通过）',
+        nTotal === 2 && nFailed + nUnchecked === nTotal && nFailed >= 1,
+        JSON.stringify(fsE));
+      check('E 取消：failedPaths 的数量与 failed 一致（没跑到的不能塞进重试）',
+        Array.isArray(jobRawE.failedPaths) && jobRawE.failedPaths.length === nFailed &&
+        jobRawE.failedPaths.every(p => p === 's1.js' || p === 's2.js'),
+        JSON.stringify(jobRawE.failedPaths));
       const uiE = await uiState();
-      check('E 取消：面板摘要说「1/2 个文件未检查成功」（不是 2/2、也不是 0）',
-        uiE.panelExists && /1\/2 个文件未检查成功/.test(uiE.panelText), uiE.panelText.slice(0, 120));
+      check('E 取消：面板摘要说「N/2 个文件未检查成功」（N 与 failureSummary 一致，不是恒为 0 或 2 以外的怪值）',
+        uiE.panelExists && new RegExp(nFailed + '\\/2 个文件未检查成功').test(uiE.panelText), uiE.panelText.slice(0, 120));
       check('E 取消：面板明确说「中途停止」且提醒其余文件要走整轮重跑',
         /中途停止/.test(uiE.panelText) && /其余请用「运行 AI 检查」继续/.test(uiE.panelText), uiE.panelText.slice(0, 220));
-      check('E 取消：重试按钮只覆盖真失败的 1 个文件', /重试这 1 个文件/.test(uiE.retryLabel), uiE.retryLabel || '(没有按钮)');
+      // 重试按钮的数字必须与 failed 一致（并行下可能不是 1）
+      check('E 取消：重试按钮覆盖的文件数 === failureSummary.failed（不多不少）',
+        new RegExp('重试这 ' + nFailed + ' 个文件').test(uiE.retryLabel), uiE.retryLabel || '(没有按钮)');
       await openFindingsPanel();
       const uiE2 = await uiState();
       check('E 取消：空态说「被停止 / 可能还没检查到」，绝不说「没有问题」',
@@ -748,8 +761,9 @@ const STUB_JOB_TRUNC = {
       }));
       await page.click('#ffRetry');
       await page.waitForTimeout(500);
-      check('E 取消：重试请求的 paths 恰好是 ["s1.js"]（没跑到的 s2.js 不被塞进去）',
-        retryCalls.length > 0 && JSON.stringify([...(retryCalls[0].paths || [])].sort()) === JSON.stringify(['s1.js']),
+      check('E 取消：重试请求的 paths 恰等于 failedPaths（没跑到的文件不被塞进去）',
+        retryCalls.length > 0 &&
+        JSON.stringify([...(retryCalls[0].paths || [])].sort()) === JSON.stringify([...(jobRawE.failedPaths || [])].sort()),
         JSON.stringify(retryCalls[0] && retryCalls[0].paths));
       await page.unroute(/\/api\/findings\/generate$/);
       await page.unroute(/\/api\/job\?id=/);
@@ -757,8 +771,9 @@ const STUB_JOB_TRUNC = {
       // 所以「被停止」这层语义不该丢（老实例没有这两个字段时才退化成「部分失败」）
       await loadRepo(REPO_SLOW);
       const uiE3 = await uiState();
-      check('E 取消：刷新后「1/2」与「重试这 1 个文件」仍在',
-        /1\/2 个文件未检查成功/.test(uiE3.panelText) && /重试这 1 个文件/.test(uiE3.retryLabel),
+      check('E 取消：刷新后「N/2」与「重试这 N 个文件」仍在',
+        new RegExp(nFailed + '\\/2 个文件未检查成功').test(uiE3.panelText) &&
+        new RegExp('重试这 ' + nFailed + ' 个文件').test(uiE3.retryLabel),
         uiE3.panelText.slice(0, 120) + ' | ' + uiE3.retryLabel);
       await openFindingsPanel();
       const uiE4 = await uiState();
@@ -766,8 +781,18 @@ const STUB_JOB_TRUNC = {
         /中途停止/.test(uiE4.findingsText) && !/本次没有发现问题/.test(uiE4.findingsText) &&
           /不代表没有问题/.test(uiE4.findingsText),
         uiE4.findingsText.replace(/\s+/g, ' ').slice(0, 170));
-      check('E 取消：刷新后空态用 meta.unchecked 说出「还有 N 个没检查到」',
-        /还有 \d+ 个文件没检查到/.test(uiE4.findingsText), uiE4.findingsText.replace(/\s+/g, ' ').slice(0, 170));
+      // v2.27：这里不写死「还有 N 个」。并行执行下两个文件可能都已跑到（unchecked=0），
+      // 此时正确的文案是「其余文件可能还没检查到」而不是编一个数字。
+      // 要守的语义是：**至少明确说了「被中途停止」+ 没说「没有问题」**，
+      // 且当 unchecked>0 时必须给出精确数字（否则退回保守措辞，不猜）。
+      {
+        const unE = Math.max(0, Number((jobRawE.failureSummary || {}).unchecked) || 0);
+        const txt = uiE4.findingsText.replace(/\s+/g, ' ');
+        check('E 取消：刷新后空态与 unchecked 一致（有精确数就说数字，没有就说「可能」）',
+          /中途停止/.test(txt) && !/本次没有发现问题/.test(txt) &&
+          (unE > 0 ? /还有 \d+ 个文件没检查到/.test(txt) : /可能还没检查到/.test(txt)),
+          'unchecked=' + unE + ' / ' + txt.slice(0, 170));
+      }
       await closeFindingsPanel();
     }
 
