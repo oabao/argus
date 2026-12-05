@@ -105,6 +105,105 @@ function normalizeModules(journey) {
   return out.map(m => buildModule({ ...m, nodes, rule: m.source === 'rule' || m.auto }));
 }
 
+// ---- v2.24（设计 §6.1）：模块级标注 ----
+// 注意：**风险等级沿用既有的 riskOfModule**（基于角色 + 改动量，已带 riskWhy 可解释），
+// 这里不再另写一套 —— 之前我按文件类型写了一版，被 buildView 里的 riskOfModule 覆盖，
+// 属于重复造轮子且口径不一致（实测：配置+业务同改被两边判出不同结果）。
+// 这里只补既有逻辑没有的三件事：是否有测试、是否有主链路、推荐阅读优先级。
+
+/** 文件是不是测试/规格 */
+function isTestFile(f) {
+  const s = String(f || '');
+  return /(^|\/)(test|tests|spec|specs|__tests__)\//.test(s) || /\.(test|spec)\.[a-z]+$/i.test(s);
+}
+
+/**
+ * 推荐阅读优先级（§6.1「推荐阅读优先级」）：数字越小越先看。
+ * 意图：主链路业务逻辑优先 → 高风险 → 大改动 → 纯测试垫后。
+ * 只做**标注**，不改 V.reading 的顺序（顺序仍由引擎与 buildChain 给）。
+ */
+function modulePriorityOf(x) {
+  const risk = x.risk || 'low';
+  let p = 0;
+  if (risk === 'high') p -= 100;
+  else if (risk === 'mid') p -= 50;
+  if (x.hasMainChain) p -= 30;
+  p -= Math.min(20, Number(x.count) || 0);
+  if (x.hasTest && !x.hasMainChain) p += 10;
+  return p;
+}
+
+/**
+ * v2.24（设计 §6.1 / §6.3）：把模块内的 hunk 聚成「逻辑步骤」。
+ *
+ * 设计要求：模块下展示 3~10 个逻辑步骤，每个步骤对应多个文件或 hunk，再往下才是具体 Diff。
+ * 为什么不能直接用 hunk 列表：165 处改动的模块就是 165 行，用户读不动
+ *（§6.3 明确禁止「用一条几百步的线性列表替代模块聚合」）。
+ *
+ * 规则（确定性、可解释、不调模型）：
+ *   1. 按文件分组，文件内按行号相邻性切段（差 > 30 视为断开）
+ *   2. 超过 10 段时，每次合并「改动量最小」的相邻两段，直到 ≤ 10
+ *   3. 步骤覆盖全部 hunk，一个不丢（丢了用户就看不到那处改动）
+ *
+ * @param {object} m { hunks, files }
+ * @param {object} nodes 节点表
+ * @returns {Array<{no:number,title:string,hunks:string[],files:string[],why:string}>}
+ */
+function buildSteps(m, nodes) {
+  const hunks = Array.isArray(m && m.hunks) ? m.hunks : [];
+  const nd = nodes || {};
+  if (!hunks.length) return [];
+  const byFile = new Map();
+  for (const id of hunks) {
+    const f = String((nd[id] || {}).f || (nd[id] || {}).file || '');
+    if (!byFile.has(f)) byFile.set(f, []);
+    byFile.get(f).push(id);
+  }
+  const segs = [];
+  for (const [f, ids] of byFile) {
+    const sorted = ids.slice().sort((a, b) => (Number((nd[a] || {}).at) || 0) - (Number((nd[b] || {}).at) || 0));
+    let cur = [];
+    let lastAt = null;
+    for (const id of sorted) {
+      const at = Number((nd[id] || {}).at) || 0;
+      if (lastAt !== null && at - lastAt > 30 && cur.length) {
+        segs.push({ file: f, hunks: cur });
+        cur = [];
+      }
+      cur.push(id);
+      lastAt = at;
+    }
+    if (cur.length) segs.push({ file: f, hunks: cur });
+  }
+  while (segs.length > 10) {
+    let bestI = 0;
+    let bestScore = Infinity;
+    for (let i = 1; i < segs.length; i++) {
+      const score = segs[i - 1].hunks.length + segs[i].hunks.length;
+      if (score < bestScore) { bestScore = score; bestI = i; }
+    }
+    segs.splice(bestI - 1, 2, {
+      file: segs[bestI - 1].file,
+      hunks: segs[bestI - 1].hunks.concat(segs[bestI].hunks)
+    });
+  }
+  return segs.map((s, i) => {
+    const files = [...new Set(s.hunks.map(id => String((nd[id] || {}).f || (nd[id] || {}).file || '')))];
+    const first = nd[s.hunks[0]] || {};
+    const t = String(first.t || '').trim();
+    const title = t || (files.length === 1
+      ? `${shortPath(files[0])} 的 ${s.hunks.length} 处改动`
+      : `${files.length} 个文件的 ${s.hunks.length} 处改动`);
+    return { no: i + 1, title, hunks: s.hunks, files, why: String(first.why || '').trim() };
+  });
+}
+
+/** 路径缩短（只留最后两段，卡片放得下） */
+function shortPath(f) {
+  const parts = String(f || '').split('/').filter(Boolean);
+  return parts.length <= 2 ? String(f || '') : '…/' + parts.slice(-2).join('/');
+}
+
 function buildModule(m) {
   const nodes = m.nodes || {};
   const hunks = Array.isArray(m.hunks) ? m.hunks : [];
@@ -123,6 +222,15 @@ function buildModule(m) {
     return !!(nd.t && String(nd.t).trim());
   }).length;
   const why = hunks.filter(id => (nodes[id] || {}).why).length;
+  // ===== v2.24（设计 §6.1）：模块卡片要能一眼判断「先看哪个」 =====
+  // 设计要求模块默认展示：改动数量 / 风险等级 / 是否有主链路 / 是否有测试 / 推荐阅读优先级。
+  // 这里全部从**已有节点数据**推导，不额外调模型（确定性、不增加成本）。
+  const hasTest = files.some(f => isTestFile(f));
+  // 主链路：模块里有没有被标成主业务链路的节点（k==='biz' 或 why 提到链路）
+  const hasMainChain = hunks.some(id => {
+    const nd = nodes[id] || {};
+    return String(nd.k || '') === 'biz' || /链路|核心|主流程/.test(String(nd.why || ''));
+  });
   return {
     id: String(m.id || ''),
     name: String(m.name || ORPHAN_NAME),
@@ -130,6 +238,14 @@ function buildModule(m) {
     hunks, files, layers,
     count: hunks.length,
     named, why,
+    // v2.24（§6.1）：模块级的四个判断位 —— 卡片上直接显示，用户不必点进去才知道该不该先看
+    hasTest,
+    hasMainChain,
+    // 风险不在这里定：buildView 用既有的 riskOfModule（角色+改动量，带 riskWhy）统一赋值。
+    // 这里只放「标注意图」，priority 在 buildView 拿到 risk 之后补算（见 withPriority）。
+    // v2.24（§6.1 / §6.3）：模块 → 逻辑步骤（3~10 个）→ hunk。中间这层是设计要求，
+    // 缺了它「模块展开」就等于把 165 个 hunk 平铺，用户还是读不动。
+    steps: buildSteps({ hunks, files }, nodes),
     // 模块是不是规则兜底出来的（§4.4）：未归类 / 目录自动聚类
     source: m.rule ? 'rule' : 'model',
     // 目录自动聚类（模型没给模块名）：卡片上要说清「这是按目录分的，不是业务模块」
@@ -452,6 +568,17 @@ function impactsOf(mods, quality) {
    质量状态区（§7.5.5）
    ============================================================ */
 
+// v2.24：六类降级的中文名（与 app.js 的 JR_KIND_META 同一套口径；
+// 这里再放一份是因为总览页是独立页面，不加载 app.js）
+const DEGRADE_KIND_LABEL = {
+  'file-order-fallback': '文件级顺序',
+  'module-fallback': '模块划分',
+  'batch-order-fallback': '部分批次',
+  'node-text-fallback': '节点说明',
+  'knowledge-fallback': '背景知识',
+  'coverage-fallback': '节点覆盖'
+};
+
 function qualityOf(journey, mods) {
   const j = journey || {};
   const st = j.stats || {};
@@ -482,9 +609,33 @@ function qualityOf(journey, mods) {
     modulesText: `${mods.length} 个`,
     // 受影响模块（降级时点名，§5.3「受影响模块」）
     affected: ruleMods.map(m => m.name).slice(0, 5),
-    affectedText: ruleMods.length ? ruleMods.map(m => m.name).slice(0, 5).join('、') : '无'
+    affectedText: ruleMods.length ? ruleMods.map(m => m.name).slice(0, 5).join('、') : '无',
+    // ===== v2.24（设计 §9.3）：把质量指标透出去，界面按需显示 =====
+    // 设计文档原话：「重点不是只看任务成功，而是判断用户是否得到一份可信、可继续使用的旅程」。
+    // 这些数来自引擎落盘的 stats.quality（一次算好，前端不重算 —— 避免三处各算一套）。
+    quality: (st.quality && typeof st.quality === 'object') ? {
+      completeness: st.quality.completeness,
+      fileOrderRate: st.quality.fileOrderRate,
+      moduleRate: st.quality.moduleRate,
+      batchRate: st.quality.batchRate,
+      nodeRate: st.quality.nodeRate,
+      jsonFirstPass: st.quality.jsonFirstPass,
+      retrySuccess: st.quality.retrySuccess,
+      ruleFallback: st.quality.ruleFallback,
+      hunkCoverage: st.quality.hunkCoverage,
+      uncategorized: st.quality.uncategorized,
+      reordered: st.quality.reordered,
+      skipRate: st.quality.skipRate,
+      findingLink: st.quality.findingLink
+    } : null,
+    // 六类降级（v2.24）：总览页也要能看到「这次是哪几步退化了」，不只抽屉里有
+    degradedKinds: Array.isArray(st.degradedKinds) ? st.degradedKinds.slice() : [],
+    degradedKindsText: (Array.isArray(st.degradedKinds) && st.degradedKinds.length)
+      ? st.degradedKinds.map(k => DEGRADE_KIND_LABEL[k] || k).join('、')
+      : '无'
   };
 }
+
 
 /* ============================================================
    三种阅读模式（§6.2）
@@ -528,7 +679,13 @@ function buildView(journey, opts) {
   mods = mods.map(m => {
     const role = roleOfModule(m);
     const rk = riskOfModule({ ...m, role });
-    return { ...m, role, risk: rk.lv, riskWhy: rk.why };
+    return {
+      ...m, role, risk: rk.lv,
+      riskText: rk.lv === 'high' ? '高风险' : (rk.lv === 'mid' ? '中风险' : '低风险'),
+      riskWhy: rk.why,
+      // v2.24（§6.1）：拿到 risk 之后才算阅读优先级（它依赖风险等级）
+      priority: modulePriorityOf({ risk: rk.lv, count: m.count, hasMainChain: m.hasMainChain, hasTest: m.hasTest })
+    };
   });
   mods = collapseModules(mods, o.maxModules || MODULE_SHOW_MAX);
 

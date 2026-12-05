@@ -203,6 +203,32 @@
   .step-d{font-size:12px;color:var(--text2)}
   .step-meta{font-size:11px;color:var(--muted);margin-top:2px;font-family:var(--mono)}
   .step-why{font-size:11.5px;color:var(--purple);margin-top:3px}
+
+  /* v2.24（设计 §6.1 / §6.3）：逻辑步骤层（模块 → 步骤 → hunk）。
+     为什么单独一层：165 处改动平铺就是 165 行，用户读不动 —— 设计文档明确禁止这种形态。
+     折叠态只显示「第 N 步 + 这一步做什么 + 几处」，展开才看具体 hunk。 */
+  .lsteps{display:flex;flex-direction:column;gap:8px}
+  .lstep{border:1px solid var(--border);border-radius:8px;background:var(--panel);overflow:hidden}
+  .lstep>summary{
+    display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none;
+    padding:8px 10px;font-size:12.5px;
+  }
+  .lstep>summary::-webkit-details-marker{display:none}
+  .lstep>summary::before{content:'▸';color:var(--muted);font-size:11px;transition:transform .12s}
+  .lstep[open]>summary::before{transform:rotate(90deg)}
+  .lstep>summary:hover{background:var(--bg)}
+  .ls-n{font-weight:600;color:var(--blue);white-space:nowrap}
+  .ls-t{font-weight:600;flex:1;min-width:120px}
+  .ls-c{font-size:11px;color:var(--muted);white-space:nowrap}
+  .ls-why{padding:0 10px 6px 28px;font-size:11.5px;color:var(--purple)}
+  .lstep>.steps{padding:0 10px 8px 24px}
+  /* 模块卡上的四个判断位（§6.1：风险 / 主链路 / 测试 / 优先级） */
+  .mc-flags{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+  .mc-flag{font-size:10.5px;line-height:1.6;padding:0 6px;border-radius:999px;
+           border:1px solid var(--border);color:var(--muted);white-space:nowrap}
+  .mc-flag.chain{color:var(--purple);border-color:var(--purple)}
+  .mc-flag.test{color:var(--ok);border-color:var(--ok)}
+  .mc-flag.pri{color:var(--blue);border-color:var(--blue)}
   .diff{border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-bottom:10px}
   .diff-h{padding:6px 10px;background:var(--gray-soft);font-size:11px;font-family:var(--mono);color:var(--text2);display:flex;gap:8px}
   pre.code{margin:0;padding:10px 0;background:var(--code-bg);color:var(--code-text);font:12px/1.55 var(--mono);overflow-x:auto}
@@ -318,6 +344,14 @@ function renderQuality() {
     { k: '排序来源', v: q.modeText, cls: q.mode === 'rule' ? 'warn' : 'good', tip: '顺序由谁产生' },
     { k: '规则兜底', v: q.ruleText, cls: q.ruleCount > 0 ? 'warn' : 'good', tip: '这些处按目录与文件位置排序' },
     { k: '降级', v: q.degradedText, cls: q.degraded ? 'warn' : 'good', tip: '降级原因（有值说明某个阶段退化）' },
+    // v2.24（设计 §5.3 / §9.3）：六类细分降级与整体完成率。
+    // 「降级」只说整份兜底；这一格说清「哪几步退化了」，用户据此决定要不要只重试某一步。
+    ...(q.degradedKinds && q.degradedKinds.length
+      ? [{ k: '退化步骤', v: (q.degradedKindsText || '') + `（${q.degradedKinds.length} 处）`, cls: 'warn', tip: '这几步没做到最好，可在抽屉里只重试对应阶段，不必整份重来' }]
+      : []),
+    ...(q.quality && Number.isFinite(q.quality.completeness)
+      ? [{ k: '完成度', v: q.quality.completeness + '%', cls: q.quality.completeness >= 100 ? 'good' : 'warn', tip: '覆盖且有模块归属的节点占比（设计 §9.3 的旅程整体完成率）' }]
+      : []),
     { k: '模块', v: q.modulesText, cls: '', tip: '按模型划分或目录自动聚合' }
   ];
   $id('quality').innerHTML = cells.map(c =>
@@ -368,6 +402,17 @@ function mapHtml() {
 }
 
 function modCard(m) {
+  // v2.24（设计 §6.1）：模块卡默认就要能判断「先看哪个」——
+  // 改动数量 / 风险等级 / 是否有主链路 / 是否有测试 / 推荐阅读优先级，五样都在卡上，
+  // 不用点进去才知道。
+  const flags = [];
+  if (m.hasMainChain) flags.push('<span class="mc-flag chain">主链路</span>');
+  if (m.hasTest) flags.push('<span class="mc-flag test">含测试</span>');
+  if (typeof m.priority === 'number') {
+    const pri = m.priority <= -120 ? '优先读' : (m.priority <= -50 ? '次级' : '可后看');
+    flags.push(`<span class="mc-flag pri">${pri}</span>`);
+  }
+  if (m.steps && m.steps.length > 1) flags.push(`<span class="mc-flag">${m.steps.length} 个步骤</span>`);
   return `<div class="modcard ${state.moduleSel === m.id ? 'on' : ''}" data-mod="${esc(m.id)}">
     <div class="mc-hd">
       <span class="mc-n">${m.readNo}.</span>
@@ -376,6 +421,7 @@ function modCard(m) {
       <span class="cnt">${m.count} 处</span>
     </div>
     <div class="mc-sub">${esc(m.name)} · ${m.source === 'rule' ? (m.auto ? '按目录聚合' : '规则兜底') : '模型划分'}</div>
+    ${flags.length ? `<div class="mc-flags">${flags.join('')}</div>` : ''}
   </div>`;
 }
 
@@ -587,18 +633,44 @@ function moduleHtml(m) {
 
     <div class="sec">
       <h3>走读步骤（点击定位到 Diff）</h3>
-      <div class="steps" id="stepList">
-        ${m.hunks.map((id, i) => {
-          const n = nodes[id] || {};
-          return `<div class="step" data-hunk="${esc(id)}" data-n="${i + 1}">
-            <div style="flex:1">
-              <div class="step-t">${esc(n.t || '（无标题，按文件位置排列）')}</div>
-              ${n.why ? `<div class="step-why">为什么现在看：${esc(n.why)}</div>` : ''}
-              <div class="step-meta">${esc(n.f || '')}${n.at ? ':' + esc(n.at) : ''}</div>
-            </div></div>`;
-        }).join('')}
-      </div>
-      ${m.hunks.length > 200 ? `<div class="ballast">该模块共 ${m.hunks.length} 处，已全部列出；用右侧筛选或 Ctrl+F 定位。</div>` : ''}
+      <!-- v2.24（设计 §6.1 / §6.3）：模块 → 逻辑步骤 → hunk 三级。
+           设计要求「点击模块后展开 3~10 个逻辑步骤，每个步骤对应多个文件或 hunk，最后展开具体 Diff」。
+           以前这里直接把全部 hunk 平铺（165 处 = 165 行），正是设计文档点名禁止的形态。 -->
+      ${(m.steps && m.steps.length)
+        ? `<div class="lsteps">
+            ${m.steps.map(st => `
+              <details class="lstep"${st.no === 1 ? ' open' : ''}>
+                <summary>
+                  <span class="ls-n">第 ${st.no} 步</span>
+                  <span class="ls-t">${esc(st.title)}</span>
+                  <span class="ls-c">${st.hunks.length} 处 · ${st.files.length} 个文件</span>
+                </summary>
+                ${st.why ? `<div class="ls-why">为什么这一步：${esc(st.why)}</div>` : ''}
+                <div class="steps">
+                  ${st.hunks.map((id, i) => {
+                    const n = nodes[id] || {};
+                    return `<div class="step" data-hunk="${esc(id)}" data-n="${i + 1}">
+                      <div style="flex:1">
+                        <div class="step-t">${esc(n.t || '（无标题，按文件位置排列）')}</div>
+                        ${n.why ? `<div class="step-why">为什么现在看：${esc(n.why)}</div>` : ''}
+                        <div class="step-meta">${esc(n.f || '')}${n.at ? ':' + esc(n.at) : ''}</div>
+                      </div></div>`;
+                  }).join('')}
+                </div>
+              </details>`).join('')}
+           </div>`
+        : `<div class="steps" id="stepList">
+            ${m.hunks.map((id, i) => {
+              const n = nodes[id] || {};
+              return `<div class="step" data-hunk="${esc(id)}" data-n="${i + 1}">
+                <div style="flex:1">
+                  <div class="step-t">${esc(n.t || '（无标题，按文件位置排列）')}</div>
+                  ${n.why ? `<div class="step-why">为什么现在看：${esc(n.why)}</div>` : ''}
+                  <div class="step-meta">${esc(n.f || '')}${n.at ? ':' + esc(n.at) : ''}</div>
+                </div></div>`;
+            }).join('')}
+          </div>`}
+      ${m.hunks.length > 200 ? `<div class="ballast">该模块共 ${m.hunks.length} 处，已按逻辑步骤归组；展开某一步看具体改动，或用 Ctrl+F 定位。</div>` : ''}
     </div>
 
     <div class="sec">

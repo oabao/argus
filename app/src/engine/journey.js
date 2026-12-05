@@ -2134,9 +2134,16 @@ function createJourney(deps) {
     // 两者语义不同：degraded 是「整份生成走了确定性兜底」（no-llm / order-by-path …，
     // 有它就意味着顺序/文案全不可信）；degradedKinds 是「哪些阶段退化了」（可能只是
     // 知识点缺了而顺序完全正常）。回写会让「模型完全可用、只是没给知识点」被误判成整份降级。
-    // 质量指标（§9.3）：把覆盖率/来源分布/阶段成功率一起落盘，前端质量状态区直接读
+    // 质量指标（§9.3）：把覆盖率/来源分布/各阶段成功率/人工重排比例一起落盘，
+    // 前端质量状态区直接读。设计文档的重点：「不是只看任务成功，而是判断用户
+    // 是否得到一份可信、可继续使用的旅程」。
     journey.stats.quality = journeyPipeline.qualityStats(
-      (journey.order || []), (journey.modules || []), pipe.stages);
+      (journey.order || []), (journey.modules || []), pipe.stages, {
+        manual: !!journey.manual,
+        aiOrder: journey.aiOrder || journey.aiOrderPrev || null,
+        skipped: journey.stats && journey.stats.skipped ? journey.stats.skipped : [],
+        findingsHunkIds: (latest && latest.findings) ? Object.keys(latest.findings) : []
+      });
     void stageSnap;
 
     // 落盘：重新 load 最新 store，只改 journey 字段（不回滚并发生成的说明/评论/发现）

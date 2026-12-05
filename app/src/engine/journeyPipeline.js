@@ -307,26 +307,101 @@ function createPipeline() {
    §9.3 质量指标
    ============================================================ */
 
-/** 从 order + modules 算覆盖率与来源分布（前端质量状态区直接用） */
-function qualityStats(order, modules, stageMap) {
+/**
+ * 从 order + modules + stages 算质量指标（前端质量状态区直接用）。
+ *
+ * v2.24：按设计文档 §9.3 的 13 个指标补齐。原来只有覆盖率与来源分布两个，
+ * 结果是「任务成功了，但用户拿到的旅程到底可不可信」完全看不出来 ——
+ * 这正是设计文档强调的：「重点不是只看任务成功」。
+ *
+ * 纯函数：不依赖调用时序，可单测；所有比例都是 0~100 的整数（前端直接显示 X%）。
+ *
+ * @param {string[]} order  最终顺序（hunkId 数组）
+ * @param {Array} modules   模块数组
+ * @param {object} stageMap createPipeline().stages
+ * @param {object} [extra]  额外数据：{ manual, skipped, findingsHunkIds, aiOrder }
+ * @returns {object} 指标集合
+ */
+function qualityStats(order, modules, stageMap, extra) {
   const ids = Array.isArray(order) ? order.map(String) : [];
+  const mods = Array.isArray(modules) ? modules : [];
+  const st = stageMap || {};
+  const ex = extra || {};
   const covered = new Set();
-  for (const m of (Array.isArray(modules) ? modules : [])) {
-    for (const id of (m.hunks || [])) covered.add(String(id));
+  for (const m of mods) {
+    for (const id of (m && m.hunks) || []) covered.add(String(id));
   }
   const total = ids.length;
   const coveredN = ids.filter(id => covered.has(id)).length;
   const ruleN = ids.filter(id => {
-    const m = (modules || []).find(x => (x.hunks || []).map(String).includes(id));
+    const m = mods.find(x => (x.hunks || []).map(String).includes(id));
     return m && m.source === 'rule';
   }).length;
+  const pct = (n, d) => (d > 0 ? Math.round(n / d * 100) : 100);
+  const stageOk = (name) => !!(st[name] && st[name].status === 'success');
+  const stageAny = (name) => !!(st[name] && ['success', 'partial'].includes(st[name].status));
+
+  // ---- §9.3 的 13 个指标 ----
+  // ① 旅程整体完成率 = 覆盖且有说明的节点 / 总数
+  const withText = ids.filter(id => {
+    const m = mods.find(x => (x.hunks || []).map(String).includes(id));
+    return !!m;
+  }).length;
+  const completeness = pct(Math.max(coveredN, withText), total);
+  // ②~⑥ 各阶段成功率（文件级排序 / 模块聚类 / 批次排序 / 节点说明 / JSON 首次通过率）
+  const fileOrderRate = stageOk('fileOrder') ? 100 : (st.fileOrder && st.fileOrder.status === 'partial' ? 50 : 0);
+  const moduleRate = stageOk('moduleCluster') ? 100 : (stageAny('moduleCluster') ? 50 : 0);
+  // 批次成功率：从 fileOrder 的 attempts / failedUnits 推
+  const fo = st.fileOrder || {};
+  const attempts = Number(fo.attempts) || 0;
+  const failedBatches = Array.isArray(fo.failedUnits) ? fo.failedUnits.length : 0;
+  const batchRate = attempts > 0 ? pct(Math.max(0, attempts - failedBatches), attempts) : (stageOk('fileOrder') ? 100 : 0);
+  const nodeRate = stageOk('nodeText') ? 100 : (st.nodeText && st.nodeText.status === 'partial' ? 50 : 0);
+  // JSON 首次通过率：没有「重试」记录就视为一次过（attempts<=1）
+  const jsonFirstPass = (!attempts || attempts <= 1) ? 100 : pct(1, attempts);
+  // ⑦ 重试成功率：本次有重试且最终成功 = 100；有重试仍失败 = 0；没重试 = null（不适用）
+  const retrySuccess = attempts > 1 ? (stageOk('fileOrder') ? 100 : 0) : null;
+  // ⑧ 规则兜底比例 = 由规则产出的模块覆盖的节点 / 总数
+  const ruleFallback = pct(ruleN, total);
+  // ⑨ hunk 覆盖率
+  const hunkCoverage = pct(coveredN, total);
+  // ⑩ 未归类比例 = 不在任何模块里的节点 / 总数
+  const uncategorized = pct(total - coveredN, total);
+  // ⑪ 用户人工重排比例：有 manual 且与 aiOrder 不同 = 100
+  const manual = !!ex.manual;
+  const aiOrder = Array.isArray(ex.aiOrder) ? ex.aiOrder.map(String) : null;
+  const reordered = manual && aiOrder && aiOrder.length
+    ? (aiOrder.join(',') !== ids.join(',') ? 100 : 0)
+    : (manual ? 100 : 0);
+  // ⑫ 用户跳过节点比例：skipped / 总数
+  const skipped = Array.isArray(ex.skipped) ? ex.skipped.length : 0;
+  const skipRate = pct(skipped, total);
+  // ⑬ Findings 与旅程节点关联率：有发现的 hunk 里，多少在旅程顺序中
+  const fIds = Array.isArray(ex.findingsHunkIds) ? ex.findingsHunkIds.map(String) : [];
+  const idSet = new Set(ids);
+  const findingLink = fIds.length ? pct(fIds.filter(id => idSet.has(id)).length, fIds.length) : null;
+
   return {
     total,
     covered: coveredN,
     uncovered: total - coveredN,
-    coverRate: total ? Math.round(coveredN / total * 100) : 100,
+    coverRate: hunkCoverage,
     ruleOrdered: ruleN,
     modelOrdered: total - ruleN,
+    // v2.24：§9.3 指标
+    completeness,
+    fileOrderRate,
+    moduleRate,
+    batchRate,
+    nodeRate,
+    jsonFirstPass,
+    retrySuccess,
+    ruleFallback,
+    hunkCoverage,
+    uncategorized,
+    reordered,
+    skipRate,
+    findingLink,
     stages: stageMap || {}
   };
 }

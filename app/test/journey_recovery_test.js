@@ -197,6 +197,109 @@ async function okAsync(name, fn) {
     assert.ok(/jrDegradedKindsHtml/.test(js), '缺六类降级渲染函数');
   });
 
+  // ---------------- J13~J15 质量指标（§9.3） ----------------
+  console.log('\n-- J13~J15 质量指标（设计 §9.3） --');
+  ok('J13 十三个指标全部产出（设计文档 §9.3 逐条点名，缺一个就说不清「这份旅程可不可信」）', () => {
+    const q = P.qualityStats(['a','b','c'], [{ n: 'm', hunks: ['a','b'], source: 'model' }],
+      { fileOrder: { status: 'success', attempts: 1 }, moduleCluster: { status: 'success' }, nodeText: { status: 'success' } },
+      { manual: false, findingsHunkIds: ['a'] });
+    for (const k of ['completeness','fileOrderRate','moduleRate','batchRate','nodeRate',
+      'jsonFirstPass','retrySuccess','ruleFallback','hunkCoverage','uncategorized',
+      'reordered','skipRate','findingLink']) {
+      assert.ok(k in q, '缺指标 ' + k);
+    }
+  });
+  ok('J13 比率都是 0~100 的整数（前端直接显示 X%，不该出现 0.333）', () => {
+    const q = P.qualityStats(['a','b','c'], [{ n: 'm', hunks: ['a'] }],
+      { fileOrder: { status: 'partial', attempts: 3 } }, {});
+    for (const k of ['completeness','fileOrderRate','moduleRate','batchRate','nodeRate','hunkCoverage','uncategorized','ruleFallback']) {
+      const v = q[k];
+      assert.ok(Number.isInteger(v) && v >= 0 && v <= 100, k + ' = ' + v + ' 不在 0~100 整数区间');
+    }
+  });
+  ok('J14 未重试时 retrySuccess 为 null（不适用），而不是 100（假的「重试全成功」）', () => {
+    const q = P.qualityStats(['a'], [], { fileOrder: { status: 'success', attempts: 1 } }, {});
+    assert.strictEqual(q.retrySuccess, null);
+  });
+  ok('J14 重试后成功 → 100；重试后仍失败 → 0', () => {
+    const okQ = P.qualityStats(['a'], [], { fileOrder: { status: 'success', attempts: 3 } }, {});
+    assert.strictEqual(okQ.retrySuccess, 100);
+    const badQ = P.qualityStats(['a'], [], { fileOrder: { status: 'failed', attempts: 3 } }, {});
+    assert.strictEqual(badQ.retrySuccess, 0);
+  });
+  ok('J14 没有发现时 findingLink 为 null（不适用），有发现才算关联率', () => {
+    assert.strictEqual(P.qualityStats(['a'], [], {}, {}).findingLink, null);
+    const q = P.qualityStats(['a','b'], [], {}, { findingsHunkIds: ['a','x'] });
+    assert.strictEqual(q.findingLink, 50, '两处发现只有一处在旅程里 → 50%');
+  });
+  ok('J15 人工重排比例：顺序与 AI 原样一致时不算重排', () => {
+    const q = P.qualityStats(['a','b'], [], {}, { manual: true, aiOrder: ['a','b'] });
+    assert.strictEqual(q.reordered, 0, '顺序没变却算成重排了');
+    const q2 = P.qualityStats(['b','a'], [], {}, { manual: true, aiOrder: ['a','b'] });
+    assert.strictEqual(q2.reordered, 100);
+  });
+
+  // ---------------- J16~J18 模块标注与逻辑步骤（§6.1 / §6.3） ----------------
+  console.log('\n-- J16~J18 模块标注与逻辑步骤（设计 §6.1 / §6.3） --');
+  const V = require(path.join(ROOT, 'app/src/engine/journeyView.js'));
+  function mkJourney(nHunks, fileOf, moduleName) {
+    const nodes = {}; const order = [];
+    for (let i = 0; i < nHunks; i++) {
+      const id = 'h' + i;
+      order.push(id);
+      nodes[id] = { t: '第' + i + '处', why: '为什么' + i, m: moduleName || '模块甲', f: fileOf(i), at: String(10 + i * 50) };
+    }
+    return { order, nodes, modules: [{ n: moduleName || '模块甲', summary: '摘要' }], knowledge: [], stats: {} };
+  }
+  ok('J16 模块卡带上风险 / 主链路 / 测试 / 优先级四项（§6.1 要求默认就能判断先看哪个）', () => {
+    const v = V.buildView(mkJourney(4, () => 'src/core/a.js'));
+    const m = v.modules[0];
+    assert.ok(['high', 'mid', 'low'].includes(m.risk), 'risk 取值不对：' + m.risk);
+    assert.ok(typeof m.hasTest === 'boolean');
+    assert.ok(typeof m.hasMainChain === 'boolean');
+    assert.ok(typeof m.priority === 'number');
+    assert.ok(m.riskText && m.riskText.length >= 2);
+  });
+  ok('J16 纯测试模块判低风险（不该和核心业务代码并列抢注意力）', () => {
+    const v = V.buildView(mkJourney(3, () => 'test/a.test.js'));
+    const m = v.modules[0];
+    assert.strictEqual(m.risk, 'low', '测试模块被判成 ' + m.risk);
+    assert.strictEqual(m.hasTest, true);
+  });
+  ok('J16 风险等级沿用既有判定（角色+改动量），不另写一套文件类型规则', () => {
+    // 这一条曾写过「配置+业务同改=高风险」，但既有 riskOfModule 是按角色与改动量判的，
+    // 两套口径并存会互相覆盖（实测被覆盖成 low）。现在只保留一套：riskOfModule。
+    const v = V.buildView(mkJourney(4, () => 'src/core/a.js'));
+    const m = v.modules[0];
+    assert.ok(m.riskWhy && m.riskWhy.length > 2, '风险判定必须带可解释的理由（riskWhy）');
+    assert.ok(m.riskText === '高风险' || m.riskText === '中风险' || m.riskText === '低风险');
+  });
+  ok('J17 模块内 hunk 聚成逻辑步骤（20 处 → 不超过 10 步）', () => {
+    const v = V.buildView(mkJourney(20, i => 'src/a.js'));
+    const m = v.modules[0];
+    assert.ok(Array.isArray(m.steps) && m.steps.length > 0, '没有 steps');
+    assert.ok(m.steps.length <= 10, '步骤数 ' + m.steps.length + ' 超过 10');
+  });
+  ok('J17 小模块不硬拆（4 处改动不该被凑成 3 个空步骤）', () => {
+    const v = V.buildView(mkJourney(4, i => 'src/a.js'));
+    const m = v.modules[0];
+    assert.ok(m.steps.length >= 1 && m.steps.length <= 4, '步骤数异常：' + m.steps.length);
+  });
+  ok('J17 步骤覆盖全部 hunk（一个都不能丢 —— 丢了用户就看不到那处改动）', () => {
+    const v = V.buildView(mkJourney(20, i => 'src/a.js'));
+    const m = v.modules[0];
+    const all = m.steps.reduce((a, s) => a.concat(s.hunks), []);
+    assert.strictEqual(all.length, m.hunks.length);
+    assert.deepStrictEqual(all.slice().sort(), m.hunks.slice().sort());
+  });
+  ok('J18 总览页模块卡显示四项标注，模块详情用「逻辑步骤 → hunk」两级', () => {
+    const html = require('fs').readFileSync(path.join(ROOT, 'app/public/journey-overview.html'), 'utf8');
+    assert.ok(/mc-flags/.test(html), '模块卡没有标注区');
+    assert.ok(/主链路/.test(html) && /含测试/.test(html), '缺主链路/测试标注');
+    assert.ok(/class="lsteps"/.test(html) && /class="lstep"/.test(html), '缺逻辑步骤层级');
+    assert.ok(/第 \$\{st\.no\} 步/.test(html) || /第 \$\{st\.no\}/.test(html), '缺「第 N 步」');
+  });
+
   const total = pass + fail;
   console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
   if (fail) { console.log('失败项：'); for (const f of failed) console.log('  - ' + f); }

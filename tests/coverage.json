@@ -4154,6 +4154,32 @@
         "app/test/journey_recovery_test.js"
       ],
       "note": "§8.4 要求「支持恢复 AI 顺序和恢复上一次人工顺序」，此前只有「拖」没有「退」——拖乱了只能重新生成整份，还可能写好文案一起被重写。修法：生成时记 journey.aiOrder；覆盖旧 manual 时推进 manualHistory（上限 5）；新增 POST /api/journey/order-restore，to ∈ ai|prev-manual。恢复 AI 顺序 = 删除 manual（当前 manual 先入 history，可反悔）；恢复上一次 = 从 history 取最近一条。两者都**只改 manual/order，绝不重建 nodes**（J10 逐字断言）。没有可恢复内容时 400 并说清缺什么（不静默当成某种默认）。"
+    },
+    {
+      "id": "JR-03",
+      "area": "走读旅程",
+      "title": "大型项目可读性：模块标注（风险/主链路/测试/优先级）+ 逻辑步骤层级（设计 §6.1/§6.3）",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_recovery_test.js",
+        "app/test/journey_view_test.js"
+      ],
+      "note": "设计 §6.1 要求模块卡默认展示改动数量/风险/是否有主链路/是否有测试/推荐优先级，点开模块后展开 3~10 个逻辑步骤（每步对应多个文件或 hunk），最后才是 Diff；§6.3 明确禁止「用一条几百步的线性列表替代模块聚合」。此前模块详情把全部 hunk 平铺，上千处改动就是一屏长列表。修法：buildSteps 按「文件 + 行号相邻」切段、超过 10 段时合并最小相邻段、保证步骤覆盖全部 hunk 一个不丢；模块卡补 hasTest/hasMainChain/priority 三个标注。**风险等级沿用既有的 riskOfModule（角色+改动量，带 riskWhy 可解释）**，曾另写过一版按文件类型的判定，被 buildView 覆盖导致两套口径打架（实测配置+业务同改判出 low），已删。"
+    },
+    {
+      "id": "JR-04",
+      "area": "走读旅程",
+      "title": "质量校验闭环：§9.3 十三个质量指标（覆盖率/各阶段成功率/重试成功率/人工重排等）",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_recovery_test.js",
+        "app/test/journey_view_test.js"
+      ],
+      "note": "设计 §9.3 要求记录 13 个指标，并强调「重点不是只看任务成功，而是判断用户是否得到一份可信、可继续使用的旅程」。此前 qualityStats 只算覆盖率与来源分布（且未被主流程调用）。修法：扩展到 13 个指标并接进生成流程（stats.quality 一次算好，前端不重算）；不适用时返回 null 而不是 100（retrySuccess 在没重试时不能假装「全成功」，findingLink 在没有发现时不能算 100%）—— 这条是「指标不许说谎」的关键。"
     }
   ]
 }
