@@ -277,6 +277,33 @@ ok('E4 触及契约 → 策略强制 full + 记录里写明原因', () => {
   } finally { repo.rm(); }
 });
 
+ok('E5 纯新增（只有 +）的公共函数**不算**契约 —— 否则「大 MR 里每加一个导出」都无条件全量', () => {
+  // 真实踩到过：新增文件里 `+func Guard() {}`（Go 大写 = 包外可见）被判成「函数签名契约」，
+  // 于是「加一个新文件」把整份增量顶成全量 —— 现象是「老改动的说明明明没变却被重跑」。
+  // 契约的语义是**既有对外承诺被改**（改名/改参数/删导出），新增不改变任何既有调用方。
+  assert.deepStrictEqual(impact.detectContracts({ file: 'guard.go', diffText: '+package zap\n+\n+func Guard() {}' }), []);
+  assert.deepStrictEqual(impact.detectContracts({ file: 'src/new.js', diffText: '+export function newThing(a) {' }), []);
+  assert.deepStrictEqual(impact.detectContracts({ file: 'src/n.js', diffText: '+module.exports.extra = 1;' }), []);
+  // 对照：同一个名字被改动（两侧都在）→ 仍是契约
+  assert.ok(impact.detectContracts({ file: 'src/n.js', diffText: '-export function foo(a) {\n+export function foo(a, b) {' })
+    .some(i => i.kind === 'signature' && i.value === 'foo'));
+});
+
+ok('E6 纯新增公共函数不影响增量：新增文件里的公共函数只重建它自己（端到端口径见 impact_e2e_test）', () => {
+  const repo = makeRepo({ 'a.js': 'function keep(){ return 1; }\n' });
+  try {
+    fs.writeFileSync(path.join(repo.dir, 'guard.go'), 'package zap\n\nfunc Guard() {}\n');
+    const hunks = [
+      { id: 'aaaaaaa1', file: 'guard.go', header: '@@ -0,0 +1,3 @@', diffText: '+package zap\n+\n+func Guard() {}' },
+      { id: 'bbbbbbb2', file: 'a.js', header: '@@ -1,1 +1,1 @@', diffText: ' function keep(){ return 1; }' }
+    ];
+    const r = impact.analyzeImpact({ hunks, changedIds: ['aaaaaaa1'], repoPath: repo.dir });
+    assert.strictEqual(r.record.contractTouched, false, '新增公共函数不是契约：' + r.reason);
+    assert.notStrictEqual(r.strategy, 'full', '不该被顶成全量');
+    assert.ok(!r.check.includes('bbbbbbb2'), '无关改动不该被牵连：' + JSON.stringify(r.check));
+  } finally { repo.rm(); }
+});
+
 // ===========================================================================
 // F. 结构化描述（第三章）
 // ===========================================================================

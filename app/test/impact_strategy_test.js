@@ -259,7 +259,7 @@ ok('B2 变动文件数超过 maxChangedFiles → 直接全量', () => {
   } finally { repo.rm(); }
 });
 
-ok('B3 变动比例超过 maxChangedRatio → 直接全量（比例相对仓库文件数）', () => {
+ok('B3 变动比例超过 maxChangedRatio → 直接全量（分母由调用方给的可信仓库文件数）', () => {
   const repo = makeRepo();
   try {
     const hunks = [
@@ -269,10 +269,31 @@ ok('B3 变动比例超过 maxChangedRatio → 直接全量（比例相对仓库�
     ];
     const r = impact.analyzeImpact({
       hunks, changedIds: ['aaaaaaa1', 'bbbbbbb2'], repoPath: repo.dir,
-      config: { global: { maxChangedRatio: 0.2 } }
+      repoFileCount: 4, config: { global: { maxChangedRatio: 0.2 } }
     });
-    assert.ok(r.record.changedRatio > 0.2, '实际比例：' + r.record.changedRatio);
+    assert.strictEqual(r.record.changedRatio, 0.5, '2 处文件 / 4 个文件 = 0.5');
+    assert.strictEqual(r.record.ratioGate.applied, true);
     assert.strictEqual(r.strategy, 'full');
+    assert.ok(r.safeValves.some(v => /^8:/.test(v)), JSON.stringify(r.safeValves));
+  } finally { repo.rm(); }
+});
+
+ok('B5 比例闸门的分母必须可信：MR 检出目录（盘上文件很少）不许把每次增量都算成全量', () => {
+  // 回归守卫（真实踩到过）：MR 模式把源码检到本地，工作区是 **base 分支**的样子，
+  // 只有两三个文件时「盘上文件数」当分母 → 1/1 = 100% 改动比例 → 每次增量都退化成全量，
+  // 现象是「加了新文件，老改动的说明不该重跑却被重跑」。
+  const repo = makeRepo({ 'src/a.js': 'function onlyOne(){ return 1; }\n', 'src/b.js': 'function two(){ return 2; }\n' });
+  try {
+    const hunks = [
+      { id: 'aaaaaaa1', file: 'src/a.js', header: '@@ -1,1 +1,1 @@', diffText: '-function onlyOne(){ return 1; }\n+function onlyOne(){ return 3; }' },
+      { id: 'bbbbbbb2', file: 'src/b.js', header: '@@ -1,1 +1,1 @@', diffText: '  function two(){ return 2; }' }
+    ];
+    const r = impact.analyzeImpact({ hunks, changedIds: ['aaaaaaa1'], repoPath: repo.dir });
+    assert.strictEqual(r.record.ratioGate.applied, false, '盘上 2 个文件 < 50，比例不能当闸门');
+    assert.ok(!r.safeValves.some(v => /^8:/.test(v)), JSON.stringify(r.safeValves));
+    assert.strictEqual(r.strategy, 'cluster');
+    assert.ok(!r.check.includes('bbbbbbb2'), '无关改动不该因为「比例 100%」被牵连：' + JSON.stringify(r.check));
+    assert.ok(r.notes.some(n => /少于 50/.test(n)), JSON.stringify(r.notes));
   } finally { repo.rm(); }
 });
 

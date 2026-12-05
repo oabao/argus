@@ -54,6 +54,11 @@ const SCAN_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', 
   '.py', '.go', '.java', '.kt', '.kts', '.rs', '.rb', '.php', '.cs', '.c', '.h', '.cc', '.cpp', '.hpp',
   '.sql', '.sh', '.bash', '.yml', '.yaml', '.json', '.toml', '.ini', '.conf', '.env', '.properties', '.xml']);
 
+// 变动比例闸门的分母下限：少于这么多个可见文件时，「盘上文件数」不能当仓库规模用
+// （MR 检出目录是 base 分支的样子；几个文件的仓库里 1 处改动就是 20%+）。
+// 详见 analyzeImpact 里 scale 段的注释。
+const RATIO_MIN_DENOM = 50;
+
 // 太常见的名字不参与「引用命中」判定：它们会把影响面糊成「全部」，
 // 反而让保守兜底失去意义（保守兜底留给「真的判不出来」）。
 const GENERIC_NAMES = new Set(['data', 'item', 'items', 'list', 'result', 'results', 'value', 'values',
@@ -568,18 +573,40 @@ function detectContracts(input) {
   };
   const lines = body.added.concat(body.removed);
   const lang = langOf(file);
+
+  // ---- 先算出「被删或被改」的名字（只出现在 `+` 侧的新增不算，见下面 add 的注释）----
+  // 为什么必须区分新增与修改：新增一个公共函数**不改变任何既有调用方的行为**，它只是新代码；
+  // 而「每次新增公共函数都无条件全量」等于关掉增量（大 MR 里新增导出很常见）。
+  // 规范里的「函数签名 / 导出名」指的正是**既有对外承诺被改**：改名、改参数、删导出。
+  const namesOnRemoved = new Set();
+  const rememberRemoved = (text) => {
+    const s = String(text);
+    let m = /^\s*module\.exports\.([A-Za-z_$][\w$]*)/.exec(s) || /^\s*exports\.([A-Za-z_$][\w$]*)/.exec(s);
+    if (m) namesOnRemoved.add(m[1]);
+    m = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)/.exec(s);
+    if (m) namesOnRemoved.add(m[1]);
+    m = /^\s*export\s*\{([^}]*)\}/.exec(s);
+    if (m) for (const n of m[1].split(',')) namesOnRemoved.add(String(n).trim().split(/\s+as\s+/).pop());
+    const d = matchDef(s, lang) || matchClassDef(s, lang);
+    if (d && d.name) namesOnRemoved.add(d.name);
+  };
+  for (const text of body.removed) rememberRemoved(text);
+
   for (const text of lines) {
     const s = String(text);
-    // 导出面
+    // 导出面：只有「这一侧有 -」的名字才算契约（纯新增导出不算）
     let m = /^\s*module\.exports\.([A-Za-z_$][\w$]*)/.exec(s) || /^\s*exports\.([A-Za-z_$][\w$]*)/.exec(s);
-    if (m) add('export', m[1]);
+    if (m && namesOnRemoved.has(m[1])) add('export', m[1]);
     m = /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)/.exec(s);
-    if (m) add('export', m[1]);
+    if (m && namesOnRemoved.has(m[1])) add('export', m[1]);
     m = /^\s*export\s*\{([^}]*)\}/.exec(s);
-    if (m) for (const n of m[1].split(',')) add('export', n.trim().split(/\s+as\s+/).pop());
-    // 公共函数签名：定义行本身被改，且是 public / 导出 / Go 包外可见
+    if (m) for (const n of m[1].split(',')) {
+      const nm = String(n).trim().split(/\s+as\s+/).pop();
+      if (namesOnRemoved.has(nm)) add('export', nm);
+    }
+    // 公共函数签名：定义行本身被改（`-` 侧有同名定义），且是 public / 导出 / Go 包外可见
     const def = matchDef(s, lang);
-    if (def && isPublicDefinition(s, lang, def.name)) add('signature', def.name);
+    if (def && isPublicDefinition(s, lang, def.name) && namesOnRemoved.has(def.name)) add('signature', def.name);
     // 配置键 / 环境变量
     m = /process\.env\.([A-Za-z_][\w]*)/.exec(s);
     if (m) add('config', m[1]);
@@ -1234,11 +1261,24 @@ function analyzeImpact(input) {
     changedFunctions: changedUnits.length,
     changedFiles: changedFilesList.length,
     changedRatio: 0,
+    denominator: 0,
+    ratioGateApplied: false,
     exceeded: false,
     reasons: []
   };
-  const ratioDenom = Number(x.repoFileCount) > 0 ? Number(x.repoFileCount) : null;
-  if (ratioDenom) scale.changedRatio = scale.changedFiles / ratioDenom;
+  // 变动比例的分母必须可信，否则这道闸门会乱开：
+  //   · MR 模式下触发方把源码检到本地，**工作区是 base 分支的样子**（不是 MR head），
+  //     「盘上有几个文件」远小于仓库真实规模 —— 两个文件的 diff 会算出 100% 的改动比例，
+  //     结果每次增量都退化成全量（等于关掉增量）。
+  //   · 所以：调用方**显式**给了 `repoFileCount` 才无条件用；否则只在「盘上文件数 ≥ RATIO_MIN_DENOM」
+  //     时才敢当分母（几个文件的仓库里 1 处改动就是 20%+，比例没有统计意义）。
+  //   绝对闸门（变动函数数 / 文件数）不受影响，仍然照常生效。
+  const explicitDenom = Number(x.repoFileCount) > 0 ? Number(x.repoFileCount) : 0;
+  if (explicitDenom) {
+    scale.denominator = explicitDenom;
+    scale.ratioGateApplied = true;
+  }
+  if (scale.denominator) scale.changedRatio = scale.changedFiles / scale.denominator;
   if (scale.changedFunctions > cfg.maxChangedFunctions) {
     scale.exceeded = true;
     scale.reasons.push('改动函数数 ' + scale.changedFunctions + ' > ' + cfg.maxChangedFunctions);
@@ -1247,7 +1287,7 @@ function analyzeImpact(input) {
     scale.exceeded = true;
     scale.reasons.push('改动文件数 ' + scale.changedFiles + ' > ' + cfg.maxChangedFiles);
   }
-  if (ratioDenom && scale.changedRatio > cfg.maxChangedRatio) {
+  if (scale.ratioGateApplied && scale.changedRatio > cfg.maxChangedRatio) {
     scale.exceeded = true;
     scale.reasons.push('改动比例 ' + scale.changedRatio.toFixed(2) + ' > ' + cfg.maxChangedRatio);
   }
@@ -1285,8 +1325,11 @@ function analyzeImpact(input) {
     out.inconclusive = true;
     out.reason = '仓库过大，引用扫描未完成';
   }
-  if (!scale.changedRatio && found.fileCount > 0) {
-    scale.changedRatio = scale.changedFiles / found.fileCount;
+  // 扫完才知道「盘上有多少文件」——只有多到能当分母时，才补算比例闸门（口径同上）
+  if (!scale.denominator && found.ok && found.fileCount >= RATIO_MIN_DENOM) {
+    scale.denominator = found.fileCount;
+    scale.ratioGateApplied = true;
+    scale.changedRatio = scale.changedFiles / scale.denominator;
     if (scale.changedRatio > cfg.maxChangedRatio && !scale.exceeded) {
       scale.exceeded = true;
       out.safeValves.push('8:' + SAFE_VALVES[8]);
@@ -1296,6 +1339,10 @@ function analyzeImpact(input) {
         out.notes.push('变更规模超过前置阈值（改动比例 ' + scale.changedRatio.toFixed(2) + ' > ' + cfg.maxChangedRatio + '）→ 直接全量');
       }
     }
+  } else if (!scale.denominator && found.ok && found.fileCount > 0) {
+    // 盘上文件太少：比例不可信，只记数不开闸（绝对闸门仍然生效）
+    out.notes.push('仓库可见文件数 ' + found.fileCount + ' 少于 ' + RATIO_MIN_DENOM +
+      '，改动比例不做闸门（以变动函数数 ' + cfg.maxChangedFunctions + ' / 文件数 ' + cfg.maxChangedFiles + ' 为准）');
   }
 
   // ---- ⑦ 判定 ---- 
@@ -1431,6 +1478,8 @@ function analyzeImpact(input) {
     changedFunctions: scale.changedFunctions,
     changedFiles: scale.changedFiles,
     changedRatio: Math.round((scale.changedRatio || 0) * 10000) / 10000,
+    // 比例闸门是否真的参与判定（分母不可信时为 false —— 否则「为什么这次是全量」会被误读）
+    ratioGate: { applied: !!scale.ratioGateApplied, denominator: scale.denominator || 0 },
     contractTouched: contractItems.length > 0,
     rebuilt: { explain: out.explain.length, check: out.check.length },
     safeValveTriggered: out.safeValves.slice(),
