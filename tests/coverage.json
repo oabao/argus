@@ -4332,6 +4332,18 @@
       ]
     },
     {
+      "id": "TS-06",
+      "area": "任务状态",
+      "title": "临时检出的释放不能拖住任务终态（释放加超时，超时放行）",
+      "type": "可靠性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "实测事故：说明已跑完（进度已打「完成：共 N 处说明，已保存」），但 handler finally 里 releaseAgentWorkspace 卡住（git 在临时检出上挂起）→ 任务永久 running、队列槽被占、MR 评论停在「进行中」两小时，且同一份评审再也起不了新任务。修：释放包 Promise.race + 15s 超时（unref）+ 失败捕获；actx.cleanup 同样包 try/catch。",
+      "cases": [
+        "app/test/ws_release_timeout_test.js"
+      ]
+    },
+    {
       "id": "TS-02",
       "area": "任务状态管理",
       "title": "完成判定：8 个充分条件 + 第六章流程（3.3 / 铁律 11、12、13）",

@@ -100,7 +100,9 @@ const LEGACY = [
   // 引用方进检查集、无关文件不进；判定记录与文案一致）
   'impact_e2e_test.js',
   // v2.27：流程图结构化载荷必须随产物落盘（增量聚类的信号来源；丢了命中率恒为 0）
-  'impact_fc_structure_test.js'
+  'impact_fc_structure_test.js',
+  // v2.27：临时检出的释放必须有超时兜底（裸 await 会把任务终态拖成永久 running）
+  'ws_release_timeout_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

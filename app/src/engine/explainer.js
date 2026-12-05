@@ -1450,8 +1450,34 @@ function createExplainer(deps) {
       }
       return await runHandler(job, ctx, ws.dir);
     } finally {
-      if (actx) actx.cleanup();
-      await worktree.releaseAgentWorkspace(ws);
+      // v2.27：**清理不能拖住任务终态**。
+      // 实测踩到：说明已经跑完（进度里已打「完成：共 N 处说明，已保存」），
+      // 但 finally 里的 releaseAgentWorkspace 卡住（git 在临时检出上挂起）→
+      // 任务永远停在 running、队列槽被占、MR 评论停在「进行中」两小时。
+      // 用户看到的是「说明跑完了却一直显示进行中」。
+      // 处置：清理加超时，超时只记日志并放行 —— 临时目录残留是可接受的代价
+      // （下次同 key 生成会复用/覆盖），任务终态和用户结论不能被它绑架。
+      if (actx) {
+        try { actx.cleanup(); } catch (e) { /* silent-ok: 上下文清理失败不影响任务结论 */ }
+      }
+      // 释放临时检出：给它 15 秒，超时就放行。定时器 unref，不因此拖住进程退出。
+      let wsTimer = null;
+      const wsTimeout = new Promise((resolve) => {
+        wsTimer = setTimeout(() => {
+          console.error('[argus][ws-release] 释放临时检出超时（15s），已放行任务终态');
+          resolve();
+        }, 15000);
+        if (wsTimer.unref) wsTimer.unref();
+      });
+      await Promise.race([
+        Promise.resolve()
+          .then(() => worktree.releaseAgentWorkspace(ws))
+          .catch((e) => {
+            console.error('[argus][ws-release] 释放临时检出失败：' + String((e && e.message) || e).slice(0, 160));
+          }),
+        wsTimeout
+      ]);
+      if (wsTimer) clearTimeout(wsTimer);
     }
   }
 
