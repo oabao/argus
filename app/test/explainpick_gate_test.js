@@ -158,5 +158,32 @@ ok('S4 PICK_SYSTEM 的输出示例必须是合法 JSON（示例本身不能坏�
   assert.strictEqual(quotes % 2, 0, '示例里的双引号必须成对，否则模型会照抄出坏 JSON');
 });
 
+// ---------- 入参字段完整性（曾经踩过的坑） ----------
+// 真实事故：explainer 一开始只往 scores 里塞 `{id, score}`，丢了 ok/status/support/counter，
+// 于是 gateOf 拿不到 status，一律判"不是合法 JSON" —— 把本该胜出的 confirmed 候选也淘汰了，
+// 表现为 c16-tools / u14 的「得分为 -2 的被推翻候选反而被选中」。
+// 这里锁定：门槛判定所需的字段缺一不可；缺字段时宁可判"无法判断"也不要误判为合格。
+ok('G15 缺 status/support/counter 的入参（老形态 {id,score}）→ 不过门槛，不冒充合格', () => {
+  const g = E.gateOf({ id: 'x', ok: true, score: 5 });   // 没有 status/support/counter
+  // status 为空 → 不是 refuted；support/counter 都是 0 且 status 不是 need_confirm → 判空转
+  assert.strictEqual(g.pass, false, '缺字段时不能默认算合格');
+});
+
+ok('G16 得分为负（被反例打折）但未 refuted 的候选，仍可与正值候选正常比较', () => {
+  // confirmed 但 counter 多导致 score 为负 —— 门槛看的是 status，不是分数符号
+  const g = E.gateOf({ ok: true, status: 'confirmed', support: 1, counter: 3, score: -2 });
+  assert.strictEqual(g.pass, true, 'confirmed 就是过门槛，不因分数为负而淘汰');
+});
+
+ok('G17 完整字段下：confirmed 正分 vs refuted 负分 → 选正分那份（复现 c16 的期望）', () => {
+  const r = E.pickByGate([
+    { id: 'second-but-refuted', ok: true, status: 'refuted', support: 0, counter: 2, score: -2 },
+    { id: 'first-but-confirmed', ok: true, status: 'confirmed', support: 3, counter: 0, score: 3 }
+  ]);
+  assert.strictEqual(r.id, 'first-but-confirmed');
+  assert.strictEqual(r.gatePassed, true);
+  assert.strictEqual(r.rejected[0].why, E.HARD_GATE_WHY.refuted);
+});
+
 console.log('\n结果：' + passed + ' 通过，' + failed + ' 失败');
 process.exit(failed ? 1 : 0);

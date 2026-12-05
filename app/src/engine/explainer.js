@@ -492,10 +492,18 @@ function createExplainer(deps) {
           const r = await explainpick.scoreCandidate(finder, {
             file: f.path, diffText: h.diffText, repo: env.repo, body: c.body, lines: h.header || ''
           });
-          scores.push({ id: c.id, score: r.score });
+          // v2.25（契约 §3.4）：必须把门槛判定要用的字段一起带下去。
+          // 原来只塞了 {id, score}，导致 pickByGate 拿不到 ok/status/support/counter，
+          // 一律判成"审查方输出不是合法 JSON"，把本该胜出的 confirmed 候选也淘汰了。
+          scores.push({
+            id: c.id, score: r.score,
+            ok: r.ok, status: r.status,
+            support: r.support, counter: r.counter,
+            note: r.note, error: r.error || ''
+          });
         } catch (e) {
           // scoreCandidate 内部已兜底（失败给 0 分），这里再兜一层：单处打不了分不该让整文件失败
-          scores.push({ id: c.id, score: 0 });
+          scores.push({ id: c.id, score: 0, ok: false, error: String((e && e.message) || e).slice(0, 120) });
         }
       }
       return scores;
