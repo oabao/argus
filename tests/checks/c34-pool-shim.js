@@ -139,20 +139,28 @@ function readDiskSettings(inst) {
       JSON.stringify({ genSkipDirs: (gotSkip.json || {}).genSkipDirs, genSkipNonCode: (gotSkip.json || {}).genSkipNonCode }));
 
     // ---------- SHIM-05：并发度 clamp ----------
+    // v2.26（用户拍板）：**不再设业务上限**（后续可能分布式部署，单机上限是错的约束）。
+    // 所以 99 必须原样保留，不再夹到 10；只保下限 1（0/负数无意义）与非法值回落默认。
+    // 断言只比 model/agent/score 三项 —— 读回来还带 `intra`（任务内并行度），
+    // 整份 JSON 相等会让这个用例随字段增加而误红。
+    const pickConc = (o) => {
+      const c = (o && o.concurrency) || {};
+      return { model: c.model, agent: c.agent, score: c.score };
+    };
     const postC = await httpJsonAs(inst.port, 'POST', '/api/settings', { concurrency: { model: 99, agent: -1, score: 'x' } }, ck);
     const gotC = await httpJsonAs(inst.port, 'GET', '/api/settings', undefined, ck);
-    R.checkAsync('SHIM-05 非法并发度静默夹取：POST {99,-1,"x"} → GET {10,1,4}',
+    R.checkAsync('SHIM-05 并发度不设业务上限：99 原样保留；非法值回落默认（agent 1、score 4）',
       postC.status === 200 &&
-      JSON.stringify((gotC.json || {}).concurrency) === JSON.stringify({ model: 10, agent: 1, score: 4 }),
-      JSON.stringify((gotC.json || {}).concurrency));
-    R.checkAsync('SHIM-05 落盘的也是夹取后的值（不是把 99 留着等下次再夹）',
-      JSON.stringify(readDiskSettings(inst).concurrency) === JSON.stringify({ model: 10, agent: 1, score: 4 }),
-      JSON.stringify(readDiskSettings(inst).concurrency));
+      JSON.stringify(pickConc(gotC.json)) === JSON.stringify({ model: 99, agent: 1, score: 4 }),
+      JSON.stringify(pickConc(gotC.json)));
+    R.checkAsync('SHIM-05 落盘的也是生效值（99 保留，不是写一半等下次再算）',
+      JSON.stringify(pickConc(readDiskSettings(inst))) === JSON.stringify({ model: 99, agent: 1, score: 4 }),
+      JSON.stringify(pickConc(readDiskSettings(inst))));
     const postC2 = await httpJsonAs(inst.port, 'POST', '/api/settings', { concurrency: { model: 5, agent: 3, score: 8 } }, ck);
     const gotC2 = await httpJsonAs(inst.port, 'GET', '/api/settings', undefined, ck);
     R.checkAsync('SHIM-05 合法值原样生效（5/3/8）',
-      postC2.status === 200 && JSON.stringify((gotC2.json || {}).concurrency) === JSON.stringify({ model: 5, agent: 3, score: 8 }),
-      JSON.stringify((gotC2.json || {}).concurrency));
+      postC2.status === 200 && JSON.stringify(pickConc(gotC2.json)) === JSON.stringify({ model: 5, agent: 3, score: 8 }),
+      JSON.stringify(pickConc(gotC2.json)));
 
     // ---------- 池子解析：默认模型仍在，且工具 id 恒为 main-model ----------
     const diskF = readDiskSettings(inst);

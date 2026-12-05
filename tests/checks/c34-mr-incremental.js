@@ -167,12 +167,16 @@ function seedDone(artifacts, diffText, modelName) {
       // 引用它、也不和它同文件 —— 所以老改动**不该**被重跑。两个方向都要卡住：
       //   ① 明确变化的必须在清单里；② 没被影响的别被扩大（否则等于每次都全量，增量白做）。
       const planInfo = (genJob && genJob.payload && genJob.payload.incremental) || null;
-      await R.checkAsync('C2 增量重跑清单 = 明确变化 ∪ 依赖受影响（能判出来时不扩大；判不出来才保守）',
+      // 两侧各看各的：说明只看真实变化，检查要走影响集 —— 合在一起看会漏掉「检查侧偷偷扩成全量」这种退步
+      const checkIds = (fndJob && fndJob.payload && fndJob.payload.hunkIds) || null;
+      await R.checkAsync('C2 说明只跑真实变化、检查跑影响集（能判出来时不扩大；判不出来才保守）',
         Array.isArray(targetIds) && expectedMissing.every(id => targetIds.includes(id)) &&
+        Array.isArray(checkIds) && expectedMissing.every(id => checkIds.includes(id)) &&
         !!planInfo && Array.isArray(planInfo.explain) && Array.isArray(planInfo.check) &&
-        planInfo.inconclusive === false && seeded.ids.every(id => !targetIds.includes(id)),
-        'hunkIds=' + JSON.stringify(targetIds) + ' 期望含=' + JSON.stringify(expectedMissing) +
-        ' 不该含=' + JSON.stringify(seeded.ids) +
+        planInfo.inconclusive === false &&
+        seeded.ids.every(id => !targetIds.includes(id) && !checkIds.includes(id)),
+        '说明 hunkIds=' + JSON.stringify(targetIds) + ' 检查 hunkIds=' + JSON.stringify(checkIds) +
+        ' 期望含=' + JSON.stringify(expectedMissing) + ' 不该含=' + JSON.stringify(seeded.ids) +
         ' plan=' + JSON.stringify(planInfo && { inconclusive: planInfo.inconclusive, changed: planInfo.changed, check: planInfo.check, symbols: (planInfo.symbols || []).map(x => x.name) }));
 
       await R.checkAsync('C7 AI 检查也一并触发（不是只跑说明）', !!fndJob,
@@ -281,6 +285,29 @@ function seedDone(artifacts, diffText, modelName) {
         autoIds.length >= manualIds.length,
         'auto=' + JSON.stringify(autoIds) + ' manualIds=' + JSON.stringify(manualIds) +
         ' 手动任务=' + JSON.stringify(manualJob && manualJob.payload.hunkIds) + ' 入队=' + JSON.stringify(env.jobs.map(j => j.type)));
+    }
+
+    // ===================================================================
+    // C11：影响集必须标「过时」（§1.4：不许把旧结论冒充成本轮结论）
+    //   在重新检查跑完之前，界面要显示「重新检查中」，那几处的旧检查结论不算数。
+    // ===================================================================
+    {
+      const env = buildEnv(DIFF_V2, REPO_DIR);
+      const seeded = seedDone(env.artifacts, DIFF_V1);
+      env.gl._commit = 'sha8';
+      await env.call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+      const genJob = env.jobs.find(j => j.type === 'generate');
+      const changedIds = ((genJob && genJob.payload && genJob.payload.hunkIds) || []);
+      const after = env.artifacts.loadReview(seeded.key);
+      const stale = after.stale || {};
+      const states = after.findingStates || {};
+      const marked = changedIds.every(id => !!stale[id]);
+      const pending = changedIds.every(id => states[id] === 'pending');
+      const reused = seeded.ids.every(id => states[id] === 'reused-unchanged');
+      await R.checkAsync('C11 影响集里的改动被标「过时」（重新检查中）+ 四态可查，没受影响的标「内容未变复用」',
+        marked && pending && reused,
+        'changed=' + JSON.stringify(changedIds) + ' stale=' + JSON.stringify(Object.keys(stale)) +
+        ' states=' + JSON.stringify(states));
     }
 
     // ===================================================================
