@@ -390,6 +390,64 @@ function lastNote(env) {
       'note=' + lastNote(env).slice(0, 200));
   }
 
+  console.log('\n-- trigger 自身那一层：过滤后为空的返回口径（webhook vs 人工） --');
+  {
+    const crypto = require('crypto');
+    const { createTriggerService } = require(path.join(APP, 'src/trigger/trigger'));
+    const { createPresetStore } = require(path.join(APP, 'src/storage/presetStore'));
+    const memMeta = () => {
+      const m = new Map();
+      return {
+        async put(c, x) { if (!m.has(c)) m.set(c, new Map()); m.get(c).set(x.id, x); return x; },
+        async get(c, i) { return (m.get(c) || new Map()).get(i) || null; },
+        async list(c) { return [...(m.get(c) || new Map()).values()]; },
+        async delete(c, i) { (m.get(c) || new Map()).delete(i); }
+      };
+    };
+    const saved = new Map();
+    const enqueued = [];
+    const artifacts = {
+      storeKey: (repo, base, target) => crypto.createHash('sha256').update(`${repo}|${base}|${target}`, 'utf8').digest('hex').slice(0, 16),
+      loadReview: async (k) => (saved.has(k) ? JSON.parse(JSON.stringify(saved.get(k))) : null),
+      saveReview: async (k, v) => { saved.set(k, JSON.parse(JSON.stringify(v))); },
+      loadKb: async () => ({ docs: [], sources: [] }),
+      saveVersion: async () => {}, listVersions: async () => [], deleteVersion: async () => {}
+    };
+    const queue = {
+      on: () => {}, listByKey: async () => [],
+      enqueue: (type, payload, label) => { const j = { id: 'jb' + (enqueued.length + 1), type, payload, label }; enqueued.push(j); return j; }
+    };
+    const llm = {
+      loadSettings: () => ({ arbitratorEnabled: false }),
+      modelToolEntries: () => [{ id: 'main-model', kind: 'model', name: '主模型' }],
+      agentToolEntries: () => [],
+      reviewModelsInUse: () => [{ id: 'main-model', name: '主模型', model: 'fake' }],
+      resolveLLM: () => ({ model: 'fake' }),
+      llmChat: async () => '{}'
+    };
+    const trigger = createTriggerService({
+      artifacts, queue, llm,
+      agent: { agentToolEntries: () => [], reviewAgentsInUse: () => [], mainRunner: () => null },
+      kb: { buildBlock: async () => ({ block: '', used: 0 }), retrieve: async () => [] },
+      config: {}, auth: null, gitlab: null, meta: memMeta(),
+      site: { get: () => null, getDataDir: () => os.tmpdir() },
+      presets: createPresetStore({ meta: memMeta(), toolCatalog: () => [] })
+    });
+    // 纯文档 diff + 跳过文档：过滤后为空（ref 用真实分支名，不用 HEAD~1/HEAD —— 那会先被 isSafeRef 挡掉）
+    const repo = makeRepo({ 'README.md': '# demo\n' }, { change: { files: { 'docs/g.md': '# 指南\n' } } });
+    const base = { repo: repo.dir, base: 'main', target: 'feature', skipNonCode: true, skipDirs: ['docs'] };
+    const webhookOut = await trigger.triggerExplain(Object.assign({}, base, { force: true }), { via: 'webhook', user: { username: 'w', role: 'owner' } });
+    await R.checkAsync('TR-1 webhook 调用：过滤后为空 → ok + noTask + 范围结论（不是 400）',
+      !!webhookOut && webhookOut.ok === true && webhookOut.noTask === true &&
+      !!webhookOut.scope && webhookOut.scope.kind === 'all_skipped' && webhookOut.scope.state === 'completed_with_skips',
+      'out=' + JSON.stringify(webhookOut).slice(0, 220));
+    await R.checkAsync('TR-2 webhook 调用不建任务（enqueue 次数 0）', enqueued.length === 0, 'enqueued=' + enqueued.length);
+    const manualOut = await trigger.triggerExplain(Object.assign({}, base, { force: true }), { via: 'ui', user: { username: 'u', role: 'owner' } });
+    await R.checkAsync('TR-3 人工调用：仍返回可操作的 400 提示（界面行为不变）',
+      !!manualOut && manualOut.ok === false && manualOut.code === 400 && /跳过|代码差异/.test(String(manualOut.error || '')),
+      'out=' + JSON.stringify(manualOut).slice(0, 200));
+  }
+
   console.log('\n-- A8：同一请求里说明与检查不许互相抢占（实测事故回归） --');
   {
     const env = buildEnv({ diff: DIFF_CODE, commit: 'sha1', repoDir: REPO_V1.dir });

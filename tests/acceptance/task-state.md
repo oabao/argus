@@ -4,7 +4,7 @@
 > 实现：`app/src/core/taskstate.js`（纯逻辑）+ `app/src/http/api.js`（webhook 接线）+
 > `app/src/trigger/trigger.js`（过滤后为空的返回口径）+ `app/src/engine/explainer.js|detector.js`（来源盖章 / 写入隔离）+
 > `app/src/queue/inqueue.js`（`abandoned` 终态）。
-> 用例：`app/test/task_state_test.js`（45 条，场景全量）、`tests/checks/c60-task-state.js`（33 条，接线）。
+> 用例：`app/test/task_state_test.js`（45 条，场景全量）、`tests/checks/c60-task-state.js`（38 条，接线）。
 > 真实环境验证：GitLab CE `http://127.0.0.1:8929`（`root/argusrepo`，MR !3 代码 / MR !4 纯文档）。
 
 ---
@@ -184,7 +184,7 @@ GitLab CE 的 webhook 投递有 **10 秒**接收超时。抢占要等旧任务�
 # 场景全量（45 条）
 cd app && node test/task_state_test.js
 
-# 接线级（33 条，含真实 webhook 时序）
+# 接线级（38 条，含真实 webhook 时序 + trigger 口径）
 node tests/checks/c60-task-state.js
 
 # 随全量验收一起跑（已登记 LEGACY）
@@ -204,5 +204,24 @@ node tests/run-all.js --fast
 | `preemptDecision` 退回「有任务在跑就跳过」（本次要修的第 1 条现状） | c60 A3-1/A3-2 | **6 条红**：A3-1（旧任务未被停）、A3-2（新任务没建）、A3-3、A3-6、A3-7、A7-1 |
 | 抢占判定退回「停掉所有在跑的」（本次真实事故：说明任务被检查任务杀掉） | task_state A8 | **1 条红**：A8「同版本的另一类型：直接建，不抢占」实际=preempt |
 | 关掉「过滤后为空 → 不建任务」的早退（本次要修的第 3/4 条现状） | c60 R4-4 | **1 条红**：R4-4（configSuspicion 未透出）；同时确认第二道防线生效 —— trigger 侧仍返回 noTask，评论依旧是「无需评审」而不是「未能完成」 |
-| 增量判定退回用「过滤前」的集合 | c60 F6-2 | 未变红：这条改动在**用户可见结果**上被 trigger 的二次过滤吸收（说明与检查的 hunkIds 仍只含保留部分）。如实记录：它是卫生性改动，用户可见行为的守卫在 B5/B6/B7/C5 与 c60 B6/F6 |
+| 增量判定退回用「过滤前」的集合 | c60 F6-2 | 未变红：这条改动在**用户可见结果**上被 trigger 的二次过滤吸收（说明与检查的 hunkIds 仍只含保留部分）。如实记录：它是卫生性改动 |
+| **去掉 trigger 的 `noTask` 层**（保留 api 层 `filesKept`） | c60 B6/F6 | **B6/F6 仍绿** —— 纯文档 MR 在 api 层就地早退，根本没进 trigger。变红的是本轮补的 `TR-1`（trigger 自身那一层）。见下节说明 |
+| **去掉 api 层「过滤后为空就地早退」**（保留 trigger `noTask`） | c60 B6-5/R4-4/R4-5 | **3 条红**：`B6-5`/`R4-5`（getProject 被调用 2 次 = 走了 trigger，为一份空范围白拉一次源码）、`R4-4`（api 层独有的 `configSuspicion` 未透出） |
+
+### 5.1 「过滤后为空」到底有几层，谁守谁
+
+查清后的准确口径（此前报告里「守卫在 B5/B6/B7/C5 与 c60 B6/F6」这句话不够准确，已更正）：
+
+```
+api 层（webhook）  ── scopeVerdict 就地判定 → 不建任务、直接写状态 + 结论、**不进 trigger**
+      │（若被判丢）
+trigger 层         ── filterFiles 后为空 → 返回 noTask（webhook）/ 400 可操作提示（人工）
+```
+
+两层是**冗余的双保险**，任一层单独都能让用户看到「无需评审」；区别只在代价：
+只有 trigger 层时，为一份「本来就没东西可评」的 MR 仍会 `getProject` + `git clone` 一次（真实环境实测约 4 秒）。
+
+用例分工（本次按主理人要求补齐）：
+- `B6-5` / `R4-5`：钉 **api 层**——断言 `getProject` 调用次数为 0（= 没进 trigger）。
+- `TR-1` / `TR-2` / `TR-3`：钉 **trigger 层**——`trigger.triggerExplain` 直接调用时，webhook 得到 `ok + noTask + scope.kind=all_skipped`、enqueue 0 次；人工调用仍是可操作的 400 提示（界面行为不变）。
 
