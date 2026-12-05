@@ -210,14 +210,22 @@ async function httpJson(port, method, pathname, body) {
         return el && !el.classList.contains('hidden');
       }, null, { timeout: 8000 }).catch(() => null);
       if (mask) await page.click('#jrCostYes');
-      let seen = 0;
-      for (let i = 0; i < 160; i++) {
-        const n = await page.evaluate(() => document.querySelectorAll('#jrFlow .jr-node').length);
-        if (n > 0) { seen = n; break; }
-        await page.waitForTimeout(250);
+      // v2.24：原来固定轮询 160×250ms≈40s，机器负载高时静默返回 0 → 下游断言全红，
+      // 看起来像「旅程没生成」的代码 bug，其实是等待方式太脆。改成按条件等 + 日志可见的超时。
+      // 分层等待：先生成器进程里跑 3 次模型调用（骨架分批），所以给足 90s。
+      const ok8 = await page.waitForFunction(
+        () => document.querySelectorAll('#jrFlow .jr-node').length > 0,
+        null, { timeout: 90000, polling: 250 }
+      ).then(() => true).catch(() => false);
+      if (!ok8) {
+        const hint = await page.evaluate(() => {
+          const t = document.getElementById('jrFlow') || document.getElementById('jrMsg');
+          return (t && t.innerText || '').slice(0, 200);
+        }).catch(() => '');
+        throw new Error('旅程 90s 内没有渲染出任何节点（#jrFlow 空）。横幅/提示：' + (hint || '(无)'));
       }
       await page.waitForTimeout(500);
-      return seen;
+      return await page.evaluate(() => document.querySelectorAll('#jrFlow .jr-node').length);
     };
 
     // 前端呈现的桩：把契约里的 journey JSON 直接喂给前端（GET /api/journey?key=）。
