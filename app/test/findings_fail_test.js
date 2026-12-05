@@ -218,7 +218,9 @@ async function run(handler, job) {
       '全成功时完成播报必须与旧文案逐字一致，实际：' + done);
     assert.deepStrictEqual(job.failedPaths, []);
     // unchecked：当场路径也要给出「还有几个文件没检查到」的精确值（跑完 = 0）
-    assert.deepStrictEqual(job.failureSummary, { total: 1, failed: 0, unchecked: 0, reasons: [] });
+    // v2.27：job.failureSummary 新增 canceled —— 当场也能分清「被用户停止」与「跑完但全失败」，
+    // 否则并行下（点停止时多个文件在飞一起抛错）会显示成「检查未成功」，用户以为模型坏了。
+    assert.deepStrictEqual(job.failureSummary, { total: 1, failed: 0, unchecked: 0, canceled: false, reasons: [] });
     assert.ok(!job.error, '全成功不设 job.error');
     // 成功一轮必须把落盘汇总翻成 failed:0 —— 否则前端刷新后仍会挂上一轮的失败面板
     const meta = (art.current() || {}).meta || {};
