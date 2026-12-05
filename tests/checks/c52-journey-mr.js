@@ -174,9 +174,10 @@ function mrStore(extra) {
       !!jobA && jobA.payload.key === frontKey,
       'payload.key=' + String(jobA && jobA.payload.key) + ' frontKey=' + frontKey);
 
-    const localKey = inst.artifacts.storeKey(repoA, 'main', 'feature');
+    // 注：断言里用短条件（局部变量）+ 失败时打印实际值，任何一步红都不影响后面的断言照常跑完
+    const localKey = repoA ? inst.artifacts.storeKey(repoA, 'main', 'feature') : '';
     await R.checkAsync('C2 MR 的 key 与「本地检出路径 + 同样分支」算出的 key 不同（不会串到本地评审那份产物）',
-      !!jobA && jobA.payload.key !== localKey,
+      !!jobA && !!localKey && jobA.payload.key !== localKey,
       'mrKey=' + String(jobA && jobA.payload.key) + ' localKey=' + localKey);
 
     // =====================================================================
