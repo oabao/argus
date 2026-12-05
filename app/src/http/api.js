@@ -2033,8 +2033,10 @@ function createApi(deps) {
         const out = (client && typeof client.testConnection === 'function')
           ? await client.testConnection()
           : { ok: false, state: 'unreachable', message: '地址不通：该实例的客户端不可用（地址或令牌为空）。请检查地址与网络。' };
-        // 成功/失败都写状态点（用户下次打开面板能直接看到上次结论）
-        await instances.setStatus(rec.id, out.ok ? 'ok' : (out.state || 'unreachable'), out.message || '');
+        // 成功/失败都写状态点（用户下次打开面板能直接看到上次结论）；
+        // 成功时把「认到的身份/版本」一并落盘 —— 否则面板只有这一次响应能拿到（P0-7）。
+        await instances.setStatus(rec.id, out.ok ? 'ok' : (out.state || 'unreachable'), out.message || '',
+          out.ok ? { identity: out.identity || {} } : null);
         const dto = await instances.getDto(rec.id, await dtoCtxOf());
         if (!out.ok) {
           return json(res, 502, {
@@ -2042,7 +2044,12 @@ function createApi(deps) {
             state: out.state, message: out.message, error: out.message, instance: dto
           });
         }
-        return json(res, 200, { ok: true, instance: dto, state: 'ok', message: '', identity: out.identity || {} });
+        // identity 同时出现在顶层与 instance.status.identity（老/新前端读哪一处都拿得到）
+        return json(res, 200, {
+          ok: true, instance: dto, state: 'ok', message: '',
+          identity: out.identity || {},
+          version: (out.identity && out.identity.version) || ''
+        });
       } catch (e) { return instFail(e, 'INSTANCE_UNREACHABLE'); }
     }
 

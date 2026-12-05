@@ -20,7 +20,8 @@ const { createRunner, startInstance, httpJsonAs, login } = H;
 const R = createRunner('多 GitLab 实例：不串台 / 老地址 / 验签 / 管理面（P0-4/6/9/11/12、P1-4）');
 
 // ---------- 假 GitLab（每个实例一个：地址与令牌都不同） ----------
-function startFakeGitlab(tag, noteBase) {
+function startFakeGitlab(tag, noteBase, opts) {
+  const o = opts || {};
   const mr = {
     id: 9001, iid: 3, project_id: 7, title: '多实例 demo', state: 'opened',
     author: { username: 'demo' }, source_branch: 'feature', target_branch: 'main',
@@ -37,7 +38,10 @@ function startFakeGitlab(tag, noteBase) {
     const srv = http.createServer((req, res) => {
       const u = req.url || '';
       res.setHeader('Content-Type', 'application/json');
-      if (/\/api\/v4\/user$/.test(u)) return res.end(JSON.stringify({ username: 'bot-' + tag, name: 'Bot ' + tag }));
+      if (/\/api\/v4\/user$/.test(u)) {
+        if (o.authFail) { res.statusCode = 401; return res.end('{"message":"401 Unauthorized"}'); }
+        return res.end(JSON.stringify({ username: 'bot-' + tag, name: 'Bot ' + tag }));
+      }
       if (/\/api\/v4\/version$/.test(u)) return res.end(JSON.stringify({ version: '16.0.0' }));
       if (/\/merge_requests\/\d+\/changes$/.test(u)) return res.end(JSON.stringify(mr));
       if (/\/notes$/.test(u)) { seq++; notes.push({ id: seq }); return res.end(JSON.stringify({ id: seq })); }
@@ -170,6 +174,48 @@ const MR_EVENT = (commit) => ({
       await R.checkAsync('A7 Webhook 地址接口：url 带该实例的 gl',
         url.status === 200 && String((url.json || {}).url || '').includes('gl=' + A.id),
         JSON.stringify(url.json || {}).slice(0, 200));
+    }
+
+    // ================= 1b. A4 测试连接：三选一结论 + 认到的身份/版本（P0-7） =================
+    {
+      const t = await api('POST', '/api/gitlab/instances/test', { id: A.id });
+      const j = t.json || {};
+      await R.checkAsync('P0-7 测试连接成功：回「认到的身份 + 版本」（能确认这把令牌是谁的）',
+        t.status === 200 && j.ok === true && (j.identity || {}).username === 'bot-a' &&
+        (j.identity || {}).version === '16.0.0',
+        `status=${t.status} body=${JSON.stringify(j).slice(0, 240)}`);
+      await R.checkAsync('P0-7 身份/版本同时写进 instance.status（面板重新打开也看得到上次结论）',
+        (((j.instance || {}).status || {}).identity || {}).username === 'bot-a' &&
+        ((j.instance || {}).status || {}).state === 'ok',
+        JSON.stringify((j.instance || {}).status || {}).slice(0, 200));
+
+      // 令牌无效：指向「该改令牌」而不是一句 HTTP 500
+      const fakeBad = await startFakeGitlab('bad', 1000, { authFail: true });
+      const badInst = (await api('POST', '/api/gitlab/instances/save', {
+        name: '令牌坏的实例', baseUrl: 'http://127.0.0.1:' + fakeBad.port, token: 'tk-bad'
+      })).json.instance;
+      const tb = await api('POST', '/api/gitlab/instances/test', { id: badInst.id });
+      await R.checkAsync('P0-7 令牌无效：502 INSTANCE_TOKEN_INVALID + 文案指向「检查访问令牌」',
+        tb.status === 502 && (tb.json || {}).state === 'token_invalid' &&
+        (tb.json || {}).code === 'INSTANCE_TOKEN_INVALID' &&
+        /访问令牌/.test((tb.json || {}).error || ''),
+        `status=${tb.status} body=${JSON.stringify(tb.json || {}).slice(0, 240)}`);
+
+      // 地址不通：指向「检查地址与网络」
+      const deadInst = (await api('POST', '/api/gitlab/instances/save', {
+        name: '地址不通的实例', baseUrl: 'http://127.0.0.1:1', token: 'tk-dead'
+      })).json.instance;
+      const td = await api('POST', '/api/gitlab/instances/test', { id: deadInst.id });
+      await R.checkAsync('P0-7 地址不通：502 INSTANCE_UNREACHABLE + 文案指向「检查地址与网络」',
+        td.status === 502 && (td.json || {}).state === 'unreachable' &&
+        (td.json || {}).code === 'INSTANCE_UNREACHABLE' &&
+        /地址/.test((td.json || {}).error || ''),
+        `status=${td.status} body=${JSON.stringify(td.json || {}).slice(0, 240)}`);
+
+      // 收尾：删掉这两个临时实例（后面的「只有一个启用实例」判定要用干净状态）
+      await api('POST', '/api/gitlab/instances/delete', { id: badInst.id });
+      await api('POST', '/api/gitlab/instances/delete', { id: deadInst.id });
+      try { fakeBad.srv.close(); } catch (e) { /* ignore */ }
     }
 
     // ================= 2. 令牌留空 = 不修改（PRD 6.1 / §9 反向验证） =================

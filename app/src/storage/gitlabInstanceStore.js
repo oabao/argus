@@ -126,7 +126,20 @@ function shapeRecord(raw) {
       onActions: cleanOnActions(ar.onActions)
     },
     enabled: one.enabled !== false,
-    status: { state, message: String(st.message == null ? '' : st.message), at: st.at || null },
+    status: {
+      state,
+      message: String(st.message == null ? '' : st.message),
+      at: st.at || null,
+      // 上次「测试连接」认到的身份/版本（P0-7：用户要能确认「这把令牌是谁的」）。
+      // 落盘而不是只在响应里带一次 —— 面板再次打开也要能看到上次的结论。
+      identity: (st.identity && typeof st.identity === 'object')
+        ? {
+          username: str(st.identity.username),
+          name: str(st.identity.name),
+          version: str(st.identity.version)
+        }
+        : null
+    },
     // P2-1 预留：本期只写空对象、只读回显，任何代码不得解释它
     projectOverrides: (one.projectOverrides && typeof one.projectOverrides === 'object' && !Array.isArray(one.projectOverrides))
       ? one.projectOverrides : {},
@@ -445,7 +458,10 @@ function createGitlabInstanceStore(deps) {
       // 升级兜底标记：'personal' = config 里带来的是个人组合，自动评审不按它跑（口径变更）
       presetInvalid: presetStatus.state === 'personal' ? 'personal' : (presetStatus.state === 'missing' ? 'missing' : ''),
       enabled: rec.enabled,
-      status: { state: rec.status.state, message: rec.status.message, at: rec.status.at },
+      status: {
+        state: rec.status.state, message: rec.status.message, at: rec.status.at,
+        identity: rec.status.identity ? Object.assign({}, rec.status.identity) : null
+      },
       projectOverrides: {},
       webhookUrl: secrets.webhookUrl(base, rec.id, {}),
       createdAt: rec.createdAt,
@@ -720,13 +736,17 @@ function createGitlabInstanceStore(deps) {
   }
 
   /** 写实例状态（「测试连接」与「自动评审失败」维护；失败只记日志，绝不抛给业务）。 */
-  async function setStatus(id, state, message) {
+  async function setStatus(id, state, message, extra) {
     const key = str(id);
     const rec = await get(key);
     if (!rec) return null;
     const st = STATUS_STATES.includes(str(state)) ? str(state) : 'untested';
+    const x = (extra && typeof extra === 'object') ? extra : {};
+    const idt = (x.identity && typeof x.identity === 'object')
+      ? { username: str(x.identity.username), name: str(x.identity.name), version: str(x.identity.version) }
+      : null;
     const record = Object.assign({}, rec, {
-      status: { state: st, message: String(message == null ? '' : message).slice(0, 300), at: clock() },
+      status: { state: st, message: String(message == null ? '' : message).slice(0, 300), at: clock(), identity: idt },
       updatedAt: clock(), rev: rec.rev + 1
     });
     try {
