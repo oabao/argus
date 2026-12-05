@@ -10658,10 +10658,26 @@
     copyButtons(box);
   }
 
-  // ---------- v2.22.1：Webhook 地址生成器 ----------
+  // ---------- v2.22.1：Webhook 地址生成器（v2.23 起是**唯一**的地址出口） ----------
   // 为什么放在这里：跳过目录 / 跳过文档 / 自动审稿都是「这个仓库该怎么评」，
   // 平台不给全局开关（全局会让 A 项目的规则串到 B 项目）。一条 GitLab 项目一条 Webhook URL，
   // 参数跟着 URL 走，天然按仓库隔离。
+  //
+  // v2.23：**实例选择也收到这里**。以前实例卡片上有一个「复制地址」、这里又有一个生成器，
+  // 同一个地址两处生成、参数还能配得不全 —— 用户很容易复制到那个「只有 gl、没有跳过目录」的版本。
+  // 现在：实例卡片上的按钮改成「跳到生成器并选中该实例」，地址只有一个出口。
+  function webhookInstPickerHtml() {
+    const list = (state.glInstances || []).filter(x => x.enabled);
+    if (list.length < 2) return '';   // 只有一个实例时不用选，省一行
+    const cur = state.glActiveInstanceId || (list[0] && list[0].id) || '';
+    return `<div class="wh-grid">
+        <label for="whInst">哪一套 GitLab</label>
+        <select id="whInst">${list.map(x =>
+          `<option value="${esc(x.id)}"${x.id === cur ? ' selected' : ''}>${esc(x.name || '（未命名）')} · ${esc(x.baseUrl || '')}</option>`
+        ).join('')}</select>
+      </div>`;
+  }
+
   function webhookGenHtml(t) {
     // v2.23：地址基址来自**该实例**（后端 badge-template 已按 instanceId 给出）；
     // `gl`（实例标识）是只读的第一参数 —— 它决定这条事件属于哪套 GitLab，删了整条地址就失效。
@@ -10671,6 +10687,7 @@
     return `<div class="wh-box" id="whBox" data-base="${esc(base)}" data-gl="${esc(gl)}">
       <h5>Webhook 地址生成器（按仓库配置，不影响别的项目）</h5>
       <div class="hint">勾选/填写后，把下面这条地址填进 GitLab 项目 → 设置 → Webhook，并勾选 Merge request events。</div>
+      ${webhookInstPickerHtml()}
       ${gl ? `<div class="wh-gl"><span class="lab">实例标识（只读，不可删）</span>` +
         `<code>gl=${esc(gl)}</code><span class="wh-note">实例标识，请勿删除 —— 删掉后事件不知道该归哪套 GitLab。</span></div>` : ''}
       <div class="wh-grid">
@@ -10744,6 +10761,15 @@
       el.addEventListener('input', build);
       el.addEventListener('change', build);
     });
+    // v2.23：切实例 = 换整块地址（`gl` 与「哪套 GitLab」的自动评审配置都跟着变），
+    // 不能只改 base —— 必须重新取该实例的 badge-template。
+    const instSel = box.querySelector('#whInst');
+    if (instSel) {
+      instSel.addEventListener('change', async () => {
+        state.glActiveInstanceId = instSel.value;
+        await renderBacklinkPanel();
+      });
+    }
     const cp = box.querySelector('#whCopy');
     if (cp) cp.addEventListener('click', async () => {
       const url = (box.querySelector('#whUrl') || {}).textContent || base;
@@ -10909,14 +10935,14 @@
   </div>
   <div class="gl-inst-field"><span class="k">Webhook</span>
     <code class="gl-inst-url">${esc(one.webhookUrl || '')}</code>
-    <button class="mini" type="button" data-gl-inst-copy="${idq}"${dis}${roTitle}>复制地址</button>
+    <button class="mini" type="button" data-gl-inst-copy="${idq}" title="跳到下面的「Webhook 地址生成器」，并按这个实例生成（可再勾选跳过目录、自动审稿等参数）"${dis}${roTitle}>去生成 →</button>
   </div>
   ${glPresetEmptyHintHtml(readonly)}
   ${presetInvalidBanner(one, readonly)}
   ${expanded ? instanceExpandedHtml(one, readonly) : ''}
   <div class="gl-inst-acts">
     <button class="mini" type="button" data-gl-inst-test="${idq}"${dis}${roTitle}>测试连接</button>
-    <button class="mini" type="button" data-gl-inst-copy="${idq}"${dis}${roTitle}>复制 Webhook 地址</button>
+    <button class="mini" type="button" data-gl-inst-copy="${idq}" title="跳到下面的「Webhook 地址生成器」，并按这个实例生成"${dis}${roTitle}>生成 Webhook 地址 ↓</button>
     <button class="mini" type="button" data-gl-inst-expand="${idq}"${dis}${roTitle}>${expanded ? '收起' : '展开编辑'}</button>
     <button class="mini danger" type="button" data-gl-inst-delete="${idq}"${dis}${roTitle}>删除</button>
   </div>
@@ -11242,12 +11268,26 @@
     } catch (e) { toast('显示失败：' + (e.message || '')); }
   }
 
+  // v2.23：实例卡片上的按钮不再自己拼地址，而是**跳到唯一的地址出口**（下方生成器），
+  // 并把它切到该实例。理由：以前两处各生成一份，卡片上那份只有 `?gl=`，
+  // 不带跳过目录/自动审稿等参数，用户复制走之后会以为「参数全都配了」。
   async function copyInstanceWebhook(id) {
     const one = glInstanceById(id);
-    const url = String((one && one.webhookUrl) || '');
-    if (!url) { toast('还没有 Webhook 地址（先保存地址与令牌）'); return; }
-    try { await navigator.clipboard.writeText(url); toast('已复制 Webhook 地址'); }
-    catch (e) { toast('复制失败，请手动选中复制'); }
+    if (!one) { toast('找不到这个实例'); return; }
+    state.glActiveInstanceId = id;
+    // 生成器所在的回链区默认是折叠的 —— 先展开，再滚过去
+    const det = $('glBacklink');
+    if (det && det.tagName === 'DETAILS') det.open = true;
+    await renderBacklinkPanel();
+    const box = $('whBox');
+    if (box && box.scrollIntoView) box.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (!state.glInstances || state.glInstances.length < 2) {
+      // 只有一个实例时没有下拉，直接把完整地址复制给他（也就是他唯一能用那条）
+      const url = $('whUrl') ? String($('whUrl').textContent || '').trim() : '';
+      if (url) { try { await navigator.clipboard.writeText(url); toast('已复制该实例的 Webhook 地址'); } catch (e) { toast('复制失败，请手动选中复制'); } }
+      return;
+    }
+    toast('已切到「' + (one.name || '该实例') + '」，可在下方勾选参数后复制');
   }
 
   // 删除：三段确认（自动评审停止 / 地址立即失效 / 历史与评论保留可查看）

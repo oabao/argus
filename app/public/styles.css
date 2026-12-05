@@ -1251,6 +1251,8 @@ body.split-dragging * { cursor: col-resize !important; }
 .wh-grid { display: grid; grid-template-columns: 110px 1fr; gap: 6px 8px; align-items: center; }
 .wh-grid label { font-size: 12px; color: var(--text-2); }
 .wh-grid input[type="text"] { font-size: 12px; padding: 4px 8px; }
+/* v2.23：生成器里的「哪一套 GitLab」下拉（多实例才出现），与 input 同视觉重量 */
+.wh-grid select { font-size: 12px; padding: 4px 8px; max-width: 100%; }
 .wh-grid .wh-chk { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .wh-url {
   margin-top: 8px; font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
@@ -1259,6 +1261,19 @@ body.split-dragging * { cursor: col-resize !important; }
 }
 .wh-warn { font-size: 11.5px; color: var(--warn, #b45309); margin-top: 6px; }
 .wh-note { font-size: 11.5px; color: var(--text-2); margin-top: 4px; }
+/* v2.23：多实例后每条地址都带一个只读的实例标识（gl=）。原来是三段 inline 挤成一行，
+   实测渲染成「gl=gli_xxx实例标识，请勿删除」—— 标识和说明粘在一起，读起来像乱码。
+   改成 flex + 间距，窄屏允许换行。 */
+.wh-gl {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
+  margin: 6px 0 2px; font-size: 11.5px;
+}
+.wh-gl .lab { color: var(--text-2); }
+.wh-gl code {
+  font-family: var(--mono); font-size: 11.5px; padding: 1px 6px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 5px; user-select: all;
+}
+.wh-gl .wh-note { margin-top: 0; }
 @media (max-width: 640px) { .wh-grid { grid-template-columns: 1fr; } }
 .wh-box-acts { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 

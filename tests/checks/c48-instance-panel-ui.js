@@ -240,6 +240,44 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     await R.checkAsync('P0-1 新增后列表多一张卡片（2 个实例）',
       list2.includes('客户现场') && list2.length === 2, JSON.stringify(list2));
 
+    // ---------- Webhook 地址只有一个出口（v2.23 实测重复：卡片上有「复制地址」，下方生成器又能生成）----------
+    {
+      // ① 卡片上不许再出现「复制 Webhook 地址」这种自己拼地址的按钮
+      const cardCopy = await page.evaluate(() =>
+        [...document.querySelectorAll('#glInstList [data-gl-inst-card] button')]
+          .map(b => (b.textContent || '').trim())
+          .filter(t => /复制.*(Webhook|地址)/.test(t)));
+      await R.checkAsync('地址只有一个出口：实例卡片上不再有「复制 Webhook 地址」（避免复制到缺参数的版本）',
+        cardCopy.length === 0, JSON.stringify(cardCopy));
+
+      // ② 点卡片上的跳转按钮 → 回链区展开、生成器切到该实例、地址里的 gl 跟着变
+      const jumped = await page.evaluate(async () => {
+        const btns = [...document.querySelectorAll('#glInstList [data-gl-inst-card] [data-gl-inst-copy]')];
+        const card = btns[0] && btns[0].closest('[data-gl-inst-card]');
+        const name = card ? (card.querySelector('.gl-inst-name') || {}).textContent : '';
+        if (btns[0]) btns[0].click();
+        await new Promise(r => setTimeout(r, 1200));
+        const det = document.querySelector('#glBacklink');
+        const box = document.querySelector('#whBox');
+        const sel = document.querySelector('#whInst');
+        const urlEl = document.querySelector('#whUrl');
+        return {
+          clicked: name,
+          open: det ? det.open : null,
+          hasBox: !!box,
+          gl: box ? ((box.querySelector('.wh-gl code') || {}).textContent || '') : '',
+          pickerOpts: sel ? [...sel.options].length : 0,
+          url: urlEl ? urlEl.textContent.trim() : ''
+        };
+      });
+      await R.checkAsync('点卡片按钮会展开「Webhook 地址生成器」（不是自己拼一份复制走）',
+        jumped.open === true && jumped.hasBox === true, JSON.stringify(jumped));
+      await R.checkAsync('生成器按被点的那个实例生成（地址里的 gl 与该实例一致）',
+        /^gl=gli_/.test(jumped.gl) && jumped.url.indexOf(jumped.gl) > 0, JSON.stringify(jumped));
+      await R.checkAsync('多实例时生成器里有「哪一套 GitLab」下拉（只有一个实例时隐藏）',
+        jumped.pickerOpts >= 2, 'picker 选项数=' + jumped.pickerOpts);
+    }
+
     // ---------- 保存失败绝不许销毁草稿（实测缺陷：填一半的卡片凭空消失、错误也看不到）----------
     {
       await page.click('#btnGlInstAdd');
