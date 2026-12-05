@@ -43,6 +43,8 @@ const ROUTE_PERMS = {
   'POST /api/explain/rewrite': 'developer', 'POST /api/explain/apply': 'developer',
   'POST /api/critic/fix': 'developer',
   'POST /api/journey/order': 'developer',
+  // v2.24：恢复顺序（§8.4）与人工调整同权限 —— 它改的就是人工顺序
+  'POST /api/journey/order-restore': 'developer',
   'POST /api/journey/progress': 'developer',
   'GET /api/journey': 'viewer',
   // v2.14.2：任务列表（刷新后恢复进度框）—— 只读，与 /api/job 同口径

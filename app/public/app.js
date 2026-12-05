@@ -9271,6 +9271,7 @@
     'POST /api/generate': 'developer',
     // v2.14.0：走读旅程三个写接口，权限与 /api/generate 同级（服务于 src/core/auth.js 的 ROUTE_PERMS）
     'POST /api/journey/generate': 'developer', 'POST /api/journey/order': 'developer',
+    'POST /api/journey/order-restore': 'developer',
     'POST /api/journey/progress': 'developer',
     'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
     'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
@@ -12156,7 +12157,9 @@
         : '';
       return `<div class="jr-deg-row"><b>${esc(m.label)}</b><span>${esc(m.why)}</span>${btn}</div>`;
     }).join('');
-    return `<div class="jr-deg-kinds"><div class="hint">本次有 ${list.length} 处退化，可以只修其中一步：</div>${rows}</div>`;
+    return `<div class="jr-deg-kinds">
+      <div class="hint"><b>退化步骤 ${list.length} 处</b>：下面这几步没做到最好，可以只修其中一步（不会重排其余结果，也不动你的人工顺序）</div>
+      ${rows}</div>`;
   }
 
   function jrRenderEmpty() {

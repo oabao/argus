@@ -58,7 +58,11 @@ const UI_CORPUS = [
   inv.read('app/public/app.js'),
   inv.read('app/src/engine/flowchart.js'),
   inv.read('app/public/docs.html'),
-  inv.read('app/public/preview.js')
+  inv.read('app/public/preview.js'),
+  // v2.24：独立总览页（v2.22 新增）也是「界面」。以前不在语料里，
+  // 导致文档写「完成度」「退化步骤」这类只存在于总览页的叫法时被判成「界面上没有」——
+  // 判断错的是语料范围，不是文档。
+  inv.read('app/public/journey-overview.html')
 ].join('\n');
 
 // ---------- 白名单（每条必须写理由，禁止「糊过去」） ----------
