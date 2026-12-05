@@ -98,7 +98,9 @@ const LEGACY = [
   'impact_function_test.js', 'impact_cluster_test.js', 'impact_strategy_test.js', 'repo_key_test.js',
   // v2.27 增量影响判定的端到端证明：真实 git 仓库走完整链路（改一个数字 → 定位函数 →
   // 引用方进检查集、无关文件不进；判定记录与文案一致）
-  'impact_e2e_test.js'
+  'impact_e2e_test.js',
+  // v2.27：流程图结构化载荷必须随产物落盘（增量聚类的信号来源；丢了命中率恒为 0）
+  'impact_fc_structure_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

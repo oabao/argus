@@ -271,6 +271,18 @@ function migrateSettings(s) {
   // 4) 并发度：只落默认值，读侧用 clampConcurrency 兜底（用户没设过也能直接用）
   if (!s.concurrency || typeof s.concurrency !== 'object') s.concurrency = Object.assign({}, DEFAULT_CONCURRENCY);
 
+  // 5) v2.27（增量影响判定规范 6.1/6.3）：增量判定配置。
+  //    只落**空壳**（global 用模块内默认、repos 为空），不在设置里存一份可能过期的默认值 ——
+  //    「没配」= 走代码里的默认，「配了」= 以用户为准。判定侧由 core/repoKey 做逐字段合并 + 校验。
+  if (!s.incremental || typeof s.incremental !== 'object' || Array.isArray(s.incremental)) {
+    s.incremental = { repos: {} };
+  } else {
+    if (!s.incremental.global || typeof s.incremental.global !== 'object') s.incremental.global = {};
+    if (!s.incremental.repos || typeof s.incremental.repos !== 'object' || Array.isArray(s.incremental.repos)) {
+      s.incremental.repos = {};
+    }
+  }
+
   s.schemaVersion = SCHEMA_VERSION;
   return true;
 }

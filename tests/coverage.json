@@ -4397,6 +4397,18 @@
       ]
     },
     {
+      "id": "IJ-06",
+      "area": "增量判定",
+      "title": "流程图结构化载荷随产物落盘并回读（增量聚类的信号来源）",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "note": "v2.27：explainer 此前把校验后的 codeFlow.callers/callees、bizChain、impacts 只用于渲染 HTML，渲染完就丢，导致判定侧 flowcharts 入参恒为 null、聚类命中率恒为 0（实测静态描述命中率 0%、复用 69%、重建 34%），『增量』实际退化为『符号引用闭包+同文件』。现在 structure 随 flowcharts[id] 落盘，trigger 侧从 store 读回。用例钉住产出→落盘→回读整条链路。",
+      "cases": [
+        "app/test/impact_fc_structure_test.js"
+      ]
+    },
+    {
       "id": "IJ-02",
       "area": "增量影响判定",
       "title": "结构化描述（第三章）：版本化 JSON + evidence，来源优先级流程图 → agent → 静态扫描 → 模型推断",

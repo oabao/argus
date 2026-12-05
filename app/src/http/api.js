@@ -2741,7 +2741,16 @@ function createApi(deps) {
             const pr = await trigger.planIncremental({
               mr, key,
               hunkIds: missingIds || [],
-              moved: reloc.moved
+              moved: reloc.moved,
+              // v2.27（增量影响判定规范 6.1）：把设置里的增量段传下去（含仓库级 repos 覆盖）。
+              // 取不到就是 undefined —— trigger 侧会走模块内默认（strategy: cluster），
+              // 与「用户没配」的预期一致，不会因为读设置失败让整次评审挂掉。
+              impactConfig: (() => {
+                try {
+                  const st = llm.loadSettings();
+                  return (st && st.incremental) || null;
+                } catch (e) { return null; }
+              })()
             });
             if (pr && pr.ok && pr.plan) {
               incPlan = pr.plan;

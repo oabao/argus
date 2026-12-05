@@ -797,7 +797,19 @@ function createExplainer(deps) {
           file: f.path, header: h ? normalizeHeader(h.header) : '',
           diffText: h ? h.diffText : '', agent: agentName, at, key
         }),
-        agent: agentName, at
+        agent: agentName, at,
+        // v2.27（增量影响判定规范 3.2）：把**校验后的结构化链路**一并留下。
+        // 此前 it（含 codeFlow.callers/callees、bizChain、impacts）只用于渲染 HTML，
+        // 渲染完就丢 —— 于是增量判定拿不到调用链这个最强信号，聚类命中率恒为 0，
+        // 「增量」实际退化成了「符号引用闭包 + 同文件」。
+        // 这里只存判定要用的字段（不存 html、不存 overflow 冗余），控制产物体积。
+        structure: {
+          summary: it.summary,
+          callers: (it.codeFlow && it.codeFlow.callers) || [],
+          callees: (it.codeFlow && it.codeFlow.callees) || [],
+          bizChain: it.bizChain || [],
+          impacts: it.impacts || []
+        }
       };
     }
     if (v.dropped.length) ctx.report(`  ⚠ 流程图拒收越界锚点 ${v.dropped.length} 条`);
@@ -1188,7 +1200,12 @@ function createExplainer(deps) {
           for (const [id, item] of Object.entries(fc)) {
             try {
               await artifacts.saveFlowchartHtml(key, id, item.html);
-              flowcharts[id] = { file: f.path, at: item.at, agent: item.agent };
+              // v2.27：结构（callers/callees/bizChain/impacts）随流程图一起落盘，
+              // 增量判定据此建调用链候选（否则 flowcharts 入参恒为 null，聚类命中率恒 0）。
+              flowcharts[id] = Object.assign(
+                { file: f.path, at: item.at, agent: item.agent },
+                item.structure ? { structure: item.structure } : {}
+              );
               fcTotal++;
               fcSaved++;
             } catch (e) {

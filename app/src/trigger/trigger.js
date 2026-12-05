@@ -723,8 +723,33 @@ function createTriggerService(deps) {
     //  ② repoKey：`<来源>:<实例>:<全路径>`。MR 场景从**已解析的 mr** 推导（实例 id 由 resolveMrRepo
     //     注入，全路径取 pathWithNamespace，缺失时由 client 侧从 web_url 解析后填好）；
     //     本地仓库不用传 —— impact 内部会按 repoPath 归一成 `local:local:<绝对路径>`。
-    //  ③ body.flowcharts：流程图结构化产物（callers/callees/bizChain）。**上游尚未持久化结构化载荷**
-    //     （目前只落 HTML + `{file, at, agent}` 登记），没传时结构化描述退化为静态扫描（安全但更保守）。
+    //  ③ flowcharts：流程图结构化产物（callers/callees/bizChain/impacts）。
+    //     v2.27 起 explainer 会把校验后的 structure 随流程图一起落盘（explainer.js 的 flowcharts[id].structure），
+    //     这里优先用调用方显式传入的，否则从产物 store 里取 —— 有它聚类才拿得到调用链这个强信号。
+    const fcFromStore = await (async () => {
+      // 优先用调用方显式传入的；否则从**已有产物**里取（explainer v2.27 起把校验后的
+      // structure 随流程图落盘）。有它聚类才拿得到调用链这个强信号；
+      // 没有就退化为静态扫描 —— 更保守，不会产生错误结论，只是省得少。
+      if (body.flowcharts && typeof body.flowcharts === 'object') return body.flowcharts;
+      const k0 = String(body.key || '');
+      if (!k0) return null;
+      try {
+        const st = await loadStore(k0);
+        const mp = (st && st.flowcharts) || null;
+        if (!mp) return null;
+        const out = {};
+        let n = 0;
+        for (const [id, v] of Object.entries(mp)) {
+          if (v && v.structure) { out[id] = v.structure; n++; }
+        }
+        return n ? out : null;
+      } catch (e) {
+        // 取不到不影响判定正确性（只影响能省多少），但必须留痕：
+        // 否则后期排查「为什么聚类一直不命中」时只能靠猜。
+        console.error('[argus][impact-fc] 读取流程图结构化载荷失败：' + String((e && e.message) || e).slice(0, 160));
+        return null;
+      }
+    })();
     const impactRepoKey = String(body.repoKey || (mrResolved && mrResolved.mr
       ? repoKeyLib.makeRepoKey({
         source: 'gitlab',
@@ -736,7 +761,7 @@ function createTriggerService(deps) {
     const analysis = analyzeImpact({
       hunks: allHunks, changedIds: changed, repoPath: localRepo,
       config: body.impactConfig || null, repoKey: impactRepoKey,
-      flowcharts: body.flowcharts || null
+      flowcharts: body.flowcharts || fcFromStore
     });
     const plan = buildPlan({
       changed,
