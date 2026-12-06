@@ -391,9 +391,25 @@ function createAgent(deps) {
           if (t && trace.length < 200) trace.push(t.slice(0, 400));
         }
         else if (ev === 'tool') {
+          // v2.28：桥接的 tool 事件分两次发 —— 先发「工具名 + 入参」（tool_use），
+          // 再发「返回内容」（tool_result，此时不带 name/input）。
+          // 必须**按顺序合并成一条**，否则界面上会出现
+          // 「Read {file_path:...}（无返回）」+「tool（无入参）返回内容」两条，对不上号。
+          const nm = String((data && data.name) || '');
+          const hasInput = !!(data && data.input);
+          const hasResult = !!(data && data.result);
+          const isResultOnly = !nm && hasResult;   // tool_result 那条：无 name、只有 result
+          if (isResultOnly && toolTrace.length) {
+            const last = toolTrace[toolTrace.length - 1];
+            if (last && !last.result) {
+              last.result = String(data.result).slice(0, 3000);
+              if ((data.status) === 'error') last.status = 'error';
+              return;
+            }
+          }
           if (toolTrace.length < 60) {
             toolTrace.push({
-              name: String((data && data.name) || 'tool').slice(0, 40),
+              name: nm ? nm.slice(0, 40) : 'tool',
               input: String((data && data.input) || '').slice(0, 2000),
               result: String((data && data.result) || '').slice(0, 3000),
               status: (data && data.status) === 'error' ? 'error' : 'ok'

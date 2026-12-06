@@ -804,9 +804,14 @@ function parseLine(line, ctx) {
       else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking && ctx.thinking) ctx.thinking(ev.delta.thinking);
     } else if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'tool_use') {
       ctx.step(describeTool(ev.content_block));
-      // v0.5.0：完整入参单独发一条 tool 事件（摘要仍走 step，界面不必改就能用）
-      if (ctx.tool) ctx.tool({ name: ev.content_block.name || ev.content_block.tool || 'tool',
-        input: ev.content_block.input || ev.content_block.parameters || {} });
+      // v0.5.0：完整入参单独发一条 tool 事件（摘要仍走 step，界面不必改就能用）。
+      // 实测坑：content_block_start 时 input 往往还是空对象 —— 参数要等后续
+      // content_block_delta(input_json_delta) 才拼完，完整入参在后面的 assistant 消息里。
+      // 所以这里**只有 input 真的非空才发**，否则会出现「同一次工具调用两条记录：一条带参数、一条为空」。
+      const blockInput = ev.content_block.input || ev.content_block.parameters || {};
+      if (ctx.tool && Object.keys(blockInput).length) {
+        ctx.tool({ name: ev.content_block.name || ev.content_block.tool || 'tool', input: blockInput });
+      }
     }
     return;
   }
