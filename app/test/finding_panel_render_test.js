@@ -1,0 +1,178 @@
+// test/finding_panel_render_test.js —— 详情面板必须说人话（不许只写「(无)」）
+//
+// 用户原话：「像这些就要写 agent 或模型做了哪些动作然后结果是啥，如果判断无需单独判断也要写清楚，
+//           不能只写个『无』，不知道是报错还是啥」
+//
+// 做法：把 app.js 里那几个渲染函数抽出来，在 Node 里直接用字符串断言 ——
+// 断言写「用户会看到什么字」，不写 DOM 结构细节。
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+const APP = path.join(__dirname, '..');
+const SRC = fs.readFileSync(path.join(APP, 'public/app.js'), 'utf8');
+
+let pass = 0, fail = 0;
+const ok = (n, fn) => {
+  try { fn(); pass++; console.log('  ✓ ' + n); }
+  catch (e) { fail++; console.log('  ✗ ' + n + '\n      ' + (e.message || e)); }
+};
+
+// 从 app.js 里截出 fdEvHtml / fdSearchStateHtml / fdTimelineHtml 三个函数和一个常量，
+// 拼成可直接执行的模块（避免为一个纯函数起浏览器）。
+function loadRenderers() {
+  const grab = (name) => {
+    const i = SRC.indexOf('function ' + name);
+    assert.ok(i > 0, '在 app.js 里找不到 ' + name);
+    let depth = 0, j = SRC.indexOf('{', i);
+    const start = j;
+    for (; j < SRC.length; j++) {
+      if (SRC[j] === '{') depth++;
+      else if (SRC[j] === '}') { depth--; if (depth === 0) break; }
+    }
+    return SRC.slice(i, j + 1);
+  };
+  // 按花括号配平截取 const XXX = { ... };（不能靠找 '\n  }'，嵌套对象会截断）
+  const constOf = (name) => {
+    const i = SRC.indexOf('const ' + name + ' =');
+    assert.ok(i > 0, '找不到常量 ' + name);
+    const open = SRC.indexOf('{', i);
+    assert.ok(open > 0, name + ' 不是对象字面量');
+    let depth = 0, j = open;
+    for (; j < SRC.length; j++) {
+      if (SRC[j] === '{') depth++;
+      else if (SRC[j] === '}') { depth--; if (depth === 0) break; }
+    }
+    return SRC.slice(i, j + 1) + ';';
+  };
+  const code = `
+    const esc = (s) => String(s == null ? '' : s)
+      .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    ${constOf('FD_SEARCH_TEXT')}
+    ${constOf('FD_PHASE_LABEL')}
+    ${grab('fdSearchStateHtml')}
+    ${grab('fdEvHtml')}
+    ${grab('fdTimelineHtml')}
+    module.exports = { fdEvHtml, fdTimelineHtml, fdSearchStateHtml };
+  `;
+  const Module = require('module');
+  const m = new Module('renderers');
+  m._compile(code, 'renderers.js');
+  return m.exports;
+}
+
+const R = loadRenderers();
+const plain = (h) => String(h).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+console.log('== ③ 反例搜索 / ④ 复现证据：六态各有明确说法 ==');
+
+ok('R1 「查过没找到」显示「已搜索，未找到」，并列出搜过的范围', () => {
+  const t = plain(R.fdEvHtml([], 'counter', { state: 'searched_none', why: '搜了同目录迁移', queries: [{ pattern: 'addColumn', scope: '全仓库' }] }));
+  assert.ok(/已搜索，未找到/.test(t), '应显示「已搜索，未找到」，实际：' + t);
+  assert.ok(/addColumn/.test(t), '要能看到搜了什么');
+});
+
+ok('R2 「没查」显示「未执行」，且明确说「不代表查过没找到」', () => {
+  const t = plain(R.fdEvHtml([], 'counter', { state: 'not_attempted' }));
+  assert.ok(/未执行/.test(t), '应显示「未执行」，实际：' + t);
+  assert.ok(/不代表查过没找到/.test(t), '要把这个区别说清楚，否则用户还是会误解');
+});
+
+ok('R3 「不适用」显示理由（不是空白）', () => {
+  const t = plain(R.fdEvHtml([], 'support', { state: 'not_applicable', why: '纯文案改动，没有可复现的行为' }));
+  assert.ok(/不适用/.test(t));
+  assert.ok(/纯文案改动/.test(t), '必须把理由显示出来');
+});
+
+ok('R4 「搜索失败」显示失败原因（用户能区分报错与「没找到」）', () => {
+  const t = plain(R.fdEvHtml([], 'counter', { state: 'tool_error', why: 'rg 退出码 2：路径不存在' }));
+  assert.ok(/搜索失败/.test(t), '应显示「搜索失败」，实际：' + t);
+  assert.ok(/路径不存在/.test(t));
+});
+
+ok('R5 「无法执行」说明是能力边界，不是没查', () => {
+  const t = plain(R.fdEvHtml([], 'support', { state: 'blocked', why: '需要运行时信息，平台不执行' }));
+  assert.ok(/无法执行/.test(t));
+  assert.ok(/平台不执行/.test(t));
+});
+
+ok('R6 任何状态下都不再出现光秃秃的「（无）」', () => {
+  const states = ['searched_none', 'not_attempted', 'not_applicable', 'tool_error', 'blocked', 'found'];
+  for (const s of states) {
+    const t = plain(R.fdEvHtml([], 'counter', { state: s, why: 'x', queries: [{ pattern: 'p', scope: 's' }] }));
+    assert.ok(!/^（无）$/.test(t) && !/^(无)$/.test(t), '状态 ' + s + ' 渲染成了「无」：' + t);
+    assert.ok(t.length > 3, '状态 ' + s + ' 渲染为空：' + t);
+  }
+});
+
+ok('R7 老产物（完全没有 search 对象）也要说清楚，不能只说「无」', () => {
+  const t = plain(R.fdEvHtml([], 'counter', null));
+  assert.ok(/没有留下记录/.test(t) || /旧版本/.test(t), '应说明是旧产物，实际：' + t);
+});
+
+console.log('\n== 证据命令：模型自述的必须显著区分 ==');
+
+ok('R8 模型自述的命令标「平台未执行」', () => {
+  const t = plain(R.fdEvHtml([{ text: '别处已补', source: 'db/002.sql:8', cmd: 'rg addColumn', output: 'x', origin: 'model' }], 'counter', { state: 'found' }));
+  assert.ok(/模型自述，平台未执行/.test(t), '模型编的命令必须标注，实际：' + t);
+});
+
+ok('R9 agent 真实执行的命令不加警告字样', () => {
+  const t = plain(R.fdEvHtml([{ text: '别处已补', source: 'db/002.sql:8', cmd: 'rg addColumn', output: 'x', origin: 'agent' }], 'counter', { state: 'found' }));
+  assert.ok(/rg addColumn/.test(t));
+  assert.ok(!/平台未执行/.test(t), '真实执行的命令不该被标成未执行');
+});
+
+console.log('\n== ⑧ 审查时间线 ==');
+
+ok('R10 时间线按时间显示，含动作与输出', () => {
+  const tl = [
+    { at: '2026-12-06T02:16:30.000Z', phase: 'rule', actor: 'rule-engine', action: '平台规则判定', output: 'blocker → major（命中 R2-PREMISE-UNVERIFIED）', ok: true, ms: 12 },
+    { at: '2026-12-06T02:16:31.000Z', phase: 'challenge', actor: 'verifier-agent', action: '询问复核方（本地 agent，可读仓库）', output: '结论 need_confirm', ok: true, ms: 18400 }
+  ];
+  const t = plain(R.fdTimelineHtml(tl));
+  assert.ok(/02:16:30/.test(t), '要显示时刻');
+  assert.ok(/平台规则判定/.test(t));
+  assert.ok(/blocker → major/.test(t), '定级变化要能看到');
+});
+
+ok('R11 时间线里的错误必须显示原文（不能吞）', () => {
+  const tl = [{ at: '2026-12-06T02:16:49.000Z', phase: 'error', actor: 'verifier-agent', action: '询问复核方', ok: false, error: 'ECONNREFUSED 127.0.0.1:8790' }];
+  const t = plain(R.fdTimelineHtml(tl));
+  assert.ok(/ECONNREFUSED/.test(t), '错误原文必须显示，实际：' + t);
+});
+
+ok('R12 没有时间线时说明是旧产物，不伪造内容', () => {
+  const t = plain(R.fdTimelineHtml(null));
+  assert.ok(/没有留下过程记录/.test(t));
+  assert.ok(/旧版本产物/.test(t));
+});
+
+console.log('\n== 面板整体 ==');
+
+ok('R13 面板导航包含「⑧ 审查时间线」，且在最后', () => {
+  const i = SRC.indexOf("['timeline', '⑧ 审查时间线']");
+  assert.ok(i > 0, '导航里没有 ⑧ 审查时间线');
+  const code = SRC.indexOf("['code', '⑦ 相关代码']");
+  assert.ok(code > 0 && code < i, '⑧ 应排在 ⑦ 之后（详情最后）');
+});
+
+ok('R14 有降级横幅（agent 不可用时提示「未执行仓库取证」）', () => {
+  assert.ok(/本次复核未执行仓库取证/.test(SRC), '缺少降级横幅');
+  assert.ok(/证据强度有限/.test(SRC), '要说明证据强度，否则用户会当成完整结论');
+});
+
+ok('R15 「实际执行的命令」这个说法只在 origin=agent 时出现', () => {
+  assert.ok(/复核方实际执行的只读命令/.test(SRC), '缺少真实命令的展示');
+  assert.ok(/模型自述的命令（平台未执行/.test(SRC), '缺少模型自述命令的区分展示');
+  assert.ok(/本次复核未执行命令/.test(SRC), '没有命令时也要说清楚，不能什么都不显示');
+});
+
+ok('R16 ⑤ 前提清单区分「已复核但没有前提」与「未复核」', () => {
+  assert.ok(/不依赖文件之外的事实/.test(SRC), '缺少「复核了但没有前提」的说法');
+  assert.ok(/还没有经过复核/.test(SRC), '缺少「未复核」的说法');
+});
+
+console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
+process.exit(fail ? 1 : 0);

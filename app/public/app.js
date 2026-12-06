@@ -8705,15 +8705,75 @@
       return r && r.lines ? r : null;
     } catch (e) { return { error: e.message || String(e) }; }
   }
-  function fdEvHtml(evs, kind) {
-    if (!evs || !evs.length) return '<div class="fd-empty">（无）</div>';
-    return evs.map(x => {
+  // v2.27：③④ 从「证据数组渲染器」改成「状态 + 证据渲染器」。
+  // 用户原话：只写个「(无)」，不知道是报错还是啥。
+  // 现在六态各自有明确措辞，并且「查过没找到」会把它搜过什么一并摊开。
+  const FD_SEARCH_TEXT = {
+    searched_none: ['已搜索，未找到', '搜过了，这次没有找到能支持/推翻这条结论的证据'],
+    not_attempted: ['未执行', '本次复核没有做这一步（不代表查过没找到）'],
+    not_applicable: ['不适用', '这条结论不需要这一类证据'],
+    tool_error: ['搜索失败', '尝试过，但执行出错了'],
+    blocked: ['无法执行', '受平台能力边界限制，做不到这一步'],
+    found: ['已找到证据', '']
+  };
+  function fdSearchStateHtml(search) {
+    if (!search || !search.state) {
+      return '<div class="fd-empty">（这一节没有留下状态记录 —— 可能是旧版本产物）</div>';
+    }
+    const meta = FD_SEARCH_TEXT[search.state] || ['未知状态', ''];
+    const bad = search.state === 'tool_error' || search.state === 'blocked';
+    const color = bad ? ' style="color:var(--sev-minor)"' : '';
+    let html = `<div class="fd-ev"><div class="fd-ev-t"${color}><b>${esc(meta[0])}</b>` +
+      (search.why ? '：' + esc(search.why) : (meta[1] ? '：' + esc(meta[1]) : '')) + '</div>';
+    if (search.state === 'searched_none' && search.queries && search.queries.length) {
+      html += '<div class="fd-ev-src">查过的范围：' +
+        search.queries.map(q => esc(q.pattern || '') + (q.scope ? ' @ ' + esc(q.scope) : '')).join('；') + '</div>';
+    }
+    return html + '</div>';
+  }
+  function fdEvHtml(evs, kind, search) {
+    const list = Array.isArray(evs) ? evs : [];
+    // 有证据就正常渲染证据；状态说明放在最前面（让「找到了几条」与「怎么找的」同时可见）
+    const head = search ? fdSearchStateHtml(search) : '';
+    if (!list.length) {
+      return head || '<div class="fd-empty">（这一节没有留下记录）</div>';
+    }
+    return head + list.map(x => {
       const src = x.source ? `<div class="fd-ev-src">${esc(x.source)}</div>` : '';
-      // 命令与输出都要显示：只给输出，用户不知道这条输出是怎么来的（也就没法复核）
-      const cmd = x.cmd ? `<div class="fd-cmd" style="margin-bottom:4px">$ ${esc(x.cmd)}</div>` : '';
+      // v2.27：命令必须标来源。origin='model' 的是模型自述，平台没执行过，不能冒充「实际执行」。
+      const isReal = x.origin === 'agent';
+      const cmd = x.cmd ? `<div class="fd-cmd" style="margin-bottom:4px">$ ${esc(x.cmd)}` +
+        (isReal ? '' : '<span style="color:var(--sev-minor)"> （模型自述，平台未执行）</span>') + '</div>' : '';
       const out = x.output ? `<div class="fd-cmd">${esc(x.output)}</div>` : '';
       return `<div class="fd-ev"><div class="fd-ev-t">${esc(x.text || '')}</div>${src}${cmd}${out}` +
         (x.source ? `<div style="margin-top:6px"><button class="mini" data-fd-open="${esc(JSON.stringify({ path: x.source.split(':')[0], line: Number((x.source.split(':')[1] || '').replace(/\\D/g, '')) || 1 }))}">打开原文</button></div>` : '') +
+        '</div>';
+    }).join('');
+  }
+
+  // v2.27：⑧ 审查时间线 —— 只追加、按时间，每步「做了什么 / 输出什么 / 结论是什么」，
+  // 报错也照实显示（用户要能看出是「查了没问题」还是「根本没查」还是「报错」）。
+  const FD_PHASE_LABEL = {
+    rule: ['⚙', '平台规则判定'], challenge: ['🤖', '询问复核方'], arbitrate: ['⚖', '仲裁复核'],
+    normalize: ['🔧', '结果归一'], fallback: ['⚠', '降级'], error: ['❌', '出错']
+  };
+  function fdTimelineHtml(tl) {
+    if (!Array.isArray(tl) || !tl.length) {
+      return '<div class="fd-empty">本次复核没有留下过程记录（旧版本产物或未复核）</div>';
+    }
+    return tl.map(s => {
+      const meta = FD_PHASE_LABEL[s.phase] || ['·', s.phase || '步骤'];
+      const failed = s.ok === false || !!s.error;
+      const t = String(s.at || '');
+      const hm = t.length >= 19 ? t.slice(11, 19) : t;
+      const dur = s.ms ? (s.ms >= 1000 ? (s.ms / 1000).toFixed(1) + 's' : s.ms + 'ms') : '';
+      const actor = s.actor && s.actor !== 'platform' ? `（${esc(s.actor)}）` : '';
+      return `<div class="fd-ev"${failed ? ' style="border-left:3px solid var(--sev-minor);padding-left:8px"' : ''}>` +
+        `<div class="fd-ev-t"><b>${esc(hm)}</b> ${meta[0]} ${esc(meta[1])}${actor}` +
+        (dur ? `<span class="fd-ev-src" style="display:inline;margin-left:8px">${esc(dur)}</span>` : '') + '</div>' +
+        (s.action && s.action !== meta[1] ? `<div class="fd-ev-src">${esc(s.action)}</div>` : '') +
+        (s.output ? `<div class="fd-ev-src">→ ${esc(s.output)}</div>` : '') +
+        (failed && s.error ? `<div class="fd-ev-src" style="color:var(--sev-blocker)">错误：${esc(s.error)}</div>` : '') +
         '</div>';
     }).join('');
   }
@@ -8904,7 +8964,8 @@
     const v = f.verification || null;
     const navItems = [
       ['concl', '① 结论'], ['facts', '② 原始依据'], ['counter', '③ 反例搜索'], ['support', '④ 复现证据'],
-      ['premise', '⑤ 前提清单'], ['judge', '⑥ 判定理由'], ['code', '⑦ 相关代码']
+      ['premise', '⑤ 前提清单'], ['judge', '⑥ 判定理由'], ['code', '⑦ 相关代码'],
+      ['timeline', '⑧ 审查时间线']
     ];
     $('fdNav').innerHTML = navItems.map(([k, t], i) => `<button data-fd-go="${k}" class="${i === 0 ? 'on' : ''}">${t}</button>`).join('');
     $('fdNav').querySelectorAll('button').forEach(b => {
@@ -8915,7 +8976,16 @@
       });
     });
     const main = $('fdMain');
+    // v2.27：降级横幅 —— 让用户一眼看出「这次的证据强度有限」
+    const degradeBanner = (v && v.degraded)
+      ? '<div class="fd-ev" style="border-left:3px solid var(--sev-minor);padding-left:8px;margin-bottom:10px">' +
+        '<div class="fd-ev-t" style="color:var(--sev-minor)"><b>⚠ 本次复核未执行仓库取证</b></div>' +
+        '<div class="fd-ev-src">' + esc(v.degraded.from || 'agent') + ' 不可用，已降级为' + esc(v.degraded.to || 'model') +
+        '直连。以下为**逻辑审阅意见**，证据强度有限' +
+        (v.degraded.why ? '（' + esc(v.degraded.why) + '）' : '') + '。</div></div>'
+      : '';
     main.innerHTML =
+      degradeBanner +
       `<section class="fd-sec" id="fd-concl"><h4>① 结论</h4>` +
         `<div class="fd-ev"><div class="fd-ev-t">${esc(f.description || '（无说明）')}</div>` +
         (v && v.note ? `<div class="fd-ev-src">复核结论：${esc(v.note)}</div>` : '') + `</div></section>` +
@@ -8924,21 +8994,58 @@
           (/…$/.test(f.evidence) ? '<div class="fd-ev-note">依据超长，已截断（悬停可看全部）</div>' : '') + '</div>' : '<div class="fd-empty">（没有写依据 —— 这本身值得警惕）</div>') +
         (f.suggestion ? `<div class="fd-ev"><div class="fd-ev-t"><b>建议：</b>${esc(f.suggestion)}</div></div>` : '') + `</section>` +
       `<section class="fd-sec" id="fd-counter"><h4>③ 反例搜索 <span class="fd-badge">能推翻它的证据</span></h4>` +
-        fdEvHtml(v && v.counter, 'counter') + `</section>` +
+        fdEvHtml(v && v.counter, 'counter', v && v.counterSearch) + `</section>` +
       `<section class="fd-sec" id="fd-support"><h4>④ 复现证据 <span class="fd-badge">能证实它的证据</span></h4>` +
-        fdEvHtml(v && v.support, 'support') + `</section>` +
+        fdEvHtml(v && v.support, 'support', v && v.supportSearch) + `</section>` +
       `<section class="fd-sec" id="fd-premise"><h4>⑤ 前提清单 <span class="fd-badge">结论依赖的文件之外的事实</span></h4>` +
         ((v && v.premises && v.premises.length) ? v.premises.map(p =>
           `<div class="fd-ev"><div class="fd-ev-t">${p.verified ? '✓' : '✗'} ${esc(p.text)}</div>` +
           (p.how ? `<div class="fd-ev-src">${esc(p.how)}</div>` : '') +
           (p.verified ? '' : '<div class="fd-ev-src" style="color:var(--sev-minor)">未验证 → 因此最高只给 major</div>') + '</div>').join('')
-          : '<div class="fd-empty">（未复核，没有前提清单）</div>') + `</section>` +
-      `<section class="fd-sec" id="fd-judge"><h4>⑥ 判定理由</h4>` +
-        `<div class="fd-ev"><div class="fd-ev-t">${v ? esc(v.rule || '—') + (v.ms ? '（' + v.ms + 'ms）' : '') : '未复核'}</div>` +
-        (v && v.error ? `<div class="fd-ev-src" style="color:var(--sev-blocker)">${esc(v.error)}</div>` : '') +
-        (v && v.commands && v.commands.length ? `<div class="fd-ev-src">实际执行的命令：${v.commands.map(c => esc(c.cmd)).join(' ； ')}</div>` : '') +
-        `</div></section>` +
-      `<section class="fd-sec" id="fd-code"><h4>⑦ 相关代码 <span class="fd-badge">只读</span></h4><div id="fd-code-box" class="fd-empty">加载中…</div></section>`;
+          // v2.27：区分「复核了、但没有前提」与「压根没复核」—— 原来是同一句话，分不清是哪种
+          : (v
+              ? '<div class="fd-empty">已复核：这条结论不依赖文件之外的事实（没有需要列出的前提）</div>'
+              : '<div class="fd-empty">未复核：这条发现还没有经过复核，所以没有前提清单</div>')) + `</section>` +
+      `<section class="fd-sec" id="fd-judge"><h4>⑥ 判定理由 <span class="fd-badge">为什么是这个等级</span></h4>` +
+        (() => {
+          // v2.27：定级依据 —— 原始等级 → 最终等级、命中规则、效果。
+          // 用 severityDecision 的结构化记录；老产物没有就退回原来的一句话。
+          const sd = v && v.severityDecision;
+          const ot = v ? esc(v.originalSeverity || '—') : '—';
+          const ft = v ? esc(v.finalSeverity || '—') : '—';
+          const effectText = { keep: '维持原等级', cap_at_major: '最高封顶 major', downgrade_one: '降一档', downgraded: '已降级', capped: '已封顶' };
+          let h = '';
+          if (v) {
+            h += `<div class="fd-ev"><div class="fd-ev-t"><b>${ot} → ${ft}</b>` +
+              (v.rule ? `　<span class="fd-ev-src" style="display:inline">规则 ${esc(v.rule)}</span>` : '') +
+              (v.ms ? `　<span class="fd-ev-src" style="display:inline">${v.ms}ms</span>` : '') + '</div>';
+            if (sd && Array.isArray(sd.reasons) && sd.reasons.length) {
+              h += sd.reasons.map(r =>
+                `<div class="fd-ev-src">· ${esc(r.detail || r.rule || '')}` +
+                (r.effect ? `（${esc(effectText[r.effect] || r.effect)}）` : '') + '</div>').join('');
+            }
+            h += '</div>';
+          } else {
+            h += '<div class="fd-ev"><div class="fd-ev-t">未复核</div></div>';
+          }
+          if (v && v.error) h += `<div class="fd-ev-src" style="color:var(--sev-blocker)">${esc(v.error)}</div>`;
+          // 命令必须标来源：只有 origin='agent' 才是平台经 agent 真实执行的
+          const realCmds = (v && Array.isArray(v.commands)) ? v.commands.filter(c => c.origin === 'agent') : [];
+          const modelCmds = (v && Array.isArray(v.commands)) ? v.commands.filter(c => c.origin !== 'agent') : [];
+          if (realCmds.length) {
+            h += `<div class="fd-ev-src">复核方实际执行的只读命令：${realCmds.map(c => esc(c.cmd)).join(' ； ')}</div>`;
+          } else {
+            h += '<div class="fd-ev-src">本次复核未执行命令（能力边界：平台只读、不编译、不执行）</div>';
+          }
+          if (modelCmds.length) {
+            h += `<div class="fd-ev-src" style="color:var(--sev-minor)">模型自述的命令（平台未执行，请自行核实）：` +
+              modelCmds.map(c => esc(c.cmd)).join(' ； ') + '</div>';
+          }
+          return h;
+        })() + `</section>` +
+      `<section class="fd-sec" id="fd-code"><h4>⑦ 相关代码 <span class="fd-badge">只读</span></h4><div id="fd-code-box" class="fd-empty">加载中…</div></section>` +
+      `<section class="fd-sec" id="fd-timeline"><h4>⑧ 审查时间线 <span class="fd-badge">只追加 · 按时间</span></h4>` +
+        fdTimelineHtml(v && v.timeline) + `</section>`;
     // 先把面板打开，再异步补代码。反过来（await 完再 openModal）一旦取代码抛错，
     // 面板就永远不显示，用户只看到「点了没反应」——正是要避免的那类体验问题。
     openModal($('fdMask'));

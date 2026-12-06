@@ -3962,24 +3962,33 @@ function createApi(deps) {
       if (!targets.length) {
         return json(res, 200, { ok: true, verified: 0, skipped: picked.length, note: '没有需要验证的发现（可能都已验证过，或不在此范围）' });
       }
-      // 质疑方：model 走主模型；agent 走本地 agent（不可用则降级 model 并记录，不静默）
+      // 质疑方：model 走主模型；agent 走本地 agent。
+      // v2.27（用户决定）：agent 不可用时**仍给逻辑审阅意见**（不要中断），但必须
+      //   ① 记为降级；② 用正确的能力口径提示词（模型看不到仓库）；③ 不产出任何「命令执行」证据。
+      // 此前这里只 push 一条 warning 就继续用 VERIFY_SYSTEM（内含「你可以读取仓库任意文件」），
+      // 模型于是照抄「我 grep 了…」，前端再把它标成「实际执行的命令」—— 那是伪证据。
       const verifyMod = require('../engine/verify');
       const warnings = [];
+      let usedAgent = false;        // 本次复核是否真的由 agent 执行（决定 realToolExecution）
+      let degradedInfo = null;      // { from, to, why }：真实降级时才有
       const finder = async (prompt) => {
         if (vCfg.type === 'agent') {
           try {
             if (agent && typeof agent.ask === 'function') {
               const r = await agent.ask({ repo, question: prompt, mode: 'verify' });
-              if (r && r.answer) return r.answer;
+              if (r && r.answer) { usedAgent = true; return r.answer; }
               throw new Error((r && r.error) || '本地 agent 没有返回内容');
             }
             throw new Error('本地 agent 未启用（设置里开启「用本地 code agent 解读」并配置桥接）');
           } catch (e) {
-            warnings.push('质疑方 agent 不可用，已降级为模型直连：' + String((e && e.message) || e).slice(0, 160));
+            const why = String((e && e.message) || e).slice(0, 160);
+            degradedInfo = { from: 'agent', to: 'model', why };
+            warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
           }
         }
+        // 模型直连：用「无工具」口径的提示词，明确告诉它看不到仓库
         return llm.llmChat([
-          { role: 'system', content: verifyMod.VERIFY_SYSTEM },
+          { role: 'system', content: verifyMod.buildVerifySystem(false) },
           { role: 'user', content: prompt }
         ]);
       };
@@ -3996,9 +4005,21 @@ function createApi(deps) {
       const out = [];
       for (const t of targets) {
         const ctx = (store.contexts && store.contexts[t.hid]) || {};
+        // 每个 target 单独重置：上一个若降级，不能影响下一个的判定
+        usedAgent = false;
+        degradedInfo = null;
         const v = await verifyMod.verifyOne(
-          { finder, judge: judgeFn, verifierType: vCfg.type, verifierName: vCfg.agent || vCfg.model || '', judgeType: jCfg.type, judgeName: jCfg.model || jCfg.agent || '' },
-          t.f, { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo }, {}
+          {
+            finder, judge: judgeFn,
+            // v2.27：**记实际执行者**，不是配置里"想要"的类型。
+            // 降级后仍标 agent 会让用户以为有仓库取证能力（这是伪证据的另一半）。
+            verifierType: (vCfg.type === 'agent' && usedAgent) ? 'agent' : 'model',
+            verifierName: (vCfg.type === 'agent' && usedAgent) ? (vCfg.agent || '') : (vCfg.model || ''),
+            judgeType: jCfg.type, judgeName: jCfg.model || jCfg.agent || ''
+          },
+          t.f, { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo },
+          // realToolExecution：只有真的经 agent 执行过，模型给的命令才算执行记录
+          { realToolExecution: usedAgent === true, degraded: degradedInfo }
         );
         // 落盘：只改 verification，不动 status（人守门的采纳/驳回不受影响）
         const nf = validateFinding(Object.assign({}, t.f, { verification: v }));

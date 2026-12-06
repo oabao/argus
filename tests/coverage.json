@@ -4344,6 +4344,19 @@
       ]
     },
     {
+      "id": "VF-01",
+      "area": "复核与举证",
+      "title": "复核结果不可伪装：空结果六态 + 命令来源 + 审查时间线",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "用户报：详情面板 ③反例搜索/④复现证据 只写「(无)」，不知道是报错还是没查。更严重的是 agent 失败会静默降级为模型直连，模型自述的 cmd/output 被前端标成「实际执行的命令」——而平台从不执行命令（verify.js 无 execFile/spawn），这是伪证据。修：① 六态(searched_none/not_attempted/not_applicable/blocked/tool_error/found)，空搜索不算搜索、不说明理由不许用 not_applicable/blocked；② realToolExecution=false 时模型命令一律不收；verifierType 记实际执行者；③ 新增⑧审查时间线（只追加、按时间、报错原文可见）；④ severityDecision 记录定级依据（不做评分矩阵，避免伪精确）。",
+      "cases": [
+        "app/test/verify_state_test.js",
+        "app/test/finding_panel_render_test.js"
+      ]
+    },
+    {
       "id": "TS-02",
       "area": "任务状态管理",
       "title": "完成判定：8 个充分条件 + 第六章流程（3.3 / 铁律 11、12、13）",

@@ -15,26 +15,52 @@
 //   judge:  async (payload) => verdict            —— 可选；不给则纯规则判定
 'use strict';
 
-const VERIFY_SYSTEM =
-  '你是一名**独立的复核者**，职责是判断别人报的代码问题是否成立。你没有见过原判断者的推理过程，' +
-  '也不需要维护它的结论：你的唯一标准是证据。\n' +
-  '【取证范围】你可以读取仓库里的任意文件，包括本次没有改动、以及被「跳过目录/跳过非代码」过滤掉的文件' +
-  '（过滤只用于少生成说明，不限制你能看什么）。改动只是入口，不是检查范围。\n' +
-  '【双向举证，缺一不可】\n' +
-  'A. 反例（counter）：能推翻这条结论的证据。特别地，如果原结论是「缺失 / 没有 / 不一致 / 未注册 / 没被清理」，' +
-  '你必须先在仓库里搜索「别处是否已经做了这件事」（同目录同前缀的迁移、兄弟模块、配置默认值、路由权限表）；' +
-  '找到就写进 counter，并给出可执行的命令与输出片段。\n' +
-  'B. 支持（support）：能证实这条结论的证据，同样要给命令与输出。\n' +
-  '【前提清单】列出这条结论文本之外必须成立的事实（例如「该迁移会单独执行」「后续迁移不会补列」），' +
-  '逐条标 verified=true/false，并写你怎么验证的（命令或文件:行号）。\n' +
-  '【禁止】不许编造文件、行号、命令输出；没有证据就写空数组，并把 status 写成 need_confirm。\n' +
-  '【输出】严格 JSON，不要 markdown 围栏，不要多余文字：\n' +
-  '{"status":"confirmed|refuted|need_confirm","note":"一句话结论（≤80字）",' +
-  '"facts":[{"text":"...","source":"路径:行号"}],' +
-  '"premises":[{"text":"...","verified":true,"how":"grep ..."}],' +
-  '"counter":[{"text":"...","source":"路径:行号","cmd":"...","output":"..."}],' +
-  '"support":[{"text":"...","source":"路径:行号","cmd":"...","output":"..."}],' +
-  '"commands":[{"cmd":"...","ok":true,"output":"..."}]}';
+// v2.27：**能力边界必须按真实情况说**。
+// 此前这里无条件写「你可以读取仓库里的任意文件」—— 对**模型直连**（没有工具）来说这是假的，
+// 模型只能看到 prompt，却会照抄「我读了 X 文件」，产生伪证据。
+// 这与 explainer.js 已修过的是同一类错误（契约第一章：不得声称未具备的能力）。
+// 现在按 hasTools 分两种口径，模型直连明确告诉它：你看不到仓库，只能做逻辑审阅。
+function buildVerifySystem(hasTools) {
+  const scope = hasTools
+    ? '【取证范围】你可以通过只读工具（Read/Grep/Glob/rg/git log|diff|show）读取仓库里的任意文件，' +
+      '包括本次没有改动、以及被「跳过目录/跳过非代码」过滤掉的文件（过滤只用于少生成说明，不限制你能看什么）。' +
+      '改动只是入口，不是检查范围。**你给出的每条 path:line 都必须是工具真实返回的**。\n'
+    : '【取证范围】**你没有仓库访问能力**：你只能看到下面提供的改动片段，看不到其它文件，也无法执行命令。' +
+      '因此你**不得**声称「我检查了某文件」「grep 结果如下」这类你并未真正做过的事。' +
+      '你只能基于眼前的片段做**逻辑审阅**：指出推理上的缺口、需要什么证据才能定论。\n' +
+      '【能力边界】平台不编译、不执行、不跑测试。任何「能否编译 / 测试是否通过 / 运行时如何」的问题，' +
+      '你只能给出「源码必要条件 + 条件句（如果 X 成立，则会 Y）」，不得下运行时结论。\n';
+  return '你是一名**独立的复核者**，职责是判断别人报的代码问题是否成立。你没有见过原判断者的推理过程，' +
+    '也不需要维护它的结论：你的唯一标准是证据。\n' + scope +
+    '【双向举证，缺一不可】\n' +
+    'A. 反例（counter）：能推翻这条结论的证据。特别地，如果原结论是「缺失 / 没有 / 不一致 / 未注册 / 没被清理」，' +
+    '你必须先搜索「别处是否已经做了这件事」（同目录同前缀的迁移、兄弟模块、配置默认值、路由权限表）；' +
+    '找到就写进 counter。\n' +
+    'B. 支持（support）：能证实这条结论的证据。\n' +
+    '【每一节都必须给出状态，不许只留空数组】\n' +
+    'counterSearch / supportSearch 各给一个对象：\n' +
+    '  state = "found"          找到了证据（counter/support 里要有条目）\n' +
+    '  state = "searched_none"  查过了、没找到 —— **必须**附 queries（至少一条 {pattern, scope}）\n' +
+    '  state = "not_applicable" 这条结论不需要这类证据 —— **必须**写 why\n' +
+    '  state = "blocked"        想做但受能力边界阻塞 —— **必须**写 why（例如：需要运行时信息，平台不执行）\n' +
+    '  state = "not_attempted"  本次没有做这一步\n' +
+    '  state = "tool_error"     尝试了但工具失败 —— 写 why（失败原因）\n' +
+    '规则：**空数组不是答案**。「没查到」和「没查」和「查失败」必须分开说清楚。\n' +
+    '【前提清单】列出这条结论文本之外必须成立的事实（例如「该迁移会单独执行」「后续迁移不会补列」），' +
+    '逐条标 verified=true/false，并写你怎么验证的（命令或文件:行号）。\n' +
+    '【禁止】不许编造文件、行号、命令输出。\n' +
+    '【输出】严格 JSON，不要 markdown 围栏，不要多余文字：\n' +
+    '{"status":"confirmed|refuted|need_confirm","note":"一句话结论（≤80字）",' +
+    '"facts":[{"text":"...","source":"路径:行号"}],' +
+    '"premises":[{"text":"...","verified":true,"how":"grep ..."}],' +
+    '"counter":[{"text":"...","source":"路径:行号"}],' +
+    '"support":[{"text":"...","source":"路径:行号"}],' +
+    '"counterSearch":{"state":"searched_none","why":"...","queries":[{"pattern":"...","scope":"..."}]},' +
+    '"supportSearch":{"state":"...","why":"...","queries":[...]}}';
+}
+
+// 兼容旧调用点：默认按「无工具」口径（安全默认 —— 宁可少承诺能力）
+const VERIFY_SYSTEM = buildVerifySystem(false);
 
 // 只给质疑方「够用且中立」的上下文：文件路径 + 该文件改动 + 这条发现的原文。
 // 刻意不含：原判断的推理链、其它发现的结论、历史对话。
@@ -72,24 +98,64 @@ function arr(v, max) {
 }
 function str(v, n) { return String(v == null ? '' : v).slice(0, n); }
 
+// ---- v2.27：空结果必须能区分「查了没找到 / 没查 / 查失败 / 不适用 / 能力边界」 ----
+// 用户原话：只写个「(无)」，不知道是报错还是啥。
+const SEARCH_STATES = ['found', 'searched_none', 'not_applicable', 'blocked', 'not_attempted', 'tool_error'];
+
+// 把模型给的 search 对象 + 实际证据，**确定性地**算出一个最终状态。
+// 关键：不相信模型的自觉，用证据数组反推。
+//   - 有证据条目           → found（哪怕模型说 searched_none，证据才是事实）
+//   - 无条目 + 模型说 found → 降为 searched_none（声称找到却没给出东西）
+//   - 无条目 + searched_none 但 queries 为空 → not_attempted（空搜索不算搜索）
+//   - 无条目 + 没给状态     → not_attempted（默认不假装查过）
+function resolveSearchState(rawSearch, evidenceList) {
+  const n = Array.isArray(evidenceList) ? evidenceList.length : 0;
+  if (n > 0) return { state: 'found', why: str(rawSearch && rawSearch.why, 300), queries: [] };
+  const s = rawSearch && typeof rawSearch === 'object' ? rawSearch : {};
+  let state = SEARCH_STATES.includes(String(s.state)) ? String(s.state) : 'not_attempted';
+  const queries = arr(s.queries, 10).map(q => ({
+    pattern: str(q && q.pattern, 120),
+    scope: str(q && q.scope, 120)
+  })).filter(q => q.pattern || q.scope);
+  const why = str(s.why, 300);
+  if (state === 'found') state = 'searched_none';              // 声称找到但没东西
+  if (state === 'searched_none' && !queries.length) state = 'not_attempted';   // 空搜索不算搜索
+  if ((state === 'not_applicable' || state === 'blocked' || state === 'tool_error') && !why) {
+    state = 'not_attempted';                                   // 不说明理由就不许用这几种
+  }
+  return { state, why, queries };
+}
+
 // 把模型输出规范成稳定的 verification 结构（字段齐全，便于 UI 直接渲染）
-function normalizeVerdict(raw) {
+// opts.realToolExecution：调用方是否真的具备工具执行能力（agent=true / 模型直连=false）
+//   —— 决定 commands 的 origin，**绝不让模型自述的命令被当成平台执行记录**
+function normalizeVerdict(raw, opts) {
   if (!raw || typeof raw !== 'object') return null;
+  const o = opts || {};
+  const realTool = o.realToolExecution === true;
   const status = ['confirmed', 'refuted', 'need_confirm'].includes(String(raw.status)) ? String(raw.status) : 'need_confirm';
   const mapEv = (list) => arr(list, 8).map(x => ({
     text: str(x.text, 300),
     source: str(x.source, 200),
-    cmd: str(x.cmd, 300),
-    output: str(x.output, 1200)
+    // 没有真实工具执行时，模型给的 cmd/output 一概丢弃 —— 它们不是平台的执行记录
+    cmd: realTool ? str(x.cmd, 300) : '',
+    output: realTool ? str(x.output, 1200) : ''
   })).filter(x => x.text || x.source);
+  const counter = mapEv(raw.counter);
+  const support = mapEv(raw.support);
   return {
     status,
     note: str(raw.note, 200),
     facts: arr(raw.facts, 10).map(x => ({ text: str(x.text, 300), source: str(x.source, 200) })).filter(x => x.text),
     premises: arr(raw.premises, 10).map(x => ({ text: str(x.text, 300), verified: !!x.verified, how: str(x.how, 200) })).filter(x => x.text),
-    counter: mapEv(raw.counter),
-    support: mapEv(raw.support),
-    commands: arr(raw.commands, 12).map(x => ({ cmd: str(x.cmd, 300), ok: x.ok !== false, output: str(x.output, 1200) })).filter(x => x.cmd)
+    counter,
+    support,
+    counterSearch: resolveSearchState(raw.counterSearch, counter),
+    supportSearch: resolveSearchState(raw.supportSearch, support),
+    // origin: 'agent' = 平台经 agent 真实执行的只读命令；'model' = 模型自述（平台未执行）
+    commands: (realTool ? arr(raw.commands, 12).map(x => ({
+      cmd: str(x.cmd, 300), ok: x.ok !== false, output: str(x.output, 1200), origin: 'agent'
+    })).filter(x => x.cmd) : [])
   };
 }
 
@@ -105,73 +171,187 @@ const SEV_ORDER = ['blocker', 'major', 'minor', 'info'];
 function judgeByRule(finding, verdict) {
   const orig = SEV_ORDER.includes(String(finding.severity)) ? String(finding.severity) : 'minor';
   const v = verdict || {};
-  const counterHit = (v.counter || []).some(x => x && (x.cmd || x.output));
+  // v2.27 注意：反例命中**不能靠 cmd/output 判断**。
+  // 模型直连时我们已把模型自述的 cmd/output 清空（防伪证据），若这里还看 cmd，
+  // 降级后的反例就永远命不中 —— 那等于为了防伪把「能推翻结论的证据」也一起废了。
+  // 正确口径：有反例条目（带 source 或 text）= 命中；命令只是附加说明，不是判据。
+  const counterHit = (v.counter || []).some(x => x && (x.source || x.text));
   const premiseOpen = (v.premises || []).some(p => p && p.verified === false);
   const noEvidence = !(v.counter || []).length && !(v.support || []).length && !(v.facts || []).length;
 
-  let status = 'confirmed', final = orig, rule = 'R4';
+  let status = 'confirmed', final = orig, rule = 'R4', effect = 'keep';
   if (counterHit) {
     // 命中反例：降一档（blocker→major、major→minor、minor→info、info 保持）
     const i = SEV_ORDER.indexOf(orig);
     final = SEV_ORDER[Math.min(SEV_ORDER.length - 1, i + 1)];
-    status = 'refuted'; rule = 'R1-COUNTER-HIT';
+    status = 'refuted'; rule = 'R1-COUNTER-HIT'; effect = 'downgrade_one';
   } else if (premiseOpen) {
     // 前提没验证：不许给 blocker
     final = orig === 'blocker' ? 'major' : orig;
     status = 'need_confirm'; rule = 'R2-PREMISE-UNVERIFIED';
+    effect = orig === 'blocker' ? 'cap_at_major' : 'keep';
   } else if (noEvidence) {
     status = 'unverified'; final = orig; rule = 'R3-NO-EVIDENCE';
   }
-  return { status, originalSeverity: orig, finalSeverity: final, rule };
+  // v2.27：定级**决策记录**（用户要「为啥当前这个等级、定级依据是啥」）。
+  // 刻意不做「严重度 × 证据强度」评分矩阵 —— 证据条数不等于证据质量，
+  // 一条关键反例比十条支持更重要，把它数值化只会产生伪精确。
+  // 这里只记录：原始等级 → 最终等级、命中哪条规则、规则效果、对应哪个缺口。
+  const severityDecision = {
+    original: orig,
+    final,
+    decision: final === orig ? 'keep' : (effect === 'cap_at_major' ? 'capped' : 'downgraded'),
+    reasons: []
+  };
+  if (rule === 'R1-COUNTER-HIT') {
+    severityDecision.reasons.push({ rule, effect: 'downgrade_one', detail: '反例证据命中：这条结论被推翻，等级降一档' });
+  } else if (rule === 'R2-PREMISE-UNVERIFIED') {
+    const open = (v.premises || []).filter(p => p && p.verified === false);
+    severityDecision.reasons.push({
+      rule, effect, premise: open[0] ? open[0].text : '', state: 'unverified',
+      detail: '有前提未验证（' + (open[0] ? open[0].text : '见前提清单') + '）' + (effect === 'cap_at_major' ? '，因此最高只给 major' : '')
+    });
+  } else if (rule === 'R3-NO-EVIDENCE') {
+    severityDecision.reasons.push({ rule, effect: 'keep', detail: '双向证据都为空，结论未经验证（等级未调整不等于已证实）' });
+  } else {
+    severityDecision.reasons.push({ rule, effect: 'keep', detail: '有支持证据且无反例、无未验证前提，维持原等级' });
+  }
+  return { status, originalSeverity: orig, finalSeverity: final, rule, severityDecision };
 }
 
 // 单条验证：调 finder 取证 → 规范化 → 规则判定（可选再交给 judge 复核）
 // 返回的对象直接挂到 finding.verification 上，UI 照它渲染。
+//
+// v2.27「审查时间线」：整个过程**逐步留痕**，只追加不修改。
+// 用户要能按时间看：这一步做了什么、输入输出是什么、结论是什么、报错了原件是什么。
 async function verifyOne(deps, finding, ctx, opts) {
   const d = deps || {};
   const o = opts || {};
   const started = Date.now();
+  const realTool = o.realToolExecution === true;
+  // 时间线只追加：所有步骤都往这里 push，谁也不回头改前面的条目
+  const timeline = [];
+  const say = (step) => {
+    timeline.push(Object.assign({ at: new Date().toISOString(), ok: true }, step));
+    return timeline[timeline.length - 1];
+  };
   const base = {
     verifier: { type: d.verifierType || 'model', name: d.verifierName || '' },
     originalSeverity: String(finding.severity || ''),
     finalSeverity: String(finding.severity || ''),
     status: 'unverified',
-    verifiedAt: new Date().toISOString()
+    verifiedAt: new Date().toISOString(),
+    degraded: o.degraded || null,
+    timeline
   };
+  // 降级必须先说：它决定了后面所有证据的可信度
+  if (o.degraded) {
+    say({
+      phase: 'fallback', actor: 'platform', ok: true,
+      action: '复核方降级：' + String(o.degraded.from || 'agent') + ' 不可用 → 改用' + String(o.degraded.to || 'model') + '直连',
+      output: '本次未做仓库取证，只能给逻辑审阅意见',
+      error: String(o.degraded.why || '')
+    });
+  }
   let verdict = null;
   try {
+    const sys = buildVerifySystem(realTool);
     const prompt = buildChallengePrompt(finding, ctx);
-    const raw = await d.finder(VERIFY_SYSTEM + '\n\n' + prompt, { signal: o.signal });
-    verdict = normalizeVerdict(extractJson(raw));
+    const t1 = Date.now();
+    const raw = await d.finder(sys + '\n\n' + prompt, { signal: o.signal });
+    const msCall = Date.now() - t1;
+    const parsed = extractJson(raw);
+    verdict = normalizeVerdict(parsed, { realToolExecution: realTool });
     if (!verdict) {
+      say({
+        phase: 'error', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: false, ms: msCall,
+        action: '询问复核方（' + (realTool ? '本地 agent' : '模型直连') + '）',
+        error: '输出不是合法 JSON，无法解析',
+        output: str(raw, 300)
+      });
       return Object.assign(base, {
         status: 'unverified',
         rule: 'R0-PARSE-FAIL',
         error: '复核方输出不是合法 JSON（已忽略，结论保持原级别）',
+        counterSearch: { state: 'not_attempted', why: '复核方输出无法解析', queries: [] },
+        supportSearch: { state: 'not_attempted', why: '复核方输出无法解析', queries: [] },
         ms: Date.now() - started
       });
     }
+    say({
+      phase: 'challenge', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: true, ms: msCall,
+      action: '询问复核方（' + (realTool ? '本地 agent，可读仓库' : '模型直连，不可读仓库') + '）',
+      input: '被质疑问题：' + str(finding.title, 80),
+      output: '结论 ' + verdict.status + (verdict.note ? '：' + verdict.note : ''),
+      verdict: verdict.status
+    });
   } catch (e) {
+    const msg = String((e && e.message) || e).slice(0, 300);
+    say({
+      phase: 'error', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: false,
+      action: '询问复核方', error: msg, verdict: 'failed'
+    });
     return Object.assign(base, {
       status: 'unverified',
       rule: 'R0-FINDER-ERROR',
-      error: String((e && e.message) || e).slice(0, 300),
+      error: msg,
+      counterSearch: { state: 'tool_error', why: '复核方调用失败：' + msg, queries: [] },
+      supportSearch: { state: 'tool_error', why: '复核方调用失败：' + msg, queries: [] },
       ms: Date.now() - started
     });
   }
 
   const judged = judgeByRule(finding, verdict);
+  say({
+    phase: 'rule', actor: 'rule-engine', ok: true,
+    action: '平台规则判定',
+    input: '原始等级 ' + judged.originalSeverity + '；反例 ' + (verdict.counter || []).length +
+      ' 条、支持 ' + (verdict.support || []).length + ' 条、未验证前提 ' +
+      (verdict.premises || []).filter(p => p && p.verified === false).length + ' 条',
+    output: judged.originalSeverity + ' → ' + judged.finalSeverity + '（命中 ' + judged.rule + '）',
+    verdict: judged.rule
+  });
+  // 归一化结果如实记一笔：六态是这轮的关键产物，用户要能看到「为什么这里是(无)」
+  say({
+    phase: 'normalize', actor: 'platform', ok: true,
+    action: '汇总反例/支持搜索状态',
+    output: '反例搜索：' + verdict.counterSearch.state +
+      (verdict.counterSearch.why ? '（' + verdict.counterSearch.why + '）' : '') +
+      '；复现证据：' + verdict.supportSearch.state +
+      (verdict.supportSearch.why ? '（' + verdict.supportSearch.why + '）' : ''),
+    verdict: verdict.counterSearch.state + '/' + verdict.supportSearch.state
+  });
+
   // 可选：judge 复核（模型/agent）。它只能**维持或降级**，不能凭空升回 blocker ——
   // 避免"仲裁者一句我觉得很严重"把规则已经降下来的又提回去。
   if (typeof d.judge === 'function') {
+    const t2 = Date.now();
     try {
       const j = await d.judge({ finding, verdict, judged });
+      const msJ = Date.now() - t2;
       if (j && j.finalSeverity && SEV_ORDER.indexOf(j.finalSeverity) >= SEV_ORDER.indexOf(judged.finalSeverity)) {
+        const before = judged.finalSeverity;
         judged.finalSeverity = j.finalSeverity;
         if (j.status) judged.status = j.status;
         judged.rule = 'JUDGE-' + String(j.reason || 'model').slice(0, 40);
+        say({
+          phase: 'arbitrate', actor: 'judge-model', ok: true, ms: msJ,
+          action: '仲裁者复核', output: before + ' → ' + j.finalSeverity + '（' + (j.reason || '模型判断') + '）',
+          verdict: j.status || ''
+        });
+      } else {
+        say({
+          phase: 'arbitrate', actor: 'judge-model', ok: true, ms: msJ,
+          action: '仲裁者复核', output: '维持规则判定（' + judged.finalSeverity + '）', verdict: 'kept'
+        });
       }
-    } catch (e) { /* silent-ok: 仲裁失败保留规则判定，不因仲裁故障丢结果 */ }
+    } catch (e) {
+      say({
+        phase: 'error', actor: 'judge-model', ok: false, ms: Date.now() - t2,
+        action: '仲裁者复核', error: String((e && e.message) || e).slice(0, 300), verdict: 'failed'
+      });
+      /* silent-ok: 仲裁失败保留规则判定，不因仲裁故障丢结果（已记入时间线） */
+    }
   }
 
   return Object.assign(base, verdict, judged, {
@@ -180,4 +360,7 @@ async function verifyOne(deps, finding, ctx, opts) {
   });
 }
 
-module.exports = { VERIFY_SYSTEM, buildChallengePrompt, normalizeVerdict, judgeByRule, verifyOne, extractJson, SEV_ORDER };
+module.exports = {
+  VERIFY_SYSTEM, buildVerifySystem, buildChallengePrompt, normalizeVerdict,
+  resolveSearchState, judgeByRule, verifyOne, extractJson, SEV_ORDER, SEARCH_STATES
+};
