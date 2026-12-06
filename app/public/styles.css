@@ -422,6 +422,11 @@ table.diff { width: 100%; border-collapse: collapse; font-family: Menlo, Consola
 .diff-wrap { overflow-x: auto; }
 table.diff td { vertical-align: top; }
 tr.hunk-head td { background: var(--primary-soft); color: var(--primary); padding: 4px 10px; white-space: nowrap; }
+/* v2.28：从总览页「走读步骤」跳进来时，短暂高亮目标那一处改动。
+   为什么要闪一下：用户从另一个窗口跳回来，不给他视觉落点，他会怀疑「到底跳没跳」。 */
+@keyframes hunkFlash { 0%,100% { background: var(--primary-soft); } 30% { background: var(--sev-minor-soft); } }
+tr.hunk-head.hunk-flash td { animation: hunkFlash 0.8s ease-in-out 3; }
+@media (prefers-reduced-motion: reduce) { tr.hunk-head.hunk-flash td { animation: none; outline: 2px solid var(--sev-minor); } }
 tr.split-head td {
   background: var(--bg); color: var(--muted); font-family: -apple-system, "PingFang SC", sans-serif;
   font-size: 12px; padding: 3px 10px; text-align: center; border-bottom: 1px solid var(--border);

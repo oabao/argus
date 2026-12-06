@@ -435,12 +435,24 @@ function changeText(m) {
 /* ---------- 中央区 ---------- */
 function renderCenter() {
   const c = $id('center');
+  // v2.28 **修复**：进模块详情时原来直接 return，**从不绑定事件** ——
+  // 于是「走读步骤（点击定位到 Diff）」点了没反应，「回到总览」也点不动
+  // （用户实测：点了走读节点就回不去总览，只能关页面重进）。
+  // 现在两个分支都走 bindCenter()，保证每次重渲染后交互都是活的。
   if (state.moduleSel) {
     const m = V.modules.find(x => x.id === state.moduleSel);
-    if (m) { c.innerHTML = moduleHtml(m); return; }
+    if (m) { c.innerHTML = moduleHtml(m); bindCenter(); return; }
   }
   c.innerHTML = overviewHtml();
+  bindCenter();
+}
+
+// 绑定中央区所有可交互元素（总览与模块详情共用）。
+// 为什么合成一个：原来只有总览分支绑，模块详情分支漏了 —— 这类「新分支忘了绑」的 bug
+// 靠「每个分支各写一份绑定」是防不住的，只能收口到一处。
+function bindCenter() {
   bindOverview();
+  bindSteps();
 }
 
 function overviewHtml() {
@@ -606,6 +618,33 @@ function bindOverview() {
   c.querySelectorAll('[data-start]').forEach(el => el.onclick = () => {
     if (!el.dataset.start) return;
     state.moduleSel = el.dataset.start; renderAll();
+  });
+  // v2.28 **修复**：走读步骤标题写着「点击定位到 Diff」，但 .step[data-hunk] 从来没有绑定 ——
+  // 用户点了「啥反应都没有」（实测截图）。这里补上：回到主页面并滚动到那一处改动。
+  // 为什么用 location.href 而不是 window.open：总览页是独立窗口，用户的心智是「回去看代码」，
+  // 不是再开一个标签页（那样会越点越多标签）。
+}
+
+// v2.28：走读步骤 → 跳到主界面的那一处改动。
+// 标题写着「点击定位到 Diff」就必须真的能跳，否则是骗人（用户实测：点了啥反应都没有）。
+function bindSteps() {
+  const c = $id('center');
+  if (!c) return;
+  c.querySelectorAll('.step[data-hunk]').forEach(el => {
+    if (el.dataset.bound) return;          // 防重复绑定
+    el.dataset.bound = '1';
+    el.setAttribute('role', 'button');
+    el.setAttribute('tabindex', '0');
+    el.title = '点击跳到主界面的这处改动';
+    el.onclick = () => {
+      const hid = el.dataset.hunk;
+      if (!hid || !key) return;
+      // ?hunk= 由主页面 parseDeepLink 解析后滚动并高亮（见 app.js 的 focusHunkFromDeepLink）
+      location.href = '/#/review/' + encodeURIComponent(key) + '?hunk=' + encodeURIComponent(hid);
+    };
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el.click(); }
+    });
   });
 }
 

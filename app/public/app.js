@@ -10850,19 +10850,98 @@
   // 一个 server.js，hash 不需要后端专门路由，刷新不会 404（直接贴进 GitLab 的链接更可靠）。
   const DEEPLINK_RE = /^#\/review\/([0-9a-f]{16})(?:\?(.*))?$/;
 
+  // v2.28：深链定位到某一处改动。锚点是 tr.hunk-head[data-hunk-id]（渲染时就带这个属性）。
+  // 找不到时不静默：给一句人话，用户知道是「这处改动已被删/换了版本」，而不是功能坏了。
+  function focusHunkFromDeepLink(hid) {
+    const id = String(hid || '');
+    if (!id) return;
+    // v2.28：**大 diff 是懒加载的**（首屏只渲染占位块，靠 IntersectionObserver 按需拉取）。
+    // 所以直接找 tr.hunk-head 大概率找不到 —— 目标文件根本还没渲染。
+    // 正确顺序：① 按 hunkId 找到它属于哪个文件 → ② 主动触发那个文件加载 → ③ 再滚动定位。
+    const fileOf = () => {
+      const hs = (state.store && state.store.hunks) || {};
+      const h = hs[id];
+      return h && h.file ? String(h.file) : '';
+    };
+    const tryScroll = (row) => {
+      try { row.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { /* 忽略 */ }
+      row.classList.add('hunk-flash');
+      setTimeout(() => row.classList.remove('hunk-flash'), 2400);
+    };
+    let tries = 0;
+    let loadKicked = false;
+    const tick = () => {
+      const safe = id.replace(/"/g, '');
+      const row = document.querySelector('tr.hunk-head[data-hunk-id="' + safe + '"]');
+      if (row) { tryScroll(row); return; }
+      // 首次没找到：按文件触发懒加载（只做一次，避免反复请求）
+      if (!loadKicked) {
+        loadKicked = true;
+        const fpath = fileOf();
+        const fi = fpath ? (state.files || []).findIndex(f => f && String(f.path) === fpath) : -1;
+        // v2.28：**目标文件可能被「排除目录」隐藏了**（fileVisible 为假 → 根本不渲染）。
+        // 总览页能点它，主界面却看不到 —— 用户会以为跳转失败。
+        // 所以这里自动打开「显示已排除」，把目标真正露出来。
+        // （不静默改用户的偏好：只在这一跳里打开，用户随时可以再点「🙈 隐藏已排除」收回。）
+        if (fpath && typeof isExcludedFile === 'function' && isExcludedFile(fpath) && !state.showExcluded) {
+          try { toggleExcluded(true); } catch (e) { /* 忽略 */ }
+        }
+        if (fi >= 0 && typeof scheduleLoad === 'function') {
+          scheduleLoad(fi);
+          // 把该文件的占位块滚进视野，这样 IntersectionObserver 也会自然触发
+          const box = document.querySelector('#fb-' + fi);
+          if (box) { try { box.scrollIntoView({ behavior: 'auto', block: 'center' }); } catch (e) { /* 忽略 */ } }
+        }
+      }
+      if (++tries < 40) setTimeout(tick, 250);   // 最多等 ~10s（懒加载要发请求）
+      else toast('没找到这处改动（可能已被删除或版本已变）：' + id);
+    };
+    tick();
+  }
+
   function parseDeepLink() {
     const m = DEEPLINK_RE.exec(String(location.hash || ''));
     if (!m) return null;
     const qs = new URLSearchParams(m[2] || '');
-    return { key: m[1], jobs: qs.get('jobs') || '' };
+    // v2.28：新增 hunk 参数 —— 总览页「点击定位到 Diff」靠它把用户带到具体那一处改动
+    return { key: m[1], jobs: qs.get('jobs') || '', hunk: qs.get('hunk') || '' };
   }
 
   async function openDeepLink(link) {
     if (!link || !link.key) return false;
     try {
-      await loadMr(link.key);
+      // v2.28 **修复**：深链原来只会走 loadMr（/api/gitlab/open），而**本地仓库产物**没有 MR，
+      // 于是打不开 —— 页面停在空白（实测 bodyLen 436，连 diff 都没渲染）。
+      // 总览页「走读步骤」跳回来正好踩到这个坑（starrocks 是本地仓库）。
+      // 现在：先判断产物类型；MR 走 loadMr，本地仓库回到「填仓库+分支 → 加载差异」的既有路径。
+      let opened = false;
+      try {
+        await loadMr(link.key);
+        opened = true;
+      } catch (e1) {
+        // 不是 MR（或 MR 已不可用）：尝试按本地仓库恢复
+        const st = await api('/api/store?key=' + encodeURIComponent(link.key)).catch(() => null);
+        // /api/store 直接返回产物本体（顶层就有 repo/base/target），meta 里也有一份
+        const m1 = (st && st.meta) || {};
+        const repo = (st && st.repo) || m1.repo;
+        const base = (st && st.base) || m1.base;
+        const target = (st && st.target) || m1.target;
+        if (!repo || !base || !target || /^gitlab-mr:/.test(String(repo))) throw e1;
+        // 回填输入框再走既有加载路径（不另写一份 diff 加载逻辑，避免两条路径行为不一致）
+        if ($('repoPath')) $('repoPath').value = repo;
+        if ($('baseBranch')) $('baseBranch').value = base;
+        if ($('targetBranch')) $('targetBranch').value = target;
+        state.repo = repo;
+        try { if (typeof setSrc === 'function') setSrc('local', { persist: false }); } catch (e) { /* 忽略 */ }
+        await loadDiff();
+        opened = true;
+      }
+      if (!opened) return false;
       // 任务进度框按 key 自己会接回来（resumeJobs）；这里只负责把「那次任务」滚到可见处
       if (link.jobs) resumeJobs();
+      // v2.28：带 hunk 就滚到那一处并短暂高亮 —— 总览页的「走读步骤」靠这个落地。
+      // 放在 diff 渲染之后：那时候才有可定位的 DOM。
+      if (link.hunk) focusHunkFromDeepLink(link.hunk);
       return true;
     } catch (e) {
       // 产物被删 / 换了数据目录：给一句人话 + 回首页，而不是白屏

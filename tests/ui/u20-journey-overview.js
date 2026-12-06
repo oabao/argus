@@ -182,6 +182,22 @@ function buildStore() {
     await page.click('#btnTheme');
 
     await R.checkAsync('页面运行期间没有 JS 报错', errs.length === 0, errs.join(' | '));
+
+    // v2.28：走读步骤「点击定位到 Diff」必须真的能跳。
+    // 用户报障：标题写着能定位，点了啥反应都没有。
+    // 根因：renderCenter 在 moduleSel 分支直接 return，从不绑定 —— 模块详情里的 .step 全是死的。
+    await page.evaluate(() => { const m = document.querySelector('[data-mod]'); if (m) m.click(); });
+    await sleep(900);
+    const stepN = await page.evaluate(() => document.querySelectorAll('.step[data-hunk]').length);
+    R.checkAsync('OV-JUMPa 模块详情里有走读步骤', stepN > 0, stepN);
+    if (stepN > 0) {
+      const hid = await page.evaluate(() => document.querySelector('.step[data-hunk]').dataset.hunk);
+      await page.evaluate(() => document.querySelector('.step[data-hunk]').click());
+      await sleep(2500);
+      const cur = page.url();
+      R.checkAsync('OV-JUMPb 点步骤后跳到主界面并带上 ?hunk=', /\/review\/[0-9a-f]{16}\?hunk=/.test(cur), cur);
+      R.checkAsync('OV-JUMPc 跳转带的是被点那一步的 hunkId', cur.indexOf(hid) >= 0, { cur, hid });
+    }
   } finally {
     if (browser) await browser.close();
     inst.stop();
