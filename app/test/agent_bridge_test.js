@@ -187,6 +187,23 @@ function mkAgent(dir, config) {
     if (prevAuto === undefined) delete process.env.GDE_BRIDGE_AUTODETECT; else process.env.GDE_BRIDGE_AUTODETECT = prevAuto;
   }
 
+  // v2.28：CLI 的「未登录」文本**绝不能当成模型回答**。
+  // 实测事故：claude CLI 没登录时 749ms 就回「Not logged in · Please run /login」，
+  // 平台把它当正常回答收下 → 复核解析 JSON 失败 → 界面显示「模型输出不是合法 JSON」，
+  // 用户完全看不出真正原因是"没登录"。这比直接报错更糟：它伪装成了别的问题。
+  await ok('8 CLI 未登录的文本会被识别成错误，而不是当成回答', async () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src/engine/agent.js'), 'utf8');
+    assert.ok(/Not logged in/.test(src), '没有识别 Not logged in');
+    assert.ok(/Please run \/login/.test(src), '没有识别 /login 提示');
+    // 必须是 throw（走错误路径 → 上层降级并给出可行动提示），不能当回答 return。
+    // 注意：'Not logged in' 在注释里也出现过，所以要找**代码行**（cliAuthHint 那个正则所在处）。
+    const i = src.indexOf('cliAuthHint');
+    assert.ok(i > 0, '找不到未登录识别逻辑 cliAuthHint');
+    const seg = src.slice(i, i + 900);
+    assert.ok(/throw new Error/.test(seg), '识别到未登录后必须 throw，不能当回答返回');
+    assert.ok(/\/login/.test(seg) && /登录/.test(seg), '错误文案要给出可行动指引（去登录）');
+  });
+
   try { fs.rmSync(root, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
 
   console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');

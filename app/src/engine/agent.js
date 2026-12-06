@@ -427,6 +427,17 @@ function createAgent(deps) {
 
       if (failure) throw new Error(failure);
       if (!text.trim()) throw new Error('本地 agent 没有返回内容');
+      // v2.28：**必须检查返回内容，不能只看配置**。
+      // 实测事故：claude CLI 没登录时，749ms 就回一句「Not logged in · Please run /login」，
+      // 上面的配置检查（preset 没配密钥）不看这种情形（当时 preset=none），于是这句话被
+      // 当成「模型的正常回答」收下 → 复核解析 JSON 失败 → 界面显示「模型输出不是合法 JSON」
+      // → 用户完全不知道真正原因是"没登录"。这比直接报错更糟：它伪装成了别的问题。
+      // 契约要求：能力问题必须报可行动的错，不能把 CLI 的报错文本当回答入库。
+      const cliAuthHint = /^(?:\s*)(?:Not logged in|Please run \/login|Invalid API key|unauthorized|401 unauthorized)/i;
+      if (cliAuthHint.test(text.trim()) || /Please run \/login/i.test(text)) {
+        throw new Error('本地 agent 未登录或凭证失效（CLI 原话：' + text.trim().slice(0, 80) + '）。' +
+          '请在终端执行 `claude` 后运行 `/login` 完成登录，或在「设置 → 本地 agent」里为它配置 API Key / 预设');
+      }
       // 会话存档：下次同 key 的调用可复用它（新会话或复用的会话都记）
       if (skey && sessionId) recordSession(skey, sessionId);
       // v2.15.28：agent 调用进运行日志（含原始回答，截断由日志层统一处理）。

@@ -1715,7 +1715,16 @@ tr.err-row button.expander { color: var(--sev-major); }
 /* v2.28：摘要只留「退化几步 +（有数据时）影响比例」，类别名移到 title 与展开后的行里 ——
    它在窄抽屉里会被省略号截断，既占位置又看不全。 */
 .jr-deg-ratio { color: var(--text-2); flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.jr-deg-more { color: var(--faint); flex: none; }
+/* v2.28：折叠提示随状态切换（展开详情 / 折叠详情）。
+   默认显示「展开」态文案，<details open> 时切到「折叠」态。
+   不用 JS：details/summary 原生支持键盘与读屏，状态切换纯 CSS 更稳。 */
+.jr-deg-toggle { color: var(--ai); flex: none; white-space: nowrap; }
+.jr-deg-toggle .jr-deg-when-open { display: none; }
+.jr-deg-kinds[open] > .jr-deg-sum .jr-deg-when-closed { display: none; }
+.jr-deg-kinds[open] > .jr-deg-sum .jr-deg-when-open { display: inline; }
+.jr-deg-why > summary .jr-deg-when-open { display: none; }
+.jr-deg-why[open] > summary .jr-deg-when-closed { display: none; }
+.jr-deg-why[open] > summary .jr-deg-when-open { display: inline; }
 .jr-deg-sum::before {
   content: '▸'; flex: none; color: var(--faint); font-size: 10px;
   transition: transform .15s;

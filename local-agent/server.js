@@ -25,7 +25,7 @@ const { sessionArgs, isCscStyle } = require('./lib/session-args');
 const PORT = Number(process.env.GDE_PORT || 8790);
 const HOST = '127.0.0.1';
 const CONFIG_PATH = process.env.GDE_CONFIG || path.join(os.homedir(), '.gde-agent', 'config.json');
-const VERSION = '0.4.2';
+const VERSION = '0.5.0';   // v0.5.0：新增 tool 事件（工具完整入参 + 返回），供审查时间线复核「搜到了什么」
 
 // 保证 node 子进程能找到 homebrew / 系统里的 CLI
 process.env.PATH = [

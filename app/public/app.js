@@ -12424,7 +12424,9 @@
           const full = JR_DEGRADED_TEXT[code] || `本次为降级生成（${code}）`;
           // 常驻只露短句，完整解释一律可展开（哪怕没有 note 也要能看到 full）
           {
-            html += `<details class="jr-deg-why"><summary>详情</summary>`;
+            // 同样要随状态变：展开后不能还写「查看原因」
+            html += `<details class="jr-deg-why"><summary><span class="jr-deg-when-closed">查看降级原因</span>` +
+              `<span class="jr-deg-when-open">收起降级原因</span></summary>`;
             html += '<div>' + esc(full) + '</div>';
             if (note) html += '<div>原因：' + esc(note) + '</div>';
             // 连续两次都降级：再点一次大概还是失败，直接给出可行动的一步（先验配置，别原地重试）
@@ -12490,9 +12492,12 @@
       const pct = Math.min(100, Math.round((patched / totalH) * 100));
       ratioTxt = ` · 影响 ${patched}/${totalH} 处（${pct}%）`;
     }
-    const summary = `<summary class="jr-deg-sum" title="点开查看每一处退化的原因，并可单独重试某一步；类别：${esc(labels.join('、'))}">
+    const summary = `<summary class="jr-deg-sum" title="展开可查看每一处退化的原因，并可单独重试某一步；类别：${esc(labels.join('、'))}">
         <b>⚠ 退化 ${list.length} 步</b><span class="jr-deg-ratio">${esc(ratioTxt)}</span>
-        <span class="jr-deg-more">点开</span>
+        <!-- v2.28：提示文字要**随状态变化**（原来展开后仍写「点开」，是错的），
+             且用专业措辞：展开详情 / 折叠详情。用两个 span + CSS 按 [open] 切换，不依赖 JS，
+             键盘/读屏也正确（details 原生支持）。 -->
+        <span class="jr-deg-toggle"><span class="jr-deg-when-closed">展开详情</span><span class="jr-deg-when-open">折叠详情</span></span>
       </summary>`;
     return `<details class="jr-deg-kinds"${opts.degOpen === true ? ' open' : ''}>` +
       summary +

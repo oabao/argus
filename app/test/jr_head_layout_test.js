@@ -79,7 +79,7 @@ ok('L9 折叠态只显示「退化几步」（用户口径：摘要只显示退�
   assert.ok(/退化 \$\{list\.length\} 步/.test(APP_SRC), '折叠行必须显示退化步数');
   // 类别名不再放摘要（窄栏会被省略号截断），只放 title 与展开后的行
   assert.ok(!/class="jr-deg-names"/.test(APP_SRC), '类别名不应再占摘要位置');
-  assert.ok(/title="点开查看每一处退化的原因[^"]*类别：/.test(APP_SRC),
+  assert.ok(/title="展开可查看每一处退化的原因[^"]*类别：/.test(APP_SRC),
     '类别名应移到 title 里，悬停仍可看到');
 });
 
@@ -91,7 +91,7 @@ ok('L9b 有影响比例数据时才显示比例（不编造百分比）', () => 
 
 ok('L10 降级原因默认折叠，不占常驻行', () => {
   // 原因文本必须包在 details 里，而不是直接铺在 <span> 里
-  assert.ok(/<details class="jr-deg-why"><summary>详情<\/summary>/.test(APP_SRC),
+  assert.ok(/<details class="jr-deg-why"><summary>/.test(APP_SRC),
     '降级原因没有收进折叠区');
 });
 
@@ -106,10 +106,37 @@ ok('L11 常驻只用短句（长句只放折叠区）', () => {
   }
 });
 
-ok('L12 折叠摘要与「详情」都用短词，避免在窄栏折断', () => {
+ok('L12 折叠文案要短且随状态变，避免在窄栏折断', () => {
+  // v2.28：先是「为什么 / 怎么补救」在窄栏折成两行残字 → 改「详情」
+  //       用户又指出「详情」不带状态 → 改「查看降级原因 / 收起降级原因」
   assert.ok(!/<summary>为什么 \/ 怎么补救<\/summary>/.test(APP_SRC),
     '「为什么 / 怎么补救」在窄栏会折成两行');
-  assert.ok(/<summary>详情<\/summary>/.test(APP_SRC), '应使用短词「详情」');
+  assert.ok(!/<summary>详情<\/summary>/.test(APP_SRC), '不应再使用不体现状态的无状态「详情」');
+  assert.ok(/查看降级原因/.test(APP_SRC) && /收起降级原因/.test(APP_SRC),
+    '应使用体现状态的措辞');
+});
+
+ok('L13 折叠提示必须随状态变化（展开后不能还写「展开详情」）', () => {
+  assert.ok(/jr-deg-when-closed">展开详情</.test(APP_SRC), '缺折叠态文案「展开详情」');
+  assert.ok(/jr-deg-when-open">折叠详情</.test(APP_SRC), '缺展开态文案「折叠详情」');
+  const css = CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(/\.jr-deg-kinds\[open\][^{]*\.jr-deg-when-closed\s*\{\s*display:\s*none/.test(css),
+    '展开时必须隐藏「展开详情」');
+  assert.ok(/\.jr-deg-kinds\[open\][^{]*\.jr-deg-when-open\s*\{\s*display:\s*inline/.test(css),
+    '展开时必须显示「折叠详情」');
+});
+
+ok('L14 措辞要专业（不许用「点开」这种口语）', () => {
+  assert.ok(!/>点开</.test(APP_SRC), '折叠提示里仍出现口语「点开」');
+  assert.ok(/展开详情|折叠详情/.test(APP_SRC), '应使用「展开详情 / 折叠详情」');
+});
+
+ok('L15 次级折叠（降级原因）同样随状态变化', () => {
+  assert.ok(/jr-deg-when-closed">查看降级原因</.test(APP_SRC), '缺「查看降级原因」');
+  assert.ok(/jr-deg-when-open">收起降级原因</.test(APP_SRC), '缺「收起降级原因」');
+  const css = CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(/\.jr-deg-why\[open\][^{]*\.jr-deg-when-open\s*\{\s*display:\s*inline/.test(css),
+    '降级原因展开时未切换文案');
 });
 
 console.log('\n== 降级区块自身的可读性 ==');

@@ -4008,25 +4008,67 @@ function createApi(deps) {
       const warnings = [];
       let usedAgent = false;        // 本次复核是否真的由 agent 执行（决定 realToolExecution）
       let degradedInfo = null;      // { from, to, why }：真实降级时才有
+      // v2.28：finder 是闭包，但复核是逐条循环的 —— 需要把「当前这条」的文件与改动带进去，
+      // 桥接的 /explain 要求必填 diffText（它是 agent 的起点，没有它 agent 不知道要看什么）。
+      let curCtx = null;
       const finder = async (prompt) => {
         if (vCfg.type === 'agent') {
           try {
-            if (agent && typeof agent.ask === 'function') {
-              const r = await agent.ask({ repo, question: prompt, mode: 'verify' });
-              if (r && r.answer) {
-                usedAgent = true;
-                // v2.28：把 agent **内部动作原文**（桥接 step 事件）一起带回去，
-                // 时间线才能显示「它读了哪些文件、跑了哪些命令」——只给结论等于过程不可复核。
-                return {
-                  answer: r.answer,
-                  trace: Array.isArray(r.trace) ? r.trace : null,
-                  // v2.28：工具级轨迹（完整入参 + 返回），时间线据此展示「搜到了什么」
-                  toolTrace: Array.isArray(r.toolTrace) ? r.toolTrace : null
-                };
+            // v2.28 重要修复：这里原来调 `agent.ask(...)`，但 createAgent() 的导出对象
+            // **根本没有 ask 方法**（只有 aiAnswer / agentExplain / agentStatus …）。
+            // 于是 `typeof agent.ask === 'function'` 恒为 false，直接落到下面的「本地 agent 未启用」分支
+            // —— 「复核走 agent」这条路径**从来没有真正通过**，每次都静默降级为模型直连。
+            // （detector.js:1172 的自动复核也是同一个错，见那边的修复。）
+            // 正确入口是 aiAnswer({ agentPayload, messages })，它内部会走桥接并在失败时退模型，
+            // 返回 { via: 'agent' | 'model' } 明确告诉我们实际是谁干的。
+            // v2.28 重要修复 2：**必须给 agent 一个真实存在的本地路径**。
+            // 实测：直接传 store.repo 时，MR 场景它是逻辑标识 `gitlab-mr:1!1`，
+            // 桥接会回 400「找不到本地仓库：项目「gitlab-mr:1!1」」——
+            // 因为 agent 是在真实文件系统里 Grep/Read 的，认不了逻辑 key。
+            // 所以 MR 场景先 resolveMrRepo 把它拉成本地检出（内部 clone/fetch，不动用户工作区），
+            // 再把检出目录当 repoPath 传下去。本地仓库则用 withAgentRepo 对齐到目标提交。
+            let agentRepoPath = null;
+            try {
+              if (/^gitlab-mr:/.test(String(repo || '')) && store.mr) {
+                const rp = await trigger.resolveMrRepo(store.mr);
+                if (rp && rp.ok && rp.repo) agentRepoPath = rp.repo;
               }
-              throw new Error((r && r.error) || '本地 agent 没有返回内容');
+            } catch (e) {
+              warnings.push('准备 MR 检出目录失败（复核将无法读仓库）：' + String((e && e.message) || e).slice(0, 120));
             }
-            throw new Error('本地 agent 未启用（设置里开启「用本地 code agent 解读」并配置桥接）');
+            const runAiAnswer = (repoPath) => agent.aiAnswer({
+              agentPayload: {
+                kind: 'verify',
+                repoPath,
+                filePath: (curCtx && curCtx.file) || '',
+                header: (curCtx && curCtx.header) || '',
+                // 桥接必填：没有 diffText 会直接 400「缺少 diffText」
+                diffText: (curCtx && curCtx.diffText) || '',
+                question: prompt,
+                sessionReuse: false   // 复核要独立上下文，不复用会话（避免被上一轮结论带跑）
+              },
+              messages: [{ role: 'user', content: prompt }]
+            });
+            const r = agentRepoPath
+              ? await runAiAnswer(agentRepoPath)
+              // 本地仓库：withAgentRepo 会把工作区对齐到目标提交（不一致时建临时检出）
+              : await withAgentRepo(repo, store.target, (p) => runAiAnswer(p));
+            if (r && r.via === 'agent' && r.answer) {
+              usedAgent = true;
+              if (r.warning) warnings.push('复核方 agent 有个警告：' + String(r.warning).slice(0, 160));
+              // v2.28：把 agent **内部动作原文**（桥接 step 事件）与**工具完整调用**一起带回去，
+              // 审查时间线才能显示「它读了哪些文件、跑了哪些命令、返回了什么」。
+              return {
+                answer: r.answer,
+                trace: Array.isArray(r.trace) ? r.trace : null,
+                toolTrace: Array.isArray(r.toolTrace) ? r.toolTrace : null
+              };
+            }
+            // aiAnswer 自己已经降级过（内部 catch 后走模型）：如实记录，不要假装是 agent
+            const why = (r && r.warning) ? String(r.warning).slice(0, 160) : '本地 agent 没有返回内容';
+            degradedInfo = { from: 'agent', to: 'model', why };
+            warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
+            if (r && r.answer) return { answer: r.answer, trace: null, toolTrace: null };
           } catch (e) {
             const why = String((e && e.message) || e).slice(0, 160);
             degradedInfo = { from: 'agent', to: 'model', why };
@@ -4057,6 +4099,8 @@ function createApi(deps) {
         // 每个 target 单独重置：上一个若降级，不能影响下一个的判定
         usedAgent = false;
         degradedInfo = null;
+        // finder 要知道「当前在复核哪一处」——桥接的 diffText 是必填
+        curCtx = { file: ctx.file || t.f.file || '', header: ctx.header || '', diffText: ctx.diffText || '' };
         const v = await verifyMod.verifyOne(
           {
             finder, judge: judgeFn,

@@ -1169,9 +1169,24 @@ function createDetector(deps) {
     if (!cands.length) return { note: '自动复核：没有「证据不足」的发现需要复核', touched: 0 };
     const targets = cands.slice(0, Math.max(1, Math.min(20, Number(limit) || 10)));
     const finder = async (prompt) => {
-      const r = await agent.ask({ repo, question: prompt, mode: 'verify' });
-      if (r && r.answer) return r.answer;
-      throw new Error((r && r.error) || '本地 agent 没有返回内容');
+      // v2.28 重要修复：原来调 `agent.ask(...)`，但 createAgent() 的导出对象**没有 ask 方法**，
+      // 所以这里每一条都会抛 "agent.ask is not a function"、被外层 catch 计为复核失败
+      // —— 自动复核（detector 的「证据不足」补证）**从来没真正跑通过**。
+      // 正确入口是 aiAnswer({ agentPayload, messages })，返回 { via, answer, trace, toolTrace }。
+      const r = await agent.aiAnswer({
+        agentPayload: { kind: 'verify', repoPath: agentRepo || repo, question: prompt, sessionReuse: false },
+        messages: [{ role: 'user', content: prompt }]
+      });
+      if (r && r.answer) {
+        // via='model' 表示 aiAnswer 内部已降级；把工具轨迹一并带回，
+        // 但只有 via='agent' 才承认是真实取证（否则 verify.js 会按 realToolExecution 处理）
+        return {
+          answer: r.answer,
+          trace: r.via === 'agent' && Array.isArray(r.trace) ? r.trace : null,
+          toolTrace: r.via === 'agent' && Array.isArray(r.toolTrace) ? r.toolTrace : null
+        };
+      }
+      throw new Error('本地 agent 没有返回内容');
     };
     let confirmed = 0, refuted = 0, needConfirm = 0, failed = 0;
     const changed = new Map();     // hid -> findings 数组（整列替换，保持 mergeSave 的语义）
