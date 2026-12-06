@@ -12484,7 +12484,12 @@
       // v2.24（设计 §5.3）：六类细分降级。只有一句「部分降级」用户无从判断「哪一步退化了、
       // 还能不能单独救」——所以按类列出，每类后面直接给「只重试这一步」的按钮。
       const kinds = (total && Array.isArray(st.degradedKinds)) ? st.degradedKinds : [];
-      deg.classList.toggle('hidden', !code && !kinds.length);
+      // v2.28：退化块已移进正文，外面多了一层「旅程生成质量评估」标题容器，
+      // 显隐要挂在**外层**上，否则会留下一行空标题。
+      const wrap = $('jrDegradedWrap');
+      const hideIt = !code && !kinds.length;
+      deg.classList.toggle('hidden', hideIt);
+      if (wrap) wrap.classList.toggle('hidden', hideIt);
       if (code || kinds.length) {
         let html = '';
         if (code) {
@@ -12571,19 +12576,13 @@
       const pct = Math.min(100, Math.round((patched / totalH) * 100));
       ratioTxt = ` · 影响 ${patched}/${totalH} 处（${pct}%）`;
     }
-    const summary = `<summary class="jr-deg-sum" title="展开可查看每一处退化的原因，并可单独重试某一步；类别：${esc(labels.join('、'))}">
-        <b>⚠ 退化 ${list.length} 步</b><span class="jr-deg-ratio">${esc(ratioTxt)}</span>
-        <!-- v2.28：提示文字要**随状态变化**（原来展开后仍写「点开」，是错的），
-             且用专业措辞：展开详情 / 折叠详情。用两个 span + CSS 按 [open] 切换，不依赖 JS，
-             键盘/读屏也正确（details 原生支持）。 -->
-        <span class="jr-deg-toggle"><span class="jr-deg-when-closed">展开详情</span><span class="jr-deg-when-open">折叠详情</span></span>
-      </summary>`;
-    return `<details class="jr-deg-kinds"${opts.degOpen === true ? ' open' : ''}>` +
-      summary +
-      `<div class="jr-deg-body">
-        <div class="hint">下面这 ${list.length} 步没做到最好，可以只修其中一步（不会重排其余结果，也不动你的人工顺序）</div>
-        ${rows}
-      </div></details>`;
+    // v2.28（用户最终口径）：**不再另起一行摘要** —— 折叠就靠「旅程生成质量评估」这一行，
+    // 与下面「旅程是怎么设计的 / 基础知识点」完全同形态（details + 左侧小三角）。
+    // 这一块只负责把「退化 N 步（· 影响 x/y 处）」填进那一行的数字位，不再自带 summary。
+    if ($('jrDegCount')) $('jrDegCount').textContent = `退化 ${list.length} 步` + ratioTxt;
+    return `<div class="jr-deg-body-only">` +
+      `<div class="hint">下面这 ${list.length} 步没做到最好，可以只修其中一步（不会重排其余结果，也不动你的人工顺序）。类别：${esc(labels.join('、'))}</div>` +
+      rows + `</div>`;
   }
 
   function jrRenderEmpty() {

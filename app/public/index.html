@@ -210,8 +210,6 @@
           </span>
         </div>
         <div id="jrSub" class="jr-sub"></div>
-        <!-- 降级提示条（stats.degraded）：来源与降级是两件事，降级单独占一条，别混进 sub -->
-        <div id="jrDegraded" class="jr-notice hidden" role="status"></div>
         <!-- v2.15.9：排队状态必须可取消 —— 误点「等它跑完再自动生成」时总得有个地方撤回来 -->
         <div id="jrQueueBar" class="jr-queue hidden" role="status">
           <span id="jrQueueText"></span>
@@ -220,6 +218,17 @@
       </div>
 
       <div id="jrBody" class="jr-body">
+        <!-- v2.28（用户口径）：降级/退化提示**移进正文**，不再钉在头部。
+             原来它在 .jr-head 里，头部因此变成第二个滚动区；一折叠后头部太高、正文只剩一窄条，
+             用户看到的是一堆小框（截图）。现在整个抽屉只有一个滚动区（本容器），
+             退化信息作为正文第一块，标题叫「旅程生成质量评估」。 -->
+        <!-- v2.28（用户最终口径）：**就用这一行折叠**，与下面「旅程是怎么设计的」「基础知识点」
+             完全同一个形态（details/summary + 左侧小三角），不再另起一个「⚠ 退化 N 步 · 展开详情」。
+             原来那层是给头部窄条用的，移进正文后就重复了。 -->
+        <details class="jr-sect jr-deg-wrap hidden" id="jrDegradedWrap">
+          <summary><span class="jr-tw">▾</span>旅程生成质量评估<span id="jrDegCount" class="jr-num"></span></summary>
+          <div id="jrDegraded" class="jr-notice" role="status"></div>
+        </details>
         <!-- v2.15.17：用户反馈「旅程是一条线，人没法评估是否合理」——给的是判据 + 本次事实，不替他下结论；
              默认收起（与下面两个 section 一致），展开状态进位置记忆（des） -->
         <details class="jr-sect" id="jrDesignSect">

@@ -1675,18 +1675,13 @@ tr.err-row button.expander { color: var(--sev-major); }
 }
 .jr-head {
   padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--border);
-  /* v2.28：头部**不能再"永不收缩"**。
-     实测问题（用户截图）：降级提示列出 6 类退化步骤后，头部被撑得极高，
-     而 .jr-body（真正的内容滚动区）被挤到只剩一行可见 —— 下面内容全被遮住，滑也滑不出来。
-     原因：.jr-head 原为 flex-shrink:0，在 flex column 里只能靠挤别人来容纳自己。
-     现在：允许收缩（flex-shrink:1）、给一个上限，超出部分在头部内部滚动；
-     同时保证最小可用高度，不让它缩没。 */
-  flex: 0 1 auto;
-  /* v2.28：退化步骤改为默认折叠后，头部常态只需几行；45vh 的上限保留给「用户主动展开」的极端情况。 */
-  max-height: 40vh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  min-height: 0;
+  /* v2.28（用户最终口径）：**整个抽屉只留一个滚动区** —— 就是下面的 .jr-body。
+     历史经过：先是 flex-shrink:0 把正文挤成一行 → 改成头部可收缩+内部滚动（变成两个滚动区、
+     正文只剩一窄条，截图里是一堆小框）→ 现在把退化提示移进正文，
+     头部只放标题与操作按钮，恢复「不收缩、不滚动」。
+     这样结构上不可能再出现「两个滚动区互相挤压」。 */
+  flex: none;
+  overflow: visible;
 }
 .jr-head-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .jr-head-row h3 { margin: 0; font-size: 14px; }
@@ -1707,44 +1702,20 @@ tr.err-row button.expander { color: var(--sev-major); }
 
 /* v2.24（旅程 §5.3）：六类细分降级逐条展示。每天一行「哪一类 + 为什么 + 只重试这一步」，
    让用户能只看清单就知道「这次哪几步退化了、能不能单独救」，而不是一句「部分降级」。 */
-/* v2.28：退化步骤**默认折叠成一行**（用户口径：只露关键信息，要看再点开）。
-   折叠态一行三件事：几处退化 / 是哪几步 / 可以点开。展开后才显示原因与重试按钮。 */
-.jr-deg-kinds { margin-top: 6px; }
-.jr-deg-sum {
-  cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px;
-  padding: 3px 6px; border-radius: 4px; font-size: 11.5px; line-height: 1.6;
-}
-.jr-deg-sum::-webkit-details-marker { display: none; }
-.jr-deg-sum:hover { background: rgba(0, 0, 0, 0.035); }
-.jr-deg-sum b { color: var(--sev-minor); font-weight: 600; flex: none; }
-/* v2.28：摘要只留「退化几步 +（有数据时）影响比例」，类别名移到 title 与展开后的行里 ——
-   它在窄抽屉里会被省略号截断，既占位置又看不全。 */
-.jr-deg-ratio { color: var(--text-2); flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* v2.28：折叠提示随状态切换（展开详情 / 折叠详情）。
-   默认显示「展开」态文案，<details open> 时切到「折叠」态。
-   不用 JS：details/summary 原生支持键盘与读屏，状态切换纯 CSS 更稳。 */
-.jr-deg-toggle { color: var(--ai); flex: none; white-space: nowrap; }
-.jr-deg-toggle .jr-deg-when-open { display: none; }
-.jr-deg-kinds[open] > .jr-deg-sum .jr-deg-when-closed { display: none; }
-.jr-deg-kinds[open] > .jr-deg-sum .jr-deg-when-open { display: inline; }
-.jr-deg-why > summary .jr-deg-when-open { display: none; }
-.jr-deg-why[open] > summary .jr-deg-when-closed { display: none; }
-.jr-deg-why[open] > summary .jr-deg-when-open { display: inline; }
-.jr-deg-sum::before {
-  content: '▸'; flex: none; color: var(--faint); font-size: 10px;
-  transition: transform .15s;
-}
-.jr-deg-kinds[open] > .jr-deg-sum::before { transform: rotate(90deg); }
+/* v2.28（用户最终口径）：退化信息就是「旅程生成质量评估」那一节的内容，
+   折叠形态与下面「旅程是怎么设计的 / 基础知识点」完全一致（复用 .jr-sect），
+   不再有独立的「⚠ 退化 N 步 · 展开详情」那一行。这里只定义展开后的内容排版。 */
+.jr-deg-wrap { margin-bottom: var(--sp-3); }
+.jr-deg-wrap > summary .jr-num { color: var(--sev-minor); }
+.jr-deg-body-only { display: flex; flex-direction: column; gap: 6px; padding: 4px 0 2px; }
+/* 降级原因（“为什么降级 / 怎么补救”）是节内的次级折叠，比正文再小一号 */
 .jr-deg-why { display: block; margin-top: 2px; }
-.jr-deg-why > summary {
-  cursor: pointer; color: var(--faint); font-size: 11px; list-style: none;
-}
+.jr-deg-why > summary { cursor: pointer; color: var(--faint); font-size: 11px; list-style: none; }
 .jr-deg-why > summary::-webkit-details-marker { display: none; }
 .jr-deg-why > summary::before { content: '▸ '; font-size: 9px; }
 .jr-deg-why[open] > summary::before { content: '▾ '; }
 .jr-deg-why > summary:hover { color: var(--text-2); }
 .jr-deg-why > div { margin-top: 2px; color: var(--text-2); }
-.jr-deg-body { display: flex; flex-direction: column; gap: 4px; padding: 4px 6px 2px 18px; }
 .jr-deg-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   font-size: 11.5px; line-height: 1.6; padding: 3px 0;
