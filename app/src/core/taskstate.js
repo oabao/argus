@@ -534,7 +534,15 @@ function preemptDecision(input) {
 
   const sameVersion = (j) => !!(head && String(j.headSha || '') === head);
   const sameType = jobs.filter(j => String(j.type || '') === type);
-  const sameTypeSameVersion = sameType.filter(sameVersion);
+  // v2.27：**目标版本为空时不能以「版本变了」为由抢占**。
+  // 本地仓库（非 MR）的手动触发没有 commit sha，head 恒为 ''。此时旧任务的 headSha 也是 ''
+  // —— 按字面比较「'' === ''」竟然为 false（因为外层 `!!head` 短路成 false），
+  // 旧任务就被判成「来源版本不明」而遭停止，用户点一次生成就多出一个新任务、
+  // 原来那次被标 abandoned（实测：ui_busy_guard 断言「切回来还是原来那次任务」变红）。
+  // 正确语义：**版本无从比较时，同类型任务视为同一目标**（它就是当前这份 diff 的任务），
+  // 直接 join，不抢占。跨版本抢占只在「双方都有 sha 且不相等」时成立。
+  const noVersion = !head;
+  const sameTypeSameVersion = sameType.filter(j => noVersion || sameVersion(j));
   if (sameTypeSameVersion.length) {
     return { action: 'join', stop: [], why: `同版本同类型任务已在跑（${sameTypeSameVersion[0].id}），不重复建` };
   }
@@ -545,6 +553,13 @@ function preemptDecision(input) {
   // 停掉它等于把刚建好的另一半任务杀了 —— 实测事故：webhook 同一请求里先建说明任务、
   // 再为检查做抢占判定，把说明任务当成「旧任务」取消并最终标成 abandoned，
   // 于是每份 MR 评审都只剩检查、说明永远跑不完。
+  // v2.27：版本无从比较（本地仓库、无 commit sha）时**一律不抢占** ——
+  // 「来源版本不明」不等于「跑的是旧版本」。把它们全停掉，用户每点一次生成就会
+  // 把另一半任务杀掉并标 abandoned（实测事故：MR 上只剩检查、说明永远跑不完）。
+  // 只有明确知道目标版本时，才能判定某个任务「基于旧版本」。
+  if (noVersion) {
+    return { action: 'start', stop: [], why: '目标版本未知（无 commit sha），不抢占，与在跑的任务并存' };
+  }
   const stop = jobs.filter(j => !sameVersion(j)).map(j => ({
     id: String(j.id),
     type: String(j.type || ''),

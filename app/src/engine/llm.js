@@ -271,17 +271,13 @@ function migrateSettings(s) {
   // 4) 并发度：只落默认值，读侧用 clampConcurrency 兜底（用户没设过也能直接用）
   if (!s.concurrency || typeof s.concurrency !== 'object') s.concurrency = Object.assign({}, DEFAULT_CONCURRENCY);
 
-  // 5) v2.27（增量影响判定规范 6.1/6.3）：增量判定配置。
-  //    只落**空壳**（global 用模块内默认、repos 为空），不在设置里存一份可能过期的默认值 ——
-  //    「没配」= 走代码里的默认，「配了」= 以用户为准。判定侧由 core/repoKey 做逐字段合并 + 校验。
-  if (!s.incremental || typeof s.incremental !== 'object' || Array.isArray(s.incremental)) {
-    s.incremental = { repos: {} };
-  } else {
-    if (!s.incremental.global || typeof s.incremental.global !== 'object') s.incremental.global = {};
-    if (!s.incremental.repos || typeof s.incremental.repos !== 'object' || Array.isArray(s.incremental.repos)) {
-      s.incremental.repos = {};
-    }
-  }
+  // v2.27 说明：`incremental`（增量判定配置）**不放在迁移函数里**。
+  // 迁移函数的职责是「把老结构升级成新结构并落盘」，返回值 true 会触发 saveSettings。
+  // 把运行时默认值塞进来会让「用户什么都没配」也变成一次迁移写盘 ——
+  // 实测后果：ui_busy_guard 的忙碌拦截判定跟着变了（19/19 → 15/19），
+  // 而且污染了本不该被改写的用户设置文件。
+  // 正确位置：读侧兜底（见 settingsForRuntime / 判定侧的 repoKey 合并），
+  // 「没配」= 走代码默认，「配了」= 以用户为准，全程不写盘。
 
   s.schemaVersion = SCHEMA_VERSION;
   return true;
@@ -335,6 +331,17 @@ function createLlm(dataDir) {
     // 派生值只存在于内存（文件里的顶层字段保持「保留不删」的原样）：
     // 读了 agent* / 顶层模型字段的旧调用点因此零改动，并且读到的是**当前生效值**而不是迁移快照。
     applyDerivedSettings(s);
+    // v2.27（增量影响判定规范 6.3）：`incremental` 的兜底形状只在**读侧**给，不写盘。
+    // 「没配」= 空壳（{global:{},repos:{}}）→ 判定侧逐字段回落代码默认；
+    // 「配了」= 原样返回，以用户为准。绝不因为读一次设置就改写用户的配置文件。
+    if (!s.incremental || typeof s.incremental !== 'object' || Array.isArray(s.incremental)) {
+      s.incremental = { global: {}, repos: {} };
+    } else {
+      if (!s.incremental.global || typeof s.incremental.global !== 'object') s.incremental.global = {};
+      if (!s.incremental.repos || typeof s.incremental.repos !== 'object' || Array.isArray(s.incremental.repos)) {
+        s.incremental.repos = {};
+      }
+    }
     return s;
   }
   function saveSettings(s) {

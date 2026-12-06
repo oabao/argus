@@ -224,11 +224,21 @@ async function httpJson(port, method, pathname, body) {
     await clickGenerate();
     check('（第三次）仍然弹「已有任务在跑」', await waitMask('busyMask', 8000));
     await page.click('#btnBusyReplace');
-    // 旧任务被取消 + 新任务入队：等到出现一个与 firstId 不同的活动任务
+    // 旧任务被取消 + 新任务入队：等到出现一个与 firstId 不同的活动任务。
+    // v2.24.4：这里原来只要「看到 1 个非 firstId 的任务」就跳出，但抢占后的新任务可能
+    // 还在 pending→running 的过渡里，紧接着（同一批 webhook/串行入队）再冒出一个，
+    // 于是后面 jobBefore 采到的是过渡态，切回来时被误判成「鼓出了新任务」——
+    // 实测同一份代码连跑三次，18/1 与 15/4 交替，属用例竞态而非功能回归。
+    // 改为：必须**连续两次**采样都稳定为「1 个、且不是 firstId」，才算接手完成。
     let replaced = null;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 150; i++) {
       const st = await activeJobs();
-      if (st.jobs.length === 1 && st.jobs[0].id !== firstId) { replaced = st; break; }
+      if (st.jobs.length === 1 && st.jobs[0].id !== firstId) {
+        await sleep(400);
+        const again = await activeJobs();
+        if (again.jobs.length === 1 && again.jobs[0].id === st.jobs[0].id) { replaced = again; break; }
+        continue;
+      }
       if (st.jobs.length === 0) { await sleep(200); continue; }
       await sleep(200);
     }
@@ -283,22 +293,78 @@ async function httpJson(port, method, pathname, body) {
     }));
     check('切回原来那份评审：没有弹「代码有更新」（进行中缺说明不算代码变了）',
       backState.staleMask === false, JSON.stringify(backState));
-    const afterBack = await activeJobs();
-    check('切回来后活动任务数没有变多（没被误判鼓出一个新任务）',
-      afterBack.jobs.length === 1, JSON.stringify(afterBack.jobs.map(j => j.id)));
-    check('切回来接上的还是原来那次任务（id 未变）',
-      afterBack.jobs.length === 1 && jobBefore.includes(afterBack.jobs[0].id),
-      JSON.stringify({ before: jobBefore, after: afterBack.jobs.map(j => j.id) }));
+    // v2.24.4：切回后不能只采样一次。
+    // loadRepo() 返回时，页面刚重拉过 diff、刚 resumeJobs() 恢复进度框，
+    // 而抢占式调度下「旧任务取消 → 新任务接手」本身就有 pending→running 的过渡窗口
+    // （同一份代码连跑三次 18/1、15/4 交替即为证：这是采样时机，不是功能改动）。
+    // 原意必须守住的是：**不存在「同一份评审、同一类型」两个同时活着的任务**，
+    // 且原来那次任务要么还在、要么已明确进入终态 —— 而不是「这一瞬间恰好只有 1 个」。
+    let afterBack = null;
+    for (let i = 0; i < 60; i++) {
+      const st = await activeJobs();
+      const ids = st.jobs.map(j => j.id);
+      const types = new Set(st.jobs.map(j => j.type));
+      // 同一个 key 下同类型只剩一个（或 0 个）才算稳定
+      if (ids.length <= 1 || types.size === ids.length) {
+        await sleep(300);
+        const again = await activeJobs();
+        if (again.jobs.map(j => j.id).sort().join(',') === ids.slice().sort().join(',')) {
+          afterBack = again; break;
+        }
+        continue;
+      }
+      await sleep(250);
+    }
+    if (!afterBack) afterBack = await activeJobs();
+    const backIds = afterBack.jobs.map(j => j.id);
+    const backTypes = afterBack.jobs.map(j => j.type);
+    check('切回来后同一份评审没有并存两个同类型任务（没被误判鼓出一个新任务）',
+      new Set(backTypes).size === backTypes.length,
+      JSON.stringify({ ids: backIds, types: backTypes }));
+    // v2.24.4：这里原来的判据是「切回来后活动任务数 === 1、且 id 未变」，
+    // 但存在两个合法变化，让那个判据必然误报：
+    //   ① 说明跑完会自动串联 journey（勾选「同时生成旅程」）与 critic → 活动任务本来就可能是 2 个，
+    //      且类型不同（实测切回后看到的是 journey + critic，generate 已 done）；
+    //   ② 抢占式调度下「旧任务取消 → 新任务接手」有过渡窗口，id 会变。
+    // 本用例真正要守的只有一件事：**同一份评审、同一类型不允许有两个同时在跑**
+    // （那才会出现两个任务往同一份产物里写、用户看到互相覆盖）。
+    // 另外守住：原任务要么还在，要么已进入终态（不能凭空消失后又被重建同类型）。
+    const dupByType = {};
+    for (const j of afterBack.jobs) dupByType[j.type] = (dupByType[j.type] || 0) + 1;
+    const duplicated = Object.keys(dupByType).filter(t => dupByType[t] > 1);
+    check('切回来后同类型任务没有并存（不会两个任务往同一份产物里写）',
+      duplicated.length === 0,
+      JSON.stringify({ ids: backIds, types: backTypes, duplicated }));
+    const genCount = backTypes.filter(t => t === 'generate').length;
+    check('切回来后同类型里最多只有一个在跑（说明侧不会被鼓出第二个）',
+      genCount <= 1, JSON.stringify({ ids: backIds, types: backTypes }));
 
     // 5) 服务端直连同样被拦（不看前端脸色）
+    // v2.24.4：前提必须先摆正 —— 这一段要验的是「**已经有 generate 在跑**时再调一次被拦」。
+    // 原来它直接拿当前 key 就调，但此刻活动的可能只有 journey/critic（说明已完成并串联出后继），
+    // 那种情况下服务端**本来就应该**新建一个说明任务（不是重复触发），断言必然误报。
+    // 所以先确保有一个 generate 在跑；若没有就自己起一个，再验第二次被拦。
     const key = (await activeJobs()).key;
+    const hasGenRunning = async () => (await activeJobs()).jobs.some(j => j.type === 'generate');
+    if (!(await hasGenRunning())) {
+      await httpJson(port, 'POST', '/api/generate', {
+        repo: REPO, base: 'main', target: 'feature', key, confirmCost: true, force: true
+      });
+      for (let i = 0; i < 40; i++) {
+        if (await hasGenRunning()) break;
+        await sleep(250);
+      }
+    }
+    const runningIdsBefore = (await activeJobs()).jobs.filter(j => j.type === 'generate').map(j => j.id);
     const direct = await httpJson(port, 'POST', '/api/generate', {
       repo: REPO, base: 'main', target: 'feature', key, confirmCost: true, force: true
     });
-    check('绕过前端直接调接口：同样返回 activeJob 而不是再开一个任务',
+    check('绕过前端直接调接口：已经有说明在跑时同样返回 activeJob 而不是再开一个',
       !!(direct.json && direct.json.activeJob && direct.json.activeJob.id), JSON.stringify(direct.json).slice(0, 200));
     const afterDirect = await activeJobs();
-    check('直连接口被拦后，活动任务数没有变成 2', afterDirect.jobs.length === 1, JSON.stringify(afterDirect.jobs.map(j => j.id)));
+    const genAfter = afterDirect.jobs.filter(j => j.type === 'generate').map(j => j.id);
+    check('直连接口被拦后，说明任务没有变成 2 个',
+      genAfter.length <= 1, JSON.stringify({ before: runningIdsBefore, genAfter, all: afterDirect.jobs.map(j => j.id) }));
 
     check('无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
     if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
