@@ -254,20 +254,37 @@ async function verifyOne(deps, finding, ctx, opts) {
     });
   }
   let verdict = null;
+  // v2.28：**留原文**。用户要求「模型质疑的提问原文、复核提示词、agent 返回了什么、
+  // agent 内部执行了哪些动作」都要能看到 —— 只留一句结论等于过程不可复核。
+  // 正文可能很长，落盘会撑爆产物，因此截断（够复核用，不追求全文归档）。
+  const PROMPT_KEEP = 4000;    // 提示词留 4000 字
+  const ANSWER_KEEP = 4000;    // 返回原文留 4000 字
+  let lastPrompt = '';
+  let lastAnswer = '';
+  let lastTrace = null;
   try {
     const sys = buildVerifySystem(realTool);
     const prompt = buildChallengePrompt(finding, ctx);
+    const fullPrompt = sys + '\n\n' + prompt;
+    lastPrompt = fullPrompt;
     const t1 = Date.now();
-    const raw = await d.finder(sys + '\n\n' + prompt, { signal: o.signal });
+    const raw = await d.finder(fullPrompt, { signal: o.signal });
     const msCall = Date.now() - t1;
-    const parsed = extractJson(raw);
+    // finder 可以回传 { answer, trace } 形式（agent 路径会带内部动作），也可以只回字符串
+    lastAnswer = String((raw && typeof raw === 'object' ? (raw.answer || '') : raw) || '');
+    if (raw && typeof raw === 'object' && Array.isArray(raw.trace)) lastTrace = raw.trace;
+    const parsed = extractJson(lastAnswer);
     verdict = normalizeVerdict(parsed, { realToolExecution: realTool });
     if (!verdict) {
       say({
         phase: 'error', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: false, ms: msCall,
         action: '询问复核方（' + (realTool ? '本地 agent' : '模型直连') + '）',
+        prompt: str(lastPrompt, PROMPT_KEEP),
+        answer: str(lastAnswer, ANSWER_KEEP),
+        trace: lastTrace,
         error: '输出不是合法 JSON，无法解析',
-        output: str(raw, 300)
+        output: str(lastAnswer, 300),
+        verdict: 'failed'
       });
       return Object.assign(base, {
         status: 'unverified',
@@ -282,6 +299,10 @@ async function verifyOne(deps, finding, ctx, opts) {
       phase: 'challenge', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: true, ms: msCall,
       action: '询问复核方（' + (realTool ? '本地 agent，可读仓库' : '模型直连，不可读仓库') + '）',
       input: '被质疑问题：' + str(finding.title, 80),
+      // 三样原文：发出去的提示词、收回来的回复、agent 内部动作
+      prompt: str(lastPrompt, PROMPT_KEEP),
+      answer: str(lastAnswer, ANSWER_KEEP),
+      trace: lastTrace,
       output: '结论 ' + verdict.status + (verdict.note ? '：' + verdict.note : ''),
       verdict: verdict.status
     });
@@ -289,7 +310,11 @@ async function verifyOne(deps, finding, ctx, opts) {
     const msg = String((e && e.message) || e).slice(0, 300);
     say({
       phase: 'error', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: false,
-      action: '询问复核方', error: msg, verdict: 'failed'
+      action: '询问复核方',
+      prompt: str(lastPrompt, PROMPT_KEEP),
+      answer: str(lastAnswer, ANSWER_KEEP),
+      trace: lastTrace,
+      error: msg, verdict: 'failed'
     });
     return Object.assign(base, {
       status: 'unverified',

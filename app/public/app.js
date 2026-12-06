@@ -8757,10 +8757,14 @@
     rule: ['⚙', '平台规则判定'], challenge: ['🤖', '询问复核方'], arbitrate: ['⚖', '仲裁复核'],
     normalize: ['🔧', '结果归一'], fallback: ['⚠', '降级'], error: ['❌', '出错']
   };
+  // v2.28：时间线的每一行不只要结论，还要能看到「问的原文 / 答的原文 / agent 内部动作」。
+  // 用户原话：要很详细才能做到无可辩驳 —— 只有结论做不到。
+  // 用 <details> 折叠：默认收起（不淹没阅读），点开即见全文。
   function fdTimelineHtml(tl) {
     if (!Array.isArray(tl) || !tl.length) {
       return '<div class="fd-empty">本次复核没有留下过程记录（旧版本产物或未复核）</div>';
     }
+    let seq = 0;
     return tl.map(s => {
       const meta = FD_PHASE_LABEL[s.phase] || ['·', s.phase || '步骤'];
       const failed = s.ok === false || !!s.error;
@@ -8768,14 +8772,32 @@
       const hm = t.length >= 19 ? t.slice(11, 19) : t;
       const dur = s.ms ? (s.ms >= 1000 ? (s.ms / 1000).toFixed(1) + 's' : s.ms + 'ms') : '';
       const actor = s.actor && s.actor !== 'platform' ? `（${esc(s.actor)}）` : '';
+      seq++;
+      // 折叠区：提示词 / 返回原文 / agent 内部动作，有哪样显示哪样
+      let detail = '';
+      if (s.prompt) {
+        detail += `<details style="margin-top:4px"><summary class="fd-ev-src" style="cursor:pointer">查看发给复核方的提示词原文（${String(s.prompt).length} 字）</summary>` +
+          `<pre class="fd-cmd" style="white-space:pre-wrap;max-height:280px;overflow:auto">${esc(s.prompt)}</pre></details>`;
+      }
+      if (s.answer) {
+        detail += `<details style="margin-top:4px"><summary class="fd-ev-src" style="cursor:pointer">查看复核方返回原文（${String(s.answer).length} 字）</summary>` +
+          `<pre class="fd-cmd" style="white-space:pre-wrap;max-height:280px;overflow:auto">${esc(s.answer)}</pre></details>`;
+      }
+      if (Array.isArray(s.trace) && s.trace.length) {
+        detail += `<details style="margin-top:4px" open><summary class="fd-ev-src" style="cursor:pointer">agent 内部动作（${s.trace.length} 步）</summary>` +
+          `<div class="fd-cmd" style="max-height:280px;overflow:auto">` +
+          s.trace.map((x, i) => `<div>${i + 1}. ${esc(x)}</div>`).join('') + '</div></details>';
+      }
       return `<div class="fd-ev"${failed ? ' style="border-left:3px solid var(--sev-minor);padding-left:8px"' : ''}>` +
         `<div class="fd-ev-t"><b>${esc(hm)}</b> ${meta[0]} ${esc(meta[1])}${actor}` +
         (dur ? `<span class="fd-ev-src" style="display:inline;margin-left:8px">${esc(dur)}</span>` : '') + '</div>' +
         (s.action && s.action !== meta[1] ? `<div class="fd-ev-src">${esc(s.action)}</div>` : '') +
         (s.output ? `<div class="fd-ev-src">→ ${esc(s.output)}</div>` : '') +
         (failed && s.error ? `<div class="fd-ev-src" style="color:var(--sev-blocker)">错误：${esc(s.error)}</div>` : '') +
+        detail +
         '</div>';
-    }).join('');
+    }).join('') +
+      `<div class="fd-ev-src" style="margin-top:6px">共 ${seq} 步 · 只追加不改写 · 提示词与返回原文按上限截断（提示词 4000 字 / 返回 4000 字 / 动作 200 条）</div>`;
   }
   // ---------- v2.15.31：发现的版本（只追加 · 默认最新 · 历史只读） ----------
   let fdVerCur = null;        // 当前面板对应的发现对象

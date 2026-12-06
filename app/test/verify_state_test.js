@@ -181,6 +181,44 @@ const fakeFinder = (obj) => async () => (typeof obj === 'string' ? obj : JSON.st
     assert.ok(tl.some(x => x.phase === 'arbitrate'), '仲裁也要进时间线');
   });
 
+  await ok('TL6 「询问复核方」这一步必须留下三样原文：提示词、返回、agent 内部动作', async () => {
+    // 用户原话：「模型质疑，那质疑提问题的原文是什么；调用 agent 复核，复核的提示词是什么，
+    //            agent 返回了什么，agent 内部执行了哪些动作 —— 要很详细才能做到无可辩驳」
+    const v = await V.verifyOne(
+      {
+        finder: async (prompt) => ({
+          answer: JSON.stringify({ status: 'confirmed', support: [{ text: '有依据', source: 'a.js:2' }] }),
+          trace: ['[Claude] Grep checkRole', '[Claude] Read auth/guard.js:40-60', '[Claude] 判定：该分支确无校验']
+        })
+      },
+      mkFinding(), {}, { realToolExecution: true });
+    const ch = (v.timeline || []).find(x => x.phase === 'challenge');
+    assert.ok(ch, '缺少询问复核方这一步');
+    assert.ok(ch.prompt && ch.prompt.length > 100, '必须留下发出去的提示词原文，实际长度 ' + (ch.prompt || '').length);
+    assert.ok(/复核者/.test(ch.prompt), '提示词原文里应能看到角色设定，证明是真实发出的内容');
+    assert.ok(ch.answer && ch.answer.length > 20, '必须留下返回原文');
+    assert.ok(Array.isArray(ch.trace) && ch.trace.length === 3, '必须留下 agent 内部动作，实际 ' + JSON.stringify(ch.trace));
+    assert.ok(/Grep checkRole/.test(ch.trace.join('|')), 'agent 内部动作要能看出它做了什么');
+  });
+
+  await ok('TL7 模型直连时 trace 为空（不伪造 agent 动作）', async () => {
+    const v = await V.verifyOne(
+      { finder: async () => ({ answer: '{"status":"need_confirm","counter":[]}', trace: null }) },
+      mkFinding(), {}, { realToolExecution: false });
+    const ch = (v.timeline || []).find(x => x.phase === 'challenge');
+    assert.ok(ch.prompt, '提示词仍要有');
+    assert.ok(!ch.trace || ch.trace.length === 0, '模型没有内部工具动作，不能编');
+  });
+
+  await ok('TL8 复核方抛错时，同样留下提示词（能看出当时问了什么）', async () => {
+    const v = await V.verifyOne(
+      { finder: async () => { throw new Error('桥接超时'); } },
+      mkFinding(), {}, { realToolExecution: true });
+    const err = (v.timeline || []).find(x => x.phase === 'error');
+    assert.ok(err.prompt && err.prompt.length > 100, '出错也要留下提问原文，否则不知道问的是什么');
+    assert.ok(/桥接超时/.test(err.error));
+  });
+
   console.log('\n== 向后兼容：老产物不能炸 ==');
 
   await ok('V11 老产物（没有 counterSearch / timeline / severityDecision）能正常读', async () => {

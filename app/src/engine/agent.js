@@ -369,13 +369,23 @@ function createAgent(deps) {
       let text = '';
       let agent = '', model = '', repo = '';
       let steps = 0;
+      // v2.28：**保留 agent 内部动作的原文**。
+      // 桥接的 step 事件带 text（如「[Claude] 读取 auth/guard.js」），此前只 steps++ 把内容丢了，
+      // 于是界面只能显示「走了 12 步」——用户无法复核它到底做了什么，等于过程不可追溯。
+      // steps 仍保留为数字（兼容既有调用点），另加 trace 数组承载原文。
+      const trace = [];
       let failure = null;
       let sessionId = reuseId || '';
 
       const handle = (ev, data) => {
         if (ev === 'meta') { agent = data.agent || ''; model = data.model || ''; repo = data.repo || ''; }
         else if (ev === 'delta') text += data.text || '';
-        else if (ev === 'step') steps++;
+        else if (ev === 'step') {
+          steps++;
+          const t = String((data && data.text) || '').trim();
+          // 只留前 200 条：agent 可能走几十步，全留会让产物膨胀且界面卡
+          if (t && trace.length < 200) trace.push(t.slice(0, 400));
+        }
         else if (ev === 'session') { if (data.sessionId) sessionId = data.sessionId; }
         else if (ev === 'done') { if (data && data.sessionId) sessionId = data.sessionId; }
         else if (ev === 'error') failure = data.message || 'agent 失败';
@@ -414,7 +424,7 @@ function createAgent(deps) {
           resChars: text.length, steps, ms: Date.now() - started, reuse: !!reuseId, raw: text
         });
       }
-      return { answer: text.trim(), agent, model, repo, steps, ms: Date.now() - started, sessionId, sessionReused: !!reuseId };
+      return { answer: text.trim(), agent, model, repo, steps, trace, ms: Date.now() - started, sessionId, sessionReused: !!reuseId };
     } finally {
       if (skey) sessionLocks.delete(skey);
     }
@@ -490,7 +500,7 @@ function createAgent(deps) {
     if (cfg.enabled) {
       try {
         const r = await agentExplain(agentPayload);
-        return { answer: r.answer, via: 'agent', agent: r.agent, model: r.model, repo: r.repo, steps: r.steps };
+        return { answer: r.answer, via: 'agent', agent: r.agent, model: r.model, repo: r.repo, steps: r.steps, trace: r.trace, ms: r.ms, sessionId: r.sessionId };
       } catch (e) {
         // v2.15.28：失败也要落日志 —— 用户界面上只有一句「已退回模型直连」，原因（桥接没起 / 超时 / 解析）
         // 必须能在后台日志里查到，否则又是一次「只能截图猜」。

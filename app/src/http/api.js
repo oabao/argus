@@ -3976,7 +3976,12 @@ function createApi(deps) {
           try {
             if (agent && typeof agent.ask === 'function') {
               const r = await agent.ask({ repo, question: prompt, mode: 'verify' });
-              if (r && r.answer) { usedAgent = true; return r.answer; }
+              if (r && r.answer) {
+                usedAgent = true;
+                // v2.28：把 agent **内部动作原文**（桥接 step 事件）一起带回去，
+                // 时间线才能显示「它读了哪些文件、跑了哪些命令」——只给结论等于过程不可复核。
+                return { answer: r.answer, trace: Array.isArray(r.trace) ? r.trace : null };
+              }
               throw new Error((r && r.error) || '本地 agent 没有返回内容');
             }
             throw new Error('本地 agent 未启用（设置里开启「用本地 code agent 解读」并配置桥接）');
@@ -3986,11 +3991,13 @@ function createApi(deps) {
             warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
           }
         }
-        // 模型直连：用「无工具」口径的提示词，明确告诉它看不到仓库
-        return llm.llmChat([
+        // 模型直连：用「无工具」口径的提示词，明确告诉它看不到仓库。
+        // 返回 { answer } 形式，让 verify.js 统一按对象取值（模型没有 trace，这是事实）
+        const txt = await llm.llmChat([
           { role: 'system', content: verifyMod.buildVerifySystem(false) },
           { role: 'user', content: prompt }
         ]);
+        return { answer: txt, trace: null };
       };
       const judgeFn = jCfg.type === 'model'
         ? async ({ finding, verdict, judged }) => {

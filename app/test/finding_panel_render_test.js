@@ -149,6 +149,32 @@ ok('R12 没有时间线时说明是旧产物，不伪造内容', () => {
   assert.ok(/旧版本产物/.test(t));
 });
 
+ok('R12b 时间线能展开看「提示词原文 / 返回原文 / agent 内部动作」', () => {
+  const tl = [{
+    at: '2026-12-06T02:16:31.000Z', phase: 'challenge', actor: 'verifier-agent',
+    action: '询问复核方（本地 agent，可读仓库）', output: '结论 confirmed', ok: true, ms: 18400,
+    prompt: '你是一名独立的复核者……【双向举证，缺一不可】A. 反例（counter）……',
+    answer: '{"status":"confirmed","note":"确认存在缺少校验"}',
+    trace: ['[Claude] Grep checkRole', '[Claude] Read auth/guard.js:40-60']
+  }];
+  const html = R.fdTimelineHtml(tl);
+  const t = plain(html);
+  assert.ok(/查看发给复核方的提示词原文/.test(t), '缺少「查看提示词原文」入口，实际：' + t.slice(0, 200));
+  assert.ok(/你是一名独立的复核者/.test(t), '提示词正文要能展开看到');
+  assert.ok(/查看复核方返回原文/.test(t), '缺少「查看返回原文」入口');
+  assert.ok(/status.*confirmed/.test(t), '返回原文要能看到');
+  assert.ok(/agent 内部动作/.test(t), '缺少 agent 内部动作区');
+  assert.ok(/Grep checkRole/.test(t), 'agent 具体做了什么要能看到');
+  assert.ok(/Read auth\/guard\.js/.test(t), 'agent 读了哪个文件要能看到');
+});
+
+ok('R12c 模型直连时没有 agent 动作区（不编造）', () => {
+  const tl = [{ at: '2026-12-06T02:16:31.000Z', phase: 'challenge', actor: 'verifier-model', action: '询问复核方', ok: true, prompt: 'x'.repeat(120), answer: '{}' }];
+  const t = plain(R.fdTimelineHtml(tl));
+  assert.ok(!/agent 内部动作/.test(t), '模型没有内部动作，不能显示这一块');
+  assert.ok(/查看发给复核方的提示词原文/.test(t), '提示词仍要能看');
+});
+
 console.log('\n== 面板整体 ==');
 
 ok('R13 面板导航包含「⑧ 审查时间线」，且在最后', () => {
