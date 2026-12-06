@@ -4369,6 +4369,19 @@
       ]
     },
     {
+      "id": "VF-03",
+      "area": "复核与举证",
+      "title": "真实工具轨迹可落库可复核（agent 执行了什么、返回了什么）",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "这轮端到端实跑挖出 8 层断链，任何一层断都让用户看不到过程：①agent.ask 方法不存在（复核从未走过 agent）②桥接跑旧代码 0.4.2③MR 传逻辑标识被桥接 400④不检查返回内容（Not logged in 伪装成 JSON 解析失败）⑤verifier/realToolExecution 在调用前求值（时序 bug）⑥contract.js 落库白名单把 timeline/toolTrace/六态/定级理由全丢⑦tool_result 事件硬编码 name 致参数与返回分家⑧claude 的 tool_result 包在 type:user 消息的 content 字段里（原实现只认顶层 type:tool_result，永不命中）。全链路实测通过：verifier=agent/claude，时间线 3 步，工具调用 4 次且返回有内容（Bash 90 字、Grep 969 字）。",
+      "cases": [
+        "app/test/tool_trace_shape_test.js",
+        "app/test/agent_bridge_test.js"
+      ]
+    },
+    {
       "id": "UI-JR-01",
       "area": "走读旅程",
       "title": "旅程抽屉头部不许把正文挤没（降级列表撑高时）",

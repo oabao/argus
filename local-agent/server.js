@@ -860,12 +860,30 @@ function parseLine(line, ctx) {
     if (o.status === 'error') {
       const msg = (o.error && (o.error.message || o.error.code)) || String(o.result || '').slice(0, 120);
       if (msg) ctx.step('工具失败：' + String(msg).slice(0, 100));
-      if (ctx.tool) ctx.tool({ name: 'tool', result: String(msg || ''), status: 'error' });
+      if (ctx.tool) ctx.tool({ result: String(msg || ''), status: 'error' });
     } else if (ctx.tool) {
-      // v0.5.0：**成功时的返回内容原来被直接丢弃**（这个函数 error 分支处理完就 return）。
-      // 用户要问「Grep 到底搜到了什么、是不是真的空」—— 没有 result 就无法复核。
-      ctx.tool({ name: 'tool', result: o.result == null ? '' : o.result, status: 'ok' });
+      ctx.tool({ result: o.result == null ? '' : o.result, status: 'ok' });
     }
+    return;
+  }
+  // v0.5.1 **关键修复**：claude CLI 的工具返回**不走顶层的 type:'tool_result'**，
+  // 而是包在一条 user 消息里：
+  //   {"type":"user","message":{"role":"user","content":[
+  //      {"tool_use_id":"call_xx","type":"tool_result","content":"array.go\nbuffer.go..."}]}}
+  // 返回正文在 `content` 字段（不是 `result`）。原来的顶层分支对 claude 永远不命中，
+  // 所以界面上每次工具调用的「返回」都是空的 —— 用户无法复核「到底搜到了什么」。
+  // 这里把两种形态都收：顶层 result 与 user 消息里的 content。
+  if (o.type === 'user' && o.message && Array.isArray(o.message.content)) {
+    o.message.content.forEach((b) => {
+      if (!b || b.type !== 'tool_result') return;
+      let txt = b.content;
+      // content 可能是字符串，也可能是 [{type:'text',text:'...'}, ...] 的分块数组
+      if (Array.isArray(txt)) txt = txt.map((x) => (x && (x.text || x.content)) || '').join('\n');
+      const body = String(txt == null ? '' : txt);
+      const isErr = b.is_error === true;
+      if (isErr) ctx.step('工具失败：' + body.slice(0, 100));
+      if (ctx.tool) ctx.tool({ result: body, status: isErr ? 'error' : 'ok' });
+    });
     return;
   }
   if (o.type === 'final') {
@@ -1008,7 +1026,10 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
       // 并由调用方再按总预算裁剪（见 engine/agent.js 的 trace 收集）。
       tool: (t) => onEvent({
         kind: 'tool',
-        name: String(t.name || 'tool').slice(0, 40),
+        // v0.5.1：**name 缺省时必须是空串，不能兜成 'tool'**。
+        // 上层靠「无 name、只有 result」识别这是 tool_result 那条，从而并回上一条工具调用。
+        // 兜成 'tool' 会让合并判定失效，界面上就变成「参数一条、返回另一条」，返回看起来永远空。
+        name: t.name ? String(t.name).slice(0, 40) : '',
         input: clip(t.input, 2000),
         result: clip(t.result, 3000),
         status: t.status || 'ok'

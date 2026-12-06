@@ -4101,19 +4101,26 @@ function createApi(deps) {
         degradedInfo = null;
         // finder 要知道「当前在复核哪一处」——桥接的 diffText 是必填
         curCtx = { file: ctx.file || t.f.file || '', header: ctx.header || '', diffText: ctx.diffText || '' };
+        // v2.28 **时序 bug 修复**：原来这三个字段在调用 verifyOne **之前**求值，
+        // 但用于判定它们的 usedAgent / degradedInfo 是在 finder 内部（即 verifyOne 执行期间）
+        // 才被赋值的 —— 于是永远读到初始值 false / null：
+        //   · verifierType 恒为 'model'（哪怕 agent 真的跑了）
+        //   · realToolExecution 恒为 false（于是模型自述命令被清空、真实工具轨迹也不被承认）
+        // 这正好解释了实测里「warnings 为空（说明没降级）却 verifier.type=model」的矛盾。
+        // 修法：先跑 verifyOne，**跑完再**用当时的真实状态把这三项补回去。
         const v = await verifyMod.verifyOne(
-          {
-            finder, judge: judgeFn,
-            // v2.27：**记实际执行者**，不是配置里"想要"的类型。
-            // 降级后仍标 agent 会让用户以为有仓库取证能力（这是伪证据的另一半）。
-            verifierType: (vCfg.type === 'agent' && usedAgent) ? 'agent' : 'model',
-            verifierName: (vCfg.type === 'agent' && usedAgent) ? (vCfg.agent || '') : (vCfg.model || ''),
-            judgeType: jCfg.type, judgeName: jCfg.model || jCfg.agent || ''
-          },
+          { finder, judge: judgeFn, judgeType: jCfg.type, judgeName: jCfg.model || jCfg.agent || '' },
           t.f, { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo },
-          // realToolExecution：只有真的经 agent 执行过，模型给的命令才算执行记录
-          { realToolExecution: usedAgent === true, degraded: degradedInfo }
+          // realToolExecution 交给 verifyOne 内部按「显式 false 才降级」处理，
+          // 这里先不传；下面用实际结果回填 verifier / degraded
+          {}
         );
+        // 回填**实际执行者**（v2.27 的意图：记实际，不是记"想要"）
+        v.verifier = {
+          type: (vCfg.type === 'agent' && usedAgent) ? 'agent' : 'model',
+          name: (vCfg.type === 'agent' && usedAgent) ? (vCfg.agent || '') : (vCfg.model || '')
+        };
+        v.degraded = degradedInfo;
         // 落盘：只改 verification，不动 status（人守门的采纳/驳回不受影响）
         const nf = validateFinding(Object.assign({}, t.f, { verification: v }));
         if (nf) store.findings[t.hid][t.i] = nf;

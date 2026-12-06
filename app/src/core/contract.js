@@ -65,7 +65,20 @@ function validateFinding(raw) {
       support: Array.isArray(raw.verification.support) ? raw.verification.support.slice(0, 8) : [],
       commands: Array.isArray(raw.verification.commands) ? raw.verification.commands.slice(0, 12) : [],
       verifiedAt: cleanStr(raw.verification.verifiedAt, 40),
-      ms: Number(raw.verification.ms) || 0
+      ms: Number(raw.verification.ms) || 0,
+      // v2.28 **重要修复**：这里是白名单式重建 —— 没列出来的字段会被**静默丢掉**。
+      // 实测事故：verify.js 精心产出的 timeline / toolTrace / 六态搜索状态 / 定级理由，
+      // 全都在这一层被抹掉，界面永远显示「暂无过程记录」，看起来像功能没做。
+      // 教训：凡是「产出端加了字段」，必须同时检查落库白名单，否则等于没做。
+      degraded: raw.verification.degraded || null,
+      // 六态搜索状态（『没查』『查不到』『查失败』必须能分开）
+      counterSearch: raw.verification.counterSearch || null,
+      supportSearch: raw.verification.supportSearch || null,
+      // 定级理由（为什么是这个等级）
+      severityDecision: raw.verification.severityDecision || null,
+      // 审查时间线：只追加、每步留原文。体积由 verify.js 的 trimTimeline 在产出时已裁剪到 64KB，
+      // 这里不再二次裁剪（二次裁剪会把 trimNote 的说明也削掉一半）。
+      timeline: Array.isArray(raw.verification.timeline) ? raw.verification.timeline : []
     } : undefined,
     // v2.15.47：自动复核判定「不当作问题呈现」的标记。
     // 注意：**不删数据**，只标记 —— 静默消失会让人以为模型漏报，必须能在「已过滤」里查回来。

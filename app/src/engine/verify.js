@@ -361,9 +361,15 @@ async function verifyOne(deps, finding, ctx, opts) {
         ms: Date.now() - started
       });
     }
+    // v2.28：口径以**实际收到的内容**为准，不以配置声明为准。
+    // 实测：agent 真的跑了并回了 trace / toolTrace，但 realTool 是调用方在 verifyOne 之前传的
+    // （那一刻还不知道会不会降级），于是显示成「模型直连，不可读仓库」——
+    // 和同一条记录里的 toolTrace 自相矛盾，这本身就是一种误导。
+    const actuallyTooled = realTool || (Array.isArray(lastToolTrace) && lastToolTrace.length > 0) ||
+      (Array.isArray(lastTrace) && lastTrace.length > 0);
     say({
-      phase: 'challenge', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: true, ms: msCall,
-      action: '询问复核方（' + (realTool ? '本地 agent，可读仓库' : '模型直连，不可读仓库') + '）',
+      phase: 'challenge', actor: actuallyTooled ? 'verifier-agent' : 'verifier-model', ok: true, ms: msCall,
+      action: '询问复核方（' + (actuallyTooled ? '本地 agent，可读仓库' : '模型直连，不可读仓库') + '）',
       input: '被质疑问题：' + str(finding.title, 80),
       // 三样原文：发出去的提示词、收回来的回复、agent 内部动作
       prompt: str(lastPrompt, PROMPT_KEEP),
