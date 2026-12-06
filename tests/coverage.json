@@ -4369,6 +4369,18 @@
       ]
     },
     {
+      "id": "UI-JR-01",
+      "area": "走读旅程",
+      "title": "旅程抽屉头部不许把正文挤没（降级列表撑高时）",
+      "type": "形态",
+      "priority": "P1",
+      "status": "covered",
+      "note": "用户报（截图）：降级提示列出多类退化步骤后，下边内容被遮住、滚动只能看一行。根因：.jr-head 设 flex-shrink:0，而 .jr-drawer 是固定高的 flex column —— 头部只能挤占正文，把可滚动的 .jr-body 压到剩一行（滚动条还在，但滚的是那个一行高的区域）。修：.jr-head 改 flex:0 1 auto + max-height:45vh + overflow-y:auto。实测正文区从一行恢复到 290px 且可滚动（内容 505px > 可见 290px）。",
+      "cases": [
+        "app/test/jr_head_layout_test.js"
+      ]
+    },
+    {
       "id": "TS-02",
       "area": "任务状态管理",
       "title": "完成判定：8 个充分条件 + 第六章流程（3.3 / 铁律 11、12、13）",

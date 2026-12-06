@@ -8529,8 +8529,25 @@
   const fdProbeBtn = $('fdVerifyProbe');
   if (fdProbeBtn) {
     fdProbeBtn.addEventListener('click', async () => {
+      // v2.28：点下去必须**立刻**有可见反馈。
+      // 踩坑：探测很快（或结果与上次相同）时，徽标文案不变，用户会觉得「这按钮没反应」；
+      // u5-controls 正是在守这个（它 600ms 内看遮罩/toast/文本/禁用/URL 有没有变化）。
+      // 所以：① 先改按钮自己的文字（立刻可见），② 完成后在 fdMsg 说一句带时间的结论。
+      const old = fdProbeBtn.textContent;
       fdProbeBtn.disabled = true;
-      try { await fdLoadCapability(true); } finally { fdProbeBtn.disabled = false; }
+      fdProbeBtn.textContent = '探测中…';
+      if ($('fdMsg')) $('fdMsg').textContent = '正在检查复核方是否可用…';
+      try { await fdLoadCapability(true); } finally {
+        fdProbeBtn.disabled = false;
+        fdProbeBtn.textContent = old;
+        const badge = $('fdCapBadge');
+        const cap = badge && badge.dataset.cap;
+        const done = { evidence: '✓ 可取证', degraded: '⚠ 会降级为模型直连（无法取证）', logic_only: '仅逻辑审阅（不取证）', unknown: '未探测到结果' };
+        if ($('fdMsg')) {
+          $('fdMsg').textContent = '能力检查完成（' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '）：' +
+            (done[cap] || '结果未知');
+        }
+      }
     });
   }
   // 面板里四个动作都需要「当前有一条发现」；缺了就明说，不要静默 return

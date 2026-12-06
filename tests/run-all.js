@@ -107,7 +107,9 @@ const LEGACY = [
   'verify_state_test.js',
   'finding_panel_render_test.js',
   // v2.28：复核能力预检（点复核前就能知道能不能取证）
-  'verify_capability_test.js'
+  'verify_capability_test.js',
+  // v2.28：走读旅程抽屉头部不许把正文挤没（用户报「只能看一行」）
+  'jr_head_layout_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

@@ -1668,7 +1668,20 @@ tr.err-row button.expander { color: var(--sev-major); }
   background: var(--panel);
   box-shadow: -6px 0 24px rgba(20, 24, 40, 0.06);
 }
-.jr-head { padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.jr-head {
+  padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--border);
+  /* v2.28：头部**不能再"永不收缩"**。
+     实测问题（用户截图）：降级提示列出 6 类退化步骤后，头部被撑得极高，
+     而 .jr-body（真正的内容滚动区）被挤到只剩一行可见 —— 下面内容全被遮住，滑也滑不出来。
+     原因：.jr-head 原为 flex-shrink:0，在 flex column 里只能靠挤别人来容纳自己。
+     现在：允许收缩（flex-shrink:1）、给一个上限，超出部分在头部内部滚动；
+     同时保证最小可用高度，不让它缩没。 */
+  flex: 0 1 auto;
+  max-height: 45vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
 .jr-head-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .jr-head-row h3 { margin: 0; font-size: 14px; }
 /* v2.24：加了「恢复 AI 顺序 / 恢复上一次人工顺序」两个按钮后，窄屏一行放不下 5 个
