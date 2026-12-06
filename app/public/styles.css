@@ -475,7 +475,17 @@ button.expander:hover { background: var(--primary-soft); }
    此前整张卡 overflow:auto，滚到内容底部时拖拽手柄与 × 一起滚出视口，既拖不动也关不掉；
    max-height 用 dvh，且由 JS 按实际高度把卡片收进视口（底部不再被系统任务栏压住）。 */
 #card { display: flex; flex-direction: column; overflow: hidden; max-height: min(560px, calc(100dvh - 24px)); }
-#card .card-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+/* v2.28：说明 + 追问合并成一个滚动区（.card-scroll）。
+   此前 .card-body 和 .card-thread 各自 overflow:auto —— 追问一长就在内部出滚动条，
+   把下方的「引用AI 说明 / 查看详细流程图 / 评论此改动 / 仅生成此文件」挤出可视区
+   （用户截图：按钮被切掉一半，卡片里同时有两个滚动条）。
+   现在：card-main(flex column) → card-scroll(flex:1, overflow:auto) → body + thread（都不滚）。
+   头部与 .card-actions 仍然固定，不随内容滚走（v2.9.4 的原始意图保持不变）。 */
+#card .card-scroll, .card-sel .card-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
+#card .card-body, .card-sel .card-body { flex: none; min-height: 0; overflow: visible; }
+#card .card-scroll .card-thread, .card-sel .card-scroll .card-thread {
+  max-height: none; overflow: visible; flex: none;
+}
 /* v2.15.24：卡片内部多了一层「放大用的双栏骨架」。正常态它是**纵向 flex**（只有右栏这一列内容）；
    放大态才变成 左代码 / 右对话。
    v2.15.26 修正（线上事故）：这里一度写成 display:block —— 那样 .card-main 的高度就是「内容高度」，
@@ -508,7 +518,8 @@ button.expander:hover { background: var(--primary-soft); }
   display: inline-block; background: var(--primary-soft); color: var(--primary);
   border-radius: 4px; font-size: 12px; padding: 0 6px; margin-right: 6px;
 }
-.card-thread { max-height: 200px; overflow: auto; border-top: 1px dashed var(--border-2); padding-top: 6px; margin-bottom: 8px; }
+.card-thread { border-top: 1px dashed var(--border-2); padding-top: 6px; margin-bottom: 8px; }
+/* v2.28：限高与滚动交给外层 .card-scroll，见上方说明 */
 .card-thread .m { margin: 6px 0; }
 .card-thread .q { background: var(--primary-soft); color: var(--primary); border-radius: 6px; padding: 4px 8px; font-size: 12px; margin-bottom: 2px; }
 .card-thread .a { background: var(--bg); border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
@@ -565,7 +576,7 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
   padding: 6px 8px; margin-bottom: 8px; max-height: 150px; overflow: auto;
   white-space: pre; tab-size: 4; color: var(--text); user-select: text;
 }
-.card-sel .card-thread { max-height: 44vh; }
+.card-sel .card-thread { max-height: none; }   /* v2.28：滚动交给 .card-scroll */
 
 /* ===== v2.15.24：浮层放大态（说明卡 #card / 划词卡 #selCard 共用一套壳） =====
    为什么要有：420px 宽 + 追问记录 200px 高，第二轮问答就得翻历史；长回答（列表/代码块）在窄栏里
@@ -602,8 +613,11 @@ tr.hunk-flash td { outline: 2px solid var(--primary); outline-offset: -2px; anim
 #card.expanded .card-body, #selCard.expanded .card-preview {
   flex: 0 1 auto; min-height: 0; max-height: 46%; overflow: auto;
 }
+/* v2.28：放大态同样合成一个滚动区 —— .card-scroll 撑满右栏，body 与 thread 在里面顺序排列。
+   （原来这里给 thread 单独 flex:1 + overflow:auto，会与 card-scroll 抢高度。） */
+#card.expanded .card-scroll, #selCard.expanded .card-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
 #card.expanded .card-thread, #selCard.expanded .card-thread {
-  max-height: none; flex: 1 1 auto; min-height: 64px; overflow: auto;
+  max-height: none; flex: none; min-height: 0; overflow: visible;
   background: var(--panel);   /* 两块滚动区相邻时不串层 */
 }
 #card.expanded .card-findnav, #card.expanded .card-actions,

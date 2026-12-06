@@ -379,6 +379,11 @@
     <button id="btnFindBackList" class="mini" title="回到评审发现列表（保留当前筛选）">回到列表</button>
   </div>
   <div id="cardVerBar" class="card-verbar hidden"></div>
+  <!-- v2.28（用户口径）：说明与追问**合成一个滚动区**。
+       原来 .card-body 与 .card-thread 各自 overflow:auto，追问超过 200px 就在内部出滚动条，
+       还把下方「引用AI 说明 / 查看详细流程图 / 评论此改动」挤出可视区（截图：按钮被切一半）。
+       现在两者装进 .card-scroll，只有它滚 —— 卡片依然是「头部+操作区固定」，只是滚动区从两个变一个。 -->
+  <div class="card-scroll">
   <div id="cardBody" class="card-body"></div>
   <div id="cardNoteEditBar" class="card-actions hidden">
     <button id="btnNoteSave" class="primary">保存为新版本</button>
@@ -388,6 +393,7 @@
   <!-- v2.9.5：审稿意见（机械复述/空话/歧义/遗漏），可一键按意见重写 -->
   <div id="cardCritic" class="card-critic hidden"></div>
   <div id="cardThread" class="card-thread"></div>
+  </div>
   <div class="card-actions">
     <button id="btnExplain" class="primary">AI 实时解读</button>
     <button id="btnFlowchart" class="ghost hidden" title="查看本处改动的代码调用链 + 业务链路流程图（本地 agent 深读仓库生成）">🗺 查看详细流程图</button>

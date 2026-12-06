@@ -4418,6 +4418,18 @@
       ]
     },
     {
+      "id": "UI-CARD-01",
+      "area": "说明卡",
+      "title": "说明卡只有一个滚动区（追问不挤掉底部按钮）",
+      "type": "形态",
+      "priority": "P1",
+      "status": "covered",
+      "note": "用户报（截图）：追问之后有遮盖 —— 说明区一个滚动条、追问区又一个（.card-thread 有 max-height:200px + overflow:auto），追问一长就把下方「引用AI 说明/查看详细流程图/评论此改动/仅生成此文件」挤出可视区，按钮被切一半。修：把 cardBody 与 cardThread 包进 .card-scroll（唯一滚动区），.card-body 与 .card-thread 改 overflow:visible、thread 去掉 max-height；放大态同步。头部与 .card-actions 仍固定（保留 v2.9.4 意图：拖拽手柄与关闭按钮不能被滚走）。实测：threadOverflowY=visible、threadMaxHeight=none、actionsInsideCard=true、scrollable=true。",
+      "cases": [
+        "app/test/card_scroll_test.js"
+      ]
+    },
+    {
       "id": "TS-02",
       "area": "任务状态管理",
       "title": "完成判定：8 个充分条件 + 第六章流程（3.3 / 铁律 11、12、13）",

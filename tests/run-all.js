@@ -115,7 +115,9 @@ const LEGACY = [
   // v2.28：模块必须带 hunks，否则覆盖率恒为 0
   'journey_modules_hunks_test.js',
   // v2.28：僵尸任务的租约判定（规范 §5.4）
-  'job_lease_test.js'
+  'job_lease_test.js',
+  // v2.28：说明卡只有一个滚动区（追问不再挤掉底部按钮）
+  'card_scroll_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',
