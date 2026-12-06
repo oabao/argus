@@ -63,5 +63,21 @@ ok('M5 normalizeJourney 产出的模块同样带 hunks', () => {
   assert.deepStrictEqual((m.hunks || []).sort(), ['a', 'b']);
 });
 
+
+console.log('== 模块覆盖率低要如实降级 ==');
+
+ok('M6 moduleCluster=partial 也算降级（不能只要有模块就报 success）', () => {
+  const stages = { moduleCluster: { status: 'partial' } };
+  const kinds = J.degradedKindsOf(stages, { order: [], nodes: {}, stats: {} });
+  assert.ok(kinds.includes('module-fallback'),
+    '模型只给部分节点落模块时必须报 module-fallback，实际 ' + JSON.stringify(kinds));
+});
+
+ok('M7 moduleCluster=success 不误报降级', () => {
+  const stages = { moduleCluster: { status: 'success' } };
+  const kinds = J.degradedKindsOf(stages, { order: [], nodes: {}, stats: {} });
+  assert.ok(!kinds.includes('module-fallback'), '不该误报，实际 ' + JSON.stringify(kinds));
+});
+
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

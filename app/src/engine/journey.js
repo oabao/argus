@@ -675,6 +675,9 @@ function degradedKindsOf(stages, journey) {
   if (got('fileOrder') === 'failed' || got('fileOrder') === 'fallback') out.push('file-order-fallback');
   // ② 模块：模型没给模块 / 补料也没补上
   if (got('moduleCluster') === 'fallback' || got('moduleCluster') === 'failed') out.push('module-fallback');
+  // v2.28：模块**只覆盖少数节点**也算降级（模型给了模块名，但绝大多数节点没归属进去，
+  // 用户看到的是「按目录粗分」，与「模型划分的模块」不是一回事）。
+  else if (got('moduleCluster') === 'partial') out.push('module-fallback');
   // ③ 批次级：骨架分批里有失败批（顺序部分降级）
   if (got('fileOrder') === 'partial') out.push('batch-order-fallback');
   // ④ 节点文案：**只有真正缺文案才算降级**。
@@ -2204,6 +2207,30 @@ function createJourney(deps) {
         // v2.15.37：填肉常只给少数节点写 m，其余落「未归类」→ 用骨架模块名按路径兜底
         const filledM = alignModules(meat.nodes, sk.modules, byId);
         if (filledM && ctx) ctx.report(`  · ${filledM} 个节点的模块名已归一到骨架模块（填肉给的与骨架不一致）`);
+        // v2.28：**模块覆盖率太低必须如实降级**。
+        // 实测（starrocks 65 处）：模型给了 7 个有意义的模块名（「FE 配置与系统变量」等），
+        // 但只有 1 个节点匹配上，其余 64 个落到目录兜底（fe/be/docs/test）。
+        // 而 stages.moduleCluster 只要 modules.length>0 就标 success ——
+        // 于是 degradedKinds 为空，用户看到「11 个模块」以为划分得很好，
+        // 实际上绝大多数节点只是按目录草草归类。
+        {
+          const modNames = new Set((sk.modules || []).map(m => String((m && m.n) || '')).filter(Boolean));
+          // 目录兜底产生的键（fe/be/docs/test 这类）不算「真模块」
+          const byMod = new Map();
+          Object.keys(meat.nodes || {}).forEach((id) => {
+            const mn = String((meat.nodes[id] && meat.nodes[id].m) || '').trim();
+            if (!mn) return;
+            byMod.set(mn, (byMod.get(mn) || 0) + 1);
+          });
+          let realCovered = 0;
+          byMod.forEach((cnt, mn) => { if (modNames.has(mn) && dirKeyOf(mn) !== mn) realCovered += cnt; });
+          const totalNodes = Object.keys(meat.nodes || {}).length;
+          if (totalNodes >= 3 && realCovered * 2 < totalNodes) {
+            pipe.markStage('moduleCluster', { status: 'partial', source: 'model',
+              reason: `只有 ${realCovered}/${totalNodes} 个节点归入了模型给出的模块，其余按目录兜底` });
+            if (ctx) ctx.report(`⚠ 模块覆盖率偏低：${realCovered}/${totalNodes} 个节点归入模型模块，其余按目录兜底`);
+          }
+        }
         journey = normalizeJourney({
           order: sk.order, nodes: meat.nodes, edges: meat.edges,
           modules: sk.modules, knowledge: sk.knowledge
