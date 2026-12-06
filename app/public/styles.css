@@ -2043,6 +2043,12 @@ tr.err-row button.expander { color: var(--sev-major); }
 .fd-code-head{display:flex;align-items:center;gap:8px;margin-bottom:6px;font:12px/1.5 ui-monospace,Menlo,monospace;color:var(--muted);word-break:break-all}
 .fd-acts{flex:none;display:flex;align-items:center;gap:8px;padding:10px 16px;border-top:1px solid var(--border);background:var(--panel-2,#fafbfc)}
 .fd-acts .msg{flex:1;font-size:12px;color:var(--muted)}
+/* v2.28：复核能力徽标 —— 四种档位一眼可辨，尤其要让「将降级」看起来像警告而不是装饰 */
+.fd-cap{font-size:12px;padding:2px 8px;border-radius:10px;border:1px solid var(--border);white-space:nowrap;cursor:help}
+.fd-cap[data-cap="evidence"]{color:var(--sev-info,#2F6FEB);border-color:var(--sev-info,#2F6FEB);background:rgba(47,111,235,.08)}
+.fd-cap[data-cap="degraded"]{color:var(--sev-blocker,#d1242f);border-color:var(--sev-blocker,#d1242f);background:rgba(209,36,47,.08);font-weight:600}
+.fd-cap[data-cap="logic_only"]{color:var(--muted);background:var(--panel-2,#fafbfc)}
+.fd-cap[data-cap="unknown"]{color:var(--sev-minor,#b26a00);border-color:var(--sev-minor,#b26a00)}
 .fd-empty{color:var(--muted);font-size:13px;padding:8px 0}
 .fd-pre{width:100%;height:38px;border:1px solid var(--warn);background:var(--warn-soft,#fff8e1);border-radius:6px;padding:8px 10px;font-size:12px;margin-bottom:6px}
 @media (max-width:768px){

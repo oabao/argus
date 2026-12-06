@@ -8488,6 +8488,51 @@
   $('fdClose').addEventListener('click', () => closeModal($('fdMask')));
   $('fdDone').addEventListener('click', () => closeModal($('fdMask')));
   $('fdVerify').addEventListener('click', fdVerifyOne);
+  // v2.28：复核能力预检 —— 让「这次能取证还是只有逻辑推断」在点复核之前就说清楚。
+  // 打开详情时自动探测一次（结果缓存 60 秒，不给服务端添麻烦），也可手动点「测试能力」重测。
+  let fdCapAt = 0;
+  const FD_CAP_TEXT = {
+    evidence: '可取证',
+    degraded: '将降级·无法取证',
+    logic_only: '仅逻辑审阅',
+    unknown: '未探测'
+  };
+  async function fdLoadCapability(force) {
+    const badge = $('fdCapBadge');
+    if (!badge) return;
+    if (!force && Date.now() - fdCapAt < 60000) return;   // 60 秒内不重复探
+    fdCapAt = Date.now();
+    badge.dataset.cap = 'unknown';
+    badge.textContent = '探测中…';
+    badge.title = '正在检查当前复核方是否可用';
+    let r = null;
+    try {
+      r = await api('/api/findings/verify/capability?repo=' + encodeURIComponent(state.repo || ''));
+    } catch (e) {
+      badge.dataset.cap = 'unknown';
+      badge.textContent = '探测失败';
+      badge.title = '探测请求失败：' + String((e && e.message) || e);
+      return;
+    }
+    const cap = (r && r.capability) || 'unknown';
+    badge.dataset.cap = cap;
+    badge.textContent = FD_CAP_TEXT[cap] || '未知';
+    // 悬停看完整口径（为什么不取证 / 卡在哪）
+    badge.title = ((r && r.title) || '') + '\n' + ((r && r.detail) || '') +
+      (r && r.probeError ? '\n探测错误：' + r.probeError : '');
+    // 「将降级」要在面板里说出来，不能只靠悬停 —— 这是最容易让人误判的一种
+    if (cap === 'degraded') {
+      const msg = $('fdMsg');
+      if (msg) msg.textContent = '⚠ 本地 agent 不可用，复核会降级为模型直连（只给逻辑审阅，不读仓库）';
+    }
+  }
+  const fdProbeBtn = $('fdVerifyProbe');
+  if (fdProbeBtn) {
+    fdProbeBtn.addEventListener('click', async () => {
+      fdProbeBtn.disabled = true;
+      try { await fdLoadCapability(true); } finally { fdProbeBtn.disabled = false; }
+    });
+  }
   // 面板里四个动作都需要「当前有一条发现」；缺了就明说，不要静默 return
   function fdNeedFinding() {
     const f = allFindings()[fdCur];
@@ -9089,6 +9134,9 @@
     // 先把面板打开，再异步补代码。反过来（await 完再 openModal）一旦取代码抛错，
     // 面板就永远不显示，用户只看到「点了没反应」——正是要避免的那类体验问题。
     openModal($('fdMask'));
+    // v2.28：面板一打开就探测复核能力（异步，不挡面板显示）。
+    // 放在 openModal 之后：探测慢或失败都不影响用户先看到内容。
+    fdLoadCapability(false);
     // 操作按钮状态（同步设置，保证面板一打开就是对的）
     $('fdAdopt').style.display = f.status === 'draft' ? '' : 'none';
     $('fdDismiss').style.display = f.status === 'draft' ? '' : 'none';

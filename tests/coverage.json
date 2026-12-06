@@ -4357,6 +4357,18 @@
       ]
     },
     {
+      "id": "VF-02",
+      "area": "复核与举证",
+      "title": "复核能力预检：点复核前就能知道这次能不能取证",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "问题：平台有两条复核路径（本地 agent 可读仓库取证 / 模型直连只能逻辑推断），此前界面几乎不可区分。agent 桥接挂掉会静默降级，模型照样说「我检查了相关文件」，用户以为有取证、据此驳回正确发现。降级信息只在审查时间线里，要点开详情展开才看得到。修：新增 GET /api/findings/verify/capability，把「配置意图 + agent 实际可用性」合成四档（evidence/degraded/logic_only/unknown）；详情面板打开即自动探测、显示徽标，degraded 档在可见区域明说「会降级」，并给「测试能力」手动重测入口。只在配置要 agent 时才真探测。",
+      "cases": [
+        "app/test/verify_capability_test.js"
+      ]
+    },
+    {
       "id": "TS-02",
       "area": "任务状态管理",
       "title": "完成判定：8 个充分条件 + 第六章流程（3.3 / 铁律 11、12、13）",

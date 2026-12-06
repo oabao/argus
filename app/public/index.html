@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.24.5">
+<link rel="stylesheet" href="/styles.css?v=2.24.6">
 </head>
 <body>
 <header>
@@ -1328,6 +1328,11 @@
     </div>
     <div class="fd-acts">
       <button id="fdVerify" class="mini" title="让复核方去仓库取证，再由规则判定（需要模型或本地 agent）">复核这条</button>
+      <!-- v2.28：复核能力预检。点之前就能看到「这次能取证还是只有逻辑推断」——
+           此前这个差别只在降级后写进审查时间线，要点开详情展开才看得到，
+           用户很可能以为有取证能力、实际没有，据此驳回了本来正确的发现。 -->
+      <button id="fdVerifyProbe" class="mini ghost" title="检查当前复核方是否可用（只看能力，不产出结论）">测试能力</button>
+      <span id="fdCapBadge" class="fd-cap" data-cap="unknown" title="">复核能力未探测</span>
       <button id="fdAdopt" class="mini">采纳</button>
       <button id="fdDismiss" class="mini danger">驳回（误报）</button>
       <button id="fdReopen" class="mini">重新打开</button>
@@ -1338,7 +1343,7 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.24.5"></script>
-<script src="/app.js?v=2.24.5"></script>
+<script src="/preview.js?v=2.24.6"></script>
+<script src="/app.js?v=2.24.6"></script>
 </body>
 </html>

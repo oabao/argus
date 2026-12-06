@@ -3934,6 +3934,43 @@ function createApi(deps) {
     // 为什么需要：2026-11-20 一条真误报——只读了 ORM 与调用方，没扫同批迁移，就把「本迁移缺列」
     // 推成「上线必炸」，而一次 grep 就能找到补列迁移。提示词已改成「取证到全仓库」，这里补机制：
     // 让一个**隔离上下文**的复核方对它取证，再由规则判定（确定性、不花钱），模型/agent 只负责取证。
+    // ================= v2.28：复核能力预检 =================
+    // 目的：把「这次复核会走 agent（可取证）还是降级为模型直连（仅逻辑审阅）」
+    // **提前到点击复核之前**说清楚。此前这个差别只在降级后写进审查时间线，
+    // 要点开详情、展开时间线才看得到 —— 用户很可能以为有取证能力，实际没有。
+    // 只做能力探测与口径说明，不产出任何关于代码的结论（契约第一章）。
+    if (req.method === 'GET' && pathname === '/api/findings/verify/capability') {
+      try {
+        const pre = require('../engine/verifyPreflight');
+        const st = llm.loadSettings();
+        const vv = (st && st.verify && st.verify.verifier) || {};
+        const configuredType = String(vv.type || 'model') === 'agent' ? 'agent' : 'model';
+        let probe = null;
+        // 只有配置要 agent 时才真去探 —— 模型直连不需要探（探了也没意义，还拖慢页面）
+        if (configuredType === 'agent') {
+          const repo = String(q.get('repo') || '');
+          try {
+            const r = await agent.agentStatus(repo, null);
+            probe = { ok: !!(r && r.ok), error: (r && r.error) || '', agent: (r && r.agent) || '', model: (r && r.model) || '' };
+          } catch (e) {
+            probe = { ok: false, error: String((e && e.message) || e).slice(0, 200) };
+          }
+        }
+        const desc = pre.describeCapability({ configuredType, probe });
+        return json(res, 200, Object.assign({
+          configuredType,
+          probe: probe ? { ok: probe.ok, agent: probe.agent || '', model: probe.model || '' } : null,
+          checkedAt: new Date().toISOString()
+        }, desc));
+      } catch (e) {
+        return json(res, 200, {
+          capability: 'unknown', canCollectEvidence: false,
+          title: '复核能力未探测', detail: '探测时出错：' + String((e && e.message) || e).slice(0, 160),
+          probeError: String((e && e.message) || e).slice(0, 160)
+        });
+      }
+    }
+
     if (req.method === 'POST' && pathname === '/api/findings/verify') {
       const { key, findingIds, verifier, judge: judgeCfg, scope } = body;
       const st = llm.loadSettings();

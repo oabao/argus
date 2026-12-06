@@ -105,7 +105,9 @@ const LEGACY = [
   'ws_release_timeout_test.js',
   // v2.28：复核结果不可伪装（六态 / 命令来源 / 审查时间线）
   'verify_state_test.js',
-  'finding_panel_render_test.js'
+  'finding_panel_render_test.js',
+  // v2.28：复核能力预检（点复核前就能知道能不能取证）
+  'verify_capability_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',
