@@ -338,8 +338,15 @@ async function verifyOne(deps, finding, ctx, opts) {
     lastAnswer = String((raw && typeof raw === 'object' ? (raw.answer || '') : raw) || '');
     if (raw && typeof raw === 'object' && Array.isArray(raw.trace)) lastTrace = raw.trace;
     if (raw && typeof raw === 'object' && Array.isArray(raw.toolTrace)) lastToolTrace = raw.toolTrace;
+    // v2.28：**finder 可以显式声明本次有没有工具能力**（raw.via = 'agent' | 'model'）。
+    // 这解决了「配置说要 agent、但执行时降级成模型」的判定难题 ——
+    // 只有 finder 自己知道那一刻到底跑的是哪条路，事后回填已经晚了。
+    // 有 via 就以 via 为准；没有（老调用点/单测）则沿用 keepEvidence。
+    const viaTool = (raw && typeof raw === 'object' && (raw.via === 'agent' || raw.via === 'model'))
+      ? (raw.via === 'agent')
+      : keepEvidence;
     const parsed = extractJson(lastAnswer);
-    verdict = normalizeVerdict(parsed, { realToolExecution: keepEvidence });
+    verdict = normalizeVerdict(parsed, { realToolExecution: viaTool });
     if (!verdict) {
       say({
         phase: 'error', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: false, ms: msCall,

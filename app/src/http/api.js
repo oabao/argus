@@ -4060,6 +4060,7 @@ function createApi(deps) {
               // 审查时间线才能显示「它读了哪些文件、跑了哪些命令、返回了什么」。
               return {
                 answer: r.answer,
+                via: 'agent',
                 trace: Array.isArray(r.trace) ? r.trace : null,
                 toolTrace: Array.isArray(r.toolTrace) ? r.toolTrace : null
               };
@@ -4068,7 +4069,7 @@ function createApi(deps) {
             const why = (r && r.warning) ? String(r.warning).slice(0, 160) : '本地 agent 没有返回内容';
             degradedInfo = { from: 'agent', to: 'model', why };
             warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
-            if (r && r.answer) return { answer: r.answer, trace: null, toolTrace: null };
+            if (r && r.answer) return { answer: r.answer, via: 'model', trace: null, toolTrace: null };
           } catch (e) {
             const why = String((e && e.message) || e).slice(0, 160);
             degradedInfo = { from: 'agent', to: 'model', why };
@@ -4081,7 +4082,7 @@ function createApi(deps) {
           { role: 'system', content: verifyMod.buildVerifySystem(false) },
           { role: 'user', content: prompt }
         ]);
-        return { answer: txt, trace: null, toolTrace: null };
+        return { answer: txt, via: 'model', trace: null, toolTrace: null };
       };
       const judgeFn = jCfg.type === 'model'
         ? async ({ finding, verdict, judged }) => {
@@ -4111,9 +4112,10 @@ function createApi(deps) {
         const v = await verifyMod.verifyOne(
           { finder, judge: judgeFn, judgeType: jCfg.type, judgeName: jCfg.model || jCfg.agent || '' },
           t.f, { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo },
-          // realToolExecution 交给 verifyOne 内部按「显式 false 才降级」处理，
-          // 这里先不传；下面用实际结果回填 verifier / degraded
-          {}
+          // v2.28：这里只是**保守初值**（配置不是 agent 就一定没有工具能力）。
+          // 真正的判定在 finder 里 —— 它返回的对象带 `via: 'agent' | 'model'`，
+          // verify.js 会以 via 为准（只有 finder 知道那一刻实际跑的是哪条路）。
+          { realToolExecution: vCfg.type === 'agent' }
         );
         // 回填**实际执行者**（v2.27 的意图：记实际，不是记"想要"）
         v.verifier = {
