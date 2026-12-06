@@ -264,6 +264,19 @@ const fakeFinder = (obj) => async () => (typeof obj === 'string' ? obj : JSON.st
     assert.ok(!t[t.length - 1].trimNote, '没裁剪就不该有裁剪标注');
   });
 
+  await ok('TL13 无工具时模型输出 refuted 必须降为 need_confirm（规范铁律）', async () => {
+    const V2 = require('../src/engine/verify.js');
+    const nv = V2.normalizeVerdict({ status: 'refuted', note: '我认定它是误报' }, { realToolExecution: false });
+    assert.strictEqual(nv.status, 'need_confirm',
+      '模型没有工具，「认定事实错误」必然是编造，不能让它产出 refuted，实际 ' + nv.status);
+  });
+
+  await ok('TL14 有真实工具时允许 refuted（agent 可以推翻结论）', async () => {
+    const V2 = require('../src/engine/verify.js');
+    const nv = V2.normalizeVerdict({ status: 'refuted', note: '搜到了反例' }, { realToolExecution: true });
+    assert.strictEqual(nv.status, 'refuted', '有工具时不该被降级');
+  });
+
   console.log('\n== 向后兼容：老产物不能炸 ==');
 
   await ok('V11 老产物（没有 counterSearch / timeline / severityDecision）能正常读', async () => {

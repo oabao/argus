@@ -83,7 +83,26 @@ class InProcessQueue {
       // 否则用户会看到「任务记录：已取消」和「已有一个任务在跑」同时成立。
       // 它只是还没走到检查点，不该再挡住新的任务。
       .filter(j => !activeOnly || (['pending', 'running'].includes(j.status) && !j.canceled))
+      // v2.28 **租约**（规范 §5.4）：`running` 可能因进程崩溃成为僵尸。
+      // 实测事故：任务 4e878cbbe14a 卡在 running（进程已死），
+      // 于是 /api/journey/generate 一直回 activeJob 把它挡回去，
+      // 而 /api/jobs 因为列表口径不同显示空闲 —— 用户点了按钮什么都没发生。
+      // 判据：running 且 updatedAt 超过租约（默认 30 分钟，可用 CRV_JOB_LEASE_MS 覆盖）
+      // 视为失效，不再算「在跑」。**不在这里改状态**（列表是只读的），
+      // 只让它不再阻挡新任务；真正的回收由下面 reclaimStale 负责。
+      .filter(j => !activeOnly || !this._isStale(j))
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  }
+
+  // 僵尸判定：只有 running 才可能过期；pending 是正常排队，不算。
+  _isStale(j) {
+    if (!j || j.status !== 'running') return false;
+    const t = Date.parse(String(j.updatedAt || j.startedAt || j.createdAt || ''));
+    if (!Number.isFinite(t)) return false;
+    const lease = Number(process.env.CRV_JOB_LEASE_MS) > 0
+      ? Number(process.env.CRV_JOB_LEASE_MS)
+      : 30 * 60 * 1000;
+    return (Date.now() - t) > lease;
   }
 
   // v2.22.7：按 **MR 身份**（gitlab-mr:<pid>!<iid>）列正在跑的任务。

@@ -49,8 +49,14 @@ function buildVerifySystem(hasTools) {
     '【前提清单】列出这条结论文本之外必须成立的事实（例如「该迁移会单独执行」「后续迁移不会补列」），' +
     '逐条标 verified=true/false，并写你怎么验证的（命令或文件:行号）。\n' +
     '【禁止】不许编造文件、行号、命令输出。\n' +
+    // v2.28：**无工具时禁止输出 refuted**（规范第五章：「模型输出 refuted 必然是编造」）。
+    // refuted 的含义是「我找到了反例、结论被推翻」，这必须建立在真实搜过仓库的基础上；
+    // 模型直连看不到仓库，它说 refuted 只能是猜。所以这里把可选值收窄为两态。
     '【输出】严格 JSON，不要 markdown 围栏，不要多余文字：\n' +
-    '{"status":"confirmed|refuted|need_confirm","note":"一句话结论（≤80字）",' +
+    (hasTools
+      ? '{"status":"confirmed|refuted|need_confirm","note":"一句话结论（≤80字）",'
+      : '{"status":"confirmed|need_confirm","note":"一句话结论（≤80字）",') +
+    '' +
     '"facts":[{"text":"...","source":"路径:行号"}],' +
     '"premises":[{"text":"...","verified":true,"how":"grep ..."}],' +
     '"counter":[{"text":"...","source":"路径:行号"}],' +
@@ -186,7 +192,13 @@ function normalizeVerdict(raw, opts) {
   if (!raw || typeof raw !== 'object') return null;
   const o = opts || {};
   const realTool = o.realToolExecution === true;
-  const status = ['confirmed', 'refuted', 'need_confirm'].includes(String(raw.status)) ? String(raw.status) : 'need_confirm';
+  let status = ['confirmed', 'refuted', 'need_confirm'].includes(String(raw.status)) ? String(raw.status) : 'need_confirm';
+  // v2.28：**无工具时不许 refuted**（规范第五章明确：模型没有工具，「认定事实错误」必然是编造）。
+  // 提示词已经收窄了可选值，但模型可能不听话 —— 平台层再兜一次，把它降为 need_confirm。
+  // 这不是「削弱结论」，而是如实表达：模型没有能力证明「结论被推翻」，那它最多只能说「需要确认」。
+  if (!realTool && status === 'refuted') {
+    status = 'need_confirm';
+  }
   const mapEv = (list) => arr(list, 8).map(x => ({
     text: str(x.text, 300),
     source: str(x.source, 200),
