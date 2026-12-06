@@ -410,6 +410,23 @@ function normalizeModules(raw, nodes) {
     if (!n || n === '未归类' || out.length >= MODULE_MAX) continue;
     push(n, '');
   }
+  // v2.28 **重要修复**：模块必须带 hunks（本模块包含哪些节点 id）。
+  // 实测（starrocks 65 处，真实 agent 跑）：journeyPipeline 用 `m.hunks` 统计
+  // covered / completeness / hunkCoverage / uncategorized，但这里只产出 {n, summary}，
+  // 于是**所有覆盖率指标恒为 0、未归类恒为 100%** —— 质量面板全线失真。
+  // 归属关系直接从 nodes 反查（节点自己写了 m = 所属模块名），不重新聚类。
+  {
+    const byMod = new Map();
+    Object.keys(nodes || {}).forEach((id) => {
+      const mn = String((nodes[id] && nodes[id].m) || '');
+      if (!mn) return;
+      if (!byMod.has(mn)) byMod.set(mn, []);
+      byMod.get(mn).push(String(id));
+    });
+    for (const m of out) {
+      if (!Array.isArray(m.hunks)) m.hunks = byMod.get(m.n) || [];
+    }
+  }
   return out;
 }
 

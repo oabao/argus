@@ -153,8 +153,20 @@ async function httpJson(port, method, pathname, body) {
     // 起实例（可带额外环境变量）：场景⑧要重启一次、把骨架分批阈值压到 1
     let port = 0;
     const bootServer = async (extraEnv) => {
+      // v2.28：端口探测必须带**超时**。
+      // 实测偶发：机器负载高时，上一个实例 SIGKILL 后端口还没完全释放，
+      // 此时 fetch 不是快速失败而是挂住（SYN 被吞），整个用例卡到 141s 才继续，
+      // 场景⑧ 于是在错的时机读到 degraded=skeleton-invalid（看起来像功能坏了）。
+      // 给每个探测加 800ms 超时，超时即视为「该端口不可用」，继续试下一个。
       for (let p = WANT_PORT; p < WANT_PORT + 12; p++) {
-        try { await fetch('http://127.0.0.1:' + p + '/api/version'); } catch (e) { port = p; break; }
+        let alive = false;
+        try {
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), 800);
+          try { await fetch('http://127.0.0.1:' + p + '/api/version', { signal: ctl.signal }); alive = true; }
+          finally { clearTimeout(timer); }
+        } catch (e) { alive = false; }
+        if (!alive) { port = p; break; }
       }
       const proc = spawn(process.execPath, ['server.js', String(port)], {
         cwd: APP,
@@ -556,7 +568,19 @@ async function httpJson(port, method, pathname, body) {
     await clearJourneyStub();                          // 前面几屏是桩，这里必须回到真实后端
     await page.goto('about:blank');                    // 先离开页面，避免重启实例时页面轮询刷出网络错误
     try { if (server && !server.killed) server.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
-    await sleep(900);                                  // 等端口释放，避免新实例 EADDRINUSE
+    // v2.28：等端口**真的**释放（最多 8s），不再固定 900ms ——
+    // 负载高时 900ms 不够，新实例会 EADDRINUSE 或连到旧 socket。
+    for (let i = 0; i < 40; i++) {
+      let still = false;
+      try {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 300);
+        try { await fetch('http://127.0.0.1:' + port + '/api/version', { signal: ctl.signal }); still = true; }
+        finally { clearTimeout(timer); }
+      } catch (e) { still = false; }
+      if (!still) break;
+      await sleep(200);
+    }
     server = await bootServer({ CRG_SKELETON_BATCH: '1' });
     await httpJson(port, 'POST', '/api/site/init', { dataDir: DATA });
     const BASE8 = 'http://127.0.0.1:' + port + '/';

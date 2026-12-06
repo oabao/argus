@@ -419,11 +419,20 @@ R.begin();
     R.checkAsync('VIEW-14 说明卡有独立关闭按钮（点击钉住后可取消）', cardLogic.exists && cardLogic.close, JSON.stringify(cardLogic));
 
     // Esc 分层：先开抽屉再开说明卡，一次 Esc 只关一层
-    await clickSafe('#jrTab'); await page.waitForTimeout(400);
-    const dOpen = await vis('#jrDrawer');
+    // v2.28：原来「点后固定等 400ms 就读状态」，全量并发负载高时会读到还没打开（dOpen=false）
+    // —— 用例偶发红但代码没问题，属于时序脆弱。改成**条件等待**：
+    // 先等抽屉真的可见，再等它真的消失（各自最多 6s），比固定 sleep 稳。
+    await clickSafe('#jrTab');
+    const dOpen = await waitShown('#jrDrawer', 6000);
     await page.keyboard.press('Escape');
-    await page.waitForTimeout(350);
-    const dClosed = !(await vis('#jrDrawer'));
+    let dClosed = false;
+    try {
+      await page.waitForFunction(() => {
+        const e = document.getElementById('jrDrawer');
+        return !e || e.classList.contains('hidden') || getComputedStyle(e).display === 'none';
+      }, null, { timeout: 6000 });
+      dClosed = true;
+    } catch (e) { dClosed = false; }
     R.checkAsync('FLOW-07 Esc 关闭抽屉（且不连带关掉其它层）', dOpen && dClosed, { dOpen, dClosed });
 
     const exc = await page.evaluate(() => {

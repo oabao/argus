@@ -4394,6 +4394,18 @@
       ]
     },
     {
+      "id": "UI-JR-02",
+      "area": "走读旅程",
+      "title": "模块归属显式化：覆盖率/未归类等质量指标不再恒为 0",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "note": "starrocks 65 处真实 agent 旅程暴露：journeyPipeline 用 m.hunks 统计 covered/completeness/hunkCoverage/uncategorized，但 normalizeModules 只产出 {n,summary}，于是所有覆盖率指标恒为 0、未归类恒为 100%，质量面板全线失真（用户看到「覆盖率 0%」会以为旅程什么都没覆盖，实际 65 个节点都有模块归属）。修：normalizeModules 末尾按节点自身的 m 反查归属，回填每个模块的 hunks（不重新聚类、不伪造）。实测覆盖率 0% → 100%，11 个模块正确统计（如「BE 聚合函数实现」11 处）。",
+      "cases": [
+        "app/test/journey_modules_hunks_test.js"
+      ]
+    },
+    {
       "id": "TS-02",
       "area": "任务状态管理",
       "title": "完成判定：8 个充分条件 + 第六章流程（3.3 / 铁律 11、12、13）",
