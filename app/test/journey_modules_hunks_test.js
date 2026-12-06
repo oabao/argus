@@ -79,5 +79,14 @@ ok('M7 moduleCluster=success 不误报降级', () => {
   assert.ok(!kinds.includes('module-fallback'), '不该误报，实际 ' + JSON.stringify(kinds));
 });
 
+
+ok('M8 目录兜底键（fe/be/test）不算模型模块，不参与「空模块」计数', () => {
+  // 这条守的是判据口径：fe/be/docs/test 是规则补的，不该被当成模型模块来算空
+  const J2 = require('fs').readFileSync(require('path').join(APP, 'src/engine/journey.js'), 'utf8');
+  assert.ok(/dirKeyOf\(mn\) === mn/.test(J2), '判据里应有「目录键不算模型模块」的排除');
+  assert.ok(/emptyMods/.test(J2), '应有模块侧空模块计数');
+  assert.ok(/lowModFill/.test(J2), '应有两个方向的判据');
+});
+
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

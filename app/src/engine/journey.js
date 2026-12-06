@@ -2225,10 +2225,27 @@ function createJourney(deps) {
           let realCovered = 0;
           byMod.forEach((cnt, mn) => { if (modNames.has(mn) && dirKeyOf(mn) !== mn) realCovered += cnt; });
           const totalNodes = Object.keys(meat.nodes || {}).length;
-          if (totalNodes >= 3 && realCovered * 2 < totalNodes) {
-            pipe.markStage('moduleCluster', { status: 'partial', source: 'model',
-              reason: `只有 ${realCovered}/${totalNodes} 个节点归入了模型给出的模块，其余按目录兜底` });
-            if (ctx) ctx.report(`⚠ 模块覆盖率偏低：${realCovered}/${totalNodes} 个节点归入模型模块，其余按目录兜底`);
+          // v2.28：两个方向都要看，任一不达标就如实标 partial ——
+          //   ① 节点侧：多少节点真的落进了模型模块（< 一半算差）
+          //   ② 模块侧：模型给的模块里有多少是空的（有名字却一个节点都没有）
+          // 实测（starrocks）：节点侧 33/65=51% 刚好过关，但 7 个模型模块里有 3 个是空的
+          // （「SQL 函数解析与注册」「FE Metrics 扫描」「单元测试与 SQL 回归」）——
+          // 只看节点侧会把这种「模块名给了但没对齐」的缺口放过去。
+          let emptyMods = 0;
+          let modelMods = 0;
+          for (const mn of modNames) {
+            if (dirKeyOf(mn) === mn) continue;   // 目录兜底键不算模型模块
+            modelMods++;
+            if (!byMod.get(mn)) emptyMods++;
+          }
+          const lowNodeCover = totalNodes >= 3 && realCovered * 2 < totalNodes;
+          const lowModFill = modelMods >= 3 && emptyMods * 3 >= modelMods;   // ≥1/3 的模型模块是空的
+          if (lowNodeCover || lowModFill) {
+            const why = lowNodeCover
+              ? `只有 ${realCovered}/${totalNodes} 个节点归入了模型给出的模块，其余按目录兜底`
+              : `${emptyMods}/${modelMods} 个模型模块没有任何节点（模块名与节点未对上），这些改动按目录兜底`;
+            pipe.markStage('moduleCluster', { status: 'partial', source: 'model', reason: why });
+            if (ctx) ctx.report('⚠ 模块划分不完整：' + why);
           }
         }
         journey = normalizeJourney({
