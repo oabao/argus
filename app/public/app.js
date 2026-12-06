@@ -11984,6 +11984,15 @@
     // 不能说成整份「按代码顺序」（会让人以为逻辑顺序完全没生效）
     'partial-order': '部分批次排列失败，这些改动按代码顺序（其余仍是逻辑顺序）；点「重新生成」只会重排失败的批次，不会整份重来。'
   };
+  // v2.28：降级提示的**常驻短句**（一行内说完）。完整解释在 JR_DEGRADED_TEXT，收进折叠区。
+  // 抽屉很窄（右侧面板），长句会被折成 4~5 行，把下面的折叠按钮挤成三行残字（截图实测）。
+  const JR_DEGRADED_SHORT = {
+    'no-llm': '未配置模型，已按代码顺序生成',
+    'order-by-path': '逻辑顺序失败，已按代码顺序排列',
+    'skeleton-invalid': '模型输出里没有可用的改动 id，已按代码顺序排列',
+    'nodes-missing': '只拿到顺序，逐处说明缺失',
+    'partial-order': '部分批次失败，这些改动按代码顺序'
+  };
 
   // 仅本地自测：?journeyFixture=1 时用夹具渲染（test/fixtures/journey-demo.json），生产路径完全不受影响
   const JR_FIXTURE = location.search.indexOf('journeyFixture=1') >= 0;
@@ -12400,15 +12409,30 @@
       if (code || kinds.length) {
         let html = '';
         if (code) {
-          // v2.15.11：除了「降级了」，还要说「为什么降级」—— 后端 stats.note 是人话原因，
-          // 不给原因用户只能反复点「重新生成」（同一句「失败」重复 N 次也不会有新信息）
-          html += '<b>降级</b><span>' + esc(JR_DEGRADED_TEXT[code] || `本次为降级生成（${code}）`);
+          // v2.28（用户口径）：**原因默认折叠**。原先把「原因：<整段报错>」直接铺开，
+          // 一条 ECONNREFUSED 的报错就占 5 行，把头部撑得很高、正文只剩一点。
+          // 用户要的是「一行看关键信息，有需要再打开」。所以：
+          //   常驻一行：降级 + 一句结论（哪些步骤没做到最好，见下方折叠项）
+          //   折叠部分：完整原因（含后端 stats.note 原文）+ 连续降级的建议
           const note = jrNoteText(st);
-          if (note) html += '<br>原因：' + esc(note);
-          // 连续两次都降级：再点一次大概还是失败，直接给出可行动的一步（先验配置，别原地重试）
-          if (jrDegStreakHit()) {
-            html += `<br>已经连续 ${jrDegStreak.n} 次降级，重试大概率还是失败：` +
-              '建议先在设置里「测试模型」确认可用，或改用本地 agent';
+          const streak = jrDegStreakHit();
+          html += '<b>降级</b><span>' +
+            // v2.28：常驻只留**一句短语**。原来整句「逻辑顺序生成失败，本次按代码顺序排列（节点标题已回退为
+            // 改动摘要）；稍后点「重新生成」可再试一次。」在窄抽屉里折成 5 行，把折叠按钮挤成三行残字。
+            // 详情全部移到折叠区 —— 用户要的是「一行看关键信息」。
+            esc(JR_DEGRADED_SHORT[code] || '本次为降级生成');
+          const full = JR_DEGRADED_TEXT[code] || `本次为降级生成（${code}）`;
+          // 常驻只露短句，完整解释一律可展开（哪怕没有 note 也要能看到 full）
+          {
+            html += `<details class="jr-deg-why"><summary>详情</summary>`;
+            html += '<div>' + esc(full) + '</div>';
+            if (note) html += '<div>原因：' + esc(note) + '</div>';
+            // 连续两次都降级：再点一次大概还是失败，直接给出可行动的一步（先验配置，别原地重试）
+            if (streak) {
+              html += `<div>已经连续 ${jrDegStreak.n} 次降级，重试大概率还是失败：` +
+                '建议先在设置里「测试模型」确认可用，或改用本地 agent</div>';
+            }
+            html += '</details>';
           }
           html += '</span>';
         }
@@ -12436,7 +12460,8 @@
     'knowledge-fallback': { label: '背景知识', retry: 'module', why: '本次没有生成基础知识，走读时缺少背景' },
     'coverage-fallback': { label: '节点覆盖', retry: 'node-text', why: '较多节点由服务端按摘要补齐，说明质量偏弱' }
   };
-  function jrDegradedKindsHtml(kinds) {
+  function jrDegradedKindsHtml(kinds, o) {
+    const opts = o || {};
     const list = kinds.filter(k => JR_KIND_META[k]);
     if (!list.length) return '';
     const canRetry = jrWritable();
@@ -12447,9 +12472,34 @@
         : '';
       return `<div class="jr-deg-row"><b>${esc(m.label)}</b><span>${esc(m.why)}</span>${btn}</div>`;
     }).join('');
-    return `<div class="jr-deg-kinds">
-      <div class="hint"><b>退化步骤 ${list.length} 处</b>：下面这几步没做到最好，可以只修其中一步（不会重排其余结果，也不动你的人工顺序）</div>
-      ${rows}</div>`;
+    // v2.28（用户口径，两次修正后）：
+    //   ①「默认折叠成一行，一行显示点关键信息就行，用户有需要打开看，太占位置了」
+    //   ②「摘要只显示退化几步即可，若有影响比例可以显示出来」
+    // 所以折叠态**只留两个数字**：退化几步 +（有数据时）影响比例。
+    // 类别名不再放摘要里 —— 它在窄抽屉里会被省略号截成「文件级顺序 · 模块…」，
+    // 既占位置又看不全，反而不如点开看。
+    const labels = list.map(k => JR_KIND_META[k].label);
+    // 影响比例：只有拿到可信分母才显示（宁可不说，也不编一个看起来精确的百分比）。
+    // 口径说明：patched = 服务端按摘要兜底补齐的节点数，hunks = 本次改动总数。
+    // 两者都存在且 patched>0 才算「有影响」，否则不显示比例。
+    const st = (jr.journey && jr.journey.stats) || {};
+    const totalH = Number(st.hunks) || 0;
+    const patched = Number(st.patched) || 0;
+    let ratioTxt = '';
+    if (totalH > 0 && patched > 0) {
+      const pct = Math.min(100, Math.round((patched / totalH) * 100));
+      ratioTxt = ` · 影响 ${patched}/${totalH} 处（${pct}%）`;
+    }
+    const summary = `<summary class="jr-deg-sum" title="点开查看每一处退化的原因，并可单独重试某一步；类别：${esc(labels.join('、'))}">
+        <b>⚠ 退化 ${list.length} 步</b><span class="jr-deg-ratio">${esc(ratioTxt)}</span>
+        <span class="jr-deg-more">点开</span>
+      </summary>`;
+    return `<details class="jr-deg-kinds"${opts.degOpen === true ? ' open' : ''}>` +
+      summary +
+      `<div class="jr-deg-body">
+        <div class="hint">下面这 ${list.length} 步没做到最好，可以只修其中一步（不会重排其余结果，也不动你的人工顺序）</div>
+        ${rows}
+      </div></details>`;
   }
 
   function jrRenderEmpty() {

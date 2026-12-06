@@ -65,10 +65,58 @@ ok('L5 上限不能太贪心（超过 60vh 等于没修）', () => {
   if (m) assert.ok(Number(m[1]) <= 60, '头部上限 ' + m[1] + 'vh 过大，正文会被挤得很少');
 });
 
+console.log('\n== 降级提示默认折叠（用户口径：只露关键信息） ==');
+
+const APP_SRC = fs.readFileSync(path.join(APP, 'public/app.js'), 'utf8');
+
+ok('L8 退化步骤用 <details> 默认折叠（不是把内容全铺开）', () => {
+  assert.ok(/<details class="jr-deg-kinds"/.test(APP_SRC), '退化步骤没有用 details 折叠');
+  assert.ok(!/\$\(opts\.degOpen === true \? ' open' : ''\)/.test(APP_SRC) ||
+    /opts\.degOpen === true \? ' open' : ''/.test(APP_SRC), '默认不应带 open');
+});
+
+ok('L9 折叠态只显示「退化几步」（用户口径：摘要只显示退化几步即可）', () => {
+  assert.ok(/退化 \$\{list\.length\} 步/.test(APP_SRC), '折叠行必须显示退化步数');
+  // 类别名不再放摘要（窄栏会被省略号截断），只放 title 与展开后的行
+  assert.ok(!/class="jr-deg-names"/.test(APP_SRC), '类别名不应再占摘要位置');
+  assert.ok(/title="点开查看每一处退化的原因[^"]*类别：/.test(APP_SRC),
+    '类别名应移到 title 里，悬停仍可看到');
+});
+
+ok('L9b 有影响比例数据时才显示比例（不编造百分比）', () => {
+  assert.ok(/影响 \$\{patched\}\/\$\{totalH\} 处/.test(APP_SRC), '缺影响比例展示');
+  assert.ok(/if \(totalH > 0 && patched > 0\)/.test(APP_SRC),
+    '必须两个数都有且 patched>0 才算有影响，否则不显示');
+});
+
+ok('L10 降级原因默认折叠，不占常驻行', () => {
+  // 原因文本必须包在 details 里，而不是直接铺在 <span> 里
+  assert.ok(/<details class="jr-deg-why"><summary>详情<\/summary>/.test(APP_SRC),
+    '降级原因没有收进折叠区');
+});
+
+ok('L11 常驻只用短句（长句只放折叠区）', () => {
+  assert.ok(/JR_DEGRADED_SHORT/.test(APP_SRC), '缺短句表，长句会折成多行');
+  const m = /const JR_DEGRADED_SHORT = \{([\s\S]*?)\};/.exec(APP_SRC);
+  assert.ok(m, '找不到短句表');
+  const lines = m[1].split('\n').filter(x => x.includes(':'));
+  for (const l of lines) {
+    const txt = (l.match(/'([^']*)'\s*$/) || [])[1] || '';
+    assert.ok(txt.length <= 24, '短句过长（' + txt.length + ' 字），窄栏会折行：' + txt);
+  }
+});
+
+ok('L12 折叠摘要与「详情」都用短词，避免在窄栏折断', () => {
+  assert.ok(!/<summary>为什么 \/ 怎么补救<\/summary>/.test(APP_SRC),
+    '「为什么 / 怎么补救」在窄栏会折成两行');
+  assert.ok(/<summary>详情<\/summary>/.test(APP_SRC), '应使用短词「详情」');
+});
+
 console.log('\n== 降级区块自身的可读性 ==');
 
-ok('L6 退化步骤列表各条之间有间距（不许糊成一团）', () => {
-  const r = ruleOf('.jr-deg-kinds');
+ok('L6 展开后的各条退化之间有间距（不许糊成一团）', () => {
+  // v2.28：.jr-deg-kinds 现在是 <details>（折叠容器），纵向排列与间距由内部的 .jr-deg-body 负责。
+  const r = ruleOf('.jr-deg-body');
   assert.ok(/gap:/.test(r), '缺 gap，多类降级会粘在一起');
   assert.ok(/flex-direction:\s*column/.test(r), '应纵向排列');
 });

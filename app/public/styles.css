@@ -1677,7 +1677,8 @@ tr.err-row button.expander { color: var(--sev-major); }
      现在：允许收缩（flex-shrink:1）、给一个上限，超出部分在头部内部滚动；
      同时保证最小可用高度，不让它缩没。 */
   flex: 0 1 auto;
-  max-height: 45vh;
+  /* v2.28：退化步骤改为默认折叠后，头部常态只需几行；45vh 的上限保留给「用户主动展开」的极端情况。 */
+  max-height: 40vh;
   overflow-y: auto;
   overscroll-behavior: contain;
   min-height: 0;
@@ -1701,7 +1702,35 @@ tr.err-row button.expander { color: var(--sev-major); }
 
 /* v2.24（旅程 §5.3）：六类细分降级逐条展示。每天一行「哪一类 + 为什么 + 只重试这一步」，
    让用户能只看清单就知道「这次哪几步退化了、能不能单独救」，而不是一句「部分降级」。 */
-.jr-deg-kinds { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; }
+/* v2.28：退化步骤**默认折叠成一行**（用户口径：只露关键信息，要看再点开）。
+   折叠态一行三件事：几处退化 / 是哪几步 / 可以点开。展开后才显示原因与重试按钮。 */
+.jr-deg-kinds { margin-top: 6px; }
+.jr-deg-sum {
+  cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px;
+  padding: 3px 6px; border-radius: 4px; font-size: 11.5px; line-height: 1.6;
+}
+.jr-deg-sum::-webkit-details-marker { display: none; }
+.jr-deg-sum:hover { background: rgba(0, 0, 0, 0.035); }
+.jr-deg-sum b { color: var(--sev-minor); font-weight: 600; flex: none; }
+/* v2.28：摘要只留「退化几步 +（有数据时）影响比例」，类别名移到 title 与展开后的行里 ——
+   它在窄抽屉里会被省略号截断，既占位置又看不全。 */
+.jr-deg-ratio { color: var(--text-2); flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jr-deg-more { color: var(--faint); flex: none; }
+.jr-deg-sum::before {
+  content: '▸'; flex: none; color: var(--faint); font-size: 10px;
+  transition: transform .15s;
+}
+.jr-deg-kinds[open] > .jr-deg-sum::before { transform: rotate(90deg); }
+.jr-deg-why { display: block; margin-top: 2px; }
+.jr-deg-why > summary {
+  cursor: pointer; color: var(--faint); font-size: 11px; list-style: none;
+}
+.jr-deg-why > summary::-webkit-details-marker { display: none; }
+.jr-deg-why > summary::before { content: '▸ '; font-size: 9px; }
+.jr-deg-why[open] > summary::before { content: '▾ '; }
+.jr-deg-why > summary:hover { color: var(--text-2); }
+.jr-deg-why > div { margin-top: 2px; color: var(--text-2); }
+.jr-deg-body { display: flex; flex-direction: column; gap: 4px; padding: 4px 6px 2px 18px; }
 .jr-deg-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   font-size: 11.5px; line-height: 1.6; padding: 3px 0;
