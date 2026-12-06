@@ -2727,9 +2727,18 @@
       if (critic && cslot && critic.parentElement !== cslot) cslot.appendChild(critic);
       expMoved.on = true;
     } else if (expMoved.on) {
-      const main = $('cardMain'), thread = $('cardThread');
-      if (critic && main) main.insertBefore(critic, thread);
-      if (body && main) main.insertBefore(body, critic && critic.parentElement === main ? critic : thread);
+      // v2.28：说明与追问已合并进 .card-scroll（唯一滚动区），搬回来时要挂到 **scroll** 里，
+      // 不能还挂在 cardMain 上 —— 否则 cardBody/cardCritic 会跑到滚动容器外面，
+      // 且 insertBefore 的参照节点（thread）已不在同一父节点 → 抛
+      // "The node before which the new node is to be inserted is not a child of this node"。
+      const main = $('cardMain');
+      const host = main ? (main.querySelector('.card-scroll') || main) : null;
+      const thread = $('cardThread');
+      if (host) {
+        const beforeNode = (thread && thread.parentElement === host) ? thread : null;
+        if (critic) host.insertBefore(critic, beforeNode);
+        if (body) host.insertBefore(body, beforeNode);
+      }
       expMoved.on = false;
     }
   }

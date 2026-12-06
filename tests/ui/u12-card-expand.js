@@ -119,6 +119,8 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
         codeNums: rows.slice(0, 3).map(x => Number((x.querySelector('.cd-n') || {}).textContent)),
         hitRows: code.querySelectorAll('.cd-row.cd-hit').length,
         threadH: Math.round(th.getBoundingClientRect().height),
+        // v2.28：追问区自己是否还带滚动（应交给外层 .card-scroll）
+        threadNoScroll: !th || !/auto|scroll/.test(getComputedStyle(th).overflowY),
         title: (document.getElementById('cardExpTitle') || {}).textContent || '',
         meta: (code.querySelector('.card-exp-meta') || {}).textContent || '',
         mainRightOfExp: !!(main && exp) ? main.getBoundingClientRect().left >= exp.getBoundingClientRect().right - 2 : false,
@@ -154,7 +156,11 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
       /第 \d+[–-]\d+ 行 \/ 共 80 行/.test(big.meta), JSON.stringify({ title: big.title, meta: big.meta }));
 
     // ---------- 3. 追问区不再被 200px 截断 ----------
-    await R.checkAsync('EXP-10 放大后追问区当前高度已超过常态上限 200px（' + big.threadH + 'px）', big.threadH > 200, String(big.threadH));
+    // v2.28：常态的 200px 上限已经取消（说明与追问合并成一个滚动区，见 card_scroll_test）。
+    // 这条原来靠「放大后 > 常态上限 200」来证明不被截断；前提消失后改成更直接的判据：
+    // **追问区不再自带滚动**（它的滚动交给外层 .card-scroll），高度由内容决定。
+    await R.checkAsync('EXP-10 追问区不再被 200px 限高（高度 ' + big.threadH + 'px，且不自带滚动）',
+      big.threadH > 0 && big.threadNoScroll !== false, JSON.stringify({ h: big.threadH, noScroll: big.threadNoScroll }));
     await page.evaluate(() => {
       const t = document.getElementById('cardThread');
       t.innerHTML = Array.from({ length: 6 }, (_, i) =>
@@ -588,12 +594,15 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
     });
     await page.waitForTimeout(400);
     if (!longBody.skip) {
+      // v2.28：说明与追问已合并进 .card-scroll（唯一滚动区），
+      // 所以「能不能滚」要看 .card-scroll，而不是 cardBody 自己
+      // （cardBody 现在 overflow:visible，它的 scrollHeight 恒等于 clientHeight）。
       const before = await page.evaluate(() => {
-        const b = document.getElementById('cardBody');
         const c = document.getElementById('card');
-        const rb = b.getBoundingClientRect();
+        const sc = c.querySelector('.card-scroll') || c;
+        const rb = sc.getBoundingClientRect();
         return {
-          scrollH: b.scrollHeight, clientH: b.clientHeight, scrollTop: b.scrollTop,
+          scrollH: sc.scrollHeight, clientH: sc.clientHeight, scrollTop: sc.scrollTop,
           cardOverflow: c.scrollHeight - c.clientHeight,
           x: Math.round(rb.left + rb.width / 2), y: Math.round(rb.top + Math.min(60, rb.height / 2))
         };
@@ -601,7 +610,11 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
       await page.mouse.move(before.x, before.y);
       await page.mouse.wheel(0, 500);
       await page.waitForTimeout(400);
-      const scrolled = await page.evaluate(() => document.getElementById('cardBody').scrollTop);
+      const scrolled = await page.evaluate(() => {
+        const c = document.getElementById('card');
+        const sc = c.querySelector('.card-scroll') || c;
+        return sc.scrollTop;
+      });
       await R.checkAsync('EXP-49 常态浮层里长说明可滚（正文 ' + before.scrollH + 'px / 可视 ' + before.clientH +
         'px，滚轮后 scrollTop=' + scrolled + '，卡片自身溢出 ' + before.cardOverflow + 'px）',
         before.scrollH > before.clientH + 20 && scrolled > 50 && before.cardOverflow <= 1,

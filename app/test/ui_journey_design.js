@@ -253,8 +253,14 @@ async function httpJson(port, method, pathname, body) {
     });
     check('设计区块存在且未隐藏', !!(sect && sect.exists && !sect.hidden), JSON.stringify(sect));
     check('设计区块默认收起（details.open === false）', !!(sect && sect.open === false), JSON.stringify(sect && sect.open));
-    check('设计区块排在「基础知识点」之前', !!(sect && sect.knowSectIdx && sect.knowSectIdx[0] === 'jrDesignSect'
-      && sect.knowSectIdx.indexOf('jrKnowSect') > 0), JSON.stringify(sect && sect.knowSectIdx));
+    // v2.28：正文第一节现在是「旅程生成质量评估」（jrDegradedWrap，用户要求放在最上面），
+    // 原断言写死「设计区块必须是第一个 details」，会把新结构判成错。
+    // 真正要守的是**相对顺序**：设计区块在基础知识点之前。
+    check('设计区块排在「基础知识点」之前',
+      !!(sect && sect.knowSectIdx
+        && sect.knowSectIdx.indexOf('jrDesignSect') >= 0
+        && sect.knowSectIdx.indexOf('jrKnowSect') > sect.knowSectIdx.indexOf('jrDesignSect')),
+      JSON.stringify(sect && sect.knowSectIdx));
     check(`summary 数字实时算：模块 ${moduleN} 个 / 跳转 ${edgeIds.length} 处（与接口一致）`,
       !!(sect && new RegExp('6 段链路顺序 · ' + moduleN + ' 个模块 · ' + edgeIds.length + ' 处跳转').test(sect.summary)),
       (sect && sect.summary) + ' ｜ 期望 ' + moduleN + '/' + edgeIds.length);
