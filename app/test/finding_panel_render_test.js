@@ -168,6 +168,29 @@ ok('R12b 时间线能展开看「提示词原文 / 返回原文 / agent 内部�
   assert.ok(/Read auth\/guard\.js/.test(t), 'agent 读了哪个文件要能看到');
 });
 
+ok('R12d 能看到工具完整入参与返回（复核「搜到了什么」）', () => {
+  const tl = [{
+    at: '2026-12-06T02:16:31.000Z', phase: 'challenge', actor: 'verifier-agent', action: '询问复核方', ok: true,
+    toolTrace: [
+      { name: 'Grep', input: '{"pattern":"checkRole"}', result: 'auth/guard.js:42 命中', status: 'ok' },
+      { name: 'Read', input: '{"file_path":"a.js"}', result: 'path not found', status: 'error' }
+    ]
+  }];
+  const t = plain(R.fdTimelineHtml(tl));
+  assert.ok(/工具完整调用记录/.test(t), '缺少工具调用记录区');
+  assert.ok(/2 次/.test(t), '要显示调用次数');
+  assert.ok(/Grep/.test(t) && /checkRole/.test(t), '入参要能看到');
+  assert.ok(/guard\.js:42 命中/.test(t), '返回内容要能看到');
+  assert.ok(/（失败）/.test(t), '失败的工具调用要标出来');
+});
+
+ok('R12e 被裁剪时要显示裁剪说明', () => {
+  const tl = [{ at: '2026-12-06T02:16:31.000Z', phase: 'challenge', ok: true, action: '问',
+    trimmed: true, trimNote: '时间线已按体积上限裁剪（省略约 180K 字符）' }];
+  const t = plain(R.fdTimelineHtml(tl));
+  assert.ok(/已按体积上限裁剪/.test(t), '裁剪说明必须显示，否则用户以为看到的是全文');
+});
+
 ok('R12c 模型直连时没有 agent 动作区（不编造）', () => {
   const tl = [{ at: '2026-12-06T02:16:31.000Z', phase: 'challenge', actor: 'verifier-model', action: '询问复核方', ok: true, prompt: 'x'.repeat(120), answer: '{}' }];
   const t = plain(R.fdTimelineHtml(tl));

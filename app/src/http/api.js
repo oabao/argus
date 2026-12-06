@@ -3980,7 +3980,12 @@ function createApi(deps) {
                 usedAgent = true;
                 // v2.28：把 agent **内部动作原文**（桥接 step 事件）一起带回去，
                 // 时间线才能显示「它读了哪些文件、跑了哪些命令」——只给结论等于过程不可复核。
-                return { answer: r.answer, trace: Array.isArray(r.trace) ? r.trace : null };
+                return {
+                  answer: r.answer,
+                  trace: Array.isArray(r.trace) ? r.trace : null,
+                  // v2.28：工具级轨迹（完整入参 + 返回），时间线据此展示「搜到了什么」
+                  toolTrace: Array.isArray(r.toolTrace) ? r.toolTrace : null
+                };
               }
               throw new Error((r && r.error) || '本地 agent 没有返回内容');
             }
@@ -3997,7 +4002,7 @@ function createApi(deps) {
           { role: 'system', content: verifyMod.buildVerifySystem(false) },
           { role: 'user', content: prompt }
         ]);
-        return { answer: txt, trace: null };
+        return { answer: txt, trace: null, toolTrace: null };
       };
       const judgeFn = jCfg.type === 'model'
         ? async ({ finding, verdict, judged }) => {

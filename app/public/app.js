@@ -8788,6 +8788,24 @@
           `<div class="fd-cmd" style="max-height:280px;overflow:auto">` +
           s.trace.map((x, i) => `<div>${i + 1}. ${esc(x)}</div>`).join('') + '</div></details>';
       }
+      // v2.28 第三档：工具的**完整入参与返回**。摘要回答「做了什么」，这里回答「看到了什么」——
+      // 没有这一层，「搜过了没找到」这句话没法复核（搜到空 vs 搜到 3 个文件没细看，差别很大）。
+      if (Array.isArray(s.toolTrace) && s.toolTrace.length) {
+        const okCnt = s.toolTrace.filter(t => t.status !== 'error').length;
+        detail += `<details style="margin-top:4px"><summary class="fd-ev-src" style="cursor:pointer">工具完整调用记录（${s.toolTrace.length} 次，成功 ${okCnt}）</summary>` +
+          `<div style="max-height:340px;overflow:auto">` +
+          s.toolTrace.map((t, i) => {
+            const bad = t.status === 'error';
+            return `<div class="fd-cmd" style="margin-bottom:6px"${bad ? ' data-err="1"' : ''}>` +
+              `<div style="color:${bad ? 'var(--sev-minor)' : 'inherit'}"><b>${i + 1}. ${esc(t.name || 'tool')}</b>${bad ? '（失败）' : ''}</div>` +
+              (t.input ? `<div><span class="fd-ev-src">入参：</span>${esc(t.input)}</div>` : '') +
+              (t.result ? `<div><span class="fd-ev-src">返回：</span>${esc(t.result)}</div>` : '<div class="fd-ev-src">（无返回内容）</div>') +
+              '</div>';
+          }).join('') + '</div></details>';
+      }
+      if (s.trimNote) {
+        detail += `<div class="fd-ev-src" style="color:var(--sev-minor)">${esc(s.trimNote)}</div>`;
+      }
       return `<div class="fd-ev"${failed ? ' style="border-left:3px solid var(--sev-minor);padding-left:8px"' : ''}>` +
         `<div class="fd-ev-t"><b>${esc(hm)}</b> ${meta[0]} ${esc(meta[1])}${actor}` +
         (dur ? `<span class="fd-ev-src" style="display:inline;margin-left:8px">${esc(dur)}</span>` : '') + '</div>' +

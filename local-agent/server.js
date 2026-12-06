@@ -739,6 +739,18 @@ ${tail}`;
 }
 
 // ---------- 流式输出解析（各 CLI 的 JSON 形态不同，用一套宽松解析兜住） ----------
+// v0.5.0：把工具入参/返回压成「可展示、可控体积」的字符串。
+// 对象转成紧凑 JSON（用户要看的是真实调用参数，不是 "object Object"）；
+// 超过上限就截断并**明确标注**截断长度 —— 不许让人以为看到的是全文。
+function clip(v, max) {
+  let s;
+  if (v == null) return '';
+  if (typeof v === 'string') s = v;
+  else { try { s = JSON.stringify(v); } catch (_) { s = String(v); } }
+  if (s.length <= max) return s;
+  return s.slice(0, max) + `…（已截断，原文 ${s.length} 字）`;
+}
+
 function describeTool(b) {
   const input = b.input || b.parameters || {};
   const name = b.name || b.tool || b.toolName || 'tool';
@@ -792,13 +804,18 @@ function parseLine(line, ctx) {
       else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking && ctx.thinking) ctx.thinking(ev.delta.thinking);
     } else if (ev.type === 'content_block_start' && ev.content_block && ev.content_block.type === 'tool_use') {
       ctx.step(describeTool(ev.content_block));
+      // v0.5.0：完整入参单独发一条 tool 事件（摘要仍走 step，界面不必改就能用）
+      if (ctx.tool) ctx.tool({ name: ev.content_block.name || ev.content_block.tool || 'tool',
+        input: ev.content_block.input || ev.content_block.parameters || {} });
     }
     return;
   }
   if (o.type === 'assistant' && o.message) {
     (o.message.content || []).forEach((b) => {
-      if (b.type === 'tool_use') ctx.step(describeTool(b));
-      else if (b.type === 'text' && b.text && !ctx.streamed) ctx.delta(b.text);
+      if (b.type === 'tool_use') {
+        ctx.step(describeTool(b));
+        if (ctx.tool) ctx.tool({ name: b.name || b.tool || 'tool', input: b.input || b.parameters || {} });
+      } else if (b.type === 'text' && b.text && !ctx.streamed) ctx.delta(b.text);
     });
     return;
   }
@@ -838,6 +855,11 @@ function parseLine(line, ctx) {
     if (o.status === 'error') {
       const msg = (o.error && (o.error.message || o.error.code)) || String(o.result || '').slice(0, 120);
       if (msg) ctx.step('工具失败：' + String(msg).slice(0, 100));
+      if (ctx.tool) ctx.tool({ name: 'tool', result: String(msg || ''), status: 'error' });
+    } else if (ctx.tool) {
+      // v0.5.0：**成功时的返回内容原来被直接丢弃**（这个函数 error 分支处理完就 return）。
+      // 用户要问「Grep 到底搜到了什么、是不是真的空」—— 没有 result 就无法复核。
+      ctx.tool({ name: 'tool', result: o.result == null ? '' : o.result, status: 'ok' });
     }
     return;
   }
@@ -973,6 +995,19 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
       streamed: false,
       delta: (t) => { textLen += t.length; accText = (accText + t).slice(-4000); onEvent({ kind: 'delta', text: t }); },
       step: (t) => onEvent({ kind: 'step', text: t }),
+      // v0.5.0：**工具级轨迹**（完整入参 + 返回）。
+      // 此前所有工具事件都被 describeTool 压成一行摘要（「Grep：checkRole」），
+      // 完整的 input 与 result 全丢 —— 用户只能看到「它搜了」，看不到「搜到了什么」，
+      // 无法复核「没找到」这个结论是否可信。第三档要求把这两样都留给上层。
+      // 体积：单条工具调用可能几十 KB（Read 整个文件），因此**在这里就截断**，
+      // 并由调用方再按总预算裁剪（见 engine/agent.js 的 trace 收集）。
+      tool: (t) => onEvent({
+        kind: 'tool',
+        name: String(t.name || 'tool').slice(0, 40),
+        input: clip(t.input, 2000),
+        result: clip(t.result, 3000),
+        status: t.status || 'ok'
+      }),
       thinking: () => {},
       // 收到 error 事件就记成致命错误：cs 这类 CLI 即使 401 也用 **exit 0** 退出，
       // 只看退出码会把「未登录」当成「没产出」，最终变成 chars:0 的假成功。
@@ -1220,6 +1255,8 @@ const server = http.createServer(async (req, res) => {
         if (closed) return;
         if (e.kind === 'delta') send('delta', { text: e.text });
         else if (e.kind === 'step') send('step', { text: e.text });
+        // v0.5.0：工具级轨迹（完整入参 + 返回）单独走一条事件，不与摘要混用
+        else if (e.kind === 'tool') send('tool', { name: e.name, input: e.input, result: e.result, status: e.status });
         // v0.4.0：会话 ID —— 调用方存档后可在下次请求里用 sessionId 复用上下文
         else if (e.kind === 'session') send('session', { sessionId: e.id });
       },

@@ -98,6 +98,59 @@ function arr(v, max) {
 }
 function str(v, n) { return String(v == null ? '' : v).slice(0, n); }
 
+// ---- v2.28：时间线体积预算 ----
+// 用户选了「落盘 + 设体积上限」。工具轨迹可能很大（一次 Read 就几千字），
+// 不设预算会让单条发现撑到几百 KB、整份产物几 MB（保存慢、界面卡、备份变大）。
+// 策略：给时间线一个总预算（默认 64KB/条发现），超了就**从最早的步骤开始压缩**：
+//   ① 先砍工具轨迹的 result（保留 input —— 知道"搜了什么"比"返回全文"更关键）；
+//   ② 再砍提示词/返回原文到 800 字；
+//   ③ 仍超就只留摘要动作，并**明确标注「已按体积上限裁剪」**（绝不假装是全文）。
+const TIMELINE_BUDGET_BYTES = 64 * 1024;
+
+function timelineBytes(tl) {
+  try { return Buffer.byteLength(JSON.stringify(tl || []), 'utf8'); } catch (e) { return 0; }
+}
+
+function trimTimeline(tl, budget) {
+  const cap = Number(budget) > 0 ? Number(budget) : TIMELINE_BUDGET_BYTES;
+  const list = Array.isArray(tl) ? tl : [];
+  if (timelineBytes(list) <= cap) return list;
+  // 第 ① 轮：砍 result
+  let trimmed = 0;
+  for (const step of list) {
+    if (Array.isArray(step.toolTrace)) {
+      for (const t of step.toolTrace) {
+        if (t && t.result) { trimmed += String(t.result).length; t.result = ''; }
+      }
+    }
+    if (timelineBytes(list) <= cap) break;
+  }
+  if (timelineBytes(list) <= cap) return markTrim(list, trimmed);
+  // 第 ② 轮：提示词/返回压到 800 字
+  for (const step of list) {
+    if (step.prompt && String(step.prompt).length > 800) { trimmed += String(step.prompt).length - 800; step.prompt = String(step.prompt).slice(0, 800); }
+    if (step.answer && String(step.answer).length > 800) { trimmed += String(step.answer).length - 800; step.answer = String(step.answer).slice(0, 800); }
+    if (timelineBytes(list) <= cap) break;
+  }
+  if (timelineBytes(list) <= cap) return markTrim(list, trimmed);
+  // 第 ③ 轮：只留摘要（删掉全部大字段）
+  for (const step of list) {
+    trimmed += (step.prompt || '').length + (step.answer || '').length;
+    delete step.prompt; delete step.answer; delete step.toolTrace;
+    if (timelineBytes(list) <= cap) break;
+  }
+  return markTrim(list, trimmed);
+}
+
+function markTrim(list, trimmedChars) {
+  if (!list.length) return list;
+  const last = list[list.length - 1];
+  last.trimmed = true;
+  last.trimNote = '时间线已按体积上限裁剪（省略约 ' + Math.round(trimmedChars / 1000) + 'K 字符）。' +
+    '裁剪顺序：工具返回 → 提示词/返回原文 → 仅留摘要。如需完整过程请在复核当时查看。';
+  return list;
+}
+
 // ---- v2.27：空结果必须能区分「查了没找到 / 没查 / 查失败 / 不适用 / 能力边界」 ----
 // 用户原话：只写个「(无)」，不知道是报错还是啥。
 const SEARCH_STATES = ['found', 'searched_none', 'not_applicable', 'blocked', 'not_attempted', 'tool_error'];
@@ -272,6 +325,7 @@ async function verifyOne(deps, finding, ctx, opts) {
   let lastPrompt = '';
   let lastAnswer = '';
   let lastTrace = null;
+  let lastToolTrace = null;
   try {
     const sys = buildVerifySystem(realTool);
     const prompt = buildChallengePrompt(finding, ctx);
@@ -283,6 +337,7 @@ async function verifyOne(deps, finding, ctx, opts) {
     // finder 可以回传 { answer, trace } 形式（agent 路径会带内部动作），也可以只回字符串
     lastAnswer = String((raw && typeof raw === 'object' ? (raw.answer || '') : raw) || '');
     if (raw && typeof raw === 'object' && Array.isArray(raw.trace)) lastTrace = raw.trace;
+    if (raw && typeof raw === 'object' && Array.isArray(raw.toolTrace)) lastToolTrace = raw.toolTrace;
     const parsed = extractJson(lastAnswer);
     verdict = normalizeVerdict(parsed, { realToolExecution: keepEvidence });
     if (!verdict) {
@@ -292,6 +347,7 @@ async function verifyOne(deps, finding, ctx, opts) {
         prompt: str(lastPrompt, PROMPT_KEEP),
         answer: str(lastAnswer, ANSWER_KEEP),
         trace: lastTrace,
+        toolTrace: lastToolTrace,
         error: '输出不是合法 JSON，无法解析',
         output: str(lastAnswer, 300),
         verdict: 'failed'
@@ -313,6 +369,7 @@ async function verifyOne(deps, finding, ctx, opts) {
       prompt: str(lastPrompt, PROMPT_KEEP),
       answer: str(lastAnswer, ANSWER_KEEP),
       trace: lastTrace,
+      toolTrace: lastToolTrace,
       output: '结论 ' + verdict.status + (verdict.note ? '：' + verdict.note : ''),
       verdict: verdict.status
     });
@@ -324,6 +381,7 @@ async function verifyOne(deps, finding, ctx, opts) {
       prompt: str(lastPrompt, PROMPT_KEEP),
       answer: str(lastAnswer, ANSWER_KEEP),
       trace: lastTrace,
+      toolTrace: lastToolTrace,
       error: msg, verdict: 'failed'
     });
     return Object.assign(base, {
@@ -391,11 +449,14 @@ async function verifyOne(deps, finding, ctx, opts) {
 
   return Object.assign(base, verdict, judged, {
     judgedBy: typeof d.judge === 'function' ? { type: d.judgeType || 'model', name: d.judgeName || '' } : { type: 'rule', name: 'rule' },
+    // v2.28：落盘前按体积预算裁剪（用户选「落盘 + 设上限」）
+    timeline: trimTimeline(timeline, o.timelineBudget || d.timelineBudget),
     ms: Date.now() - started
   });
 }
 
 module.exports = {
   VERIFY_SYSTEM, buildVerifySystem, buildChallengePrompt, normalizeVerdict,
-  resolveSearchState, judgeByRule, verifyOne, extractJson, SEV_ORDER, SEARCH_STATES
+  resolveSearchState, judgeByRule, verifyOne, extractJson, SEV_ORDER, SEARCH_STATES,
+  trimTimeline, timelineBytes, TIMELINE_BUDGET_BYTES
 };

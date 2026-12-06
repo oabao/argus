@@ -219,6 +219,51 @@ const fakeFinder = (obj) => async () => (typeof obj === 'string' ? obj : JSON.st
     assert.ok(/桥接超时/.test(err.error));
   });
 
+  await ok('TL9 工具完整入参与返回都要留下（能复核「搜到了什么」）', async () => {
+    const v = await V.verifyOne(
+      {
+        finder: async () => ({
+          answer: '{"status":"refuted","counter":[]}',
+          toolTrace: [
+            { name: 'Grep', input: '{"pattern":"checkRole","path":"."}', result: 'auth/guard.js:42: func checkRole', status: 'ok' },
+            { name: 'Read', input: '{"file_path":"auth/guard.js"}', result: '…（文件内容）…', status: 'ok' }
+          ]
+        })
+      },
+      mkFinding(), {}, { realToolExecution: true });
+    const ch = (v.timeline || []).find(x => x.phase === 'challenge');
+    assert.ok(Array.isArray(ch.toolTrace) && ch.toolTrace.length === 2, '必须留下工具调用记录');
+    assert.ok(/checkRole/.test(ch.toolTrace[0].input), '入参要能看到搜的是什么');
+    assert.ok(/guard\.js:42/.test(ch.toolTrace[0].result), '返回要能看到搜到了什么（这是复核「没找到」的关键）');
+  });
+
+  await ok('TL10 工具失败时记录 status=error，不当成成功', async () => {
+    const v = await V.verifyOne(
+      { finder: async () => ({ answer: '{}', toolTrace: [{ name: 'Grep', input: '{}', result: 'path not found', status: 'error' }] }) },
+      mkFinding(), {}, { realToolExecution: true });
+    const ch = (v.timeline || []).find(x => x.phase === 'challenge');
+    assert.strictEqual(ch.toolTrace[0].status, 'error');
+  });
+
+  await ok('TL11 超体积上限要裁剪并**明确标注**（不许假装是全文）', async () => {
+    const big = [];
+    for (let i = 0; i < 60; i++) big.push({ name: 'Read', input: '{"p":"a"}', result: 'x'.repeat(3000), status: 'ok' });
+    const tl = [{ at: new Date().toISOString(), phase: 'challenge', ok: true, action: '问', prompt: 'p'.repeat(4000), answer: 'a'.repeat(4000), toolTrace: big }];
+    const before = V.timelineBytes(tl);
+    assert.ok(before > V.TIMELINE_BUDGET_BYTES, '构造的数据应超预算，实际 ' + before);
+    const t = V.trimTimeline(tl);
+    assert.ok(V.timelineBytes(t) <= V.TIMELINE_BUDGET_BYTES, '裁剪后应回到预算内，实际 ' + V.timelineBytes(t));
+    assert.ok(t[t.length - 1].trimNote, '必须标注已裁剪，否则用户会以为看到的是全文');
+    assert.ok(/裁剪/.test(t[t.length - 1].trimNote));
+  });
+
+  await ok('TL12 预算内不裁剪（小体积不该被无谓截断）', async () => {
+    const tl = [{ at: new Date().toISOString(), phase: 'challenge', ok: true, action: '问', prompt: 'small', answer: 'small' }];
+    const t = V.trimTimeline(tl);
+    assert.strictEqual(t[0].prompt, 'small', '没超预算就不该动');
+    assert.ok(!t[t.length - 1].trimNote, '没裁剪就不该有裁剪标注');
+  });
+
   console.log('\n== 向后兼容：老产物不能炸 ==');
 
   await ok('V11 老产物（没有 counterSearch / timeline / severityDecision）能正常读', async () => {
