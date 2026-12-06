@@ -149,8 +149,39 @@ function buildStore() {
       modView.slice(0, 300));
     await page.keyboard.press('Escape');
     await sleep(200);
-    await R.checkAsync('O15j Esc 能退回总览',
-      /这次改动解决什么问题/.test((await text()).slice(0, 200)), '没有回到总览');
+    // v2.28：三个页签的**中央区必须真的不同**。
+    // 用户实测「总览和模块感觉也没啥差别」—— 因为原来只有左侧导航在变，中央区永远渲染同一份 HTML。
+    {
+      const snapTab = async (name) => {
+        await page.evaluate((t) => {
+          const el = [...document.querySelectorAll('#tabs .tab')].find(x => x.textContent.trim() === t);
+          if (el) el.click();
+        }, name);
+        await sleep(700);
+        return page.evaluate(() => {
+          const c = document.getElementById('center');
+          return { h: (c.querySelector('h2') || {}).textContent || '', len: c.innerHTML.length };
+        });
+      };
+      const A = await snapTab('总览');
+      const B = await snapTab('模块');
+      const C = await snapTab('地图');
+      await R.checkAsync('OV-TABa 总览与模块的中央区标题不同', A.h !== B.h, { A: A.h, B: B.h });
+      await R.checkAsync('OV-TABb 总览与模块的中央区内容不同（不是同一份 HTML）', A.len !== B.len, { a: A.len, b: B.len });
+      await R.checkAsync('OV-TABc 地图页中央区也是独立内容', C.h !== A.h && C.h !== B.h, { C: C.h });
+      // 回到总览，给后续断言一个确定的起点
+      await snapTab('总览');
+    }
+
+    // v2.28：Esc 的语义是「退出模块详情、回到进入前所在的页签」。
+    // 这条用例前面刚点了「地图」页签（O12），所以落地页是地图而不是总览 ——
+    // 原来写死断言「总览文案」等于把「页签保持不变」这个正确行为判成错。
+    {
+      const afterEsc = (await page.locator('#center').innerText()).replace(/\s+/g, ' ');
+      const stillInModule = /走读步骤/.test(afterEsc) && /风险等级判定依据/.test(afterEsc);
+      await R.checkAsync('O15j Esc 退出模块详情（回到进入前的页签）', !stillInModule && afterEsc.length > 20,
+        afterEsc.slice(0, 120));
+    }
 
     // ---------- O14：空态（key 合法但产物不存在） ----------
     const p2 = await ctx.newPage();

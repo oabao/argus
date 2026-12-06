@@ -443,8 +443,50 @@ function renderCenter() {
     const m = V.modules.find(x => x.id === state.moduleSel);
     if (m) { c.innerHTML = moduleHtml(m); bindCenter(); return; }
   }
-  c.innerHTML = overviewHtml();
+  // v2.28 **修复**：三个页签的中央区原来永远渲染同一份 overviewHtml ——
+  // 用户实测「总览和模块感觉也没啥差别」，因为确实没差别（只有左侧导航在变）。
+  // 现在按 state.tab 分派：总览=为什么+主链路+影响面；模块=只列模块清单；地图=缩放地图。
+  if (state.tab === 'modules') c.innerHTML = modulesPageHtml();
+  else if (state.tab === 'map') c.innerHTML = mapPageHtml();
+  else c.innerHTML = overviewHtml();
   bindCenter();
+}
+
+// 「模块」页：聚焦模块清单本身（按角色分组、按依赖顺序）。
+// 与总览的区别：总览回答「这次改动解决什么问题、主链路怎么走、影响面在哪」，
+// 模块页只回答「有哪些模块、各改了什么、按什么顺序读」—— 不给重复的叙事。
+function modulesPageHtml() {
+  const groups = V.roles.map(g => {
+    const shown = state.mode === 'quick' && g.role === 'support' ? g.modules.slice(0, 3) : g.modules;
+    return `<div class="role-group">
+      <div class="role-h"><span class="role-tag ${g.role}">${esc(g.label)}</span>
+        <span class="role-c">${g.count} 个模块 · ${g.hunks} 处</span></div>
+      ${shown.map((m, i) => `<div class="modcard" data-mod="${esc(m.id)}">
+        <div class="mc-hd"><span class="mc-n">${g.role === 'core' ? esc(String(m.readNo || (i + 1))) + '.' : '·'}</span>
+          <span class="mc-title">${esc(changeText(m))}</span>
+          <span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span><span class="cnt">${m.count} 处</span></div>
+        <div class="mc-sub">${esc(m.name)} · 风险依据：${esc(m.riskWhy)}</div>
+        ${m.summary ? `<div class="mc-row">${esc(m.summary)}</div>` : ''}
+      </div>`).join('')}
+      ${g.modules.length > shown.length ? `<div class="ballast">另有 ${g.modules.length - shown.length} 个 · 切到标准模式看全部</div>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="doc">
+    <h2>模块清单</h2>
+    <div class="sub">${V.modules.length} 个模块 · ${V.total} 处改动 · 顺序由依赖决定：先看谁的改动是后面改动的输入。</div>
+    <div class="sec">${groups}</div>
+    <div class="ballast">点任一模块可看它的走读步骤与风险依据；想看「这次改动解决什么问题、影响面在哪」请回「总览」。</div>
+  </div>`;
+}
+
+// 「地图」页：中央区放同一张缩放地图（左侧导航在 map 页签也切换成了地图，这里给完整宽度的一份）
+function mapPageHtml() {
+  return `<div class="doc">
+    <h2>模块地图</h2>
+    <div class="sub">块越大改动越多 · 颜色表示风险 · 点块进模块详情</div>
+    <div class="sec">${mapHtml()}</div>
+    <div class="ballast">地图用面积表达改动量，不按数值排序 —— 一眼能看出「哪几块重、哪几块轻」。</div>
+  </div>`;
 }
 
 // 绑定中央区所有可交互元素（总览与模块详情共用）。
