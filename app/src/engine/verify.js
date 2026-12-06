@@ -171,11 +171,15 @@ const SEV_ORDER = ['blocker', 'major', 'minor', 'info'];
 function judgeByRule(finding, verdict) {
   const orig = SEV_ORDER.includes(String(finding.severity)) ? String(finding.severity) : 'minor';
   const v = verdict || {};
-  // v2.27 注意：反例命中**不能靠 cmd/output 判断**。
-  // 模型直连时我们已把模型自述的 cmd/output 清空（防伪证据），若这里还看 cmd，
-  // 降级后的反例就永远命不中 —— 那等于为了防伪把「能推翻结论的证据」也一起废了。
-  // 正确口径：有反例条目（带 source 或 text）= 命中；命令只是附加说明，不是判据。
-  const counterHit = (v.counter || []).some(x => x && (x.source || x.text));
+  // v2.28：反例命中要有「实证」，但**实证不等于必须带命令**。
+  // 两条互相拉扯的要求：
+  //   ① 旧口径「没有 cmd/output 就不算命中」—— 防的是「我觉得可能误报」这种空口降级（c12 用例守着）；
+  //   ② 但模型直连时我们会清空模型自述的 cmd/output（防伪证据），若仍要求 cmd，
+  //      降级场景下的反例就永远命不中 —— 等于为了防伪把能推翻结论的证据也废了。
+  // 折中：**可定位（source 形如 path:line）算实证，纯文字不算**。
+  // source 是模型对代码位置的指认，用户能点开原文核对，不是"空口"；
+  // 而只有 text 的一句话是无法核对的断言，继续不认。
+  const counterHit = (v.counter || []).some(x => x && ((x.cmd || x.output) || (x.source && /:\d+/.test(x.source))));
   const premiseOpen = (v.premises || []).some(p => p && p.verified === false);
   const noEvidence = !(v.counter || []).length && !(v.support || []).length && !(v.facts || []).length;
 
@@ -229,6 +233,12 @@ async function verifyOne(deps, finding, ctx, opts) {
   const o = opts || {};
   const started = Date.now();
   const realTool = o.realToolExecution === true;
+  // v2.28：`realToolExecution` **缺省**时的语义要谨慎。
+  // 显式 false = 调用方明确告知「本次没有工具能力」→ 清空模型自述命令（防伪证据）。
+  // 缺省 = 老调用点（单测 / 直调 verifyOne），它们按"有工具"构造证据；
+  //   若按 false 处理会把证据清空、让 R1 规则失效（c12 实测踩到）。
+  // 决定数据是否可信的是调用方（api.js 已显式传 usedAgent），这里不替它猜。
+  const keepEvidence = o.realToolExecution !== false;
   // 时间线只追加：所有步骤都往这里 push，谁也不回头改前面的条目
   const timeline = [];
   const say = (step) => {
@@ -274,7 +284,7 @@ async function verifyOne(deps, finding, ctx, opts) {
     lastAnswer = String((raw && typeof raw === 'object' ? (raw.answer || '') : raw) || '');
     if (raw && typeof raw === 'object' && Array.isArray(raw.trace)) lastTrace = raw.trace;
     const parsed = extractJson(lastAnswer);
-    verdict = normalizeVerdict(parsed, { realToolExecution: realTool });
+    verdict = normalizeVerdict(parsed, { realToolExecution: keepEvidence });
     if (!verdict) {
       say({
         phase: 'error', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: false, ms: msCall,

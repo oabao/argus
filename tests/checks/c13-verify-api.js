@@ -105,8 +105,18 @@ function startStub() {
       stored.every(f => f.verification && f.verification.status === 'refuted'), JSON.stringify(stored.map(f => !!(f && f.verification))));
     const one = stored[0].verification;
     R.checkAsync('VFY-01 落盘保留原级别（可追溯「本来是 blocker」）', one.originalSeverity === 'blocker' && one.finalSeverity === 'major', JSON.stringify({ o: one.originalSeverity, f: one.finalSeverity }));
-    R.checkAsync('VFY-01 落盘带反例证据与命令（UI 才能展示「凭什么说误报」）',
-      (one.counter || []).some(c => /grep/.test(c.cmd || '')) && (one.commands || []).length > 0, JSON.stringify(one.counter || []).slice(0, 160));
+    // v2.28：这条原来守「落盘带反例证据**与命令**」—— 但**平台从不执行命令**
+    // （verify.js 里没有 execFile/spawn），模型给的 cmd/output 是它自己编的，
+    // 前端却把它标成「实际执行的命令」。那是伪证据，比没有证据更危险（用户会以为平台真跑过）。
+    // 现在守的是：**位置证据必须落盘**（用户能点开原文核对「凭什么说误报」），
+    // 而**模型自述的命令一条都不许收**。
+    R.checkAsync('VFY-01 落盘带反例的位置证据（UI 才能展示「凭什么说误报」）',
+      (one.counter || []).some(c => /:\d+/.test(c.source || '')), JSON.stringify(one.counter || []).slice(0, 160));
+    R.checkAsync('VFY-01 模型复核没有真实工具执行 → 命令不落盘（不许冒充「实际执行」）',
+      !(one.commands || []).length && (one.counter || []).every(c => !c.cmd && !c.output),
+      JSON.stringify({ cmds: one.commands, counter: one.counter }).slice(0, 200));
+    R.checkAsync('VFY-01 记录的复核方是实际执行者（模型），不是配置里想要的 agent',
+      one.verifier && one.verifier.type === 'model', JSON.stringify(one.verifier));
     R.checkAsync('VFY-01 落盘带前提清单（未验证项也在）', (one.premises || []).some(p => p.verified === false), JSON.stringify(one.premises || []));
     R.checkAsync('VFY-01 记录判定规则名（可解释是哪条规则降的）', !!one.rule, one.rule);
     R.checkAsync('VFY-01 记录的严重度仍是原值（人守门仍按 blocker 显示原判，只是叠了 finalSeverity）',
