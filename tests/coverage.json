@@ -4661,6 +4661,18 @@
       "cases": [
         "tests/ui/u20-journey-overview.js"
       ]
+    },
+    {
+      "id": "JR-32",
+      "area": "走读旅程",
+      "title": "旅程的本地 agent 读的是本次对比的 target 提交（本地仓库评审同样保证，工作区 exact 时不建临时检出）",
+      "type": "准确性",
+      "priority": "P0",
+      "status": "covered",
+      "note": "用户报障追问「工作区版本不对，不该保证版本正确吗」。根因：runHandler 的门槛写成 `!payload.mr` → 只有 MR 评审才 prepareAgentWorkspace，本地仓库评审时 payload.agentRepo 永不设置，agentRepoOf 回落到用户当前工作区，agent 在错误分支上 Grep。历史上的两次处置都是绕：v2.15.37 加 NO_EXPLORE_NOTE（禁止读代码）、v2.31.3 加 noTools:true（禁止用工具）——后者把绕法真正执行，旅程从 13~31 轮/180s 变成 1 轮/5s，但 why/evidence 这些本该有代码依据的字段只能拿 diff 片段编，质量下降是静默的。本次修根因：门槛改成「有真实本地仓库 + 有 agent」，与说明侧/检查侧同源；NO_EXPLORE_NOTE 改成「可以读、引用要给 文件:行号」；撤掉旅程的 noTools。同时保留两类纯文本任务的 noTools（bench 评委、critic 审稿），并明确 critic 重写说明与 flowchart 必须读仓库、不许带 noTools。c53 造两分支临时仓库（工作区停 main、改动在 feature），断言 agent 目录 HEAD == feature 提交、文件内容确是 feature 版本、用户工作区未被切分支、exact 场景零开销、提示词不禁止读代码也不删空约束、以及 W6/W7 的静态断言。",
+      "cases": [
+        "tests/checks/c53-journey-workspace-ref.js"
+      ]
     }
   ]
 }
