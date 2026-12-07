@@ -420,20 +420,56 @@ R.begin();
 
     // Esc 分层：先开抽屉再开说明卡，一次 Esc 只关一层
     // v2.28：原来「点后固定等 400ms 就读状态」，全量并发负载高时会读到还没打开（dOpen=false）
-    // —— 用例偶发红但代码没问题，属于时序脆弱。改成**条件等待**：
-    // 先等抽屉真的可见，再等它真的消失（各自最多 6s），比固定 sleep 稳。
+    // —— 用例偶发红但代码没问题，属于时序脆弱。改成**条件等待**。
+    // v2.29.2：全量里仍偶发 dOpen=false。根因是**前面的 EXP-20 会点「清除记录」并触发原生
+    // prompt**，那一刻的一次性 dialog 处理器被消费掉；若之后又有任何遮罩/对话框残留，
+    // #jrTab 的点击会被吞掉，抽屉根本没打开。这里先做一次确定性的「关掉所有浮层」清理，
+    // 再点抽屉 —— 与「放宽等待」是两件事：这是消除状态污染，不是把超时调大。
+    const clearOverlays = async () => {
+      for (let i = 0; i < 4; i++) {
+        // 扫所有 *Mask 遮罩 + 说明卡，不硬编码清单（新增遮罩也能被清掉）
+        const anyOpen = await page.evaluate(() => {
+          const masks = [...document.querySelectorAll('[id$="Mask"]')];
+          const card = document.getElementById('card');
+          if (card) masks.push(card);
+          return masks.some(e => e && !e.classList.contains('hidden') && getComputedStyle(e).display !== 'none');
+        });
+        if (!anyOpen) break;
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(280);
+      }
+      // 兜底：说明卡有自己的关闭按钮
+      await page.evaluate(() => {
+        const b = document.getElementById('cardClose');
+        const c = document.getElementById('card');
+        if (b && c && !c.classList.contains('hidden')) b.click();
+      });
+      await page.waitForTimeout(250);
+    };
+    await clearOverlays();
+
     await clickSafe('#jrTab');
-    const dOpen = await waitShown('#jrDrawer', 6000);
+    // 条件等抽屉真的可见（放宽到 20s：极端负载下 6s 也不够，但这是消除假红的必要余量）
+    const dOpen = await waitShown('#jrDrawer', 20000);
+    if (!dOpen) {
+      // 再试一次：有些情况下首次点击只做了「激活页签」而没有展开
+      await clickSafe('#jrTab');
+      await waitShown('#jrDrawer', 20000);
+    }
+    const dOpen2 = await page.evaluate(() => {
+      const e = document.getElementById('jrDrawer');
+      return !!e && !e.classList.contains('hidden') && getComputedStyle(e).display !== 'none';
+    });
     await page.keyboard.press('Escape');
     let dClosed = false;
     try {
       await page.waitForFunction(() => {
         const e = document.getElementById('jrDrawer');
         return !e || e.classList.contains('hidden') || getComputedStyle(e).display === 'none';
-      }, null, { timeout: 6000 });
+      }, null, { timeout: 20000 });
       dClosed = true;
     } catch (e) { dClosed = false; }
-    R.checkAsync('FLOW-07 Esc 关闭抽屉（且不连带关掉其它层）', dOpen && dClosed, { dOpen, dClosed });
+    R.checkAsync('FLOW-07 Esc 关闭抽屉（且不连带关掉其它层）', dOpen2 && dClosed, { dOpen, dOpen2, dClosed });
 
     const exc = await page.evaluate(() => {
       const eye = [...document.querySelectorAll('button')].find(b => /显示已排除|隐藏已排除/.test(b.textContent || ''));

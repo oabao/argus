@@ -208,7 +208,27 @@ async function waitUp(child, port) {
     });
     const job2 = g2.json && g2.json.jobId;
     check('第二个任务已入队', !!job2, JSON.stringify(g2.json));
-    await sleep(1500);                       // 让它真的跑起来（至少完成一个文件）
+    // v2.29.2：原来是固定 sleep(1500) —— 「至少完成一个文件」是**假设**，不是事实。
+    // 机器负载高时 1.5s 内一个文件都没处理完，重启续跑时 bg1.js 自然会被重做，
+    // 于是「续跑不重跑已完成文件」这条假红（单跑 19s 全过）。
+    // 改成**等事实发生**：轮询任务进度直到出现「第 1 个文件已完成」，最多 90s；
+    // 等不到也不硬杀，直接让断言如实报红（说明真的没跑起来）。
+    let firstFileDone = false;
+    for (let i = 0; i < 300; i++) {
+      const j = await httpJson(PORT, 'GET', '/api/job?id=' + job2);
+      const lines = (j.json && j.json.progress) || [];
+      const txt = lines.map(String);
+      // 判据必须是「第 1 个文件**已经处理完**」，而不是「已经开始处理」：
+      // `(1/3) 解读 bg1.js …` 是在**开始**时打印的（explainer.js:963），拿它当完成判据会
+      // 在文件还没写完时就杀掉服务 → 重启续跑必然重做 bg1.js（实测稳定 3/3 红）。
+      // 完成行的形状是 `  ✓ 1/1 处说明（1s）`，且它出现在 `(2/3)` 之前。
+      const doneIdx = txt.findIndex(x => /✓\s*\d+\/\d+\s*处说明/.test(x));
+      const secondStart = txt.findIndex(x => /\(2\/3\)/.test(x));
+      if (doneIdx >= 0 && (secondStart < 0 || doneIdx < secondStart)) { firstFileDone = true; break; }
+      if (j.json && j.json.done) break;
+      await sleep(300);
+    }
+    check('杀掉服务前，任务确实已经处理完至少一个文件', firstFileDone);
     server.kill('SIGKILL');
     await sleep(500);
     check('服务已被杀（模拟崩溃/重启）', true);
