@@ -192,11 +192,19 @@ async function httpJson(port, method, pathname, body) {
         return el && !el.classList.contains('hidden');
       }, null, { timeout: 8000 }).catch(() => null);
       if (mask) await page.click('#jrCostYes');
+      // v2.29.1：原来是固定轮询 160×250ms≈40s。全量回归时机器负载高，真实模型调用
+      // 常常超过 40s 才出节点，于是后续断言拿到 null（看起来像代码 bug）。
+      // 改成按条件等 + 180s 上限：正常机器 1~5s 就返回，负载高时也不会假红。
+      // 注意：这只是不误报，不代表生成慢就不该管 —— 见 tests/README.md「长耗时用例」。
       let seen = 0;
-      for (let i = 0; i < 160; i++) {
-        const n = await page.evaluate(() => document.querySelectorAll('#jrFlow .jr-node').length);
-        if (n > 0) { seen = n; break; }
-        await page.waitForTimeout(250);
+      try {
+        await page.waitForFunction(
+          () => document.querySelectorAll('#jrFlow .jr-node').length > 0,
+          null, { timeout: 180000, polling: 250 });
+        seen = await page.evaluate(() => document.querySelectorAll('#jrFlow .jr-node').length);
+      } catch (e) {
+        seen = 0;   // 180s 还没出节点 —— 让下游断言如实报红，但把原因说清楚
+        console.error('  ⚠ 旅程节点 180s 内没有渲染出来（真实模型调用超时）');
       }
       await page.waitForTimeout(500);
       return seen;
@@ -396,13 +404,22 @@ async function httpJson(port, method, pathname, body) {
     stubHandler = null;
     await loadRepo(REPO_NOKNOW, 2);
     await genJourney();
-    let apiNo = null;
-    for (let i = 0; i < 20; i++) {
-      const list = await httpJson(port, 'GET', '/api/history');
-      const first = (list.json && list.json.items && list.json.items[0]) || null;
-      if (first && first.key) { apiNo = await httpJson(port, 'GET', '/api/journey?key=' + first.key); break; }
-      await sleep(200);
-    }
+    // v2.29.1：原来是 20×200ms≈4s 轮询取产物。旅程刚生成完到落盘 readable 之间
+    // 在负载下可能超过 4s，于是 apiNo 为 null、断言假红。改为最多等 60s。
+    const fetchJourney = async (limitMs) => {
+      const deadline = Date.now() + (limitMs || 60000);
+      while (Date.now() < deadline) {
+        const list = await httpJson(port, 'GET', '/api/history');
+        const first = (list.json && list.json.items && list.json.items[0]) || null;
+        if (first && first.key) {
+          const j = await httpJson(port, 'GET', '/api/journey?key=' + first.key);
+          if (j && j.json && j.json.journey) return j;
+        }
+        await sleep(300);
+      }
+      return null;
+    };
+    const apiNo = await fetchJourney(60000);
     const jNo = apiNo && apiNo.json && apiNo.json.journey;
     check('真实路径：模型与补料都没给知识点时，后端标 knowledgeWhyEmpty=model-none',
       !!(jNo && jNo.stats && jNo.stats.knowledgeWhyEmpty === 'model-none'),
@@ -414,13 +431,7 @@ async function httpJson(port, method, pathname, body) {
 
     await loadRepo(REPO_PATCH, 2);
     await genJourney();
-    let apiPatch = null;
-    for (let i = 0; i < 20; i++) {
-      const list = await httpJson(port, 'GET', '/api/history');
-      const first = (list.json && list.json.items && list.json.items[0]) || null;
-      if (first && first.key) { apiPatch = await httpJson(port, 'GET', '/api/journey?key=' + first.key); break; }
-      await sleep(200);
-    }
+    const apiPatch = await fetchJourney(60000);
     const jPatch = apiPatch && apiPatch.json && apiPatch.json.journey;
     check('真实路径：骨架没给、补料给到时，后端记 knowledgePatched>0 且 knowledgeWhyEmpty 为空',
       !!(jPatch && jPatch.stats && jPatch.stats.knowledgePatched > 0 && jPatch.stats.knowledgeWhyEmpty === ''),

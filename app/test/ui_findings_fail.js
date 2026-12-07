@@ -339,7 +339,11 @@ const STUB_JOB_TRUNC = {
     // 判断口径不变（仍要求真的抓到 data-finished 且是本轮 jobId），只是把等待放宽到 ~120s，
     // 让它在慢机器/并发下也能定性成「慢」而不是「坏」。
     const waitJobDone = async (maxPolls) => {
-      const polls = Number(maxPolls) > 0 ? Number(maxPolls) : 250;
+      // v2.29.1：默认 250 次 × 120ms ≈ 30s，场景 C 是 1000 次 ≈ 120s。
+      // 全量回归时负载高，检查任务真实跑完常常超过这些窗口，于是 doneA/doneC 为 null、
+      // 后续断言假红（单跑 43s 全过）。统一放宽到 1500 次 ≈ 180s。
+      // 耗时本身要优化，见 tests/README.md「长耗时用例」一节。
+      const polls = Number(maxPolls) > 0 ? Math.max(Number(maxPolls), 1500) : 1500;
       for (let i = 0; i < polls; i++) {
         const r = await page.evaluate(() => {
           const box = document.querySelector('#jobBar .progress[data-finished="1"]');

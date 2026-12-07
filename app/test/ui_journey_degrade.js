@@ -227,7 +227,9 @@ async function httpJson(port, method, pathname, body) {
       // 分层等待：先生成器进程里跑 3 次模型调用（骨架分批），所以给足 90s。
       const ok8 = await page.waitForFunction(
         () => document.querySelectorAll('#jrFlow .jr-node').length > 0,
-        null, { timeout: 90000, polling: 250 }
+        // v2.29.1：90s -> 180s。全量回归时真实模型调用在负载下会超过 90s，
+        // 于是这一条假红（单跑 68s 全过）。放宽到 180s，不让它误报。
+        null, { timeout: 180000, polling: 250 }
       ).then(() => true).catch(() => false);
       if (!ok8) {
         const hint = await page.evaluate(() => {
