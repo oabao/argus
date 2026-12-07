@@ -5,7 +5,8 @@
 const path = require('path');
 const { runGit, isSafeRef } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, hunkIdsOf, fingerprintOf } = require('../core/diffparse');
-const { normalizeHeader } = require('../core/anchor');
+// v2.33：HUNK_RE 用于把 hunk 头解析成「新增侧行号范围」，逐处校验勘察材料是否覆盖到它。
+const { normalizeHeader, HUNK_RE } = require('../core/anchor');
 const { ensureStoreShape } = require('../core/contract');
 const { filterFiles, skipNote } = require('../core/pathfilter');
 const { materializeAgentCtx } = require('./agentctx');
@@ -478,17 +479,426 @@ function createExplainer(deps) {
     }));
   }
 
+  // ---- v2.33：文件级「链路勘察」 + 逐处覆盖判定（说明生成提速，不降准确度） ----
+  //
+  // 现象（真实日志，starrocks MR，32 文件 / 65 处改动）：说明侧单次本地 agent 调用
+  // 16~28 个 step、31~92 秒，而同一批数据模型直连只要 5.4 秒。
+  // 根因不是参数冲突/认证/权限（都已排除），而是桥接提示词要求「每处改动至少做三件事」
+  // （打开文件看完整函数 + rg 搜调用方 + git log -5 看提交背景），而 generateWith 又写死
+  // splitHunkBatches(f.hunks, 1)（一处一调用）—— 同一文件里 N 处改动，同一套 git log /
+  // rg 搜调用方就重复做了 N 遍。
+  //
+  // 修法两半，缺一不可：
+  //   ① 复用：每个文件先勘察一次，勘察结论作为「线索」喂给该文件的每一处；
+  //   ② 逐处校验覆盖：只有**真正拿到了与它相关背景**的那一处，才允许改用「少探索」的提示词；
+  //      没覆盖到的必须退回原来的「至少做三件事」。
+  // ②不能省。codex 评审结论是本版唯一实现依据：
+  //   「保留『探索复用、逐处输出』，撤掉『共享结论可以直接采信』。」
+  // 即：勘察结果是**线索**不是**事实**；没有证据的地方，不许把一次勘察的结论传播到 N 份说明里。
+  //
+  // 收益门槛（不是「N≥2 就勘察」）—— codex 判据：
+  //     q × Σ Δi ≥ 1.2 × S
+  //   S  = 勘察成本（实测 30~40 秒）
+  //   Δi = 第 i 处实际省下的时间
+  //   q  = 有效复用概率
+  // 按真实分布（65 处 / 32 文件：14 + 6 + 4×3 + 4×2 + 21×1），SURVEY_MIN_HUNKS = 6 时
+  // 只有 percentile_cont.h(14) 与 FunctionAnalyzer.java(6) 会触发勘察，其余 30 个文件走原行为。
+  // 为什么不是 2：N=2 时每处要省 15~20 秒才抵得掉勘察，几乎不可能；N=6 时每处省 5~6.7 秒就够。
+  // **这个值是估的**：将来有逐文件实测（勘察耗时 / 每处省时 / 覆盖率）就按上式重算，别凭手感调。
+  const SURVEY_MIN_HUNKS = 6;
+  const FILE_CTX_MAX_CHARS = 2000;       // 勘察结果要进该文件每一处调用的 prompt，体积必须受控
+  const SURVEY_SAMPLE_LINES = 6;         // 勘察输入里每处改动只给「前几行变更」
+  const SURVEY_SAMPLE_CHARS = 320;       // 上面那几行的总字数上限
+
+  // 勘察结果里的 notes 是自由文本，可能把仓库里的密钥/密码抄进来。
+  // 落盘产物里不写它（只在本次任务内存里传给下一次调用），但进度/日志仍是人看的地方，
+  // 所以入口先统一打码一次，别指望模型自觉。
+  // 注意：含引号的那条规则用 new RegExp 拼（而不是正则字面量）。
+  // tests/guards/g1-scope.js 的极简词法器不识别正则字面量，字面量里出现引号会把遮蔽状态搞乱，
+  // 进而误判别处的作用域。用字符串拼既等价又不会踩到那个静态扫描。
+  function redactFileContext(v) {
+    return String(v == null ? '' : v)
+      .replace(/\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{4,}/gi, '***')
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{3,}/gi, 'Bearer ***')
+      .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/gi, '$1***@')
+      .replace(new RegExp('\\b(api[-_]?key|secret|token|password|passwd|authorization|x-gde-token)' +
+        '\\b(\\s*[:=]\\s*)([\\"\']?)[^\\s\\"\',;)]+\\3', 'gi'),
+        (m, k, sep) => k + sep + '***')
+      .replace(/([?&](?:token|access_token|password|private_token|access_key|secret_key)=)[^&\s]+/gi, '$1***');
+  }
+
+  // 单个字符串字段：打码 → 压平空白（避免模型塞多行把 prompt 结构搞乱）→ 按上限截断
+  function clipCtxStr(v, max) {
+    const s = redactFileContext(v).replace(/\s+/g, ' ').trim();
+    return s.length > max ? s.slice(0, max) + '…' : s;
+  }
+
+  // 把「文件:行」「38-71」「L12 ~ L40」「第 3-9 行」这类自由写法收敛成 {start,end}。
+  // 解析不出来就返回 null —— 调用方（覆盖判定）据此**判为未覆盖**（fail-closed）。
+  function parseRangeText(v) {
+    const s = String(v == null ? '' : v);
+    const two = /(\d+)\s*(?:[-~–—]|至|to)\s*(\d+)/.exec(s);
+    if (two) {
+      const a = Number(two[1]);
+      const b = Number(two[2]);
+      // 两条荒谬性兜底，命中就当「没解析出来」（fail-closed）：
+      //  ① 日期形态 YYYY-MM / YYYY-DD（模型偶尔把 2024-12-08 这种塞进 range）会被读成 12~2024，
+      //     等于给了一个「覆盖全文件」的假范围，把明明没查过的 hunk 判成已覆盖；
+      //  ② 跨度 >5000 行 —— 单个函数/类不可能这么长。
+      if (a >= 1900 && b <= 31) return null;
+      if (a > 0 && b > 0 && Math.abs(a - b) <= 5000) {
+        return { start: Math.min(a, b), end: Math.max(a, b) };
+      }
+      return null;
+    }
+    const one = /(\d+)/.exec(s);
+    if (one) {
+      const a = Number(one[1]);
+      if (a > 0) return { start: a, end: a };
+    }
+    return null;
+  }
+
+  // 「整词出现」判定（避免 get 命中 target）：纯索引，不用正则字面量 —— 
+  // tests/guards/g1-scope.js 的词法器不识别正则字面量里的花括号，纯索引最稳。
+  function wordIn(sym, text, opts) {
+    const s = String(sym == null ? '' : sym).trim();
+    const t = String(text == null ? '' : text);
+    const minLen = (opts && opts.minLen) || 3;
+    if (s.length < minLen || !t) return false;
+    const isWordChar = (c) => !!c && /[A-Za-z0-9_$]/.test(c);
+    let i = t.indexOf(s);
+    while (i >= 0) {
+      const before = i > 0 ? t[i - 1] : '';
+      const after = t[i + s.length] || '';
+      if (!isWordChar(before) && !isWordChar(after)) return true;
+      i = t.indexOf(s, i + 1);
+    }
+    return false;
+  }
+
+  // 把模型给的勘察 JSON 收敛成「结构固定、体积可控、删减有据」的一份上下文。
+  // 为什么不信任模型的自觉：提示词里写了上限，实测照样会超（callers 动辄二三十条）。
+  // v2.33（codex 缺陷 2）：**删减一律显式标记**。前版静默把 notes/callees/callers 削掉，
+  // 严格 JSON 仍然成立，但下游看不出来材料已经不足 —— 那就等于让模型拿残缺清单当全量用。
+  // 现在返回里必带 truncated（哪些部分被裁过）与 droppedCount（各裁了几条），桥接会把它们渲染进提示词。
+  function packFileContext(raw) {
+    const o = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+    const arr = (v) => (Array.isArray(v) ? v : []);
+    // 裁掉的痕迹：truncated 记「哪些字段被动过」，droppedCount 记「各丢了几条」
+    const cut = { truncated: [], dropped: {} };
+    const markShortened = (field) => {
+      if (cut.truncated.indexOf(field) < 0) cut.truncated.push(field);
+    };
+    const markDropped = (field, n) => {
+      if (n <= 0) return;
+      cut.dropped[field] = (cut.dropped[field] || 0) + n;
+      markShortened(field);
+    };
+    // 取列表前 cap 条：超出部分不是「没有」，是「被裁了」，必须记账
+    const takeList = (v, cap, field) => {
+      const list = arr(v);
+      const kept = list.slice(0, cap);
+      markDropped(field, list.length - kept.length);
+      return kept;
+    };
+    // v2.33（codex 缺陷 3）：调用关系必须能表达「谁调用了哪个被改函数」，
+    // 并且用 hunkIds 把关系绑到具体改动上 —— 逐处覆盖判定就靠这份数据。
+    const relOf = (x) => {
+      const ids = arr(x && x.hunkIds)
+        .map(v => String(v == null ? '' : v).trim().slice(0, 16))
+        .filter(v => v.length > 0)
+        .slice(0, 8);
+      return {
+        from: clipCtxStr(x && x.from, 80),
+        to: clipCtxStr(x && x.to, 80),
+        where: clipCtxStr(x && x.where, 80),
+        hunkIds: ids
+      };
+    };
+    const relList = (v, cap, field) => takeList(v, cap, field).map(relOf)
+      .filter(x => x.from || x.to || x.where);
+    const ctx = {
+      fileRole: clipCtxStr(o.fileRole, 160),
+      keyFunctions: takeList(o.keyFunctions, 8, 'keyFunctions').map(x => ({
+        name: clipCtxStr(x && x.name, 80),
+        range: clipCtxStr(x && x.range, 40),
+        role: clipCtxStr(x && x.role, 90)
+      })).filter(x => x.name),
+      callers: relList(o.callers, 10, 'callers'),
+      callees: relList(o.callees, 10, 'callees'),
+      recentCommits: takeList(o.recentCommits, 5, 'recentCommits').map(x => ({
+        sha: clipCtxStr(x && x.sha, 16),
+        subject: clipCtxStr(x && x.subject, 100),
+        relevance: clipCtxStr(x && x.relevance, 90)
+      })).filter(x => x.sha || x.subject),
+      notes: clipCtxStr(o.notes, 400)
+    };
+    // 总量兜底：按「对写说明的价值」从低到高削（notes → 被调用方 → 调用方 → 提交 → 关键函数 → 文件角色），
+    // 每一步都记账。guard 防死循环：最坏情况把整份削空后带标记返回，绝不静默。
+    const snapshot = () => {
+      const out = Object.assign({}, ctx);
+      if (cut.truncated.length) {
+        out.truncated = cut.truncated.slice();
+        out.droppedCount = Object.assign({}, cut.dropped);
+      }
+      return out;
+    };
+    let guard = 0;
+    while (JSON.stringify(snapshot()).length > FILE_CTX_MAX_CHARS && guard++ < 200) {
+      if (ctx.notes.length > 0) {
+        markShortened('notes');
+        ctx.notes = ctx.notes.slice(0, Math.max(0, ctx.notes.length - 80));
+        continue;
+      }
+      if (ctx.callees.length > 0) { ctx.callees.pop(); markDropped('callees', 1); continue; }
+      if (ctx.callers.length > 0) { ctx.callers.pop(); markDropped('callers', 1); continue; }
+      if (ctx.recentCommits.length > 0) { ctx.recentCommits.pop(); markDropped('recentCommits', 1); continue; }
+      if (ctx.keyFunctions.length > 0) { ctx.keyFunctions.pop(); markDropped('keyFunctions', 1); continue; }
+      if (ctx.fileRole.length > 0) {
+        markShortened('fileRole');
+        ctx.fileRole = ctx.fileRole.slice(0, Math.max(0, ctx.fileRole.length - 40));
+        continue;
+      }
+      break;
+    }
+    return snapshot();
+  }
+
+  // 「整份勘察一条可用信息都没有」—— 只用来判定「勘察等于白做」，不再当逐处判据。
+  // v2.33（codex 缺陷 1）：前版 fileContextUsable() 只要有一句 fileRole 或 notes 就算成功，
+  // 于是该文件所有 hunk 一律切「减少探索」的提示词，却没人验证「这一处是否真拿到了相关背景」。
+  // 现在能不能少探索，只由下面 hunkCoverage() 逐处判定。
+  function fileContextHasAnyField(fc) {
+    if (!fc) return false;
+    return !!(fc.fileRole || fc.keyFunctions.length || fc.callers.length ||
+      fc.callees.length || fc.recentCommits.length || fc.notes);
+  }
+
+  // 单个 hunk 在「新增侧」覆盖的行号（精确到改动行，不含上下文；解析不出来才退回整段范围）。
+  // 为什么要精确到改动行：覆盖判定拿它和 keyFunctions[].range 求交，范围越虚就越容易误判成「已覆盖」。
+  function hunkTargetRange(h) {
+    const m = HUNK_RE.exec(String((h && h.header) || ''));
+    if (!m) return null;
+    const start = Number(m[3]) || 0;
+    const count = m[4] == null ? 1 : (Number(m[4]) || 0);
+    if (start <= 0) return null;
+    return { start, end: start + Math.max(count, 1) - 1 };
+  }
+
+  function hunkChangedRanges(h) {
+    const head = HUNK_RE.exec(String((h && h.header) || ''));
+    const lines = Array.isArray(h && h.lines) ? h.lines : [];
+    if (!head || !lines.length) {
+      const r = hunkTargetRange(h);
+      return r ? [r] : [];
+    }
+    let no = Number(head[3]) || 0;   // 新增侧当前行号
+    const pts = [];
+    for (const l of lines) {
+      const tag = String(l)[0];
+      if (tag === '+') { pts.push(no); no++; }
+      else if (tag === ' ') { no++; }
+      else if (tag === '-') { pts.push(Math.max(1, no - 1)); }   // 删除行锚到「下一个新增行的前一行」
+    }
+    if (!pts.length) {
+      const r = hunkTargetRange(h);
+      return r ? [r] : [];
+    }
+    pts.sort((a, b) => a - b);
+    const out = [];
+    for (const p of pts) {
+      const last = out[out.length - 1];
+      if (last && p <= last.end + 1) { if (p > last.end) last.end = p; }
+      else out.push({ start: p, end: p });
+    }
+    return out;
+  }
+
+  // 该 hunk 的改动行文本（+/- 行的原文），用于「涉及符号是否出现在 callers/callees 里」判定
+  function hunkChangedText(h) {
+    const lines = Array.isArray(h && h.lines) ? h.lines : String((h && h.diffText) || '').split('\n');
+    return lines.filter(l => l && (l[0] === '+' || l[0] === '-')).map(l => String(l).slice(1)).join('\n');
+  }
+
+  // 逐处覆盖判定（codex 缺陷 1 的核心）。fail-closed：拿不到证据就判「未覆盖」，
+  // 宁可让它走原来的「至少做三件事」（慢但准），也不能因为同文件别的 hunk 覆盖了就让它少探索。
+  // 三条独立证据，任一成立即「已覆盖」：
+  //   ① 该 hunk 的改动行落在某个 keyFunctions[].range 内（行号对得上，最硬）；
+  //   ② callers/callees 里有关系显式标了这个 hunkId（模型自己绑的，配合提示词里的抽查要求）；
+  //   ③ 该 hunk 的改动行里出现了 callers/callees/keyFunctions 给出的符号名（整词匹配）。
+  // 反过来说：模型只给了「文件角色」和一段 notes，一处都没对上 → 全部判未覆盖，全部退回独立探索。
+  function hunkCoverage(fc, h) {
+    if (!fc) return { covered: false, why: '无勘察结果' };
+    const hid = String((h && h.id) || '');
+    const kfs = Array.isArray(fc.keyFunctions) ? fc.keyFunctions : [];
+    const rels = (Array.isArray(fc.callers) ? fc.callers : [])
+      .concat(Array.isArray(fc.callees) ? fc.callees : []);
+    const ranges = hunkChangedRanges(h);
+    // ① 行号落在关键函数范围内
+    for (const kf of kfs) {
+      const r = parseRangeText(kf && kf.range);
+      if (!r) continue;
+      if (ranges.some(x => x.start <= r.end && x.end >= r.start)) {
+        return { covered: true, why: `行号落在关键函数 ${kf.name}（${kf.range}）内` };
+      }
+    }
+    const text = hunkChangedText(h);
+    // ② 调用关系显式绑定了本处 hunkId
+    if (hid) {
+      for (const rel of rels) {
+        const ids = Array.isArray(rel && rel.hunkIds) ? rel.hunkIds : [];
+        if (ids.some(x => String(x).toLowerCase() === hid.toLowerCase())) {
+          return { covered: true, why: `调用关系 ${rel.from || '?'}→${rel.to || '?'} 标了本处 hunkId` };
+        }
+      }
+    }
+    // ③ 改动行里出现了线索给出的符号。
+    // 词长门槛故意抬高（关系 ≥4 字、关键函数名 ≥5 字）：get / run / add 这种通用短名
+    // 极易在无关 hunk 里撞上，一旦撞上就会把「没查过的」判成「已覆盖」—— 那是本版最危险的误判方向。
+    for (const rel of rels) {
+      const syms = [rel && rel.from, rel && rel.to].map(x => String(x == null ? '' : x).trim());
+      const hit = syms.find(s => wordIn(s, text, { minLen: 4 }));
+      if (hit) return { covered: true, why: `本处改动涉及符号 ${hit}（在调用关系里）` };
+    }
+    for (const kf of kfs) {
+      const name = String((kf && kf.name) || '').trim();
+      if (wordIn(name, text, { minLen: 5 })) return { covered: true, why: `本处改动涉及关键函数 ${name}` };
+    }
+    return { covered: false, why: '线索里没有与本处相关的内容' };
+  }
+
+  // 逐处跑一遍覆盖判定，返回「哪些 hunkId 可以少探索」+ 未覆盖原因（诊断用，只取第一条）
+  function coverByHunk(fc, hunks) {
+    const covered = new Set();
+    let firstWhy = '';
+    for (const h of hunks) {
+      const r = hunkCoverage(fc, h);
+      if (r.covered) covered.add(h.id);
+      else if (!firstWhy) firstWhy = r.why;
+    }
+    return { covered, firstWhy };
+  }
+
+  // 勘察输入里「一处改动」的摘要：hunkId + 位置 + 前几行变更。
+  // 为什么不给完整 diff：一处完整 hunk 动辄 1~3KB，14 处就塞不进上下文，只能截断，
+  // 一截断就只能说「前 N 处」—— 而勘察恰恰最需要「这个文件一共有哪几处」才判得准关系。
+  // 摘要体积可控（14 处 ≈ 2~4KB），能全塞进去，且每处都带 hunkId 供模型绑定关系。
+  function surveyHunkDigest(h) {
+    const r = hunkTargetRange(h);
+    const lines = Array.isArray(h && h.lines) ? h.lines : [];
+    const changed = lines.filter(l => l && (l[0] === '+' || l[0] === '-'));
+    const pick = (changed.length ? changed : lines).slice(0, SURVEY_SAMPLE_LINES)
+      .map(l => String(l).slice(0, 120));
+    let sample = pick.join('\n');
+    if (sample.length > SURVEY_SAMPLE_CHARS) sample = sample.slice(0, SURVEY_SAMPLE_CHARS) + '…';
+    return {
+      id: String((h && h.id) || ''),
+      header: normalizeHeader(h && h.header) || String((h && h.header) || '').slice(0, 120),
+      range: r ? `新增侧第 ${r.start}~${r.end} 行` : '',
+      sample
+    };
+  }
+
+  // 文件级勘察：对该文件的全部改动发一次 agent 调用，产出结构化「线索」。
+  // 返回 null = 勘察失败/不可用 —— 调用方必须按「不带线索」的旧行为继续（不能让文件失败）。
+  // 结果按 (生成器, 文件) 在本次任务内缓存：同一文件同一生成器只勘察一次。
+  // 明确**不设轮次上限**（用户口径：准确最重要，不接受 max-turns 之类的硬截断换速度）。
+  async function surveyFileContext(opts, gen, f) {
+    const o = opts || {};
+    // 兜底闸门：不到门槛的文件绝不勘察（调用方本来都判了一次，这里再判一次，
+    // 免得将来新增调用点忘了判 —— 勘察是 30~40 秒的付费动作，漏判就是白花钱变慢）。
+    if (!f || !Array.isArray(f.hunks) || f.hunks.length < SURVEY_MIN_HUNKS) return null;
+    const cache = o.cache;
+    const ck = `${(gen && gen.id) || 'main-agent'}|${f.path}`;
+    if (cache && cache.has(ck)) return cache.get(ck);
+    const report = (msg) => {
+      if (o.ctx && typeof o.ctx.report === 'function') o.ctx.report(msg);
+    };
+    const run = (async () => {
+      const t0 = Date.now();
+      try {
+        report(`  ◇ ${f.path} 有 ${f.hunks.length} 处改动：先做一次链路勘察（一次读透，替掉 ${f.hunks.length} 次重复探索）…`);
+        const payload = {
+          kind: 'survey',                       // 桥接据此走勘察提示词（输出 JSON、可读仓库、不限轮次）
+          repoPath: o.agentRepo,
+          filePath: f.path,
+          header: '',
+          // diffText 仍给完整 hunk 块：① 桥接 /explain 要求 diffText 非空；
+          // ② 新版桥接优先用下面的 hunks 结构化摘要（体积可控、截断有交代）；
+          // ③ 旧版桥接回落读 diffText 也不会看到空白。
+          diffText: hunkBlock(f.hunks),
+          hunks: f.hunks.map(surveyHunkDigest),
+          hunkTotal: f.hunks.length,
+          multi: true,                          // 走 multi 的 diff 预算，否则会被压到 6000 字
+          mrTitle: o.mrTitle || '',
+          sessionKey: o.sessionKeyBase ? `${o.sessionKeyBase}|survey` : '',
+          sessionReuse: o.sessionReuse === true,
+          // 作者填的改动意图（治理：勘察必须用上它，不是只看 diff 猜动机）
+          ...(o.agentExtra ? { explanation: o.agentExtra } : {})
+        };
+        const r = (gen && gen.cfg)
+          ? await agent.agentExplainWith(gen.cfg, payload)
+          : await agent.agentExplain(payload);
+        // 惰性引用 detector：本模块解析器与 detector 互相引用，顶层 require 会成环
+        const { extractJson } = require('./detector');
+        const parsed = extractJson(r.answer);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('勘察结果不是 JSON 对象');
+        }
+        const fc = packFileContext(parsed);
+        if (!fileContextHasAnyField(fc)) throw new Error('勘察结果里没有任何可用信息');
+        const secs = ((Date.now() - t0) / 1000).toFixed(0);
+        const cov = coverByHunk(fc, f.hunks);
+        const nAll = f.hunks.length;
+        const nCov = cov.covered.size;
+        // 进度如实播报覆盖情况（codex 缺陷 1 的验收要求）：哪几处真的拿到了相关背景。
+        if (!nCov) {
+          report(`  ◇ ${f.path} 勘察完成（${secs}s）：${nAll} 处中 0 处有相关背景，` +
+            `全部退回独立探索（本次勘察成果不参与生成；原因：${cov.firstWhy || '线索与本处对不上'}）`);
+        } else {
+          report(`  ◇ ${f.path} 勘察完成（${secs}s）：${nAll} 处中 ${nCov} 处有相关背景` +
+            (nCov < nAll ? `，${nAll - nCov} 处退回独立探索` : ''));
+        }
+        return { ctx: fc, covered: cov.covered };
+      } catch (e) {
+        // 优雅降级：勘察失败 ≠ 文件失败。该文件各处退回独立探索（慢，但说明照样有），且必须播报。
+        report(`  ⚠ ${f.path} 的链路勘察失败（${String((e && e.message) || e).slice(0, 120)}），` +
+          '各处改回独立探索（会更慢）');
+        return null;
+      }
+    })();
+    if (cache) cache.set(ck, run);
+    return run;
+  }
+
+  // 一处改动该不该带线索：只有「本处被覆盖」且勘察真的成功时才带。
+  // 单独抽出来，是为了让择优路径与老路径共用同一条判据（不做两份口径）。
+  function contextForHunk(survey, hunkId) {
+    if (!survey || !survey.ctx) return null;
+    return survey.covered.has(hunkId) ? survey.ctx : null;
+  }
+
   // 一次「向某个生成器要整文件说明」：返回 {bodies: {hunkId: 正文}, ev: {hunkId: 证据块}}
   // 模型生成器 = 整文件一次调用（与旧模型路径一致）；agent 生成器 = 逐处调用（与旧 agent 路径一致，
   // 多 hunk 批量会被 CLI 的输出预算截断，这是 v2.6.1 的既有结论）。
+  // 输出**仍然一处一份**（不合并）：多 hunk 合并输出必然后段丢失（v2.6.1 实测）。
   async function generateWith(gen, f, env) {
     const bodies = {};
     const ev = {};
     const wantIds = new Set(f.hunks.map(h => h.id));
     if (gen.kind === 'agent') {
       if (!agent || typeof agent.agentExplainWith !== 'function') throw new Error('本地 agent 模块不可用');
+      // v2.33：本文件改动够多（≥SURVEY_MIN_HUNKS）时先勘察一次，把结论作为**线索**复用给
+      // 「被覆盖到的那几处」。勘察失败返回 null（surveyFileContext 内部已播报）—— 不抛出，
+      // 不能让勘察失败拖垮整个文件。
+      const survey = (env.surveyOf && f.hunks.length >= SURVEY_MIN_HUNKS)
+        ? await env.surveyOf(gen, f)
+        : null;
       const batches = splitHunkBatches(f.hunks, 1);
       for (const batch of batches) {
+        // 逐处判定：这一处有相关背景才带线索，没覆盖到的照样用「至少做三件事」的提示词
+        const fcHere = batch.length === 1 ? contextForHunk(survey, batch[0].id) : null;
         const r = await agent.agentExplainWith(gen.cfg, {
           kind: 'hunk', repoPath: env.agentRepo, filePath: f.path, header: '',
           diffText: hunkBlock(batch), multi: true,
@@ -497,7 +907,9 @@ function createExplainer(deps) {
           // v2.19（T02）：会话复用是组合级属性（env.sessionReuse 由 handler 从 payload 取）
           sessionReuse: env.sessionReuse === true,
           // 桥接把 explanation 当作「已有背景」，正好用来放作者填的改动意图
-          ...(env.agentExtra ? { explanation: env.agentExtra } : {})
+          ...(env.agentExtra ? { explanation: env.agentExtra } : {}),
+          // v2.33：文件级「检索线索」（与 explanation 语义不同，桥接单独成节渲染，见 renderFileContext）
+          ...(fcHere ? { fileContext: fcHere } : {})
         });
         const got = parseHunkSectionsFull(r.answer);
         for (const [id, sec] of Object.entries(got)) {
@@ -853,6 +1265,17 @@ function createExplainer(deps) {
       agentCtxNote.trim()
     ].filter(Boolean).join('\n\n');
     if (intent) ctx.report('已带上「本次改动背景」：解读会围绕这次要达成的目标展开');
+    // v2.33：文件级「链路勘察」的**任务内**缓存与参数。
+    // 放在 runHandler 里（而不是 createExplainer 里）：createExplainer 是进程级单例，
+    // 缓存放那儿会跨任务命中另一份仓库/分支的旧勘察结果 —— 那种错误没有任何痕迹可查。
+    const surveyCache = new Map();
+    const surveyOpts = {
+      ctx, cache: surveyCache, agentRepo,
+      mrTitle: [base, target].filter(Boolean).join(' → '),
+      sessionKeyBase: repo + '|' + (target || base || ''),
+      sessionReuse: payload.sessionReuse === true,
+      agentExtra
+    };
     // v2.6.30（P1-2）：不再持有整份 store 做读-改-写。本地视图只收集「本轮产出」，
     // 落盘一律走 mergeSave（读最新 store 合并写入），生成期间用户/其他任务写入的
     // threads/comments/findings 不会被回滚；store 的兜底创建由 mergeSave 负责。
@@ -979,7 +1402,10 @@ function createExplainer(deps) {
           kbBlock: kbRes.block, sessionKey: repo + '|' + (target || base || ''),
           sessionReuse: payload.sessionReuse === true,
           onAgentOk: () => { agentFiles++; },     // v2.22.8：来源标注要真实（见 generateWith）
-          conc                                     // v2.20（T06）：入口读定的并发度
+          conc,                                    // v2.20（T06）：入口读定的并发度
+          // v2.33：文件级勘察。放在 generateWith 里统一调用 → 择优（多生成器）路径与
+          // viaAgent 旧路径共用同一份实现，不重复写两份（两份口径必然漂移）。
+          surveyOf: (gen, file) => surveyFileContext(surveyOpts, gen, file)
         });
         if (pm) {
           for (const [id, body] of Object.entries(pm.bodies)) {
@@ -1009,10 +1435,20 @@ function createExplainer(deps) {
       if (!done && viaAgent) {
         try {
           const gotIds = new Set();
+          // v2.33：与择优路径同一份勘察实现（surveyFileContext），只是这里要自己造一个
+          // 生成器描述符 —— 老路径可能是「全局默认 agent」（无 cfg），交给 surveyFileContext 走 agentExplain。
+          const surveyGen = (singleGen && singleGen.kind === 'agent' && singleGen.cfg)
+            ? singleGen
+            : { id: 'main-agent', kind: 'agent', cfg: null };
+          const surveyLegacy = f.hunks.length >= SURVEY_MIN_HUNKS
+            ? await surveyFileContext(surveyOpts, surveyGen, f)
+            : null;
           const batches = splitHunkBatches(f.hunks, 1); // v2.6.1：逐处调用最稳（多 hunk 批量会被输出预算截断）
           for (let bi = 0; bi < batches.length; bi++) {
             if (ctx.isCanceled()) { ctx.report(`已取消：剩余 ${files.length - i} 个文件未处理，可重新发起续跑`); return; }
             const batch = batches[bi];
+            // v2.33：只有本处被勘察覆盖到才带线索；没覆盖到的走原来的「至少做三件事」
+            const fcLegacy = batch.length === 1 ? contextForHunk(surveyLegacy, batch[0].id) : null;
             const r = await askAgentWith({
               kind: 'hunk', repoPath: agentRepo, filePath: f.path, header: '',
               diffText: hunkBlock(batch), multi: true, // 始终 multi：单 hunk 模式桥接会换提示词、不返回 HUNK_ID 标题
@@ -1021,7 +1457,9 @@ function createExplainer(deps) {
               sessionKey: repo + '|' + (target || base || ''),
               sessionReuse: payload.sessionReuse === true,
               // 桥接把 explanation 当作「已有背景」，正好用来放作者填的改动意图
-              ...(agentExtra ? { explanation: agentExtra } : {})
+              ...(agentExtra ? { explanation: agentExtra } : {}),
+              // v2.33：文件级检索线索（勘察失败/未覆盖时为空 → 桥接回落原提示词）
+              ...(fcLegacy ? { fileContext: fcLegacy } : {})
             });
             agentNameUsed = r.agent || agentNameUsed;
             const got = parseHunkSectionsFull(r.answer);
@@ -1048,7 +1486,9 @@ function createExplainer(deps) {
                   mrTitle: [base, target].filter(Boolean).join(' → '),
                   sessionKey: repo + '|' + (target || base || ''),
                   sessionReuse: payload.sessionReuse === true,
-                  ...(agentExtra ? { explanation: agentExtra } : {})
+                  ...(agentExtra ? { explanation: agentExtra } : {}),
+                  // v2.33：单点补同样是「这一处」，被覆盖到就带线索，不必再把整个文件重勘一遍
+                  ...(contextForHunk(surveyLegacy, h.id) ? { fileContext: surveyLegacy.ctx } : {})
                 });
                 agentNameUsed = r1.agent || agentNameUsed;
                 const g1 = parseHunkSectionsFull(r1.answer);

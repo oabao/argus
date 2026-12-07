@@ -713,8 +713,173 @@ function effectiveConfig(cfg, override) {
   return eff;
 }
 
+// v2.33：把平台预先勘察好的「文件链路」渲染成一个明确的小节。
+// 语义（codex 评审的硬要求）：这是**线索**，不是**事实**。
+// 前版这里写的是「已由平台预先勘察，可直接采信，不必重复查证」—— 那句话等于允许把一次勘察的
+// 结论无证据地传播到 N 份说明里，必须删掉。现在明说「可能有误，须自行核实」，并写清核实的硬要求。
+// 体积由调用方（explainer.packFileContext）先收敛，这里只排版；但**删减标记必须渲染出来**：
+// 材料被裁过却不说，模型会把残缺清单当全量用（codex 缺陷 2）。
+function renderFileContext(fc) {
+  if (!fc || typeof fc !== 'object') return '';
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  const clean = (v) => String(v == null ? '' : v).trim();
+  const idsOf = (x) => arr(x && x.hunkIds).map(clean).filter(Boolean);
+  const lines = [];
+  const role = clean(fc.fileRole);
+  if (role) lines.push(`文件角色：${role}`);
+  const kf = arr(fc.keyFunctions).map((x) => {
+    const name = clean(x && x.name);
+    if (!name) return '';
+    const range = clean(x && x.range);
+    const r = clean(x && x.role);
+    return `${name}${range ? `(${range})` : ''}${r ? `，${r}` : ''}`;
+  }).filter(Boolean);
+  if (kf.length) lines.push(`关键函数：${kf.join('；')}`);
+  // v2.33（codex 缺陷 3）：调用关系必须能表达「谁调用了哪个被改函数」，
+  // 并带上 hunkIds —— 让下游模型看得出这条关系跟哪几处改动有关。
+  const relOf = (x) => {
+    const from = clean(x && x.from);
+    const to = clean(x && x.to);
+    const where = clean(x && x.where);
+    const ids = idsOf(x);
+    if (!from && !to && !where) return '';
+    const arrow = `${from || '（未命名）'} → ${to || '（未命名）'}`;
+    return `${arrow}${where ? ` @ ${where}` : ''}${ids.length ? ` [${ids.join('、')}]` : ''}`;
+  };
+  const callers = arr(fc.callers).map(relOf).filter(Boolean);
+  if (callers.length) lines.push(`调用方：${callers.join('；')}`);
+  const callees = arr(fc.callees).map(relOf).filter(Boolean);
+  if (callees.length) lines.push(`被调用方：${callees.join('；')}`);
+  const commits = arr(fc.recentCommits).map((x) => {
+    const sha = clean(x && x.sha);
+    const subject = clean(x && x.subject);
+    if (!sha && !subject) return '';
+    const rel = clean(x && x.relevance);
+    return `${sha ? `${sha} ` : ''}${subject}${rel ? `（${rel}）` : ''}`.trim();
+  }).filter(Boolean);
+  if (commits.length) lines.push(`近期提交：${commits.join('；')}`);
+  const notes = clean(fc.notes);
+  if (notes) lines.push(`注意：${notes}`);
+  // 删减痕迹：不允许静默。裁了什么、少了多少条，都写在材料里面，
+  // 让模型自己决定「要不要再查一遍」，而不是拿着残缺清单当全量用。
+  const CUT_LABEL = {
+    fileRole: '文件角色', keyFunctions: '关键函数', callers: '调用方',
+    callees: '被调用方', recentCommits: '近期提交', notes: '注意事项'
+  };
+  const dropped = (fc.droppedCount && typeof fc.droppedCount === 'object') ? fc.droppedCount : {};
+  const cuts = arr(fc.truncated).map(clean).filter(Boolean).map((k) => {
+    const n = Number(dropped[k]) || 0;
+    return `${CUT_LABEL[k] || k}${n > 0 ? `（少了 ${n} 条）` : '（内容被缩短）'}`;
+  });
+  if (cuts.length) {
+    lines.push(`⚠ 因长度限制，以下部分已被截断：${cuts.join('、')}。你看到的可能不完整，必要时自己再查。`);
+  }
+  if (!lines.length) return '';
+  return `【该文件的检索线索（平台预先勘察，可能有误，须自行核实）】
+以下是线索，不是结论。你写进说明的调用关系、影响范围、改动动机，必须有证据支撑：
+- 引用了片段之外的代码，必须给 \`文件:行号\`
+- 线索里的行号与调用关系你应当抽查核实，尤其是你要在正文里引用的那些
+- 线索不足或与你的观察矛盾时，继续自己查（不限次数）
+${lines.join('\n')}`;
+}
+
+// v2.33：勘察输入的「改动清单」渲染。
+// 为什么不把完整 diffText 直接塞进去：一处完整 hunk 动辄 1~3KB，14 处就超预算，只能截断，
+// 一截断就只能说「前 N 处」；而勘察恰恰最需要「这个文件到底有哪几处」才判得准关系。
+// 摘要（HUNK_ID + 位置 + 前几行变更）体积可控，14 处也能全塞进来，每处都带 HUNK_ID 供绑定关系。
+// 真塞不下时必须**明说少给了哪几处**（codex 缺陷 4：不许把「前 N 处」说成「全部改动」）。
+function surveyHunkList(p) {
+  const list = Array.isArray(p.hunks) ? p.hunks : [];
+  const declared = Number(p.hunkTotal) || 0;
+  const total = Math.max(list.length, declared);
+  // 16000 字 ≈ 14 处 × 1.1KB（真实最多的文件 percentile_cont.h 正好 14 处）—— 按实测分布定的，
+  // 正常情况一处都不会漏；只有极端文件（几十处）才需要说「前 N 处」。
+  const BUDGET = 16000;
+  const rows = [];
+  let used = 0;
+  for (const h of list) {
+    const id = String((h && h.id) || '').trim() || '（无 hunkId）';
+    const header = String((h && h.header) || '').trim();
+    const range = String((h && h.range) || '').trim();
+    const sample = String((h && h.sample) || '');
+    const row = `- [HUNK_ID] ${id}${header ? ` ${header}` : ''}${range ? `（${range}）` : ''}${sample ? `\n${sample}` : ''}`;
+    if (rows.length && used + row.length > BUDGET) break;
+    rows.push(row);
+    used += row.length + 1;
+  }
+  return { rows, shown: rows.length, total: Math.max(total, rows.length) };
+}
+
+// v2.33：文件级「链路勘察」提示词。输出严格 JSON，供该文件每一处改动的说明生成**当线索**用。
+// 明确**不设轮次上限**：用户口径是「不要限制轮次，准确最重要」——勘察一次读透，
+// 比每处都重读一遍既省也准（加 max-turns 换速度这条路已被明确否决）。
+function buildSurveyPrompt(p) {
+  const intent = String(p.explanation || '').trim();
+  const list = surveyHunkList(p);
+  let bodyHead = '';
+  let bodyText = '';
+  if (list.rows.length) {
+    const all = list.shown >= list.total;
+    bodyHead = all
+      ? `【该文件本次的改动：共 ${list.total} 处，下面全部 ${list.shown} 处都在这里】\n` +
+        '每处只给 HUNK_ID、位置与「前几行变更」（完整内容请到仓库文件里读，不要只看这几行就下结论）。'
+      : `【该文件本次的改动：共 ${list.total} 处，只给你前面 ${list.shown} 处】\n` +
+        `其余 ${list.total - list.shown} 处没有给你（体积限制）。没给你的那些不要猜，也不要编造它们的关系。`;
+    bodyText = list.rows.join('\n');
+  } else {
+    // 没有结构化清单（老调用方）：退回 diffText，但**必须**说清有没有截断
+    const raw = String(p.diffText || '');
+    const cap = 24000;
+    const cut = raw.length > cap;
+    bodyHead = cut
+      ? `【该文件本次的改动（已截断）】\n下面是全文的前 ${cap} 字（全文 ${raw.length} 字），后面的改动没有给你，` +
+        '不要在输出里假装看到了它们。'
+      : '【该文件本次的全部改动】';
+    bodyText = cut ? raw.slice(0, cap) : raw;
+  }
+  return `你是这个仓库的资深维护者。现在要为一次 GitLab MR 里的**一整个文件**做一次「链路勘察」：
+把「这个文件承担什么」「改到的函数/类是谁、被谁调用、又调用了谁」「为什么最近改过」查清楚，输出成结构化线索。
+这些线索会交给下游模型（为这个文件的**每一处**改动分别写业务说明）当参考，读者是模型不是人 —— 请精确、不要客套话。
+【仓库】${p.repoPath}
+【MR 标题】${p.mrTitle || '（未获取）'}
+【文件】${p.filePath || 'unknown'}
+${intent ? `\n【作者填的改动意图（重要线索；与代码不符时以代码为准，不要据此编造）】\n${intent}\n` : ''}
+${bodyHead}
+${bodyText}
+
+工作方式（重要）：
+1. 允许充分探索，**不设工具调用次数上限、不设时长上限**，以真正读透为准（准确性优先于速度）。
+2. 至少要看清楚这些（用只读工具：Read / Grep / rg / git log / git show）：
+   - 这个文件在系统里承担什么角色；
+   - 本次改动涉及的每个函数/类/配置项的完整范围（起止行）和职责；
+   - 这些符号**被谁调用**、**它又调用了谁**，以及**这条关系对应上面哪一个 HUNK_ID**；
+   - 用 git log -5 -- 该文件 看最近提交，判断这次改动的需求背景；
+   - 作者给的改动意图里提到的东西，要在代码里找到对应位置（找不到就说明找不到，不要硬凑）。
+3. 只读，禁止修改/新建任何文件。所有 where 必须是仓库里真实存在的 \`文件:行\`；
+   **查不到的条目直接不写（留空数组），绝对不要编造**。写错的 \`文件:行\` 会让下游说明全部失真。
+4. hunkIds 必须从上面给出的 [HUNK_ID] 里原样抄，不许自己编；一条关系涉及多处就都写上。
+   判断不出属于哪处就留空数组 —— 留空会被下游当作「该处未被覆盖」（那一处自己查），不会出错；
+   瞎填反而会让下游以为有背景、少查一遍。
+5. 体积必须受控（下面有硬上限，超出请只保留最关键的几条）。
+
+输出格式（**只输出一个 JSON 对象**，不要代码块围栏、不要任何解释文字、不要 Markdown 标题）：
+{
+  "fileRole": "这个文件在系统里的角色（一句话，≤80 字）",
+  "keyFunctions": [{"name": "函数/类/配置项名", "range": "起-止行", "role": "它在链路里做什么"}],
+  "callers": [{"from": "调用方符号名", "to": "被改的函数名", "where": "文件:行", "hunkIds": ["abc12345"]}],
+  "callees": [{"from": "被改的函数名", "to": "它调用的符号", "where": "文件:行", "hunkIds": ["abc12345"]}],
+  "recentCommits": [{"sha": "短sha", "subject": "提交信息", "relevance": "与本次改动的关系"}],
+  "notes": "读这个文件容易踩的坑 / 关键不变量（可为空字符串）"
+}
+
+硬上限：keyFunctions 最多 8 条；callers 最多 10 条；callees 最多 10 条；recentCommits 最多 5 条；notes 最多 200 字。
+下游会**逐处核对**这条线索是否与该处改动相关，所以宁可少写、不要凑数。`;
+}
+
 // ---------- 提示词：逼出业务逻辑，而不是复述 diff ----------
 function buildPrompt(p) {
+  // v2.33：kind=survey 走独立的勘察提示词（输出 JSON，不是说明正文）
+  if (p && p.kind === 'survey') return buildSurveyPrompt(p);
   const diff = String(p.diffText || '').slice(0, p.multi ? 24000 : 6000);
   const picked = String(p.selectionText || '').slice(0, 1500);
   const isSel = p.kind === 'selection';
@@ -737,23 +902,47 @@ ${diff}${picked && picked !== diff ? `\n\n【逐字选区（可能只是其中�
 【本次改动（只含改动行）】
 ${diff}`;
 
+  // v2.33：只有「本题这一处被勘察覆盖到」调用方才会带 fileContext（explainer 逐处判定，
+  // 见 hunkCoverage）。带了才换提示词；没带就还是下面原来那套「至少做三件事」——
+  // 不能因为同文件别的 hunk 有背景，就让这一处少探索（codex 缺陷 1 的硬要求）。
+  const fcBlock = isSel ? '' : renderFileContext(p.fileContext);
+  // v2.33（用户口径「不要限制轮次，准确最重要」）：原来这里写着两个硬限制 —— 一个工具调用次数上限
+  // 加一个总时长上限。它们**从来没有被强制执行过**（实测同一批数据是 16~28 个 step、31~92 秒），
+  // 却和用户口径直接矛盾：留着只会让模型困惑「我该信哪个」，还会让它在证据没齐时被一个假上限劝退。
+  // 改成**证据导向**的收束语：停不停由「结论有没有证据」决定，不由次数或时钟决定。
+  // 「至少做三件事」保留 —— 那是取证方向（读函数体 / 搜调用方 / 看 git log），不是轮次限制。
+  const STOP_RULE = `2. 查够了就停 —— 判断标准是**你要写进说明的每一条结论都有证据**，而不是用了多少次工具。
+   证据齐了就别再查，缺什么补什么（不设轮次上限，也不需要用满）。`;
   const howto = isSel
     ? `工作方式（重要）：
-1. 先用只读工具自己查仓库，最多 8 次工具调用、总时长控制在 60 秒内。至少做三件事：
+1. 先用只读工具自己查仓库。至少做三件事：
    - 打开该文件，定位到这些行，看清它处在哪个函数/类/流程里；
    - 用 rg 搜这段代码里的关键符号（函数名、变量名、常量、表名），找出谁调用它、它又调用了谁；
    - 需要时用 git log -5 -- 该文件 看最近的提交，判断这段代码为什么是现在这样。
-2. 讲清楚：这段代码在业务上解决什么问题、输入是什么、产出什么、在整条链路里的位置、边界条件与失败表现。
-3. 禁止逐行翻译语法（不要「定义了一个变量」「做了个 if 判断」这类话，除非它直接解释业务后果）。
-4. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`
-    : `工作方式（重要）：
-1. 先用只读工具自己查仓库，最多 8 次工具调用、总时长控制在 60 秒内。至少做三件事：
+${STOP_RULE}
+3. 讲清楚：这段代码在业务上解决什么问题、输入是什么、产出什么、在整条链路里的位置、边界条件与失败表现。
+4. 禁止逐行翻译语法（不要「定义了一个变量」「做了个 if 判断」这类话，除非它直接解释业务后果）。
+5. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`
+    : fcBlock
+      ? `工作方式（重要）：
+1. 上面【该文件的检索线索】是平台**预先勘察**的，可能有误 —— 它是线索，不是结论。
+   你写进说明的调用关系、影响范围、改动动机都必须有证据支撑：
+   - 引用了片段之外的代码，必须给 文件:行号；
+   - 线索里的行号与调用关系，**你应当抽查核实**，尤其是你要在正文里引用的那些；
+   - 线索不足、或与你的观察矛盾时，继续自己查（**次数不限**）。
+2. 你只需要为**这一处**改动补充确认：它具体落在哪个函数/类的哪一段、改了哪个行为、边界条件与失败表现是什么。
+3. 结论必须落在业务语义上：这个改动让**谁的什么业务动作**变了、数据流向哪里、哪些边界条件被守住、失败会怎样。
+4. 禁止逐行复述 diff 语法（不要出现「把 A 改成 B」「新增了 if 判断」这类话，除非它直接解释业务后果）。
+5. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`
+      : `工作方式（重要）：
+1. 先用只读工具自己查仓库。至少做三件事：
    - 打开该文件，看清改动所处的完整函数/类与上下文；
    - 用 rg 搜这个函数/类/配置项的调用方与被调用方，理清链路；
    - 用 git log -5 -- 该文件 看最近的提交信息，判断这次改动的需求背景。
-2. 结论必须落在业务语义上：这个改动让**谁的什么业务动作**变了、数据流向哪里、哪些边界条件被守住、失败会怎样。
-3. 禁止逐行复述 diff 语法（不要出现「把 A 改成 B」「新增了 if 判断」这类话，除非它直接解释业务后果）。
-4. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`;
+${STOP_RULE}
+3. 结论必须落在业务语义上：这个改动让**谁的什么业务动作**变了、数据流向哪里、哪些边界条件被守住、失败会怎样。
+4. 禁止逐行复述 diff 语法（不要出现「把 A 改成 B」「新增了 if 判断」这类话，除非它直接解释业务后果）。
+5. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`;
 
   // 追问不套四段模板：用户要的是答案，不是又一份说明书
   const multi = !!p.multi;   // 一次深读同一个文件的多个 hunk（走读网站的批量生成用）
@@ -769,7 +958,10 @@ ${diff}`;
 **边界与异常**：空值/超限/并发/失败时会怎样
 **需要留意**：读这段代码容易踩的坑或潜在缺陷`
       : multi
-        ? `上面的改动里包含多处变更，每处用 [HUNK_ID] 标出。请先用只读工具把该文件及关联调用方看明白，再为**每一处**产出业务说明。
+        ? (fcBlock
+          // v2.33：带线索时不再说「包含多处变更，先把该文件看明白」—— 这句话会直接推翻上面的
+          // 「不要重复探索」，模型照着做就等于勘察白跑。此时只要求这一处的输出格式。
+          ? `上面的改动已用 [HUNK_ID] 标出。请为**这一处**产出业务说明（不必把整个文件重新勘一遍）。
 
 输出格式（严格遵循，不要 Markdown 标题、不要代码块围栏）：
 ### [HUNK_ID] 文件路径 @@ 位置（HUNK_ID 原样保留我给的值）
@@ -778,7 +970,17 @@ ${diff}`;
 **影响面**：调用链与上下游影响，写到 文件:行
 **风险点**：空值/并发/兼容/权限/时区/回滚，给可执行的验证建议
 
-每一处都不能漏，HUNK_ID 必须与输入一一对应，不要输出其它小节。`
+HUNK_ID 必须原样保留我给的值，不要输出其它小节。`
+          : `上面的改动里包含多处变更，每处用 [HUNK_ID] 标出。请先用只读工具把该文件及关联调用方看明白，再为**每一处**产出业务说明。
+
+输出格式（严格遵循，不要 Markdown 标题、不要代码块围栏）：
+### [HUNK_ID] 文件路径 @@ 位置（HUNK_ID 原样保留我给的值）
+**改动逻辑**：这处改动在业务上做了什么
+**为什么这样改**：需求/缺陷背景（结合 git log 与调用方判断）
+**影响面**：调用链与上下游影响，写到 文件:行
+**风险点**：空值/并发/兼容/权限/时区/回滚，给可执行的验证建议
+
+每一处都不能漏，HUNK_ID 必须与输入一一对应，不要输出其它小节。`)
         : `请产出这处改动的**业务说明**（不是代码复述）。
 
 输出格式（严格四行起头，不要加 Markdown 标题、不要加代码块围栏，每段 2-4 句）：
@@ -789,6 +991,7 @@ ${diff}`;
 
   return `${head}
 ${p.explanation ? `\n【已有的浅层说明（可直接纠错补充）】\n${p.explanation}\n` : ''}
+${fcBlock ? `\n${fcBlock}\n` : ''}
 ${howto}
 
 ${tail}`;
