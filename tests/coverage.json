@@ -4625,6 +4625,42 @@
       "cases": [
         "app/test/module_attention_test.js"
       ]
+    },
+    {
+      "id": "ATT-07",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "title": "总览页点走读步骤：原地弹窗看「改动/说明/流程图」，不再跳回 Diff",
+      "note": "用户原话：「点了界面跳到 diff，然后想回总览得重新点一遍」。原来点一下 location.href 把**总览页自己**导航成主界面，用户想继续下一步得重新点「完整总览」、重新找模块，而且每点一次多一个标签页。现在三块内容都在弹窗里给全，看源码也在弹窗内展开。数据来自 GET /api/store/hunk（一次拉齐 hunk/context/flowchart）。用例锁住：URL 仍在总览页、弹窗打开的是被点那一步、三个页签都有内容、Esc 关闭后仍能接着看下一步。",
+      "cases": [
+        "tests/ui/u20-journey-overview.js"
+      ]
+    },
+    {
+      "id": "ATT-08",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "title": "弹窗 diff 默认展示改动所在的完整函数，可上下展开，焦点定位到改动行",
+      "note": "用户原话：「diff 代码要多展示一点，默认一个函数吧……可以展开上下更多代码，打开焦点默认在改动的位置」。实现在前端识别函数边界（hdFuncRange）：C++ 带空行/注释/模板头的声明、Python 缩进式都能认；认不出时给有限窗口（±20 行），**绝不把整份文件铺出来**（实测一开始铺了 458 行）。上下展开走 /api/code 的 mode=full + from/to + hasBefore/hasAfter。",
+      "cases": [
+        "app/test/journey_func_range_test.js"
+      ]
+    },
+    {
+      "id": "ATT-09",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "title": "弹窗「AI 说明」页签复用说明卡能力（正文/追问/继续追问），追问与 Diff 视图同源",
+      "note": "用户原话：「说明卡的追问能力也要有，并且需要和 diff 视图里的内容要同步，不同地方的追问都要在两边展示」。做法不是复制说明卡 DOM，而是复用同一份数据：追问记录来自产物 store.threads[hunkId]——主界面追问（POST /api/ask）也写这里，所以两边天然是同一份，任一边新增另一边重开就看到。实测：某处已有 9 条追问，弹窗打开后全部展示。顺带修一处真实不一致：/api/store/hunk 不在访客只读白名单里，未登录（GitLab 深链只读预览）时总览页能看但弹窗全白；已按「与 GET /api/store 同级别的只读接口」加入白名单。",
+      "cases": [
+        "tests/ui/u20-journey-overview.js"
+      ]
     }
   ]
 }

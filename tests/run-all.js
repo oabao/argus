@@ -123,7 +123,11 @@ const LEGACY = [
   //   ② 影响面：全局默认值三路信号（名字 / @ConfField 注解 / 注册调用）、接口契约、重点链路
   //   ③ 合成：9 行改配置项必须判高；纯测试多行必须判低（与行数脱钩）
   //   ④ 反例边界：lockTimeout 等字段名不得误报并发
-  'module_attention_test.js'
+  'module_attention_test.js',
+  // v2.30：总览页点走读步骤 → 原地弹窗。弹窗「改动」页签默认展示改动所在的完整函数，
+  // 函数边界在前端识别（hdFuncRange），这个用例钉住它的判据：
+  // 模板声明不能吞成整份文件、带函数体的要给全、找不到时给有限窗口。
+  'journey_func_range_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

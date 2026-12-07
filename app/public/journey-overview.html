@@ -301,9 +301,127 @@
     color:var(--text-2);background:var(--bg,#f7f8fb);border-radius:5px;padding:7px 9px;
     white-space:pre-wrap;word-break:break-all;overflow-x:auto}
   .att-hi{background:#fff3cd;color:#7a4a00;padding:0 2px;border-radius:2px}
+
+  /* ===== v2.30：单处改动弹窗 =====
+     深色变量在同一套 --bg/--panel/--border 下自动生效，不写死颜色。 */
+  .hd-mask{position:fixed;inset:0;background:rgba(12,18,28,.42);z-index:900;display:flex;
+    align-items:center;justify-content:center;padding:24px}
+  .hd-mask.hidden{display:none}
+  .hd-box{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:12px;
+    width:min(920px,100%);max-height:calc(100vh - 48px);display:flex;flex-direction:column;
+    box-shadow:0 18px 48px rgba(10,16,26,.28);overflow:hidden}
+  .hd-top{display:flex;align-items:center;gap:10px;padding:14px 16px 8px}
+  .hd-no{flex:none;font-size:12px;color:var(--muted);font-weight:700}
+  .hd-title{font-size:15px;font-weight:650;min-width:0;overflow-wrap:anywhere}
+  .hd-close{flex:none;width:30px;height:30px;padding:0;font-size:18px;line-height:1;color:var(--text2)}
+  .hd-file{padding:0 16px 10px;font:11.5px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+  .hd-tabs{display:flex;gap:2px;padding:0 16px;border-bottom:1px solid var(--border)}
+  .hd-tab{border:0;background:none;padding:8px 14px;font-size:13px;color:var(--text2);cursor:pointer;
+    border-bottom:2px solid transparent;margin-bottom:-1px}
+  .hd-tab:hover{color:var(--text)}
+  .hd-tab.on{color:var(--blue);border-bottom-color:var(--blue);font-weight:600}
+  .hd-body{overflow:auto;padding:14px 16px 6px;flex:1;min-height:120px}
+  .hd-pane.hidden{display:none}
+  /* diff 行：绿加红减，与主界面同色系 */
+  .hd-diff{font:12px/1.7 var(--mono);background:var(--code-bg);border-radius:8px;padding:12px 0;overflow:auto}
+  .hd-diff .ln{display:block;padding:0 12px;white-space:pre;color:var(--code-text)}
+  .hd-diff .ln.add{color:#7ee2a8;background:rgba(46,160,67,.12)}
+  .hd-diff .ln.del{color:#ff9c9c;background:rgba(248,81,73,.10)}
+  .hd-diff .ln.meta{color:#8b9bb0}
+  /* 说明正文：只做最基础的块级排版，不引 markdown 库 */
+  .hd-note{font-size:13.5px;line-height:1.75}
+  .hd-note h4{font-size:13px;margin:14px 0 6px;color:var(--text2)}
+  .hd-note p{margin:0 0 8px}
+  .hd-note code{font:12px var(--mono);background:var(--gray-soft);padding:1px 5px;border-radius:4px}
+  .hd-note ul{margin:0 0 8px;padding-left:20px}
+  .hd-empty{color:var(--muted);font-size:13px;padding:16px 4px}
+  .hd-hunkhead{font:11.5px/1.5 var(--mono);color:var(--muted);padding:0 2px 8px}
+  .hd-flow-frame{width:100%;height:min(62vh,560px);border:1px solid var(--border);border-radius:8px;background:#fff}
+  .hd-foot{padding:8px 16px 12px;border-top:1px solid var(--border)}
+  .hd-hint{font-size:11.5px;color:var(--muted)}
+  .hd-code{font:12px/1.7 var(--mono);background:var(--code-bg);border-radius:8px;padding:10px 0;
+    overflow:auto;max-height:300px;margin-top:10px}
+  .hd-code .cl{display:block;padding:0 12px;white-space:pre;color:var(--code-text)}
+  .hd-code .cl .ln{color:#5f7085;user-select:none}
+  .hd-code .cl.hit{background:rgba(232,145,45,.32);color:#ffd8a8;
+    box-shadow:inset 3px 0 0 #e8912d;font-weight:600}
+  /* 空行压到半行高，避免上下文里大片空白把改动行挤出视野 */
+  .hd-code .cl.blank{line-height:.9em}
+  /* v2.30：函数上下文区块 */
+  .hd-ctx-head{display:flex;align-items:center;gap:8px;margin:0 0 6px}
+  .hd-ctx-title{font-size:12px;color:var(--text2);font-weight:600}
+  .hd-ctx-ops{margin-left:auto;display:flex;gap:6px}
+  .hd-more{border:1px solid var(--border);background:var(--panel);color:var(--text2);border-radius:6px;
+    padding:3px 9px;font-size:11.5px;cursor:pointer}
+  .hd-more:hover{border-color:var(--blue);color:var(--blue)}
+  .hd-ctx-foot{font-size:11.5px;color:var(--muted);margin:6px 0 12px}
+  .hd-sep{height:1px;background:var(--border);margin:4px 0 10px}
+  .hd-sec-title{font-size:12px;color:var(--text2);font-weight:600;margin:0 0 6px}
+  /* v2.30：追问区（与说明卡同构：问 + 答 + 来源标签） */
+  .hd-qa{margin:0 0 12px}
+  .hd-q{font-size:13px;font-weight:600;color:var(--text);margin-bottom:4px;overflow-wrap:anywhere}
+  .hd-a{font-size:13px;line-height:1.7;color:var(--text2)}
+  .hd-a p{margin:0 0 6px}
+  .hd-tagx{display:inline-block;font-size:10.5px;color:var(--purple);background:var(--purple-soft);
+    border-radius:4px;padding:1px 6px;margin:2px 0 4px}
+  .hd-dim{color:var(--muted);font-style:italic}
+  .hd-ask{display:flex;gap:8px;margin-top:6px}
+  .hd-ask input{flex:1;min-width:0;border:1px solid var(--border);background:var(--bg);color:var(--text);
+    border-radius:7px;padding:8px 11px;font-size:13px}
+  .hd-ask input:focus{outline:none;border-color:var(--blue)}
+  .hd-ask button{border:0;background:var(--blue);color:#fff;border-radius:7px;padding:8px 16px;
+    font-size:13px;cursor:pointer}
+  .hd-ask button:hover{opacity:.9}
+  .hd-askerr{color:var(--red);font-size:12px;margin-top:6px;min-height:14px}
+  /* v2.30：引用条（与说明卡的 cardRefBar 同构） */
+  .hd-refbar{display:flex;align-items:center;gap:8px;background:var(--blue-soft);border:1px solid var(--border);
+    border-radius:7px;padding:6px 10px;margin:0 0 8px}
+  .hd-refbar.hidden{display:none}
+  .hd-ref-tag{flex:none;font-size:10.5px;color:var(--blue);font-weight:700}
+  .hd-ref-text{flex:1;min-width:0;font-size:12px;color:var(--text2);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .hd-ref-x{flex:none;border:0;background:none;color:var(--muted);cursor:pointer;font-size:14px;
+    line-height:1;padding:0 2px}
+  .hd-ref-x:hover{color:var(--red)}
+  .hd-q-ref{display:inline-block;font-size:10.5px;color:var(--blue);background:var(--blue-soft);
+    border-radius:4px;padding:1px 6px;margin-bottom:3px}
+  @media (max-width:640px){
+    .hd-mask{padding:8px}
+    .hd-box{max-height:calc(100vh - 16px)}
+    .hd-flow-frame{height:48vh}
+  }
 </style>
 </head>
 <body>
+<!-- v2.30：总览页里点走读步骤 → 原地弹窗看「改动 / 说明 / 流程图」。
+     为什么不再跳回 Diff：原来点一下就 location.href 跳走，总览页自己被导航掉，
+     用户想继续看下一个步骤得重新点「完整总览」、还得重新找到刚才那个模块。
+     现在三块内容都在弹窗里给全，看源码也在弹窗内展开，不离开总览。
+     数据来自 GET /api/store/hunk（一次拉齐 hunk/context/flowchart 三样）。 -->
+<div class="hd-mask hidden" id="hunkMask">
+  <div class="hd-box" role="dialog" aria-modal="true" aria-labelledby="hdTitle">
+    <div class="hd-top">
+      <span class="hd-no" id="hdNo"></span>
+      <span class="hd-title" id="hdTitle">加载中…</span>
+      <span class="spacer"></span>
+      <button class="btn hd-close" id="hdClose" type="button" title="关闭（Esc）">×</button>
+    </div>
+    <div class="hd-file" id="hdFile"></div>
+    <div class="hd-tabs" role="tablist">
+      <button class="hd-tab on" data-hdt="diff" role="tab" type="button">改动</button>
+      <button class="hd-tab" data-hdt="note" role="tab" type="button">AI 说明</button>
+      <button class="hd-tab" data-hdt="flow" role="tab" type="button">流程图</button>
+    </div>
+    <div class="hd-body" id="hdBody">
+      <div class="hd-pane" id="hdDiff"></div>
+      <div class="hd-pane hidden" id="hdNote"></div>
+      <div class="hd-pane hidden" id="hdFlow"></div>
+    </div>
+    <div class="hd-foot">
+      <span class="hd-hint">Esc 关闭 · 点上方标签切换内容</span>
+    </div>
+  </div>
+</div>
 <header>
   <div class="hdr-top">
     <h1>代码走读总览</h1>
@@ -756,8 +874,15 @@ function bindOverview() {
   // 不是再开一个标签页（那样会越点越多标签）。
 }
 
-// v2.28：走读步骤 → 跳到主界面的那一处改动。
-// 标题写着「点击定位到 Diff」就必须真的能跳，否则是骗人（用户实测：点了啥反应都没有）。
+// v2.30：走读步骤 → **原地弹窗**看这一处的改动 / 说明 / 流程图。
+//
+// 为什么不再跳回 Diff（v2.28 的做法）：
+// 原来点一下 `location.href = '/#/review/...'`，把**总览页自己**导航成了主界面。
+// 用户看完想继续下一个步骤，得重新点「完整总览」、还要重新找到刚才那个模块 ——
+// 总览这一步就白走了。而且每点一次都会多一个主界面标签页。
+//
+// 现在三块内容都在弹窗里给全，看源码也在弹窗内展开，全程不离开总览。
+// 数据来源：GET /api/store/hunk 一次拉齐 { hunk, context, flowchart }。
 function bindSteps() {
   const c = $id('center');
   if (!c) return;
@@ -766,17 +891,657 @@ function bindSteps() {
     el.dataset.bound = '1';
     el.setAttribute('role', 'button');
     el.setAttribute('tabindex', '0');
-    el.title = '点击跳到主界面的这处改动';
+    el.title = '点击查看这一处的改动、AI 说明与流程图';
     el.onclick = () => {
       const hid = el.dataset.hunk;
       if (!hid || !key) return;
-      // ?hunk= 由主页面 parseDeepLink 解析后滚动并高亮（见 app.js 的 focusHunkFromDeepLink）
-      location.href = '/#/review/' + encodeURIComponent(key) + '?hunk=' + encodeURIComponent(hid);
+      openHunkModal(hid, el.dataset.n || '');
     };
     el.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); el.click(); }
     });
   });
+}
+
+/* ---------- v2.30：单处改动弹窗 ---------- */
+
+// 当前弹窗状态：哪个 hunk、拉到的数据、当前页签
+var hdState = { id: '', localNo: '', data: null, tab: 'diff', loading: false, seq: 0,
+  // v2.30：追问引用（与说明卡同一套口径：code / note / finding 三种）
+  ref: null, store: null, lastQ: null };
+
+function hdEl(id) { return $id(id); }
+
+function hdSwitchTab(name) {
+  hdState.tab = name;
+  document.querySelectorAll('.hd-tab').forEach(b => {
+    b.classList.toggle('on', b.dataset.hdt === name);
+  });
+  const map = { diff: 'hdDiff', note: 'hdNote', flow: 'hdFlow' };
+  Object.keys(map).forEach(k => {
+    const p = hdEl(map[k]);
+    if (p) p.classList.toggle('hidden', k !== name);
+  });
+  // 流程图 iframe 是懒加载的：切到该页签时才设 src，避免打开弹窗就拉一个大页面
+  if (name === 'flow') hdMountFlow();
+}
+
+// diff 文本 → 行（带 +/-/空 前缀的纯文本，见 context.diffText）
+/* ---------- v2.30：函数级上下文 ----------
+   用户要求：diff 不要只给改动的几行，默认展示**改动所在的完整函数**，
+   并且能上下展开更多、打开时焦点就在改动处。
+
+   实现方式：调 GET /api/code（只读接口，主界面说明卡/流程图"看代码"用的也是它）
+   拿源文件行，前端按缩进与花括号配对识别函数边界。
+   为什么在前端识别：后端只负责按行区间返回；函数边界是展示问题，
+   放前端可以跟着当前视图的折叠状态随时重算，不用反复请求。 */
+
+// 该行是否是「函数头」（多语言宽松匹配，只做展示用，不求精确 AST）
+function hdLooksLikeFuncHead(t) {
+  const s = String(t || '');
+  if (!s.trim()) return false;
+  if (/^\s*(\/\/|#|\*|\/\*)/.test(s)) return false;           // 注释
+  if (/^\s*(if|for|while|switch|catch|else|do)\b/.test(s.trim())) return false;  // 控制流
+  // 末尾是 { 或以 ( 结尾的声明（C/Java/JS/Python）
+  if (/\)\s*(\{|:|\s*const\s*\{|\s*->.*\{)?\s*$/.test(s) && /\(/.test(s)) return true;
+  if (/^\s*(def|func|fn|function|void|int|bool|string|auto|static|public|private|protected|template)\b/.test(s.trim())) return true;
+  return false;
+}
+
+// 从 lines（[{n,text}]）里找出 lineNo 所在的函数区间 [start, end]（都含）
+// 找不到就退回「lineNo 上下各 12 行」
+function hdFuncRange(lines, lineNo) {
+  const idx = lines.findIndex(l => l.n === lineNo);
+  if (idx < 0) return { from: lineNo - 12, to: lineNo + 12, found: false };
+  // 往上找函数头：最近的一个看起来像函数声明、且缩进不大于当前行的行
+  let head = -1;
+  const baseIndent = (lines[idx].text || '').match(/^\s*/)[0].length;
+  for (let i = idx; i >= 0; i--) {
+    const t = lines[i].text || '';
+    const ind = t.match(/^\s*/)[0].length;
+    if (hdLooksLikeFuncHead(t) && ind <= baseIndent + 2) { head = i; break; }
+    // 遇到上一个函数的结尾（顶格 } ）就停，避免跨函数
+    if (i < idx && ind === 0 && /^\}/.test(t.trim())) break;
+  }
+  if (head < 0) return { from: lineNo - 12, to: lineNo + 12, found: false };
+  let headText = lines[head].text || '';
+  // C++ 模板头（`template <LogicalType LT>`）不是函数声明本身，真正那行在下一行。
+  // 不合并的话，208 行（template）会被当成 head，209 行（真声明）缩进相同又被当成兄弟函数，
+  // 于是区间塌成 from==to 的 1 行（实测踩过）。
+  let headIdx = head;
+  if (/^\s*template\s*</.test(headText) && headIdx + 1 < lines.length) {
+    headIdx = headIdx + 1;
+    headText = lines[headIdx].text || '';
+  }
+  head = headIdx;
+  // ---- 先判「纯声明」，再判函数体 ----
+  // 头文件里的 `static Foo MakeXxx();` 是**单行声明**，没有函数体。
+  // 必须最先处理：否则下面的 Python 缩进兜底会因为「下一行缩进相同」把 tail 定到 head-1，
+  // 结果变成一个 from==to 的 1 行区间（实测：from=208 to=208，函数根本没展开）。
+  const hasBrace = headText.indexOf('{') >= 0;
+  const declOnly = /;\s*(\/\/.*)?$/.test(headText.trim()) && !hasBrace;
+  if (declOnly) {
+    // 声明单独一行时，给前后各 6 行上下文（看清它是这一串声明里的哪一个）
+    const h = lines[head].n;
+    const last = lines.length ? lines[lines.length - 1].n : h + 6;
+    return { from: Math.max(1, h - 6), to: Math.min(last, h + 6), found: true, head: h, decl: true };
+  }
+  let depth = 0, started = false, tail = -1;
+  if (hasBrace) {
+    for (let i = head; i < lines.length; i++) {
+      const t = lines[i].text || '';
+      for (const ch of t) {
+        if (ch === '{') { depth++; started = true; }
+        else if (ch === '}') { depth--; if (started && depth <= 0) { tail = i; break; } }
+      }
+      if (tail >= 0) break;
+      if (i - head > 400) break;      // 防御：别把整个文件当函数
+    }
+    // 括号配对了、但结尾离函数头太远（>400 行）→ 不是正经函数体，别当成一个函数
+    if (tail >= 0 && lines[tail].n - lines[head].n > 400) tail = -1;
+  } else {
+    // Python 式：往下到缩进**小于**函数头且非空（用 < 而不是 <=，
+    // 否则紧跟着的同一缩进兄弟函数会被算成本函数的一行）
+    const headInd = headText.match(/^\s*/)[0].length;
+    for (let i = head + 1; i < lines.length; i++) {
+      const t = lines[i].text || '';
+      if (!t.trim()) continue;
+      const ind = t.match(/^\s*/)[0].length;
+      if (ind < headInd) { tail = i - 1; break; }
+      // 同一缩进的兄弟函数声明也算本函数结束
+      if (ind === headInd && hdLooksLikeFuncHead(t)) { tail = i - 1; break; }
+    }
+  }
+  if (tail < 0) {
+    // 实在配不上：给改动行上下各 20 行（比原来 ±12 宽一点，至少看得清上下文）
+    const h = lines[head].n;
+    const last = lines.length ? lines[lines.length - 1].n : h + 20;
+    return { from: Math.max(1, h - 5), to: Math.min(last, h + 20), found: true, head: h };
+  }
+  // 尾部空行剥掉（缩进式语言里，两个函数之间的空行不属于上一个函数）
+  let ti = tail;
+  while (ti > head && !String(lines[ti].text || '').trim()) ti--;
+  return { from: lines[head].n, to: lines[ti].n, found: true, head: lines[head].n };
+}
+
+// 取源文件上下文（缓存：同一文件同一区间只请求一次）
+var hdCodeCache = {};
+function hdFetchCode(path, from, to) {
+  const ck = path + '@' + from + '-' + to;
+  if (hdCodeCache[ck]) return Promise.resolve(hdCodeCache[ck]);
+  const qs = '/api/code?key=' + encodeURIComponent(key) +
+    '&path=' + encodeURIComponent(path) +
+    '&mode=full&from=' + from + '&to=' + to;
+  return fetch(qs, { credentials: 'same-origin' })
+    .then(r => r.ok ? r.json() : r.json().then(j => Promise.reject(new Error(j && j.error || ('HTTP ' + r.status)))))
+    .then(j => { hdCodeCache[ck] = j; return j; });
+}
+
+// 渲染「带上下文的代码」：只渲染 from..to 之间的行，改动行高亮。
+// 注意必须自己按区间过滤 —— 传进来的 lines 可能是为了识别函数边界而多取的一大段
+// （实测过：传全量 458 行进去，屏幕上就把整个文件铺出来了）。
+function hdCodeHtml(path, from, to, hitFrom, hitTo, lines) {
+  const rows = lines
+    .filter(l => l.n >= from && l.n <= to)
+    .map(l => {
+      const hit = l.n >= hitFrom && l.n <= hitTo;
+      const blank = !String(l.text == null ? '' : l.text).trim();
+      return '<span class="cl' + (hit ? ' hit' : '') + (blank && !hit ? ' blank' : '') + '">' +
+        '<span class="ln">' + String(l.n).padStart(5, ' ') + '</span> ' +
+        esc(l.text == null ? '' : l.text) + '</span>';
+    }).join('');
+  return rows;
+}
+
+function hdDiffHtml(ctx) {
+  const txt = (ctx && ctx.diffText) || '';
+  if (!txt.trim()) return '<div class="hd-empty">这一处没有可展示的差异文本。</div>';
+  const rows = txt.split('\n').map(line => {
+    let cls = 'ln';
+    if (line.startsWith('+')) cls += ' add';
+    else if (line.startsWith('-')) cls += ' del';
+    else if (line.startsWith('@@') || line.startsWith('diff ') || line.startsWith('index ')) cls += ' meta';
+    return '<span class="' + cls + '">' + esc(line || ' ') + '</span>';
+  }).join('');
+  // 行号头单独一行小字。注意别用 .hd-empty —— 那是「没内容」的空态，
+  // 两者同时出现会让用户和自动化都以为拿到了空数据（实测踩过）。
+  const head = ctx.header
+    ? '<div class="hd-hunkhead">' + esc(ctx.header) +
+      (ctx.truncated ? ' · 内容过长已截断' : '') + '</div>'
+    : '';
+  return head + '<div class="hd-diff">' + rows + '</div>';
+}
+
+/* 在「改动」页签里补一段**完整函数上下文**（用户要求：默认给一个函数，可上下展开）。
+   数据来自 /api/code；默认展示 hdFuncRange 识别出的函数，上下各有「展开更多」。
+   打开时自动把焦点/滚动定位到改动行（.cl.hit 第一个）。 */
+function hdRenderCodeContext(ctx, node) {
+  const box = hdEl('hdDiff');
+  if (!box) return;
+  const path = (ctx && ctx.file) || (node && node.f) || '';
+  const line = parseInt((node && node.at) || 0, 10);
+  if (!path || !line) return;                 // 没有文件位置就不硬凑
+  const seq = hdState.seq;
+  // 先取改动行上下较大一段，用来识别函数边界
+  hdFetchCode(path, Math.max(1, line - 200), line + 400)
+    .then(j => {
+      if (seq !== hdState.seq) return;
+      const r = hdFuncRange(j.lines || [], line);
+      // 记住已展示区间，供「展开更多」用
+      hdState.codePath = path;
+      hdState.codeRange = { from: r.from, to: r.to };
+      hdState.codeHit = { from: line, to: line };
+      hdState.codeFound = r.found;
+      hdState.codeLines = j.lines || [];
+      const html =
+        '<div class="hd-ctx-head">' +
+          '<span class="hd-ctx-title">' + (r.found ? '改动所在的函数' : '改动附近（未识别到函数边界）') + '</span>' +
+          '<span class="hd-ctx-ops">' +
+            '<button class="hd-more" data-dir="up" type="button">↑ 展开上文</button>' +
+            '<button class="hd-more" data-dir="down" type="button">↓ 展开下文</button>' +
+          '</span>' +
+        '</div>' +
+        '<div class="hd-code" id="hdCodeBox" tabindex="0">' +
+          hdCodeHtml(path, r.from, r.to, line, line, j.lines || []) +
+        '</div>' +
+        '<div class="hd-ctx-foot">改动行已高亮。<span id="hdCtxInfo"></span></div>';
+      // 把代码块插到 diff 之前（先看到「在哪里改」，再看到「改了什么」）
+      box.insertAdjacentHTML('afterbegin', html);
+      // 绑定展开按钮
+      box.querySelectorAll('.hd-more').forEach(b => {
+        b.onclick = () => hdExpandCode(b.dataset.dir);
+      });
+      // 焦点 + 滚动到改动行
+      const codeBox = $id('hdCodeBox');
+      if (codeBox) {
+        codeBox.focus();
+        const hit = codeBox.querySelector('.cl.hit');
+        if (hit) {
+          const top = hit.offsetTop - codeBox.clientHeight / 2 + hit.offsetHeight / 2;
+          codeBox.scrollTop = Math.max(0, top);
+        }
+      }
+    })
+    .catch(e => {
+      if (seq !== hdState.seq) return;
+      // 读不到源码（MR 截图产物 / clone 已不在）不影响看 diff，只是没有函数上下文
+      box.insertAdjacentHTML('afterbegin',
+        '<div class="hd-empty" style="padding:0 0 8px">读不到源文件，只显示改动片段：' +
+        esc(e.message || String(e)) + '</div>');
+    });
+}
+
+// 上下各展开 80 行
+function hdExpandCode(dir) {
+  const box = $id('hdCodeBox');
+  const r = hdState.codeRange;
+  const path = hdState.codePath;
+  if (!box || !r || !path) return;
+  const SPAN = 80;
+  const from = dir === 'up' ? Math.max(1, r.from - SPAN) : r.from;
+  const to = dir === 'down' ? r.to + SPAN : r.to;
+  const seq = hdState.seq;
+  hdFetchCode(path, from, to)
+    .then(j => {
+      if (seq !== hdState.seq) return;
+      hdState.codeRange = { from: j.from, to: j.to };
+      box.innerHTML = hdCodeHtml(path, j.from, j.to, hdState.codeHit.from, hdState.codeHit.to, j.lines || []);
+      const info = $id('hdCtxInfo');
+      if (info) info.textContent = '当前显示第 ' + j.from + '–' + j.to + ' 行' +
+        (j.hasBefore ? '（上方还有）' : '') + (j.hasAfter ? '（下方还有）' : '');
+    })
+    .catch(() => { /* silent-ok: 展开失败保持原区间，不阻断阅读 */ });
+}
+
+
+/* ---------- v2.30：说明页签复用说明卡的能力（正文 + 版本 + 追问） ----------
+   用户要求：「和说明卡里保持一致，默认就和说明那个放大的效果一样，可以复用那个界面」。
+   这里不复制说明卡的 DOM，而是复用它的**能力与数据口径**：
+   - 正文/版本：来自 /api/store/hunk 的 hunk.body + versions
+   - 追问记录：来自产物 store.threads[hunkId]（主界面追问也写这里 → 两边天然同一份）
+   - 追问动作：POST /api/ask，与主界面同一接口、同一参数，落盘后两边都能看到 */
+function hdRenderNote(hunk, hunkId) {
+  const box = hdEl('hdNote');
+  if (!box) return;
+  const body = String((hunk && hunk.body) || '').trim();
+  const threads = (hdState.store && hdState.store.threads && hdState.store.threads[hunkId]) || [];
+  const head = [];
+  if (!body) {
+    head.push('<div class="hd-empty">这一处还没有 AI 说明。可以点下面「AI 实时解读」现生成，或回 Diff 视图点「生成」。</div>');
+  } else {
+    head.push(hdNoteHtml(hunk));
+  }
+  // 追问记录：和主界面一样，问 + 答成对展示
+  const qa = threads.map(t => {
+    const via = t.via === 'agent' ? '<span class="hd-tagx">本地 Agent</span>' : '';
+    if (!t.q) {
+      return '<div class="hd-qa"><div class="hd-a">' + hdAnswerHtml(t.a) + '</div>' + via + '</div>';
+    }
+    // v2.30：引用标记与说明卡同款（历史记录里也要看得出「这一问引用了什么」）
+    const refTag = t.ref
+      ? '<div class="hd-q-ref">引用' + esc(HD_REF_LABEL[t.ref.kind] || '原文') +
+        (t.ref.kind === 'code' && t.ref.lines ? '第 ' + esc(t.ref.lines) + ' 行' : '') + '</div>'
+      : '';
+    return '<div class="hd-qa">' + refTag + '<div class="hd-q">问：' + esc(t.q) + '</div>' + via +
+      '<div class="hd-a">' + hdAnswerHtml(t.a) + '</div></div>';
+  }).join('');
+  const threadBlock = threads.length
+    ? '<div class="hd-sec-title">追问记录（' + threads.length + ' 条）</div>' + qa
+    : '';
+  box.innerHTML = head.join('') +
+    (threadBlock ? '<div class="hd-sep"></div>' + threadBlock : '') +
+    '<div class="hd-sep"></div>' +
+    '<div class="hd-sec-title">继续追问</div>' +
+    // 引用条：选中代码/说明文字后自动出现（与说明卡同构）
+    '<div id="hdRefBar" class="hd-refbar hidden">' +
+      '<span class="hd-ref-tag">引用</span>' +
+      '<span id="hdRefText" class="hd-ref-text"></span>' +
+      '<button id="hdRefClear" class="hd-ref-x" type="button" title="取消引用">✕</button>' +
+    '</div>' +
+    '<div class="hd-ask"><input id="hdAskInput" type="text" placeholder="对这一处改动提问，回车发送…">' +
+    '<button id="hdAskBtn" type="button">提问</button></div>' +
+    '<div class="hd-askerr">提示：在代码或说明里选中一段文字，会自动引用到追问</div>' +
+    '<div id="hdAskErr" class="hd-askerr"></div>';
+  hdWireRef();
+  // 重渲染后把「已选中的引用」显示回去（切页签/追问后重建了 DOM，
+  // 不恢复的话用户会以为引用丢了）
+  if (hdState.ref) hdSetRef(hdState.ref);
+  const input = $id('hdAskInput');
+  const btn = $id('hdAskBtn');
+  const send = () => hdAsk(hunkId, input ? input.value.trim() : '');
+  if (btn) btn.onclick = send;
+  if (input) {
+    input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); send(); } };
+  }
+}
+
+/* ---------- v2.30：追问引用（与说明卡同一套口径） ----------
+   用户要求「追问的引用那些都得有」。说明卡里的引用能力有三件事，这里一件不少：
+     ① 选中代码/文字 → 自动变成「引用」，界面上出现引用条（不改变用户原问题）
+     ② 发送时把「引用材料 + 原问题」拼成真正发给模型的问题（后端只认 question 字符串）
+     ③ 追问记录里标注「引用 第 x 行 / AI 说明 / 检查发现」
+   拼装规则与 app.js 的 buildAskQuestion 保持一致（三种 kind 分别加前缀）。 */
+var HD_REF_LABEL = { code: '原文', note: 'AI 说明', finding: '检查发现' };
+
+function hdSetRef(ref) {
+  hdState.ref = ref || null;
+  const bar = $id('hdRefBar');
+  const txt = $id('hdRefText');
+  if (!bar || !txt) return;
+  if (!ref) { bar.classList.add('hidden'); txt.textContent = ''; txt.removeAttribute('title'); return; }
+  bar.classList.remove('hidden');
+  const head = ref.kind === 'code' ? '第 ' + ref.lines + ' 行' : (HD_REF_LABEL[ref.kind] || '原文');
+  txt.textContent = head + ' · ' + String(ref.text || '').split('\n').filter(Boolean)
+    .slice(0, 2).join(' / ').slice(0, 120);
+  txt.title = String(ref.text || '').slice(0, 2000);
+}
+
+// 从选区推出引用：代码块给「行段 + 纯代码」，说明正文给「AI 说明 + 选中文字」
+function hdRefFromSelection() {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const text = String(sel).replace(/\s+$/, '');
+  if (!text.trim()) return null;
+  const range = sel.getRangeAt(0);
+  const noteBox = $id('hdNote');
+  const codeBox = $id('hdCodeBox');
+  const diffBox = $id('hdDiff');
+  const inNote = noteBox && noteBox.contains(range.commonAncestorContainer);
+  const inCode = codeBox && codeBox.contains(range.commonAncestorContainer);
+  const inDiff = diffBox && diffBox.contains(range.commonAncestorContainer);
+  if (!inNote && !inCode && !inDiff) return null;
+  if (inCode) {
+    const rows = [...codeBox.querySelectorAll('.cl')].filter(r => range.intersectsNode(r));
+    if (!rows.length) return null;
+    const nOf = r => Number((r.querySelector('.ln') || {}).textContent) || 0;
+    const a = nOf(rows[0]), b = nOf(rows[rows.length - 1]);
+    const lines = a && b ? (a === b ? String(a) : a + '–' + b) : '';
+    // .cl 里第一个 text node 是行号，去掉它只留代码
+    const code = rows.map(r => {
+      const clone = r.cloneNode(true);
+      const ln = clone.querySelector('.ln');
+      if (ln) ln.remove();
+      return clone.textContent;
+    }).join('\n').replace(/^ /, '');
+    return { kind: 'code', lines, text: (code || text).slice(0, 800) };
+  }
+  if (inDiff) {
+    // diff 里选中的是「改动片段」，按代码处理，行段写成「改动片段」
+    return { kind: 'code', lines: '（改动片段）', text: text.slice(0, 800) };
+  }
+  return { kind: 'note', lines: '', text: text.slice(0, 600) };
+}
+
+var hdRefWired = false;
+function hdWireRef() {
+  // 每次重渲染都要重绑「取消引用」按钮（那个按钮是重建出来的）
+  const clear = $id('hdRefClear');
+  if (clear) clear.onclick = () => hdSetRef(null);
+  // document 级监听只注册一次。之前把守卫挂在 note.dataset 上，
+  // 而 note 的内容每次重渲染都被 innerHTML 重建 → 守卫失效、监听越挂越多。
+  if (hdRefWired) return;
+  hdRefWired = true;
+  // 任何页签里选中都能引用：用户常常在「改动」页签选一段代码，再切到「说明」页签提问。
+  document.addEventListener('mouseup', () => {
+    if (!hdState.id) return;                 // 弹窗没开就不管
+    // 同步读选区：放 setTimeout 里在部分情况下选区已被清空（实测读到 null）。
+    // 浏览器的 mouseup 时刻选区已经落定，不需要再等一拍。
+    const ref = hdRefFromSelection();
+    if (ref) hdSetRef(ref);
+  });
+}
+
+// 与 app.js 的 buildAskQuestion 同规则：引用材料拼到问题前面，界面仍显示原问题
+function hdBuildQuestion(q, ref) {
+  if (!ref) return q;
+  if (ref.kind === 'finding') return '【引用检查发现】\n' + ref.text + '\n\n' + q;
+  if (ref.kind === 'note') return '【引用 AI 说明】\n' + ref.text + '\n\n' + q;
+  const file = (hdState.data && hdState.data.context && hdState.data.context.file)
+    || (hdState.data && hdState.data.hunk && hdState.data.hunk.file) || '（当前文件）';
+  return '【引用代码】' + file + ' 第 ' + (ref.lines || '?') + ' 行：\n' +
+    '```\n' + ref.text + '\n```\n\n' + q;
+}
+
+// 回答正文：说明卡用的是 markdown 渲染，这里给一个等价的轻量渲染
+function hdAnswerHtml(a) {
+  const txt = String(a || '').trim();
+  if (!txt) return '';
+  return hdNoteHtml({ body: txt });
+}
+
+function hdAsk(hunkId, q) {
+  if (!q) return;
+  hdState.lastQ = q;                 // 回答回来时要还原「问：…」
+  // v2.30：引用只在「这一次提问」里有效，发完就清（避免下一问莫名带着上一段代码）
+  const ref = hdState.ref;
+  hdState.lastRef = ref;
+  const question = hdBuildQuestion(q, ref);
+  const errEl = $id('hdAskErr');
+  if (errEl) errEl.textContent = '';
+  const input = $id('hdAskInput');
+  if (input) input.value = '';
+  // 立刻显示「思考中」，和主界面一致；带引用的要标出「引用第 x 行」
+  const note = hdEl('hdNote');
+  const pending = document.createElement('div');
+  pending.className = 'hd-qa';
+  const refTag = ref
+    ? '<div class="hd-q-ref">引用' + esc(HD_REF_LABEL[ref.kind] || '原文') +
+      (ref.kind === 'code' ? '第 ' + esc(ref.lines || '?') + ' 行' : '') + '</div>'
+    : '';
+  pending.innerHTML = refTag + '<div class="hd-q">问：' + esc(q) + '</div>' +
+    '<div class="hd-a hd-dim">思考中…</div>';
+  note.appendChild(pending);
+  hdSetRef(null);                    // 界面上的引用条清掉（这一次的已经记进 pending）
+  const seq = hdState.seq;
+  fetch('/api/ask', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: key, hunkId: hunkId, question: question, useKb: false })
+  })
+    .then(r => r.ok ? r.json() : r.json().then(j => Promise.reject(new Error(j && j.error || ('HTTP ' + r.status)))))
+    .then(j => {
+      if (seq !== hdState.seq) return;
+      // 落盘后重新拉 store，让「追问记录」与主界面保持同一份
+      return hdReloadThreads(hunkId, j.answer, j.via);
+    })
+    .catch(e => {
+      if (seq !== hdState.seq) return;
+      const err = $id('hdAskErr');
+      if (err) err.textContent = '提问失败：' + (e.message || e);
+      if (pending.parentNode) pending.remove();
+    });
+}
+
+// 追问成功后：把新条目追加进本地 threads 并重渲染（同时保证与后端一致）
+function hdReloadThreads(hunkId, answer, via) {
+  const st = hdState.store || (hdState.store = {});
+  st.threads = st.threads || {};
+  st.threads[hunkId] = st.threads[hunkId] || [];
+  const rf = hdState.lastRef;
+  st.threads[hunkId].push({
+    q: hdState.lastQ || null, a: answer, via: via || 'model', at: new Date().toISOString(),
+    ...(rf ? { ref: { kind: rf.kind, lines: rf.lines } } : {})
+  });
+  hdState.lastQ = null;
+  hdState.lastRef = null;
+  hdRenderNote(hdState.data && hdState.data.hunk, hunkId);
+}
+
+
+// 说明正文：按空行分段，识别「## 小标题」「- 列表」和行内 `code` / **粗体**。
+// 不引 markdown 库（这页是零依赖的），够用即可；原文照存，未识别的行原样输出。
+function hdNoteHtml(hunk) {
+  const body = String((hunk && hunk.body) || '').trim();
+  if (!body) {
+    return '<div class="hd-empty">这一处还没有 AI 说明。<br>' +
+      '要生成说明，请回 Diff 视图点「生成」，或用上面的「AI 实时解读」。</div>';
+  }
+  const inline = s => esc(s)
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');   // 说明正文里常见 **改动逻辑**：这类粗体
+  const out = [];
+  let listOpen = false;
+  body.split(/\n{2,}/).forEach(block => {
+    const b = block.trim();
+    if (!b) return;
+    // 小标题
+    const h = b.match(/^#{2,4}\s+(.+)$/);
+    if (h && b.indexOf('\n') < 0) {
+      if (listOpen) { out.push('</ul>'); listOpen = false; }
+      out.push('<h4>' + inline(h[1]) + '</h4>');
+      return;
+    }
+    // 列表（整块都以 - 或 * 开头）
+    const lines = b.split('\n');
+    if (lines.every(l => /^\s*[-*]\s+/.test(l))) {
+      if (!listOpen) { out.push('<ul>'); listOpen = true; }
+      lines.forEach(l => out.push('<li>' + inline(l.replace(/^\s*[-*]\s+/, '')) + '</li>'));
+      return;
+    }
+    if (listOpen) { out.push('</ul>'); listOpen = false; }
+    out.push('<p>' + inline(b).replace(/\n/g, '<br>') + '</p>');
+  });
+  if (listOpen) out.push('</ul>');
+  return '<div class="hd-note">' + out.join('') + '</div>';
+}
+
+// 流程图页签：懒加载 iframe
+function hdMountFlow() {
+  const box = hdEl('hdFlow');
+  if (!box || !hdState.id || !key) return;
+  if (box.dataset.mounted === hdState.id) return;   // 已经挂过同一处
+  box.dataset.mounted = hdState.id;
+  box.innerHTML = '<iframe class="hd-flow-frame" title="改动流程图" src="/api/flowchart?key=' +
+    encodeURIComponent(key) + '&hunkId=' + encodeURIComponent(hdState.id) + '"></iframe>';
+}
+
+function hdRender() {
+  const d = hdState.data || {};
+  const ctx = d.context || null;
+  const hunk = d.hunk || null;
+  // 头部：模块内序号 + 标题 + 文件位置
+  // 序号必须和用户刚点的那个「第 N 步」一致 —— 页面上 .step 的编号是**模块内局部序号**
+  // （data-n = 该模块里的第几个），不是全局 order 的位置。用全局序号会出现
+  // 「我点的第 1 步，弹窗写第 22 步」这种对不上的情况（实测截到过）。
+  const node = (V.nodes || {})[hdState.id] || {};
+  const no = hdEl('hdNo');
+  if (no) {
+    const modName = node.m ? String(node.m) : '';
+    const localNo = hdState.localNo || '';
+    const parts = [];
+    if (modName) parts.push(modName);
+    if (localNo) parts.push('第 ' + localNo + ' 步');
+    no.textContent = parts.join(' · ');
+  }
+  const title = hdEl('hdTitle');
+  if (title) title.textContent = node.t || (ctx && ctx.header) || '这一处改动';
+  const fileEl = hdEl('hdFile');
+  if (fileEl) {
+    const f = (ctx && ctx.file) || node.f || '';
+    const line = node.at != null && node.at !== '' ? ':' + node.at : '';
+    fileEl.textContent = f ? f + line : '';
+  }
+  const diffEl = hdEl('hdDiff');
+  if (diffEl) {
+    // 先给 diff（它是立刻可用的），随后异步补上「完整函数」代码视图
+    diffEl.innerHTML = hdDiffHtml(ctx);
+    hdRenderCodeContext(ctx, node);
+  }
+  const noteEl = hdEl('hdNote');
+  // v2.30：说明页签 = 正文 + 追问记录 + 追问输入（复用说明卡的能力与数据口径）
+  if (noteEl) hdRenderNote(hunk, hdState.id);
+  // 流程图还没挂（换了一处要重挂）
+  const flowEl = hdEl('hdFlow');
+  if (flowEl && flowEl.dataset.mounted !== hdState.id) {
+    flowEl.innerHTML = '';
+    if (hdState.tab === 'flow') hdMountFlow();
+  }
+  hdSwitchTab(hdState.tab);
+}
+
+function openHunkModal(hid, localNo) {
+  const mask = hdEl('hunkMask');
+  if (!mask) return;
+  hdState.id = hid;
+  hdState.localNo = localNo || '';
+  hdState.data = null;
+  hdState.tab = 'diff';
+  const seq = ++hdState.seq;   // 连点不同步骤时丢弃旧响应
+  mask.classList.remove('hidden');
+  // 先把骨架显示出来（不要空白等接口）
+  const no = hdEl('hdNo');
+  if (no) no.textContent = '';
+  const title = hdEl('hdTitle');
+  const node = (V.nodes || {})[hid] || {};
+  if (title) title.textContent = node.t || '加载中…';
+  const fe = hdEl('hdFile');
+  if (fe) fe.textContent = node.f || '';
+  const de = hdEl('hdDiff');
+  if (de) de.innerHTML = '<div class="hd-empty">正在读取这一处的改动…</div>';
+  const ne = hdEl('hdNote');
+  if (ne) ne.innerHTML = '<div class="hd-empty">正在读取…</div>';
+  const fl = hdEl('hdFlow');
+  if (fl) { fl.innerHTML = ''; fl.dataset.mounted = ''; }
+  hdSwitchTab('diff');
+  const close = hdEl('hdClose');
+  if (close) close.focus();
+
+  fetch('/api/store/hunk?key=' + encodeURIComponent(key) + '&id=' + encodeURIComponent(hid),
+    { credentials: 'same-origin' })
+    .then(r => {
+      if (r.ok) return r.json();
+      // 401 = 会话过期/未登录。这里必须说清楚「去登录」，不能只写个状态码 ——
+      // 否则用户看到的就是一片空白，以为功能坏了（用例里正好撞到过 401）。
+      return r.json().catch(() => ({})).then(j => {
+        if (r.status === 401 || (j && j.needLogin)) {
+          const err = new Error('登录已过期，无法读取这一处的内容。请回主界面重新登录后再打开总览。');
+          err.needLogin = true;
+          throw err;
+        }
+        throw new Error((j && j.error) || ('HTTP ' + r.status));
+      });
+    })
+    .then(j => {
+      if (seq !== hdState.seq) return;    // 已经点了别处
+      hdState.data = j;
+      hdRender();
+      // v2.30：追问记录来自产物 threads（主界面追问也写这里）——先拉一次，
+      // 拉不到也不影响看正文，只是追问记录区为空。
+      hdFetchThreads(seq);
+    })
+    .catch(e => {
+      if (seq !== hdState.seq) return;
+      const html = '<div class="hd-empty">' + esc(e.message || String(e)) + '</div>';
+      const de2 = hdEl('hdDiff');
+      if (de2) de2.innerHTML = html;
+      const ne2 = hdEl('hdNote');
+      if (ne2) ne2.innerHTML = html;
+      const fe2 = hdEl('hdFile');
+      if (fe2 && e.needLogin) fe2.textContent = '';
+    });
+}
+
+/* 拉产物的 threads（追问记录）。为什么单拉 /api/store 而不是让 /api/store/hunk 带上：
+   那个接口是按「单条」设计的轻量接口，不动它更稳。
+   两边同步的实质就在这里：主界面和本页都从同一份 store.threads 读。 */
+function hdFetchThreads(seq) {
+  fetch('/api/store?key=' + encodeURIComponent(key), { credentials: 'same-origin' })
+    .then(r => r.ok ? r.json() : null)
+    .then(st => {
+      if (!st || seq !== hdState.seq) return;
+      hdState.store = st;
+      // 重渲染说明页签（此时 hunk 已就位）
+      if (hdState.data && hdState.data.hunk) hdRenderNote(hdState.data.hunk, hdState.id);
+    })
+    .catch(() => { /* silent-ok: 追问记录拉不到不影响看说明正文 */ });
+}
+
+function closeHunkModal() {
+  const mask = hdEl('hunkMask');
+  if (mask) mask.classList.add('hidden');
+  hdState.seq++;        // 让在途响应失效
+  hdState.id = '';
+  hdState.data = null;
 }
 
 /* v2.29：模块关注度评估区块（docs/模块关注度评估标准.md）
@@ -1060,7 +1825,43 @@ window.addEventListener('resize', replaceVisibleTip);
 // 捕获阶段监听，覆盖内部各个滚动容器（左侧导航、证据栏、中央区都是独立滚动区）
 window.addEventListener('scroll', replaceVisibleTip, true);
 
+/* ---------- v2.30：单处改动弹窗的事件绑定 ---------- */
+(function bindHunkModal() {
+  const mask = $id('hunkMask');
+  if (!mask) return;
+  // 页签
+  document.querySelectorAll('.hd-tab').forEach(b => {
+    b.onclick = () => hdSwitchTab(b.dataset.hdt);
+  });
+  // 关闭按钮
+  const close = $id('hdClose');
+  if (close) close.onclick = closeHunkModal;
+  // 点遮罩空白处关闭（点内容区不关）
+  mask.addEventListener('click', (e) => {
+    if (e.target === mask) closeHunkModal();
+  });
+  // Esc 关闭。用捕获阶段并在弹窗打开时拦截，避免同时触发页面的其他 Esc 逻辑
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !mask.classList.contains('hidden')) {
+      e.stopPropagation();
+      closeHunkModal();
+    }
+    // Tab 焦点锁在弹窗内（简单版：首尾循环）
+    if (e.key === 'Tab' && !mask.classList.contains('hidden')) {
+      const focusables = [...mask.querySelectorAll('button, [tabindex="0"], iframe')]
+        .filter(el => el.offsetParent !== null);
+      if (!focusables.length) return;
+      const first = focusables[0], last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  }, true);
+})();
+
 load();
 </script>
+
+
+
 </body>
 </html>

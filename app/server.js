@@ -322,7 +322,12 @@ const GUEST_READ_APIS = new Set([
   'GET /api/code',
   'GET /api/journey',
   // v2.22.0（§7.5.1）：独立总览页的数据 —— 与 GET /api/journey 同级别的只读内容
-  'GET /api/journey/view'
+  'GET /api/journey/view',
+  // v2.30：总览页里点走读步骤弹窗要读「这一处的改动/说明/流程图」。
+  // 与 GET /api/store 同级别（纯只读：loadStore 后直接返回，不落盘、不调模型、不写 GitLab）。
+  // 不加的话会出现「总览能看、点开弹窗全白」——总览页本身是静态文件，访客能打开，
+  // 但它依赖的数据接口被 401 挡住，用户只会以为功能坏了。
+  'GET /api/store/hunk'
 ]);
 
 function isGuestReadAllowed(method, pathname) {

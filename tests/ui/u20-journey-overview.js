@@ -25,15 +25,15 @@ const KEY = 'c0ffee00c0ffee00';
 function buildStore() {
   const nodes = {}; const order = [];
   const add = (id, f, m) => { order.push(id); nodes[id] = { t: '第 ' + id + ' 处：' + m, why: '先看它，因为后面依赖', m, k: 'biz', f, at: '12' }; };
-  add('e1', 'src/main.js', '读取入口');
-  add('e2', 'src/cli.js', '读取入口');
-  add('d1', 'src/domain/reader.js', '列读取扩展');
-  add('d2', 'src/domain/reader.js', '列读取扩展');
-  add('s1', 'src/storage/segment.cpp', '存储适配');
-  add('s2', 'src/storage/segment.cpp', '存储适配');
-  add('c1', 'conf/app.yaml', '配置项');
-  add('t1', 'test/reader_test.js', '测试');
-  add('t2', 'test/reader_test.js', '测试');
+  add('a1000001', 'src/main.js', '读取入口');
+  add('a1000002', 'src/cli.js', '读取入口');
+  add('d1000001', 'src/domain/reader.js', '列读取扩展');
+  add('d1000002', 'src/domain/reader.js', '列读取扩展');
+  add('51000001', 'src/storage/segment.cpp', '存储适配');
+  add('51000002', 'src/storage/segment.cpp', '存储适配');
+  add('c1000001', 'conf/app.yaml', '配置项');
+  add('71000001', 'test/reader_test.js', '测试');
+  add('71000002', 'test/reader_test.js', '测试');
   // v2.29：假产物必须带 attention —— 真实产物里 evaluateModule 在**生成期**算好并落盘，
   // 不带这个字段的假产物只能测到「未评估」，测不到新功能的渲染。
   // 同时给「高」和「低」两种等级，覆盖颜色/徽标/依据两条分支。
@@ -75,9 +75,34 @@ function buildStore() {
     knowledge: [],
     stats: { hunks: order.length, modules: 5, knowledge: 0, coversAll: true, patched: 0, degraded: null, note: '' }
   };
+  // v2.30：弹窗要读 /api/store/hunk 的 { hunk, context, flowchart } 三样。
+  // 假产物必须把这三样也造出来，否则只能测到空态（第一版就漏了，用例直接红）。
+  // 每个节点都给内容：页面上第一个 .step 不一定是 order[0]（模块按阅读顺序重排过），
+  // 只给 order[0] 造数据会出现「点到的那个正好没数据」（实测踩过，请求 id 是 d1000001）。
+  const hunks = {};
+  const contexts = {};
+  const flowcharts = {};
+  order.forEach((id, i) => {
+    const f = nodes[id].f;
+    hunks[id] = {
+      file: f,
+      body: '**改动逻辑**：' + nodes[id].t + '。\n\n' +
+        '**为什么这样改**：旧的整列读取在大表上会产生无效 IO。\n\n' +
+        '**风险点**：参数默认值与旧调用方保持一致，未改行为。',
+      versions: 1, bodyV: 1
+    };
+    contexts[id] = {
+      file: f,
+      header: '@@ -10,4 +10,6 @@',
+      diffText: ' const a = 1;\n-const b = readAll(col);\n+const b = readSeg(col, segSize);\n+// 新增按段读取 ' + i + '\n const c = 3;',
+      truncated: false,
+      lines: 5
+    };
+    flowcharts[id] = { file: f, at: new Date().toISOString(), agent: 'stub', structure: { summary: '入口透传参数', callers: [] } };
+  });
   return {
     repo: '/tmp/argus-demo-repo', base: 'main', target: 'feature/col-reader',
-    hunks: {}, contexts: {}, threads: {}, comments: {}, findings: [],
+    hunks, contexts, flowcharts, threads: {}, comments: {}, findings: [],
     meta: { generatedAt: new Date().toISOString() },
     journey, journeyProgress: { visited: [], confirmed: [], at: null }
   };
@@ -371,20 +396,135 @@ function buildStore() {
       // 去掉钳制这条断言也不会红，属于养假通过，故不写。
     }
 
-    // v2.28：走读步骤「点击定位到 Diff」必须真的能跳。
-    // 用户报障：标题写着能定位，点了啥反应都没有。
-    // 根因：renderCenter 在 moduleSel 分支直接 return，从不绑定 —— 模块详情里的 .step 全是死的。
+    // v2.30：走读步骤改成**原地弹窗**，不再跳回 Diff。
+    // 原来的行为（v2.28）：点一下就把总览页自己导航成主界面，用户想继续下一步得重新点
+    // 「完整总览」、还要重新找模块，而且每点一次多一个标签页。用户明确要求：不跳回去，
+    // 弹窗里把「改动 / AI 说明 / 流程图」都看到。
+    // 断言跟着用户期望走：
+    //   ① URL 必须还在总览页（不跳走）
+    //   ② 弹窗打开，且打开的是被点那一步（不是别的）
+    //   ③ 三个页签都要有内容
     await page.evaluate(() => { const m = document.querySelector('[data-mod]'); if (m) m.click(); });
     await sleep(900);
     const stepN = await page.evaluate(() => document.querySelectorAll('.step[data-hunk]').length);
     R.checkAsync('OV-JUMPa 模块详情里有走读步骤', stepN > 0, stepN);
     if (stepN > 0) {
-      const hid = await page.evaluate(() => document.querySelector('.step[data-hunk]').dataset.hunk);
+      const info = await page.evaluate(() => {
+        const el = document.querySelector('.step[data-hunk]');
+        return { hid: el.dataset.hunk, n: el.dataset.n || '', title: el.textContent.trim().slice(0, 30) };
+      });
       await page.evaluate(() => document.querySelector('.step[data-hunk]').click());
-      await sleep(2500);
+      await sleep(1500);
       const cur = page.url();
-      R.checkAsync('OV-JUMPb 点步骤后跳到主界面并带上 ?hunk=', /\/review\/[0-9a-f]{16}\?hunk=/.test(cur), cur);
-      R.checkAsync('OV-JUMPc 跳转带的是被点那一步的 hunkId', cur.indexOf(hid) >= 0, { cur, hid });
+      R.checkAsync('OV-JUMPb 点步骤后仍留在总览页（不再跳回 Diff）',
+        /journey-overview\.html/.test(cur), cur);
+
+      const modal = await page.evaluate(() => {
+        const mask = document.getElementById('hunkMask');
+        if (!mask || mask.classList.contains('hidden')) return { open: false };
+        const diffBox = document.querySelector('#hdDiff .hd-diff');
+        return {
+          open: true,
+          no: (document.getElementById('hdNo') || {}).textContent || '',
+          title: (document.getElementById('hdTitle') || {}).textContent || '',
+          file: (document.getElementById('hdFile') || {}).textContent || '',
+          diffLines: document.querySelectorAll('#hdDiff .hd-diff .ln').length,
+          addLines: document.querySelectorAll('#hdDiff .ln.add').length,
+          // 只看「diff 容器有没有渲染出来」——不能用「页面里有没有 .hd-empty」判断：
+          // 假产物的仓库里没有真实源文件，「函数上下文」那一段会如实插一条
+          // 「读不到源文件，只显示改动片段」，那不是 diff 空态。
+          hasDiffBox: !!diffBox,
+        };
+      });
+      // 打开的是被点那一步：标题里应包含该步骤的标题片段
+      R.checkAsync('OV-JUMPc 弹窗打开的是被点那一步（标题对应）',
+        modal.open && info.title && modal.title.indexOf(info.title.slice(0, 10)) >= 0,
+        JSON.stringify({ info, modal }));
+      R.checkAsync('OV-JUMPd 改动页签有真实 diff 行（有增删行）',
+        modal.open && modal.hasDiffBox && modal.diffLines > 0 && modal.addLines > 0,
+        JSON.stringify({ lines: modal.diffLines, add: modal.addLines, box: modal.hasDiffBox }));
+
+      // 说明页签
+      await page.click('.hd-tab[data-hdt="note"]');
+      await sleep(400);
+      const noteLen = await page.evaluate(() =>
+        (document.getElementById('hdNote').innerText || '').trim().length);
+      R.checkAsync('OV-JUMPe 说明页签给出了 AI 说明正文', noteLen > 20, String(noteLen));
+
+      // v2.30：追问引用能力（用户明确要求「追问的引用那些都得有」）。
+      // 三件事必须都在：① 选中代码 → 出现引用条 ② 发送时拼进 question ③ 记录里标出引用
+      {
+        // 说明页签里选中一段正文 → 自动变成引用。
+        // 这里用「选说明正文」而不是「选代码」：假产物的仓库里没有真实源文件，
+        // #hdCodeBox 不会出现（真实产物里才有）。选中说明正文走的是同一套 hdRefFromSelection。
+        await page.click('.hd-tab[data-hdt="note"]');
+        await sleep(400);
+        const picked = await page.evaluate(() => {
+          const note = document.getElementById('hdNote');
+          if (!note) return false;
+          const w = document.createTreeWalker(note, NodeFilter.SHOW_TEXT);
+          let target = null;
+          while (w.nextNode()) {
+            // 阈值别设太高：假产物的说明每段只有二十来字，>30 会一个都选不中（实测踩过）
+            if ((w.currentNode.textContent || '').trim().length >= 10) { target = w.currentNode; break; }
+          }
+          if (!target) return false;
+          const r = document.createRange();
+          r.setStart(target, 0);
+          r.setEnd(target, Math.min(20, target.textContent.length));
+          const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+          document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+          return true;
+        });
+        await sleep(300);
+        const refState = await page.evaluate(() => hdState.ref
+          ? { kind: hdState.ref.kind, len: (hdState.ref.text || '').length } : null);
+        R.checkAsync('OV-JUMPi 选中说明正文后变成引用',
+          picked && !!refState && refState.kind === 'note' && refState.len > 0,
+          JSON.stringify({ picked, refState }));
+
+        // 切到说明页签，引用条必须还在（不能因为切页签就丢了）
+        await page.click('.hd-tab[data-hdt="note"]');
+        await sleep(500);
+        const barShown = await page.evaluate(() => {
+          const bar = document.getElementById('hdRefBar');
+          return { visible: !!bar && !bar.classList.contains('hidden'),
+            text: (document.getElementById('hdRefText') || {}).textContent || '' };
+        });
+        // 引用条不仅要显示「AI 说明」这个来源，还要显示**被引用的原文片段** ——
+        // 只校验来源标签的话，引用正文为空也照样通过（反向验证抓到的漏洞）
+        R.checkAsync('OV-JUMPj 引用条显示了被引用的原文（不只是来源标签）',
+          barShown.visible && /AI 说明/.test(barShown.text) &&
+          barShown.text.replace(/^[^·]*·\s*/, '').trim().length > 5,
+          JSON.stringify(barShown));
+
+        // 拼装规则：引用材料必须在问题前面，原问题不变
+        const built = await page.evaluate(() =>
+          hdBuildQuestion('这里为什么要改？', hdState.ref));
+        // 同理：光有前缀不够，前缀与问题之间必须真的夹着引用正文
+        R.checkAsync('OV-JUMPk 发送时把引用正文拼在问题前面（后端只认 question 字符串）',
+          /^【引用 AI 说明】\n[\s\S]{6,}\n\n这里为什么要改？$/.test(built),
+          built.slice(0, 120));
+      }
+
+      // 流程图页签（iframe 懒加载）
+      await page.click('.hd-tab[data-hdt="flow"]');
+      await sleep(900);
+      const flowOk = await page.evaluate(() => {
+        const f = document.querySelector('#hdFlow iframe');
+        return !!f && /\/api\/flowchart\?/.test(f.getAttribute('src') || '');
+      });
+      R.checkAsync('OV-JUMPf 流程图页签挂上了流程图（点开才加载）', flowOk);
+
+      // Esc 关闭，且仍留在总览页
+      await page.keyboard.press('Escape');
+      await sleep(300);
+      const after = await page.evaluate(() => ({
+        closed: document.getElementById('hunkMask').classList.contains('hidden'),
+        url: location.href,
+      }));
+      R.checkAsync('OV-JUMPg Esc 关闭弹窗，仍留在总览页（可以接着看下一步）',
+        after.closed && /journey-overview\.html/.test(after.url), JSON.stringify(after));
     }
   } finally {
     if (browser) await browser.close();
