@@ -248,14 +248,20 @@ const AGENTS = {
         // --allowedTools 在 csc 4.2.50 上是**隐藏的可变长选项**（--help 里都没有），空格形式会把
         // 紧跟其后的提示词当成又一个工具名 → CLI 报 "Input must be provided either through
         // stdin or as a prompt argument"。改用等号形式（单值绑定）后提示词可以安全地放最后。
+        // v0.5.x：noTools（纯文本任务）时给**空**白名单 —— 语义与 claude 分支的 `--tools=` 相同，
+        // 一个工具都不放行。csc 是 Claude Code 同源 CLI，没有 --tools，但 --allowedTools 就是那套
+        // 白名单，所以这里同样用等号形式（空值 = 空列表）。
         const a = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-          allowedToolsFlag()];
+          cfg.noTools ? '--allowedTools=' : allowedToolsFlag()];
         if (cfg.model) a.push('--model', cfg.model);
         a.push(...sessionArgs('costrict', cfg));
         a.push(prompt);
         return a;
       }
       // cs（opencode 内核）：run --format json，输出 {type:'text',part:{text}} 事件流
+      // v0.5.x：**noTools 对 cs 不生效** —— opencode 内核把工具开关放在配置文件/权限档里，
+      // `run` 子命令没有「不放行任何工具」的命令行参数，我没有找到可靠参数，就不瞎猜（猜错会
+      // 直接让 CLI 报未知选项、整次调用失败，比多给工具更糟）。纯文本任务请优先选 claude / csc。
       const a = ['run', '--dir', repo, '--format', 'json'];
       if (cfg.model) a.push('--model', cfg.model);
       a.push(...sessionArgs('costrict', cfg));
@@ -266,9 +272,12 @@ const AGENTS = {
       if (isCscStyle(cfg)) {
         const full = this.build(prompt, repo, cfg);
         // 第 2 级：换更简单的输出格式，提示词仍用等号绑定的 --allowedTools + 位置参数
-        const mid = ['-p', '--output-format', 'json', allowedToolsFlag(),
+        // noTools 时同样给空白名单（否则降级这一步会悄悄把工具还回去）
+        const mid = ['-p', '--output-format', 'json', cfg.noTools ? '--allowedTools=' : allowedToolsFlag(),
           ...(cfg.model ? ['--model', cfg.model] : []), prompt];
         // 第 3 级：不带任何工具白名单，提示词用 `--` 收尾（最保守的 argv 形态）
+        // 注意：这一级与第 4 级**没有**白名单参数，noTools 在它们身上不生效 —— 只有在
+        // 前两级都被 CLI 拒绝时才会走到这里（那种 build 连白名单都不认，等于没法限工具）。
         const bare = ['-p', ...(cfg.model ? ['--model', cfg.model] : []), '--', prompt];
         // 第 4 级：连位置参数都不要，提示词改走 stdin（CLI 报错原文里给的另一条路）
         const viaStdin = ['-p', ...(cfg.model ? ['--model', cfg.model] : [])];
@@ -289,6 +298,9 @@ const AGENTS = {
     bins: ['opencode'],
     install: 'npm i -g opencode-ai  （或 brew install sst/tap/opencode）',
     build(prompt, repo, cfg) {
+      // v0.5.x：**noTools 对 opencode 不生效** —— `run` 子命令没有命令行级别的「关掉所有工具」
+      // 参数（工具/权限在 opencode 的配置文件里，改它等于改用户自己的环境，不做）。没有可靠参数
+      // 就不瞎猜：猜错会报未知选项、整次调用直接失败，比多给工具更糟。
       const a = ['run', '--dir', repo, '--format', 'json'];
       if (cfg.model) a.push('--model', cfg.model); // 形如 deepseek/deepseek-chat
       if (cfg.opencodeVariant) a.push('--variant', cfg.opencodeVariant);
@@ -310,9 +322,14 @@ const AGENTS = {
     bins: ['codex'],
     install: 'npm i -g @openai/codex',
     build(prompt, repo, cfg) {
+      // v0.5.x：codex 没有「一个工具都不给」的命令行开关（工具由 sandbox 档位与 config 决定）。
+      // noTools 时能确定做对的一件事是**把沙箱压到 read-only**：即便模型去调工具，也读不到写权限、
+      // 更动不了用户仓库。所以 noTools 对 codex 只是「降权」，不是真正停用工具 —— 需要严格
+      // 纯文本作答时请选 claude / csc（这两个能真的不放行任何工具）。
+      const sandbox = cfg.noTools ? 'read-only' : (cfg.codexSandbox || 'workspace-write');
       const a = [
         'exec', '-C', repo,
-        '-s', cfg.codexSandbox || 'workspace-write',
+        '-s', sandbox,
         '--skip-git-repo-check', '--ephemeral', '--json',
         '-c', `model_reasoning_effort="${cfg.codexReasoningEffort || 'low'}"`
       ];
@@ -355,7 +372,10 @@ const AGENTS = {
       const patchFile = dshModelPatch(cfg);
       if (patchFile) a.push('--patch', patchFile);
       a.push('--json');
-      a.push('--permission-mode', cfg.dshPermissionMode || 'read-only');
+      // v0.5.x：noTools 对 dsh 也只是「降权」—— headless profile 没有关闭工具的参数，
+      // 但权限档可以把一切写操作直接拒掉（read-only），所以这里强制压到 read-only。
+      // 要严格「一个工具都不给」，请选 claude 或 csc（这两条能真的不放行工具）。
+      a.push('--permission-mode', cfg.noTools ? 'read-only' : (cfg.dshPermissionMode || 'read-only'));
       a.push('--approval-policy', cfg.dshApprovalPolicy || 'never');
       a.push(...sessionArgs('dsh', cfg));
       a.push(prompt);
@@ -367,6 +387,7 @@ const AGENTS = {
       const pf = dshModelPatch(cfg);
       const withPatch = pf ? ['--patch', pf] : [];
       // 第 2 级：老版本不认权限参数 → 用 profile 自己的默认权限（可能 workspace-write + ask）
+      // 注意：这一级与下面两级都不带权限档，noTools 在它们身上不生效（只有第 1 级生效）。
       // 注意 --patch 仍要在 --json 之前（launcher 参数不能被 app 参数夹在中间）
       const mid = ['--profile', 'headless', ...withPatch, '--json', ...sessionArgs('dsh', cfg), prompt];
       // 第 3 级：连 --json 都不认（很早的版本）→ 纯文本 stdout，正文靠兜底解析接住

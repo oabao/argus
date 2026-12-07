@@ -877,19 +877,54 @@ function planInnerBatches(hunks, limit) {
 }
 
 // ---- §5 提示词（逐条落在这里，别只写在文档里） ----
-// v2.15.37：**工作区版本 ≠ 本次对比版本**。本地 agent 的工作目录是仓库当前 checkout
-// （可能是别的分支/tag），而 diff 来自另外两个 ref。实测（starrocks 32 文件 / 65 处改动）：
-// agent 去 Read/Grep 找不到片段里的代码，于是回一段「当前 HEAD 里搜不到这些符号」的解释，
-// 既不是 JSON、也把上下文都烧在探索上（每次 14~20 次工具调用，单次 30~117 秒）。
-// 统一加这条硬约束：只看给定片段、不用工具，既纠正错误结论，也把单次耗时压到 10 秒级。
-const NO_EXPLORE_NOTE =
-  '【工作区说明 —— 必须遵守】你的工作目录可能**不是**本次对比的版本（diff 来自另外两个分支）。\n' +
-  '不要读工作区文件、不要 Grep 代码里有没有这些符号、不要用任何工具：你读到的会是另一个版本，\n' +
-  '据此下结论会错。一切判断只依据我下面给你的片段；片段没写的就别断言。直接作答，不要解释过程。';
-const SKELETON_SYSTEM =
+//
+// v2.32：工作区**已经由 prepareAgentWorkspace 对齐到 target 提交**（本地仓库评审同样保证，
+// 见 runHandler），所以这条说明从「别读」改成「可以读，而且代码就在这」。
+//
+// 为什么曾经写「别读」（历史，别退回去）：v2.15.37 时本地 agent 的工作目录是仓库当前 checkout
+// （可能是别的分支/tag），而 diff 来自另外两个 ref。实测（starrocks 32 文件 / 65 处改动）agent
+// 去 Read/Grep 找不到片段里的代码，于是回一段「当前 HEAD 里搜不到这些符号」的解释，既不是 JSON、
+// 还把上下文烧在探索上（每次 14~20 次工具调用，单次 30~117 秒）。
+// 当时的处置是「不要用任何工具 + 桥接停用工具」—— 那是**绕开根因**：代价是 why / evidence
+// 这类本该有代码依据的字段，只能拿 diff 片段编。根因（工作区 ≠ target）现在修掉了，
+// 工具就该还给模型：能查证，才写得出可信的「为什么改这里 / 影响谁 / 有风险吗」。
+//
+// env = { dir, ref, aligned }：
+//   dir     agent 实际读的目录（payload.agentRepo，没有就是 repo）
+//   ref     本次对比的 target（写进说明里，让它知道自己在读哪个提交）
+//   aligned true=已对齐；false=平台没建出对齐的检出（必须诚实说「不保证是 target 版本」）；
+//           null/未传=这次压根没走本地 agent（模型直连，手上没有任何工具）
+function exploreNote(env) {
+  const e = env && typeof env === 'object' ? env : {};
+  const dir = String(e.dir == null ? '' : e.dir).trim();
+  const ref = String(e.ref == null ? '' : e.ref).trim();
+  const where = dir ? '（' + dir + '）' : '';
+  const which = ref || '本次对比的 target 提交';
+  if (e.aligned === false) {
+    return '【工作区说明 —— 必须遵守】你的工作目录' + where + '**不保证**是本次对比的版本（' + which + '）：\n' +
+      '平台想为它备一份对齐的临时检出但没成功，工作区可能停在别的分支。你可以用工具查证，\n' +
+      '但凡引用了片段之外的代码，必须给出「文件路径:行号」；查不到、或那几行不是你要找的代码，就不要下结论，\n' +
+      '宁可只依据我给的片段。只输出 JSON，不要解释你的探索过程。';
+  }
+  if (e.aligned == null) {
+    return '【工作区说明】你这次没有可用的工作目录（没有工具），一切判断只依据我下面给你的片段：\n' +
+      '片段没写的就不要断言，更不要编造文件路径与行号。只输出 JSON，不要解释过程。';
+  }
+  return '【工作区说明】你现在的工作目录' + where + '**就是**本次对比的 target 提交（' + which + '），\n' +
+    '不是别的分支，也不是用户随手打开的那份代码 —— 可以放心用 Read / Grep / Glob / git 查证。\n' +
+    '需要核实某个符号、调用方、配置项、依赖版本时**就去查**：不要只凭我给的 diff 片段猜，\n' +
+    '「为什么改这里 / 影响谁 / 有什么风险」这类结论必须有真实代码依据。\n' +
+    '凡是引用了片段之外的代码，结论里必须给出「文件路径:行号」；给不出行号的就不要写。\n' +
+    '仍然只输出 JSON，不要解释你的探索过程。';
+}
+
+// 三处 system 提示词 = 任务约束（_BASE）+ 工作区说明（exploreNote）。
+// 顺序固定：先立规矩，再交代「代码在哪、可以查」，最后才是任务规则（在后面各自拼接）。
+function systemOf(base, env) { return String(base) + '\n' + exploreNote(env); }
+
+const SKELETON_SYSTEM_BASE =
   '你是资深代码走读向导，负责把一次代码评审的改动排成「人类读代码的顺序」。\n' +
-  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。\n' +
-  NO_EXPLORE_NOTE;
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
 
 const SKELETON_RULES = [
   '1. order 必须包含我给的**每一个** hunkId，且只包含这些 id（漏一个都算失败）。',
@@ -939,10 +974,9 @@ const SKELETON_BATCH_SHAPE = '输出格式（严格 JSON）：\n{"order":["8位i
 // 骨架提示词里 knowledge 只是第 4 条规则，模型经常只排 order 就收工（实测 65 步 / 0 模块 / 0 知识点）。
 // 这里单独用**一次**便宜调用把「基础知识 + 模块划分」补上：不碰 order、不写节点文案。
 const PATCH_HUNK_MAX = 60;    // 补料最多列多少处改动（与骨架单批同量级，别把大 diff 整份塞进去）
-const PATCH_SYSTEM =
+const PATCH_SYSTEM_BASE =
   '你是资深代码走读向导。这次只需要补「读懂这次改动必须知道的基础知识」，以及（若缺）模块划分。\n' +
-  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。\n' +
-  NO_EXPLORE_NOTE;
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
 const PATCH_RULES = [
   '1. knowledge 给 3~4 条**读懂这次改动必须知道**的概念/组件/协议；不要写本次改动的实现理由（那是每个节点的 why），' +
     '也不要复述代码改了什么。',
@@ -957,10 +991,9 @@ const PATCH_SHAPE =
   '"arch":["仅组件类：分层，≤4 层"],"why":"≤80字","where":"路径:行","link":"官方文档 · 某节"}],\n' +
   ' "modules":[{"n":"模块名","summary":"完整句子"}]}';
 
-const MEAT_SYSTEM =
+const MEAT_SYSTEM_BASE =
   '你是资深代码走读向导，正在为「走读顺序」里的每一处改动写节点文案。\n' +
-  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。\n' +
-  NO_EXPLORE_NOTE;
+  '只输出 JSON，不要解释文字、不要 markdown 代码围栏；字段名必须与我要求的一致。';
 
 const MEAT_RULES = [
   '1. t 写「做了什么」（≤36 字），不要写「优化了代码」这种空话。',
@@ -1271,27 +1304,41 @@ function createJourney(deps) {
     } catch (e) { return false; }
   }
 
-  // v2.25：agent 到底该在哪个目录里读代码。
-  // 正常情况就是 payload.repo（本地仓库评审：工作区/临时检出由 runHandler 决定是否要备）；
-  // MR 模式下 runHandler 已经为该 MR 的 source 提交备好临时检出，把路径写在 payload.agentRepo，
-  // 这里优先用它 —— 否则 agent 会去读检出目录的默认分支，得出与用户眼前 diff 不一致的结论。
+  // v2.25 / v2.32：agent 到底该在哪个目录里读代码。
+  // runHandler 会先调 prepareAgentWorkspace 把「本次对比的 target 提交」备好 ——
+  // 一致就直接给用户工作区，不一致就建临时检出 —— 路径写在 payload.agentRepo，这里优先用它。
+  // v2.32 之前这里只对 MR 生效（本地仓库评审不准备检出），于是 agent 读的是用户当前工作区
+  // （可能是别的分支），Grep 出来的事实与用户眼前的 diff 不是同一版本。
   function agentRepoOf(payload) {
     const override = payload && payload.agentRepo ? String(payload.agentRepo) : '';
     return override || String((payload && payload.repo) || '');
   }
 
+  // 交给 exploreNote 的三件事（工作区在哪、对比的是哪个 ref、平台有没有真的对齐成功）。
+  // agentAligned 由 runHandler 写：true=已对齐（工作区本身就一致 / 已建临时检出），
+  // false=想对齐但没成功（只读仓库、磁盘、权限…），undefined=这次没走 agent 对齐流程。
+  function exploreEnv(payload) {
+    const p = payload || {};
+    const aligned = p.agentAligned === true ? true : (p.agentAligned === false ? false : null);
+    return { dir: agentRepoOf(p), ref: p.target || p.base || 'HEAD', aligned };
+  }
+  // 三处 system 提示词各自带上「你的工作区就是 target，可以放心查证」
+  const skeletonSystem = (payload) => systemOf(SKELETON_SYSTEM_BASE, exploreEnv(payload));
+  const meatSystem = (payload) => systemOf(MEAT_SYSTEM_BASE, exploreEnv(payload));
+  const patchSystem = (payload) => systemOf(PATCH_SYSTEM_BASE, exploreEnv(payload));
+
   // 一次结构化 JSON 调用：本地 agent 优先（能深读仓库），失败/未开启退回模型直连。
   // raw 一并带出：失败时要靠它区分「JSON 被截断」与「根本不是 JSON」，并且要能说明开头内容。
   async function askJson({ system, user, repoPath, filePath, ctx }) {
     if (agentReady()) {
+      // v2.32：**给工具**。工作区已由 prepareAgentWorkspace 对齐到本次对比的 target 提交
+      // （见 runHandler），所以 agent 读到的就是用户眼前这份代码 —— 工具是安全的，也是必要的：
+      // why / evidence 这些字段本来就该有真实代码依据。
+      // 历史：v2.31.3 在这里写死 noTools:true 来绕开「工作区可能是别的分支」这个根因，
+      // 结果旅程从 13~31 轮 / 180s 超时变成 1 轮 / 5s，但代价是**丧失事实能力**——
+      // 模型只能拿 diff 片段编「为什么改这里」。根因修掉后这条绕法必须撤掉。
       const r = await agent.agentExplain({
-        kind: 'journey', repoPath, filePath: filePath || '', header: '', diffText: user, question: system,
-        // v2.31.3：**不给工具**。走 journey 的 askJson 都是「照着我给的片段写文案/抽结构」，
-        // 三处 system 提示里都写了 NO_EXPLORE_NOTE（不要读文件、不要 Grep、不要用任何工具）。
-        // 但桥接原来一律给全套工具 → 模型看到能用就去用：实测 13~31 轮、50~200 秒，
-        // 而同样的任务不给工具只要 1 轮、5 秒。而且它读的工作区**不是本次对比的版本**，
-        // 读到的内容还会污染结论（这正是 NO_EXPLORE_NOTE 想防的）。
-        noTools: true
+        kind: 'journey', repoPath, filePath: filePath || '', header: '', diffText: user, question: system
       });
       const answer = String((r && r.answer) == null ? '' : r.answer);
       return { json: extractJson(answer), via: 'agent', model: r.agent || r.model || 'agent', raw: answer };
@@ -1410,7 +1457,7 @@ function createJourney(deps) {
       cacheBlock,
       SKELETON_SHAPE
     ].filter(Boolean).join('\n');
-    const r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
+    const r = await askJson({ system: skeletonSystem(payload), user, repoPath: agentRepoOf(payload), ctx });
     // 解析失败时把原因一并带出（旧版这里什么都不说，任务日志里只剩一句「逻辑顺序生成失败」）
     const bad = !r.json || typeof r.json !== 'object' || !Array.isArray(r.json.order);
     if (bad) {
@@ -1482,7 +1529,7 @@ function createJourney(deps) {
       let stage1Ok = false;
       let failReason = '';
       try {
-        r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
+        r = await askJson({ system: skeletonSystem(payload), user, repoPath: agentRepoOf(payload), ctx });
       } catch (e) {
         failReason = `调用失败（${reasonText(e.message)}）`;
         r = null;
@@ -1565,7 +1612,7 @@ function createJourney(deps) {
       let r = null;
       let batchErr = '';
       try {
-        r = await askJson({ system: SKELETON_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
+        r = await askJson({ system: skeletonSystem(payload), user, repoPath: agentRepoOf(payload), ctx });
       } catch (e) {
         r = null;
         batchErr = reasonText(e.message);
@@ -1588,10 +1635,10 @@ function createJourney(deps) {
       if (batchOrderOf(r).length < batch.length && !(ctx && ctx.isCanceled && ctx.isCanceled())) {
         try {
           const r2 = await askJson({
-            system: SKELETON_SYSTEM,
+            system: skeletonSystem(payload),
             user: user + '\n\n注意：只输出 JSON，形如 ' + SKELETON_BATCH_SHAPE.split('\n').pop() +
-              '。order 必须包含上面每一个 hunkId（共 ' + batch.length + ' 个），不要输出任何解释文字、' +
-              '不要读取或搜索工作区文件。',
+              '。order 必须包含上面每一个 hunkId（共 ' + batch.length + ' 个），不要输出任何解释文字。' +
+              '（可以查证代码，但查完请直接给 JSON，不要把探索过程写进回答。）',
             repoPath: agentRepoOf(payload), ctx
           });
           if (batchOrderOf(r2).length > batchOrderOf(r).length) { r = r2; batchErr = ''; }
@@ -1727,7 +1774,7 @@ function createJourney(deps) {
       ].filter(Boolean).join('\n');
       let r = null;
       try {
-        r = await askJson({ system: MEAT_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
+        r = await askJson({ system: meatSystem(payload), user, repoPath: agentRepoOf(payload), ctx });
       } catch (e) {
         if (ctx) ctx.report(`  ⚠ 第 ${bi + 1}/${total} 批生成失败（${reasonText(e.message)}），该批回退为 header 摘要`);
         continue;
@@ -1740,7 +1787,7 @@ function createJourney(deps) {
       if (!parsed || countNodes(parsed) < batch.length) {
         try {
           const r2 = await askJson({
-            system: MEAT_SYSTEM,
+            system: meatSystem(payload),
             user: user + '\n\n注意：上一次输出不是合法 JSON 或漏了部分 hunkId。请只输出一个 JSON 对象，本批每个 hunkId 都必须出现在 nodes 里，不要输出其他文字。',
             repoPath: agentRepoOf(payload), ctx
           });
@@ -1818,7 +1865,7 @@ function createJourney(deps) {
       '',
       PATCH_SHAPE
     ].filter(Boolean).join('\n');
-    const r = await askJson({ system: PATCH_SYSTEM, user, repoPath: agentRepoOf(payload), ctx });
+    const r = await askJson({ system: patchSystem(payload), user, repoPath: agentRepoOf(payload), ctx });
     const parsed = r.json;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { error: jsonReason(r.raw) };
@@ -2526,37 +2573,50 @@ function createJourney(deps) {
   }
 
   /**
-   * v2.25：MR 评审的旅程，agent 必须读「该 MR 的源码版本」。
+   * v2.32：**每一次**用本地 agent 读代码前，都要把工作区对齐到「本次对比的 target 提交」。
    *
-   * 为什么需要这一层：MR 的 repo 是服务端刚克隆下来的检出目录，工作区停在默认分支；
-   * 而这次要走读的改动在 source 分支上（`git diff target_branch...source_branch`）。
-   * 取 diff 是 ref 语义不受影响，但本地 agent 是按 cwd 读工作区的 —— 不给它备临时检出，
-   * 它读到的就是默认分支那份代码，「为什么现在读这里」会基于用户根本没在看的版本得出。
-   * 说明侧早就按同一口径修过（explainer.js v2.6.29），旅程这一层此前漏了。
+   * 为什么必须有这一层：取 diff 一直是 ref 语义（`git diff base...target`），但本地 agent 是
+   * 按 cwd 读工作区的 —— 用户当前检出可能是别的分支、也可能是脏的。不备检出，agent Grep 出来的
+   * 「事实」与用户眼前的 diff 不是同一版本：要么搜不到片段里的符号（回一段解释而不是 JSON），
+   * 要么搜到同名符号的旧实现，把 why 写成另一个版本的理由。
    *
-   * 边界（刻意收窄）：只有 payload.mr 存在（MR 任务）才做，本地仓库评审的行为一字不改。
-   * 建不出临时检出（只读仓库 / 磁盘 / 权限）时退回原目录，并把这一事实播报给用户 ——
-   * 宁可如实说「读的是工作区」，也不能让用户以为 agent 读了 MR 的版本。
+   * v2.25 只对 MR 任务做了这件事（`payload.mr` 存在才准备），本地仓库评审一字未改 ——
+   * 那正是漏根因的地方：本地仓库评审同样可能不在 target 上。现在口径与说明侧
+   * （explainer.js 的 isLocalRepo 判定）一致：只要有真实仓库路径（不是 gitlab-mr: 逻辑标识）
+   * 且有可用 agent，就准备。一致时零开销（直接用工作区），不一致时建临时检出，用完全部回收。
+   *
+   * 建不出临时检出（只读仓库 / 磁盘 / 权限）时退回原目录，并把这一事实播报给用户、
+   * 同时写进 payload.agentAligned=false（提示词据此说「不保证是 target 版本」）——
+   * 宁可如实说「读的是工作区」，也不能让用户以为 agent 读的是这个提交。
    */
   async function runHandler(job, ctx) {
     const payload = job.payload || {};
     const repo = String(payload.repo || '');
-    if (!payload.mr || !repo || !agentReady()) return runCore(job, ctx);
+    // v2.32：门槛从「只有 MR」放宽到「有真实本地仓库 + 有 agent」。
+    // `gitlab-mr:<pid>!<iid>` 是产物身份，不是路径，准备检出没有意义（说明侧同一口径）。
+    const isLocalRepo = !!(repo && !/^gitlab-mr:/.test(repo));
+    if (!isLocalRepo || !agentReady()) return runCore(job, ctx);
     let ws = null;
     try {
+      // ref 优先 target（对比的两个 ref 里 target 才是「读完之后的代码」）；
+      // 没有 target 时退回 base，再没有就 HEAD（等价于「工作区就是目标」）。
       ws = await worktree.prepareAgentWorkspace({
         repo, ref: payload.target || payload.base || 'HEAD', key: payload.key
       });
       if (ws.warning) ctx.report(`⚠ ${ws.warning}`);
       else if (ws.mode === 'worktree') {
-        ctx.report(`✓ 已把该 MR 的 ${String(payload.target || 'HEAD')} 提交检出到临时目录给 agent 读（不会动你的工作区）`);
+        ctx.report(`✓ 已把 ${String(payload.target || 'HEAD')} 提交检出到临时目录给 agent 读（不会动你的工作区）`);
       }
       payload.agentRepo = ws.dir || repo;
+      // 只认「真的在 target 上」的两种情况：本来就一致（already-exact）或刚建好并校验过提交的临时检出。
+      // 其余（preflight 失败 / 建不出来）都是「退回工作区」，提示词必须诚实降级成「不保证是 target」。
+      payload.agentAligned = !!(ws.mode === 'worktree' || ws.reason === 'already-exact');
       return await runCore(job, ctx);
     } finally {
       // 摘掉这个临时路径：它只在本次运行内有意义，留在 payload 里会把一个已删目录的绝对路径
       // 带进任务记录（队列若把 payload 落盘，用户/日志里看到的就是一个不存在的目录）。
       if (payload.agentRepo) delete payload.agentRepo;
+      if ('agentAligned' in payload) delete payload.agentAligned;
       if (ws) {
         // 释放失败不该把已经生成好的旅程判成失败（目录由 worktree.gc 兜底回收）
         try { await worktree.releaseAgentWorkspace(ws); } catch (e) { /* silent-ok: 临时目录回收失败不影响产物 */ }
@@ -2626,7 +2686,10 @@ module.exports = {
   KINDS, LEVELS, GAP_LINES, BATCH_SIZE, KNOWLEDGE_MAX, MODULE_MAX, MODULE_N_MAX,
   JOURNEY_VERSION, SKELETON_BATCH, SKELETON_BATCH_ENV, NOTE_MAX, PATCH_HUNK_MAX,
   SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS,
-  SKELETON_SYSTEM, SKELETON_RULES, SKELETON_SHAPE, MEAT_SYSTEM, MEAT_RULES, MEAT_SHAPE,
+  SKELETON_SYSTEM_BASE, SKELETON_RULES, SKELETON_SHAPE, MEAT_SYSTEM_BASE, MEAT_RULES, MEAT_SHAPE,
   SKELETON_FILE_RULES, SKELETON_FILE_SHAPE, SKELETON_BATCH_RULES, SKELETON_BATCH_SHAPE,
-  PATCH_SYSTEM, PATCH_RULES, PATCH_SHAPE
+  PATCH_SYSTEM_BASE, PATCH_RULES, PATCH_SHAPE,
+  // v2.32：三处 system 提示词改成「任务约束 + 工作区说明」的拼接形态 —— 工作区说明里要写进
+  // target 与 agent 实际读的目录，不能是写死占位符的常量。纯函数，便于单测直接断言文案。
+  exploreNote, systemOf
 };

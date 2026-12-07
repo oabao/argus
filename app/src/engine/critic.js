@@ -65,7 +65,11 @@ function createCritic(deps) {
           header: header || '', diffText: String(diffText || '').slice(0, 6000),
           question: CRITIC_SYSTEM + '\n\n' + user,
           sessionKey: String(repo || '') + '|critic',  // v2.12.0：会话复用（同一仓库审稿复用上下文）
-          sessionReuse: sessionReuse === true
+          sessionReuse: sessionReuse === true,
+          // v2.32：审稿是**纯文本任务** —— 审的是「这段说明有没有机械复述 / 空话 / 缺事实」，
+          // 依据是给定的 diff 片段与说明正文，不需要去读仓库。给工具会让它自己去翻代码
+          // 找证据来替说明辩护，审稿就失效了。真正需要读仓库的是下面的 rewriteOne（kind:'hunk'）。
+          noTools: true
         });
         const p0 = extractJson(r.answer);
         if (p0) { text = r.answer; by = 'agent:' + (r.agent || 'agent'); }

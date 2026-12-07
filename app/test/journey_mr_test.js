@@ -16,7 +16,8 @@
 //   M2 MR 任务：agent 读的目录里确实有源分支才有的内容（不是只有 main 的旧代码）
 //   M3 临时检出用完即回收（不留目录）
 //   M4 用户工作区一个字都没动（检出目录仍停在默认分支、文件内容未变）
-//   M5 非 MR（本地仓库评审）行为不变：agent 读的就是 payload.repo，不额外建检出
+//   M5 非 MR（本地仓库评审）同样保证版本正确（v2.32）：工作区等于 target 就直接用；
+//      不等于 target 就建临时检出给 agent，用完回收，用户工作区不动
 //
 // 用法：node app/test/journey_mr_test.js
 'use strict';
@@ -75,7 +76,12 @@ function recordingAgent(sink) {
     agentConfig: () => ({ enabled: true }),
     agentExplain: async (o) => {
       const dir = String((o && o.repoPath) || '');
-      sink.push(snap(dir));
+      // v2.32：把「发给 agent 的提示词」与「有没有被停用工具」一并留证 ——
+      // 这两件事决定了 agent 到底能不能取证（见 M8）。
+      const rec = snap(dir);
+      rec.question = String((o && (o.question || '')) || '');
+      rec.noTools = (o && o.noTools) === true;
+      sink.push(rec);
       return { answer: '', agent: 'fake-agent' };
     }
   };
@@ -143,19 +149,76 @@ async function runOnce(payload, sink) {
     });
   } finally { repo.rm(); }
 
-  // ---------------- M5：本地仓库评审不受影响 ----------------
-  console.log('\n-- M5 本地仓库评审：行为不变（agent 读的就是这个仓库） --');
+  // ---------------- M5：本地仓库评审同样要对齐到 target（v2.32） ----------------
+  // 历史（这条用例原来断言的是旧行为）：v2.25 只给 MR 任务备了检出，本地仓库评审的 agent 读的是
+  // 「用户当前工作区」—— 工作区可能停在别的分支，于是 Grep 出来的事实与用户眼前的 diff 不是
+  // 同一版本。那正是本次修的根因，所以这里的断言反过来：两条路都必须落在 target 上。
+  //   ① 工作区本来就等于 target → 直接用工作区（零开销，不建临时检出）
+  //   ② 工作区不在 target → 建临时检出给 agent；用完回收，用户工作区一个字不动
+  console.log('\n-- M5 本地仓库评审：agent 读的也必须是 target 提交 --');
   const repo2 = makeRepo();
   try {
-    const sink = [];
-    await runOnce({
-      repo: repo2.dir, base: 'main', target: 'feature', key: 'j'.repeat(16)
-    }, sink);
-    await ok('M5 本地仓库评审时 agent 读的就是该仓库本身（不额外建临时检出）', () => {
-      assert.ok(sink.length > 0, 'agent 一次都没被调用');
-      for (const d of new Set(sink.map(s => s.dir))) assert.strictEqual(d, repo2.dir, '本地仓库评审被改成了别的目录：' + d);
+    const featureCommit = repo2.git('rev-parse', 'feature^{commit}');
+    const mainCommit = repo2.git('rev-parse', 'main^{commit}');
+
+    // ① 工作区就在 target 上
+    repo2.git('checkout', '-q', 'feature');
+    const sinkSame = [];
+    await runOnce({ repo: repo2.dir, base: 'main', target: 'feature', key: 'j'.repeat(16) }, sinkSame);
+    await ok('M5a 工作区就在 target 上 → agent 直接用该工作区（不额外建临时检出）', () => {
+      assert.ok(sinkSame.length > 0, 'agent 一次都没被调用');
+      for (const s of sinkSame) {
+        assert.strictEqual(s.dir, repo2.dir, '工作区已经一致却又换了目录：' + s.dir);
+        assert.strictEqual(s.head, featureCommit, 'agent 读的提交不是 target：' + s.head);
+      }
+    });
+
+    // ② 工作区不在 target 上（停在 main）→ 必须建临时检出
+    repo2.git('checkout', '-q', 'main');
+    const sinkDrift = [];
+    await runOnce({ repo: repo2.dir, base: 'main', target: 'feature', key: 'd'.repeat(16) }, sinkDrift);
+    const driftDirs = [...new Set(sinkDrift.map(s => s.dir).filter(Boolean))];
+    const driftSeen = sinkDrift.find(s => s.dir) || { dir: '', head: '', text: '' };
+    await ok('M5b 工作区不在 target 上 → agent 读到的是 target 提交的临时检出（不是本地 main）', () => {
+      assert.ok(sinkDrift.length > 0, 'agent 一次都没被调用');
+      assert.strictEqual(driftDirs.length, 1, 'agent 被指到了多个目录：' + driftDirs.join(' , '));
+      assert.notStrictEqual(driftSeen.dir, repo2.dir,
+        '本地仓库评审仍把 agent 指到用户工作区（工作区停在 main，读到的不是 target）');
+      assert.strictEqual(driftSeen.head, featureCommit,
+        'agent 读的提交不是 target（' + driftSeen.head + ' ≠ ' + featureCommit + '）');
+      assert.ok(driftSeen.text.includes('MR 里新加的注释'), '读到的文件里没有 target 才有的内容：' + driftSeen.text.replace(/\n/g, '\\n'));
+    });
+
+    await ok('M5c 临时检出用完即回收，且用户工作区一个字没动（仍停在 main）', () => {
+      for (const d of driftDirs) assert.ok(!fs.existsSync(d), '临时检出没被清理：' + d);
+      assert.strictEqual(repo2.git('rev-parse', 'HEAD'), mainCommit, '用户工作区被切了分支');
+      const text = fs.readFileSync(path.join(repo2.dir, 'app.js'), 'utf8');
+      assert.ok(!text.includes('MR 里新加的注释'), '用户工作区文件被改了：' + text.replace(/\n/g, '\\n'));
+      assert.strictEqual(repo2.git('status', '--porcelain'), '', '用户工作区变脏了');
     });
   } finally { repo2.rm(); }
+
+  // ---------------- M8：提示词必须「允许取证」，且不许再停用工具（v2.32） ----------------
+  // 根因修好之后，「别用工具」这条绕法必须撤掉：why / evidence 这类字段本来就该有代码依据。
+  // 这条用例同时钉两件事：① system 提示词里明确告诉 agent「工作区就是 target，可以查证」；
+  // ② askJson 不再传 noTools（否则工具给了也没给）。
+  const repo5 = makeRepo();
+  try {
+    repo5.git('checkout', '-q', 'main');           // 工作区不在 target → 走临时检出这条路
+    const sink5 = [];
+    await runOnce({ repo: repo5.dir, base: 'main', target: 'feature', key: 'p'.repeat(16) }, sink5);
+    await ok('M8 提示词写明「工作区就是 target，可以查证」，且不再给 agent 停用工具', () => {
+      assert.ok(sink5.length > 0, 'agent 一次都没被调用');
+      for (const s of sink5) {
+        assert.ok(/就是/.test(s.question) && s.question.includes('feature'),
+          '提示词没有说明「当前工作目录就是 target（feature）」：' + s.question.slice(0, 200));
+        assert.ok(!/不要用任何工具|不要读取或搜索工作区文件/.test(s.question),
+          '提示词仍在禁止取证（那是绕开根因的旧约束）：' + s.question.slice(0, 200));
+        assert.ok(/文件路径:行号/.test(s.question), '提示词应要求引用片段外的代码给出「文件路径:行号」');
+        assert.strictEqual(s.noTools, false, '旅程的 askJson 又变成不给工具了（会丧失事实能力）');
+      }
+    });
+  } finally { repo5.rm(); }
 
   // ---------------- M6 / M7：新建产物的身份 ----------------
   // 场景：这个 MR 还没有产物（外部 API / MCP 先跑旅程）→ 新建的产物必须挂在 MR 逻辑标识下，
