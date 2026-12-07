@@ -68,7 +68,7 @@ function createCritic(deps) {
           sessionReuse: sessionReuse === true,
           // v2.32：审稿是**纯文本任务** —— 审的是「这段说明有没有机械复述 / 空话 / 缺事实」，
           // 依据是给定的 diff 片段与说明正文，不需要去读仓库。给工具会让它自己去翻代码
-          // 找证据来替说明辩护，审稿就失效了。真正需要读仓库的是下面的 rewriteOne（kind:'hunk'）。
+          // 找证据来替说明辩护，审稿就失效了。真正需要读仓库的是下面的 rewriteOne（按审稿意见重写）。
           noTools: true
         });
         const p0 = extractJson(r.answer);
