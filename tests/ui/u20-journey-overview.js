@@ -34,15 +34,43 @@ function buildStore() {
   add('c1', 'conf/app.yaml', '配置项');
   add('t1', 'test/reader_test.js', '测试');
   add('t2', 'test/reader_test.js', '测试');
+  // v2.29：假产物必须带 attention —— 真实产物里 evaluateModule 在**生成期**算好并落盘，
+  // 不带这个字段的假产物只能测到「未评估」，测不到新功能的渲染。
+  // 同时给「高」和「低」两种等级，覆盖颜色/徽标/依据两条分支。
+  const att = (level, o) => Object.assign({
+    version: 1, level, levelText: { high: '高关注', mid: '中关注', low: '低关注' }[level],
+    volume: { score: 2, files: 1, hunks: 2, codeLines: 60, detail: { vF: 1, vH: 1, vL: 1 } },
+    impact: { score: 1, why: 'production', text: '有正式代码改动', evidence: [] },
+    complexity: { score: 0, why: 'none', text: '未检出并发、锁、模板特化、递归等复杂结构；单个改动最大 30 行', evidence: [] },
+    evidence: { globalDefault: [], contract: [], core: [], complex: [] },
+  }, o);
   const journey = {
     v: 1, at: new Date().toISOString(), mode: 'model', model: 'demo',
     order, nodes, edges: {},
     modules: [
-      { n: '读取入口', summary: '新增按段读取参数透传，保持旧调用方行为不变。' },
-      { n: '列读取扩展', summary: '把整列读取改成按段读取，减少无效 IO。' },
-      { n: '存储适配', summary: '把按段读取落到实际 IO 缓冲。' },
-      { n: '配置项', summary: '新增段大小配置。' },
-      { n: '测试', summary: '补测试覆盖读取边界。' }
+      { n: '读取入口', summary: '新增按段读取参数透传，保持旧调用方行为不变。', attention: att('mid') },
+      { n: '列读取扩展', summary: '把整列读取改成按段读取，减少无效 IO。', attention: att('mid') },
+      { n: '存储适配', summary: '把按段读取落到实际 IO 缓冲。', attention: att('mid') },
+      // 配置项：改全局默认值 → 高关注（哪怕行数很少）
+      {
+        n: '配置项', summary: '新增段大小配置。',
+        attention: att('high', {
+          volume: { score: 1, files: 1, hunks: 1, codeLines: 8, detail: { vF: 1, vH: 1, vL: 1 } },
+          impact: { score: 3, why: 'global', text: '改了全局默认值或配置项', evidence: [] },
+          evidence: {
+            globalDefault: [{ file: 'conf/app.yaml', header: '@@ -1 +1 @@', line: 'segment_size: 4096' }],
+            contract: [], core: [], complex: [],
+          },
+        }),
+      },
+      // 测试：纯测试且无影响面 → 低关注（降档规则）
+      {
+        n: '测试', summary: '补测试覆盖读取边界。',
+        attention: att('low', {
+          volume: { score: 2, files: 1, hunks: 2, codeLines: 45, detail: { vF: 1, vH: 1, vL: 1 } },
+          impact: { score: 0, why: 'none', text: '仅发现测试 / 文档 / 构建类改动，未检出公共接口、重点链路或全局默认值变化', evidence: [] },
+        }),
+      }
     ],
     knowledge: [],
     stats: { hunks: order.length, modules: 5, knowledge: 0, coversAll: true, patched: 0, degraded: null, note: '' }
@@ -141,8 +169,12 @@ function buildStore() {
     await page.locator('#navBody .cell').first().click();
     await sleep(200);
     const modView = (await page.locator('#center').innerText()).replace(/\s+/g, ' ');
-    await R.checkAsync('O15i 点模块后中央换成该模块的详情（含走读步骤与风险依据）',
-      /走读步骤/.test(modView) && /风险等级判定依据/.test(modView), modView.slice(0, 160));
+    // v2.29：措辞从「风险依据」改为「关注等级 + 三段依据」。
+    // 断言跟着用户看到的文案走（写用户期望，不写实现产物）：
+    // 模块详情里必须有走读步骤、关注等级标题、以及三维依据里至少两段（改动量必在）。
+    await R.checkAsync('O15i 点模块后中央换成该模块的详情（含走读步骤与关注依据）',
+      /走读步骤/.test(modView) && /关注等级/.test(modView) && /改动量/.test(modView) &&
+      (/影响面/.test(modView) || /复杂度/.test(modView)), modView.slice(0, 160));
     // 走读步骤必须是**真实节点**的标题与文件位置（节点没透传时这里会退化成「无标题」）
     await R.checkAsync('O15i2 走读步骤列出真实的改动标题与文件位置（不是占位文字）',
       /第 [a-z0-9]+ 处/.test(modView) && /src\/|conf\/|test\//.test(modView) && !/无标题/.test(modView),
@@ -248,6 +280,80 @@ function buildStore() {
     await page.click('#btnTheme');
 
     await R.checkAsync('页面运行期间没有 JS 报错', errs.length === 0, errs.join(' | '));
+
+    // ===== v2.29：模块关注度评估（docs/模块关注度评估标准.md）=====
+    await page.keyboard.press('Escape');
+    await sleep(200);
+    {
+      // AT1：导航卡上必须是「高关注 / 中关注 / 低关注」，不能出现旧的「风险」字样
+      const navText = (await page.locator('#navBody').innerText()).replace(/\s+/g, ' ');
+      const pills = await page.$$eval('#navBody .att-pill', els => els.map(e => e.textContent.trim()));
+      await R.checkAsync('AT1 导航卡用「关注等级」而不是「风险」（同一模块全站一个口径）',
+        pills.length > 0 && pills.every(t => /关注$/.test(t)) && !/高风险|中风险|低风险/.test(navText),
+        JSON.stringify(pills));
+      // AT2：纯测试模块必须判「低关注」—— 降档规则在界面上也要真的生效
+      await R.checkAsync('AT2 纯测试模块在界面上显示低关注（不是中/高）',
+        pills.includes('低关注') && !pills.every(t => t === '高关注'), JSON.stringify(pills));
+
+      // AT3：点「配置项」模块 → 中央区必须是高关注 + 三维依据 + 命中的原始代码行
+      await page.evaluate(() => {
+        const el = [...document.querySelectorAll('#navBody [data-mod]')]
+          .find(e => e.textContent.includes('配置项'));
+        if (el) el.click();
+      });
+      await sleep(400);
+      const detail = await page.evaluate(() => {
+        const box = document.querySelector('#center .att-box');
+        if (!box) return null;
+        return {
+          cls: box.className,
+          badge: (box.querySelector('.att-badge') || {}).textContent || '',
+          facts: [...box.querySelectorAll('.att-facts li')].map(x => x.textContent.trim()),
+          code: [...box.querySelectorAll('.att-pre')].map(x => x.textContent.replace(/\s+/g, ' ').trim()),
+        };
+      });
+      await R.checkAsync('AT3 改全局默认值的模块显示高关注（8 行也判高）',
+        !!detail && detail.cls.includes('att-high') && detail.badge === '高关注',
+        JSON.stringify(detail && { cls: detail.cls, badge: detail.badge }));
+      await R.checkAsync('AT4 三段依据齐全（改动量 / 影响面 / 复杂度）',
+        !!detail && detail.facts.length === 3 &&
+        /改动量/.test(detail.facts[0]) && /影响面/.test(detail.facts[1]) && /复杂度/.test(detail.facts[2]),
+        JSON.stringify(detail && detail.facts));
+      // AT5：判高的理由必须能核对到**原始代码行**，否则又是空话
+      await R.checkAsync('AT5 给得出命中的原始代码行（可核对凭什么）',
+        !!detail && detail.code.some(c => /segment_size/.test(c)),
+        JSON.stringify(detail && detail.code));
+
+      // AT6：问号浮层要能打开，且完整留在视口内（曾实测被右侧裁掉）
+      const tip = await page.evaluate(() => {
+        const h = document.querySelector('#center .att-help');
+        if (!h) return null;
+        h.focus();
+        return new Promise(r => setTimeout(() => {
+          const t = h.querySelector('.att-tip');
+          const rect = t.getBoundingClientRect();
+          const cs = getComputedStyle(t);
+          r({
+            opacity: cs.opacity,
+            left: Math.round(rect.left), right: Math.round(rect.right),
+            top: Math.round(rect.top), bottom: Math.round(rect.bottom),
+            vw: window.innerWidth, vh: window.innerHeight,
+            text: t.textContent.replace(/\s+/g, ' ').trim(),
+          });
+        }, 300));
+      });
+      await R.checkAsync('AT6 点问号能看到评级标准，且浮层完整留在视口内',
+        !!tip && tip.opacity === '1' &&
+        tip.left >= 0 && tip.right <= tip.vw && tip.top >= 0 && tip.bottom <= tip.vh &&
+        /改动量/.test(tip.text) && /影响面/.test(tip.text) && /复杂度/.test(tip.text),
+        JSON.stringify(tip && { op: tip.opacity, box: [tip.left, tip.top, tip.right, tip.bottom], vw: tip.vw, vh: tip.vh }));
+      await page.evaluate(() => { const h = document.querySelector('#center .att-help'); if (h) h.blur(); });
+
+      // 注：不单写「窄屏钳制」断言。证据栏在 ≤1100px 时整块 display:none，而 >1100px 时
+      // placeAttTip 的默认算法（右对齐问号、向左展开）算出的位置本来就在视口内，
+      // 钳制只是理论兜底 —— 实测在 1180px 下浮层 x∈[634,974]（vw=1180），
+      // 去掉钳制这条断言也不会红，属于养假通过，故不写。
+    }
 
     // v2.28：走读步骤「点击定位到 Diff」必须真的能跳。
     // 用户报障：标题写着能定位，点了啥反应都没有。
