@@ -119,7 +119,13 @@ function normalizeModules(journey) {
       summary: String(m.summary || m.desc || ''),
       hunks: hs, nodes,
       // v2.29：把生成时算好的关注度评估带下来（这里重建对象，不显式搬就会丢）
-      attention: m.attention || null
+      attention: m.attention || null,
+      // v2.30.3：**来源也必须搬下来**。这里是「重建对象」，只搬 attention 会把
+      // source/auto 丢掉，下游 `source: m.rule ? 'rule' : 'model'` 于是恒为 'model' ——
+      // 按目录归集的兜底模块在总览里被标成「模型划分」，用户看到的是一句谎话。
+      // （与 v2.29 的 attention 丢失是同一类错误：buildModule 重建时挑字段，挑漏了。）
+      rule: m.source === 'rule' || !!m.auto,
+      auto: !!m.auto
     }));
   }
 

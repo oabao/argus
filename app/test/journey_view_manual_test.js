@@ -284,5 +284,24 @@ ok('M8 validManualOrder 只接受「同一批 id 的排列」', () => {
   assert.strictEqual(V.validManualOrder({ manual: { order: base } }, []), null);
 });
 
+// v2.30.3：模块的「来源」必须透传 —— 按目录归集的兜底模块不能标成「模型划分」。
+// 这是 buildModule 重建对象时挑字段挑漏的老毛病（v2.29 的 attention 也是这么丢的）。
+ok('M9 兜底模块的 source/auto 透传到 view（不能谎称「模型划分」）', () => {
+  const j = {
+    order: ['a', 'b'],
+    nodes: { a: { t: 'x', m: 'fe', f: 'fe/src/A.java' }, b: { t: 'y', m: 'fe', f: 'fe/src/B.java' } },
+    modules: [
+      { n: 'fe', source: 'rule', auto: true, hunks: ['a', 'b'], summary: 'fe：按目录归集的 2 处改动。' },
+      { n: '语义模块', source: 'model', hunks: [], summary: '模型给的。' }
+    ],
+    edges: {}, knowledge: [], stats: {}
+  };
+  const v = V.buildView(j, {}, {});
+  const fe = (v.modules || []).find(m => m.name === 'fe');
+  assert.ok(fe, '兜底模块 fe 应该在 view.modules 里');
+  assert.strictEqual(fe.source, 'rule', '兜底模块的来源必须是 rule（界面才会显示「按目录聚合」）');
+  assert.strictEqual(fe.auto, true, '兜底模块必须带 auto 标记');
+});
+
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
 process.exit(fail ? 1 : 0);
