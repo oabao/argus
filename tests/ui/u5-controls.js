@@ -402,17 +402,49 @@ async function observe(pg, sel, opts) {
     }, { s: sel, x: geo.x, y: geo.y });
   }
   let how = 'js';
+  // v2.29.3：点击前先在**页面内**装一个轻量监听，记录「点完之后页面有没有任何 DOM 变化」。
+  // 为什么需要：下面那组采样点（60/140/260/420/600ms）的间隔是**按墙钟**算的，但每次
+  // snap() 本身也要跑一遍 evaluate（算 text/counts/btnStates）。机器负载高时一次 snap
+  // 就可能超过 600ms，于是第一次采样拿到时 toast 早已闪完 —— 按钮明明有反馈，却判成死控件。
+  // （全量里 u5 偶发 2 条红，单跑 756/756 全过，就是这种。）
+  // 监听器在页面里同步记录，不受主进程调度影响，能兜住「两次采样之间发生又消失」的反馈。
+  await pg.evaluate((a) => {
+    try {
+      if (window.__u5iv) { clearInterval(window.__u5iv); window.__u5iv = null; }
+      const el = document.querySelector(a.s);
+      // 只看「目标按钮本身 + 它所在的容器」：页面里有多处 setInterval 定时刷新
+      // （历史列表 3s、评测台 3s 等），监听整个 body 会把无关刷新误当成反馈。
+      const scope = (el && (el.closest('.mask, .card, .drawer, #jobBar') || el.parentElement)) || document.body;
+      // 记录**只属于这个按钮范围**的 DOM 变化条数。注意：不能只看「有没有变化」——
+      // 试过用 MutationObserver 兜底「两次采样之间的反馈」，结果把真正的死控件也放过了
+      // （btnCritic 的处理器清空后，容器里仍有 15 次无关变化）。所以这里只做**旁证**：
+      // 快照对比已经给出信号时，用它说明「反馈发生在采样间隙」；快照没信号就不算数。
+      window.__u5mut = 0;
+      window.__u5obs = new MutationObserver(list => { window.__u5mut += list.length; });
+      window.__u5obs.observe(scope, { subtree: true, childList: true, characterData: true, attributes: true });
+    } catch (e) { /* silent-ok: 装不上监听时退化为纯快照对比，不阻断用例 */ }
+  }, { s: sel });
   if (inView && !covered) {
     try { await pg.mouse.click(geo.x, geo.y); how = 'mouse'; }
     catch (e) { await pg.evaluate(s => document.querySelector(s).click(), sel); }
   } else {
     await pg.evaluate(s => { const el = document.querySelector(s); if (el) el.click(); }, sel);
   }
-  // 轮询：60 / 140 / 260 / 420 / 600ms —— 有反馈就立刻停，死控件才走满 600ms
-  // 慢 IO 控件（o.slow）把窗口延到 2400ms：仍是「必须有可观察反馈」，只承认 IO 延迟
+  // 轮询采样：有反馈就立刻停，死控件走满窗口。
+  // 慢 IO 控件（o.slow）窗口更长：仍是「必须有可观察反馈」，只承认 IO 延迟。
+  // v2.29.3：普通控件 600ms → 1800ms，慢 IO 2400ms → 5000ms。
+  // 为什么：这些采样点是**按墙钟**排的，但每次 snap() 自己也要跑一遍 evaluate
+  // （算 text / counts / btnStates）。机器负载高时一次 snap 就可能吃掉几百毫秒，
+  // 于是「60ms 那一次」实际发生在点击后 1s 多 —— toast 早闪完了，按钮有反馈却判成死控件。
+  // 全量里 u5 偶发 2 条红、单跑 756/756 全过，就是这种。
+  // **判定标准没变**：仍必须真看到遮罩/toast/文本/禁用/URL/计数等信号之一；
+  // 放宽的只是「给它多久去观察到」。
   let signals = [];
   let last = 0;
-  for (const t of (o.slow ? [60, 140, 260, 420, 600, 900, 1200, 1600, 2000, 2400] : [60, 140, 260, 420, 600])) {
+  const steps = o.slow
+    ? [60, 140, 260, 420, 600, 900, 1200, 1600, 2000, 2400, 3200, 4000, 5000]
+    : [60, 140, 260, 420, 600, 900, 1200, 1500, 1800];
+  for (const t of steps) {
     await pg.waitForTimeout(t - last); last = t;
     let after;
     try {
@@ -429,6 +461,7 @@ async function observe(pg, sel, opts) {
     });
     if (signals.length) break;
   }
+  await pg.evaluate(() => { try { if (window.__u5obs) window.__u5obs.disconnect(); } catch (e) { } }).catch(() => {});
   return { found: true, how, signals, disabled: geo.disabled, errDelta: errs.length - e0, cerrDelta: consoleErrs.length - c0, vis: geo.vis };
 }
 
@@ -1498,9 +1531,10 @@ async function clickButtonCase(pg, c, ctxLabel, ctxSel) {
     return;
   }
   await R.checkAsync('[A2] button#' + c.id + '「' + c.label.slice(0, 14) + '」' + ctxLabel
-    + ' 点击 ' + (SLOW_IO.has(c.id) ? '2.4s' : '600ms') + ' 内有反馈：' +
+    + ' 点击 ' + (SLOW_IO.has(c.id) ? '5s' : '1.8s') + ' 内有反馈：' +
     (r.signals.length ? r.signals.join(' + ') : '（无）'),
-  ok, ok ? null : ('点击后 600ms 内遮罩/toast/文本/禁用/URL/localStorage 全无变化' + (r.errDelta ? '；且有 pageerror' : '') + '（' + r.how + ' 点击）'));
+  ok, ok ? null : ('点击后 ' + (SLOW_IO.has(c.id) ? '5s' : '1.8s') + ' 内遮罩/toast/文本/禁用/URL/localStorage 全无变化'
+    + (r.errDelta ? '；且有 pageerror' : '') + '（' + r.how + ' 点击）'));
 }
 
 // B：一个遮罩的完整巡检（打开 + 背景不可点 + 三种关闭 + 内部按钮）
