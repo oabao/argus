@@ -81,7 +81,20 @@ R.begin();
       await page.waitForSelector('#baseBranch', { state: 'visible', timeout: 10000 });
       await page.fill('#baseBranch', 'main');
       await page.fill('#targetBranch', target);
+      // v2.29 修：原来只等「文件树里有 ≥1 个文件」—— 切分支的瞬间文件树里还是**上一个分支**的
+      // 文件，条件立刻满足，于是 A1/B1/C1 读到的仍是旧分支的草稿（实测偶发 4 条红）。
+      // 现在改为等**这一发 /api/diff 的响应回来**并核对 target —— 只有响应到了，
+      // 服务端才真正用新分支算出 diff，页面才会换上新的 key/草稿。
+      // （不用 window.state：它在 app.js 的 IIFE 里，页面外取不到。）
+      const respP = page.waitForResponse(r => {
+        if (!/\/api\/diff$/.test(new URL(r.url()).pathname)) return false;
+        try {
+          const b = JSON.parse(r.request().postData() || '{}');
+          return b && b.target === target && b.base === 'main';
+        } catch (e) { return false; }
+      }, { timeout: 20000 });
       await page.click('#btnDiff');
+      await respP;
       await page.waitForFunction(() => document.querySelectorAll('#fileTree .titem.file').length >= 1, null, { timeout: 20000 });
       await page.waitForTimeout(500);
     };
