@@ -548,6 +548,13 @@ function renderQuality() {
     { k: '有标题', v: q.namedText, cls: q.named === q.total ? 'good' : 'warn', tip: '可以定位、可以在列表里看到' },
     { k: '有导语', v: q.whyText, cls: q.why === q.total ? 'good' : '', tip: '一句话说明「为什么先看这里」' },
     { k: '排序来源', v: q.modeText, cls: q.mode === 'rule' ? 'warn' : 'good', tip: '顺序由谁产生' },
+    // v2.30（一致性修复）：人工顺序生效时单列一格说明。
+    // 「排序来源」说的是 AI / 模型 / 规则兜底（生成侧口径），说不清「用户改过」，
+    // 用户看到顺序和自己拖的不一样时会以为 bug —— 这格就是那句话的出处。
+    ...(V.orderSource === 'manual'
+      ? [{ k: '当前顺序', v: '你调整过的顺序', cls: 'good',
+        tip: '与抽屉里的走读顺序一致（journey.manual）' + (V.manualAt ? '，调整于 ' + String(V.manualAt).replace('T', ' ').slice(0, 16) : '') }]
+      : []),
     { k: '规则兜底', v: q.ruleText, cls: q.ruleCount > 0 ? 'warn' : 'good', tip: '这些处按目录与文件位置排序' },
     { k: '降级', v: q.degradedText, cls: q.degraded ? 'warn' : 'good', tip: '降级原因（有值说明某个阶段退化）' },
     // v2.24（设计 §5.3 / §9.3）：六类细分降级与整体完成率。
@@ -680,7 +687,7 @@ function modulesPageHtml() {
   }).join('');
   return `<div class="doc">
     <h2>模块清单</h2>
-    <div class="sub">${V.modules.length} 个模块 · ${V.total} 处改动 · 顺序由依赖决定：先看谁的改动是后面改动的输入。</div>
+    <div class="sub">${V.modules.length} 个模块 · ${V.total} 处改动 · ${orderHint()}</div>
     <div class="sec">${groups}</div>
     <div class="ballast">点任一模块可看它的走读步骤与关注依据；想看「这次改动解决什么问题、影响面在哪」请回「总览」。</div>
   </div>`;
@@ -816,7 +823,7 @@ function overviewHtml() {
     <!-- ===== 第三屏：按顺序读这些模块 ===== -->
     <div class="sec" id="sec-modules">
       <h3>按顺序读这些模块 · 卡片写的是「改了什么」，模块名只是定位</h3>
-      <p class="sub2">顺序由依赖决定：先看谁的改动是后面改动的输入。</p>
+      <p class="sub2">${orderHint()}</p>
       ${V.roles.map(g => {
         const shown = state.mode === 'quick' && g.role === 'support' ? g.modules.slice(0, 3) : g.modules;
         return `<div class="role-group">
@@ -854,6 +861,20 @@ function overviewHtml() {
 function startName() {
   const m = V.modules.find(x => x.id === V.start);
   return m ? m.name : '第一个模块';
+}
+
+// v2.30（一致性修复）：人工顺序生效时必须**显式说明**。
+// 背景：用户把抽屉里的走读顺序拖过之后，总览页原来只读 journey.order（AI 顺序），
+// 于是同一个 MR 在抽屉里是人工顺序、在总览里是 AI 顺序，两边显示两条不同的走读路径。
+// 现在引擎（journeyView.nodesOf）与抽屉读同一份 journey.manual.order，
+// 文案就不能再说「顺序由依赖决定」—— 那会让用户以为自己的调整被 AI 覆盖了。
+function orderHint() {
+  if (V.orderSource === 'manual') {
+    const at = V.manualAt ? String(V.manualAt).replace('T', ' ').slice(0, 16) : '';
+    return '顺序是你在抽屉里调整过的（不是 AI 推荐顺序），从第 1 位往下读即可'
+      + (at ? '（调整于 ' + at + '）' : '') + '。';
+  }
+  return '顺序由依赖决定：先看谁的改动是后面改动的输入。';
 }
 
 function bindOverview() {

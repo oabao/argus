@@ -26,11 +26,62 @@ const P = require('./journeyPipeline');
 // 节点里出现的模块名（normalizeJourney 已保证每个节点都有 m，缺省是「未归类」）
 const ORPHAN_NAME = '未归类';
 
+/**
+ * 人造顺序（journey.manual.order）是不是 AI 顺序的一个**合法排列**。
+ *
+ * 为什么要校验、而且要比 app.js 更严：
+ *   抽屉（app/public/app.js 的 jrApply）只比了长度；但长度相同不足以说明「同一批 id」——
+ *   一份被改坏的产物里 manual.order 完全可能是另一批 id，那样总览会渲染出一条
+ *   连节点都找不到的阅读顺序（比报错更难查）。所以这里做集合级校验：
+ *     · 长度必须与 AI 顺序一致（不能多、不能少）；
+ *     · 自身不能有重复 id（重复 = 某个节点被排了两次，等于另一个节点被丢了）；
+ *     · 元素集合必须与 AI 顺序完全相同（用 Set 比较，尺寸相等 + 全部命中 base 即等价）。
+ * 任何一条不满足 → 返回 null，调用方**整体回退**到 AI 顺序（不做「半用半不用」）。
+ *
+ * 只读 journey.manual.order；journey.manualHistory 是「恢复上一次人工顺序」用的历史栈，
+ * 展示时**绝不能**拿它当当前顺序（否则用户点过一次恢复，页面会自己变回去）。
+ *
+ * @param {object} journey 旅程产物
+ * @param {Array<string>} base AI 顺序（已 map(String)）
+ * @returns {Array<string>|null} 合法的自定义顺序，或 null
+ */
+function validManualOrder(journey, base) {
+  const j = journey && typeof journey === 'object' ? journey : {};
+  const m = (j.manual && typeof j.manual === 'object') ? j.manual : null;
+  if (!m || !Array.isArray(m.order) || !m.order.length) return null;
+  if (!Array.isArray(base) || !base.length) return null;
+  const cand = m.order.map(String);
+  if (cand.length !== base.length) return null;                     // 多 / 少
+  const seen = new Set(cand);
+  if (seen.size !== cand.length) return null;                       // 有重复
+  const baseSet = new Set(base);
+  if (seen.size !== baseSet.size) return null;                      // 换成另一批等长 id
+  for (const id of seen) if (!baseSet.has(id)) return null;
+  return cand;
+}
+
+/**
+ * 取出「有效顺序」，并说明它是哪来的。
+ *
+ * 契约（与抽屉一致，v2.30 一致性修复）：
+ *   manual.order 合法 → 用它；否则用 AI 顺序（journey.order）。
+ * 之前这里只读 journey.order，导致用户拖过顺序后「抽屉按人工顺序、总览按 AI 顺序」，
+ * 同一个 MR 在两个人眼里是两条不同的走读路径。
+ *
+ * @returns {{order:Array<string>, nodes:object, orderSource:'manual'|'ai', manualAt:string}}
+ */
 function nodesOf(journey) {
   const j = journey && typeof journey === 'object' ? journey : {};
   const nodes = (j.nodes && typeof j.nodes === 'object') ? j.nodes : {};
-  const order = Array.isArray(j.order) ? j.order.map(String) : [];
-  return { order, nodes };
+  const aiOrder = Array.isArray(j.order) ? j.order.map(String) : [];
+  const manual = validManualOrder(j, aiOrder);
+  return {
+    order: manual || aiOrder,
+    nodes,
+    // 顺序来源：界面据此说明「当前显示的是你调整后的顺序」，不静默替换
+    orderSource: manual ? 'manual' : 'ai',
+    manualAt: manual ? String((j.manual && j.manual.at) || '') : ''
+  };
 }
 
 // 文件所属层级（§4.2 的确定性分层），给「角色判定」与「分组」用
@@ -666,6 +717,16 @@ function qualityOf(journey, mods) {
 const MODES = ['quick', 'standard', 'exhaustive'];
 const MODE_TEXT = { quick: '快速', standard: '标准', exhaustive: '穷尽' };
 
+/* ============================================================
+   顺序来源（v2.30 一致性修复：总览与抽屉必须读同一份顺序）
+   ============================================================ */
+
+// 「谁排的序」要能说出口：人工顺序生效时界面必须提示，不能静默替换
+const ORDER_SOURCE_TEXT = {
+  ai: 'AI 推荐顺序',
+  manual: '你调整过的顺序'
+};
+
 /**
  * 按模式筛模块。
  *   quick      高风险 + 阅读顺序前 5
@@ -702,11 +763,13 @@ function buildAttentionWhy(a) {
 function buildView(journey, opts) {
   const o = opts || {};
   const j = journey && typeof journey === 'object' ? journey : null;
-  const { order, nodes } = nodesOf(j);
+  const { order, nodes, orderSource, manualAt } = nodesOf(j);
   if (!j || !order.length) {
     return {
       ok: false, empty: true, total: 0, modules: [], nodes: {}, reading: [], start: null,
-      orderOf: {}, chain: { core: [], tail: [] },
+      order: [], orderOf: {}, chain: { core: [], tail: [] },
+      // 空态也带顺序来源字段：前端不必为「有没有旅程」写两套读法
+      orderSource: 'ai', orderSourceText: ORDER_SOURCE_TEXT.ai, manualAt: '',
       quality: null, narrative: null, impacts: [], roles: [], modes: MODES,
       message: '这份评审还没有生成走读旅程。'
     };
@@ -733,15 +796,50 @@ function buildView(journey, opts) {
   });
   mods = collapseModules(mods, o.maxModules || MODULE_SHOW_MAX);
 
-  // 推荐阅读顺序：核心链路（层级序）→ 其余按角色顺序 + 改动量
+  // ===== 推荐阅读顺序 =====
+  // 主链路（chain）表达的是「谁是谁的输入」这一**依赖推断**（§7.5.2，节点上都标了 inferred），
+  // 它由层级 + 改动量确定性推导，不随人工阅读顺序漂移 —— 用户拖的是「读的顺序」，
+  // 不是「依赖关系」，把链路图跟着改会变成一句没人能验证的断言。
+  // 真正要跟人工顺序走的是「按顺序读这些模块」这份 reading（见下）。
   const chain = buildChain(mods, j);
   const coreIds = chain.core.map(x => x.id);
-  const rest = mods.filter(m => !coreIds.includes(m.id));
-  // 后端是集群（BE）还是前端（FE）不用猜：按目录判定不了时也不编，只按角色 + 改动量
-  const readOrder = coreIds
-    .map(id => mods.find(m => m.id === id)).filter(Boolean)
-    .concat(rest.slice().sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role) || b.count - a.count));
-  const orderOf = new Map(readOrder.map((m, i) => [m.id, i + 1]));
+
+  // 「按顺序读这些模块」的权威顺序（§6.2 快速模式取前 5 个，§8.1 推荐第一条链路）。
+  //
+  // v2.30（一致性修复，用户报障）：用户拖过顺序后，抽屉按 journey.manual 排、总览按
+  // journey.order 排 —— 同一个 MR 两处显示两条不同的走读路径。修法：**用同一份有效顺序**。
+  //   · orderSource === 'manual'：模块的阅读位置 = 它**最早出现的那处改动**在人工顺序里的位置
+  //     （用户把某模块的某处改动拖到最前，这个模块就该第一个读）。节点级顺序投影到模块级，
+  //     这样抽屉里的第 1 处改动与总览里的第 1 个模块永远是同一处代码。
+  //   · orderSource === 'ai'：沿用原口径（核心链路 → 角色 → 改动量），行为一字不变。
+  //   · 未归类永远垫底（它不是业务模块，见 isOrphan）。
+  const posOf = new Map(order.map((id, i) => [id, i]));
+  const firstPosOf = m => {
+    let best = Infinity;
+    for (const id of m.hunks) {
+      const p = posOf.has(id) ? posOf.get(id) : Infinity;
+      if (p < best) best = p;
+    }
+    return best;
+  };
+  const reading = mods.slice().sort((a, b) => {
+    const ao = isOrphan(a) ? 1 : 0, bo = isOrphan(b) ? 1 : 0;
+    if (ao !== bo) return ao - bo;
+    if (orderSource === 'manual') {
+      const ap = firstPosOf(a), bp = firstPosOf(b);
+      if (ap !== bp) return ap - bp;
+      return b.count - a.count || (a.id < b.id ? -1 : (a.id > b.id ? 1 : 0));
+    }
+    const ac = coreIds.indexOf(a.id), bc = coreIds.indexOf(b.id);
+    if (ac >= 0 || bc >= 0) return (ac < 0 ? 999 : ac) - (bc < 0 ? 999 : bc);
+    return ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role) || b.count - a.count;
+  }).map((m, i) => ({ ...m, readNo: i + 1 }));
+
+  // orderOf（模块 → 推荐阅读序号）**直接由 reading 派生**，不再单独算一遍。
+  // 原来这里有一套 readOrder 排序、reading 又有一套排序（口径差在「未归类是否垫底」），
+  // 结果是同一个模块「导航里排第 3、卡片上写第 7」；合并成一份从根上消掉这个不一致，
+  // 也保证快速模式（取 orderOf ≤ 5）与界面上看到的 1..N 是同一份顺序。
+  const orderOf = new Map(reading.map(m => [m.id, m.readNo]));
 
   const quality = qualityOf(j, mods);
   const narrative = narrativeOf({ journey: j, modules: mods, chain });
@@ -755,22 +853,17 @@ function buildView(journey, opts) {
     };
   }).filter(g => g.count);
 
-  // 「按顺序读这些模块」的权威顺序（§6.2 快速模式取前 5 个，§8.1 推荐第一条链路）
-  // 核心链路在前，其余按 角色顺序 → 改动量；未归类永远排在最后（它不是业务模块）
-  const reading = mods.slice().sort((a, b) => {
-    const ao = isOrphan(a) ? 1 : 0, bo = isOrphan(b) ? 1 : 0;
-    if (ao !== bo) return ao - bo;
-    const ac = coreIds.indexOf(a.id), bc = coreIds.indexOf(b.id);
-    if (ac >= 0 || bc >= 0) return (ac < 0 ? 999 : ac) - (bc < 0 ? 999 : bc);
-    return ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role) || b.count - a.count;
-  }).map((m, i) => ({ ...m, readNo: i + 1 }));
-
   return {
     ok: true, empty: false,
     at: j.at || '',
     mode: j.mode || 'rule',
     total: mods.reduce((a, m) => a + m.count, 0),
+    // 有效顺序：manual 合法时就是人工顺序（与抽屉同一份），否则是 AI 顺序
     order,
+    // 顺序来源（不静默）：界面要说清「当前显示的是你调整过的顺序」
+    orderSource,
+    orderSourceText: ORDER_SOURCE_TEXT[orderSource] || ORDER_SOURCE_TEXT.ai,
+    manualAt,
     orderOf: Object.fromEntries(orderOf),
     quality, narrative, impacts, roles,
     chain,
@@ -791,6 +884,9 @@ function buildView(journey, opts) {
 
 module.exports = {
   ORPHAN_NAME, MODULE_SHOW_MAX, CARD_MAX, ROLE_ORDER, ROLE_LABEL, MODES, MODE_TEXT,
+  ORDER_SOURCE_TEXT,
   normalizeModules, collapseModules, roleOfModule, riskOfModule, changeOf, buildChain,
-  narrativeOf, impactsOf, qualityOf, modulesForMode, behaviorOf, buildView
+  narrativeOf, impactsOf, qualityOf, modulesForMode, behaviorOf, buildView,
+  // 顺序推导（v2.30）：独立导出便于单测直接验「人工顺序的合法性判据」
+  nodesOf, validManualOrder
 };
