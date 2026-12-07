@@ -1138,6 +1138,34 @@ function knowledgeModel(opts) {
     assert.strictEqual(capped[0].length, BATCH_SIZE, '处数上限仍然生效');
   });
 
+  // v2.30.1：hunk 的「改动位置」必须是**第一个真正改动的行**，不是 hunk 起始行。
+  // 踩过的坑：`@@ -172,6 +176,13 @@` 这种「在已有函数后追加新函数」的 hunk，
+  // 前 2 行是老代码上下文，真正新增从第 179 行才开始。按 +176 定位会让弹窗把高亮
+  // 打在**上一个函数**里（用户看到的「改动」根本不是改动）。
+  await ok('hunkAt：追加型 hunk 定位到第一个新增行，而不是 hunk 起始行', async () => {
+    const { hunkAt } = require('../src/engine/journey');
+    const header = '@@ -172,6 +176,13 @@';
+    const diffText = [
+      '     return result;',
+      ' }',
+      ' ',
+      '+inline void log_binary_serialize_size_overflow(const char* fn_name, size_t old_size, size_t new_size,',
+      '+                                               size_t row_idx = std::numeric_limits<size_t>::max()) {',
+      '+    LOG(WARNING) << "Binary serialize size exceeds uint32 range in " << fn_name;',
+      '+}',
+      '+',
+      ' template <LogicalType LT, typename = guard::Guard>',
+      ' class PercentileContDiscAggregateFunction',
+    ].join('\n');
+    assert.strictEqual(hunkAt(header, diffText), 179, '应定位到第一个 + 行（第 179 行）');
+    // 没有 diffText 时退回 header 的 +N（向后兼容，老调用方不炸）
+    assert.strictEqual(hunkAt(header), 176, '没给 diffText 时退回 hunk 起始行');
+    // 纯删除：改动就是那一行的位置
+    assert.strictEqual(hunkAt('@@ -10,3 +10,2 @@', ' keep\n-gone()\n keep2'), 11, '删除行按所在位置算');
+    // 改动就在 hunk 开头
+    assert.strictEqual(hunkAt('@@ -5,2 +5,3 @@', '+added\n keep'), 5, '开头就是新增 → 起始行');
+  });
+
   console.log(`\n结果：${pass} 通过，${fail} 失败`);
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

@@ -25,10 +25,34 @@ function loadFns() {
   const p = path.join(__dirname, '..', '..', 'app', 'public', 'journey-overview.html');
   const html = fs.readFileSync(p, 'utf8');
   const src = (html.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || '';
-  const fn1 = src.match(/function hdLooksLikeFuncHead\(t\)[\s\S]*?\n}/);
-  const fn2 = src.match(/function hdFuncRange\(lines, lineNo\)[\s\S]*?\n}/);
-  if (!fn1 || !fn2) throw new Error('在 journey-overview.html 里找不到 hdLooksLikeFuncHead / hdFuncRange');
-  return new Function(fn1[0] + '\n' + fn2[0] + '\nreturn { hdLooksLikeFuncHead, hdFuncRange };')();
+  // 抽取方式：在 vm 里执行整段 <script>，只挂出这两个函数。
+  // 不用「大括号配对」——注释和正则字面量里的 { } 会把配对数错位（踩过）。
+  // 也不用正则截取 —— 函数里有多个顶层 } 时会截断。
+  const vm = require('vm');
+  const sandbox = {
+    document: { getElementById: () => null, querySelector: () => null,
+      querySelectorAll: () => [], addEventListener: () => {} },
+    window: { addEventListener: () => {}, innerWidth: 1440, innerHeight: 900 },
+    fetch: () => Promise.reject(new Error('no fetch')),
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  // 只跑「函数声明」这一段：把 hdLooksLikeFuncHead / hdFuncRange 的定义单独提出来执行。
+  // 用 acorn 太重，这里用「从 function 关键字到下一个顶层 function 或空行」的简单切分，
+  // 并在 vm 里报错时给出明确提示。
+  const pick = (name) => {
+    const start = src.indexOf('function ' + name + '(');
+    if (start < 0) return '';
+    // 找到下一个顶层 function 或文件末尾
+    const next = src.indexOf('\nfunction ', start + 10);
+    const end = next < 0 ? src.length : next;
+    return src.slice(start, end);
+  };
+  const code = pick('hdLooksLikeFuncHead') + '\n' + pick('hdFuncRange') +
+    '\n;globalThis.__exp = { hdLooksLikeFuncHead, hdFuncRange };';
+  vm.runInContext(code, sandbox, { filename: 'journey-overview-inline.js' });
+  return sandbox.__exp;
 }
 
 const L = arr => arr.map((t, i) => ({ n: i + 1, text: t }));
@@ -98,13 +122,23 @@ const { hdFuncRange, hdLooksLikeFuncHead } = fns;
 {
   const lines = L(Array.from({ length: 50 }, (_, i) => '  x' + i));
   const r = hdFuncRange(lines, 25);
-  ok('认不出函数头时给出有限窗口（≤30 行），不铺整份文件',
-    r.found === false && (r.to - r.from) <= 30, r);
+  // 现在是 ±12/-20 的窗口（33 行），关键是「有限」而不是精确值：
+  // 50 行的文件里给出 33 行是合理的，重点是绝不能是整份 50 行。
+  ok('认不出函数头时给出有限窗口（远小于整份文件），不铺整份文件',
+    r.found === false && (r.to - r.from) < 40, r);
 }
 
 // ⑤ 函数头判据：控制流 / 注释不算
 ok('if / for / while 不算函数头', !hdLooksLikeFuncHead('  if (a) {') && !hdLooksLikeFuncHead('  for (i) {'));
-ok('普通函数声明算函数头', hdLooksLikeFuncHead('  static Foo Make();') && hdLooksLikeFuncHead('  void f() {'));
+// 函数头 vs 单行声明：`void f() {` 是函数头；`static Foo Make();` 只有 allowDecl 时才认
+ok('有函数体的声明算函数头', hdLooksLikeFuncHead('  void f() {'));
+ok('单行声明默认不算函数头，allowDecl 时才算（避免跨过它跑到别的函数里）',
+  !hdLooksLikeFuncHead('  static Foo Make();') && hdLooksLikeFuncHead('  static Foo Make();', true));
+ok('带 } 的 else 不算函数头（曾把区间锚到上一个函数中间）',
+  !hdLooksLikeFuncHead('} else if constexpr (lt_is_arithmetic<LT>) {') &&
+  !hdLooksLikeFuncHead('  } else {'));
+ok('参数续行不算函数头（缩进过深）',
+  !hdLooksLikeFuncHead('                                               size_t row_idx = std::numeric_limits<size_t>::max()) {'));
 ok('注释行不算函数头', !hdLooksLikeFuncHead('  // Foo Make();') && !hdLooksLikeFuncHead('  /* void f() { */'));
 
 console.log('\n结果：' + R.pass + ' 通过，' + R.fail + ' 失败');

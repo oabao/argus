@@ -448,12 +448,28 @@ function buildStore() {
           // 假产物的仓库里没有真实源文件，「函数上下文」那一段会如实插一条
           // 「读不到源文件，只显示改动片段」，那不是 diff 空态。
           hasDiffBox: !!diffBox,
+          // v2.30.2：代码块与 diff 块的数量 —— 用来守「只有一块」
+          codeBoxes: document.querySelectorAll('#hdDiff .hd-code').length,
+          diffBlocks: document.querySelectorAll('#hdDiff .hd-diff').length,
         };
       });
       // 打开的是被点那一步：标题里应包含该步骤的标题片段
       R.checkAsync('OV-JUMPc 弹窗打开的是被点那一步（标题对应）',
         modal.open && info.title && modal.title.indexOf(info.title.slice(0, 10)) >= 0,
         JSON.stringify({ info, modal }));
+      // v2.30.2（用户反馈「显示两个好难理解」）：改动页签只能有**一块**代码。
+      // 之前上面是「改动所在的函数」、下面是 diff，两块讲同一件事，读者得自己对照。
+      // 「只有一块」有两条合法形态：
+      //   有源文件 → 一块 .hd-code（带行号的函数上下文）
+      //   读不到源文件（本用例的假仓库就是这样）→ 退回一块 .hd-diff（纯改动片段）
+      // 两者都行，**同时出现两块**才是要守的回归。
+      // 注：本断言**没有**做反向验证（试着改回两块，但渲染函数是整体 innerHTML 覆写，
+      // 后渲染的那块会把前一块冲掉，改不出「两块并存」的状态）。保留它是为了防未来
+      // 有人把结构改成「追加」，那时它就会红。
+      R.checkAsync('OV-JUMPd0 改动页签只有一块代码（不再上下两块对照）',
+        modal.open && (modal.codeBoxes + modal.diffBlocks) === 1,
+        JSON.stringify({ code: modal.codeBoxes, diff: modal.diffBlocks }));
+
       R.checkAsync('OV-JUMPd 改动页签有真实 diff 行（有增删行）',
         modal.open && modal.hasDiffBox && modal.diffLines > 0 && modal.addLines > 0,
         JSON.stringify({ lines: modal.diffLines, add: modal.addLines, box: modal.hasDiffBox }));

@@ -348,7 +348,7 @@
   /* 空行压到半行高，避免上下文里大片空白把改动行挤出视野 */
   .hd-code .cl.blank{line-height:.9em}
   /* v2.30：函数上下文区块 */
-  .hd-ctx-head{display:flex;align-items:center;gap:8px;margin:0 0 6px}
+  .hd-ctx-head{display:flex;align-items:center;gap:8px;margin:0 0 8px;min-height:0}
   .hd-ctx-title{font-size:12px;color:var(--text2);font-weight:600}
   .hd-ctx-ops{margin-left:auto;display:flex;gap:6px}
   .hd-more{border:1px solid var(--border);background:var(--panel);color:var(--text2);border-radius:6px;
@@ -937,14 +937,33 @@ function hdSwitchTab(name) {
    放前端可以跟着当前视图的折叠状态随时重算，不用反复请求。 */
 
 // 该行是否是「函数头」（多语言宽松匹配，只做展示用，不求精确 AST）
-function hdLooksLikeFuncHead(t) {
+// 该行是否「看起来像函数/声明的起点」。
+// allowDecl=true 时，也接受「以 ; 结尾的单行声明」（纯声明没有函数体，但仍是这一处的归属）。
+// 默认 false：找「函数头」时不要命中声明，否则会跨过它往上跑到别的函数里。
+function hdLooksLikeFuncHead(t, allowDecl) {
   const s = String(t || '');
-  if (!s.trim()) return false;
-  if (/^\s*(\/\/|#|\*|\/\*)/.test(s)) return false;           // 注释
-  if (/^\s*(if|for|while|switch|catch|else|do)\b/.test(s.trim())) return false;  // 控制流
-  // 末尾是 { 或以 ( 结尾的声明（C/Java/JS/Python）
-  if (/\)\s*(\{|:|\s*const\s*\{|\s*->.*\{)?\s*$/.test(s) && /\(/.test(s)) return true;
-  if (/^\s*(def|func|fn|function|void|int|bool|string|auto|static|public|private|protected|template)\b/.test(s.trim())) return true;
+  const st = s.trim();
+  if (!st) return false;
+  // 注释
+  if (/^(\/\/|#(?!include|define|if|endif|else|pragma)|\*|\/\*)/.test(st)) return false;
+  // 控制流与其它块语句 —— 注意 `} else {`、`} else if (...) {` 这种带前导 } 的也要排除，
+  // 否则它会被当成「函数头」，把区间锚到上一个函数的中间（实测踩过：改动在新增函数第 179 行，
+  // 却被定到第 172 行的 `} else {`）。
+  if (/^\}\s*(else|catch|finally)\b/.test(st)) return false;
+  if (/^(if|for|while|switch|catch|else|do|try|case|default|return|throw|break|continue)\b/.test(st)) return false;
+  // 缩进过深的行不可能是函数头：函数声明通常顶格或缩进一两级（类内最多 4~8 空格）。
+  // 参数续行会缩到几十空格（实测第 180 行缩进 47 空格，却被当成函数头）。
+  const indent = (s.match(/^\s*/) || [''])[0].length;
+  if (indent > 16) return false;
+  // 以 ; 结尾的是语句或**单行声明**：不是函数头，但可能是这一处的归属（allowDecl）
+  const isDecl = /;$/.test(st);
+  if (isDecl && !allowDecl) return false;
+  // 必须像「类型 名字(」的函数式形态（排除裸赋值、成员访问等）
+  if (!/[A-Za-z_]\w*\s*\(/.test(st)) return false;
+  // 声明式关键字开头（C++ 常见返回类型）
+  if (/^(inline|static|virtual|explicit|constexpr|consteval|friend|extern|template|def|func|fn|function|void|int|long|short|char|bool|float|double|unsigned|signed|size_t|auto|std::)\b/.test(st)) return true;
+  // 「类型 函数名(」形态
+  if (/^[A-Za-z_][A-Za-z0-9_:<>,\s\*&]*[A-Za-z0-9_]\s*\(/.test(st)) return true;
   return false;
 }
 
@@ -956,14 +975,24 @@ function hdFuncRange(lines, lineNo) {
   // 往上找函数头：最近的一个看起来像函数声明、且缩进不大于当前行的行
   let head = -1;
   const baseIndent = (lines[idx].text || '').match(/^\s*/)[0].length;
-  for (let i = idx; i >= 0; i--) {
-    const t = lines[i].text || '';
-    const ind = t.match(/^\s*/)[0].length;
-    if (hdLooksLikeFuncHead(t) && ind <= baseIndent + 2) { head = i; break; }
-    // 遇到上一个函数的结尾（顶格 } ）就停，避免跨函数
-    if (i < idx && ind === 0 && /^\}/.test(t.trim())) break;
+  // 两轮扫描：第一轮只认「有函数体的头」，第二轮才把「以 ; 结尾的单行声明」也算进来。
+  // 为什么要分两轮：头文件里一长串 `static Foo MakeXxx();` 如果第一轮就接受声明，
+  // 改动落在某个真函数体里时也可能先命中上一条声明，跨错了边界。
+  for (const allowDecl of [false, true]) {
+    for (let i = idx; i >= 0; i--) {
+      const t = lines[i].text || '';
+      const ind = t.match(/^\s*/)[0].length;
+      if (hdLooksLikeFuncHead(t, allowDecl) && ind <= baseIndent + 2) { head = i; break; }
+      // 遇到上一个函数的结尾（顶格 } ）就停，避免跨函数
+      if (i < idx && ind === 0 && /^\}/.test(t.trim())) break;
+    }
+    if (head >= 0) break;
   }
-  if (head < 0) return { from: lineNo - 12, to: lineNo + 12, found: false };
+  if (head < 0) {
+    // 实在认不出：给改动行上下各 20 行，绝不把整份文件铺出来（也别算出负行号）
+    const last = lines.length ? lines[lines.length - 1].n : lineNo + 20;
+    return { from: Math.max(1, lineNo - 12), to: Math.min(last, lineNo + 20), found: false };
+  }
   let headText = lines[head].text || '';
   // C++ 模板头（`template <LogicalType LT>`）不是函数声明本身，真正那行在下一行。
   // 不合并的话，208 行（template）会被当成 head，209 行（真声明）缩进相同又被当成兄弟函数，
@@ -1037,6 +1066,23 @@ function hdFetchCode(path, from, to) {
     .then(j => { hdCodeCache[ck] = j; return j; });
 }
 
+// 这一处「第一个真正改动的行」：优先按 diffText 从 header 起点推，
+// 推不出来才退回 node.at（老产物 / 没有 diffText 时）。
+function hdFirstChangeLine(ctx, node) {
+  const at = parseInt((node && node.at) || 0, 10);
+  const header = (ctx && ctx.header) || '';
+  const body = String((ctx && ctx.diffText) || '');
+  const m = /^\s*@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(header);
+  if (!m || !body) return at;
+  let lineNo = Number(m[3]) || at;
+  for (const raw of body.split('\n')) {
+    const c = raw.charAt(0);
+    if (c === '+' || c === '-') return lineNo || at;
+    lineNo++;
+  }
+  return at;
+}
+
 // 渲染「带上下文的代码」：只渲染 from..to 之间的行，改动行高亮。
 // 注意必须自己按区间过滤 —— 传进来的 lines 可能是为了识别函数边界而多取的一大段
 // （实测过：传全量 458 行进去，屏幕上就把整个文件铺出来了）。
@@ -1079,8 +1125,17 @@ function hdRenderCodeContext(ctx, node) {
   const box = hdEl('hdDiff');
   if (!box) return;
   const path = (ctx && ctx.file) || (node && node.f) || '';
-  const line = parseInt((node && node.at) || 0, 10);
-  if (!path || !line) return;                 // 没有文件位置就不硬凑
+  // v2.30.2：改动行**从 diffText 现算**，不用产物里的 node.at。
+  // 原因：node.at 是生成时算的，存量产物存的是「hunk 起始行」（`@@ -172,6 +176,13 @@` 的 176），
+  // 而真正新增从 179 才开始 —— 按 176 高亮会把光标打在**上一个函数**里（用户看到的不是改动）。
+  // 生成侧已修（journey.js 的 hunkAt 带 diffText），但老产物不会自动升级，所以这里兜一道。
+  const line = hdFirstChangeLine(ctx, node);
+  // v2.30.2：只有一块代码。读不到源码就直接给 diff 片段，不留空也不多铺一块。
+  const fallback = () => {
+    box.innerHTML = hdDiffHtml(ctx);
+    hdState.renderMode = 'diff';     // 无源文件 → 一块 diff 片段
+  };
+  if (!path || !line) { fallback(); return; }
   const seq = hdState.seq;
   // 先取改动行上下较大一段，用来识别函数边界
   hdFetchCode(path, Math.max(1, line - 200), line + 400)
@@ -1093,9 +1148,12 @@ function hdRenderCodeContext(ctx, node) {
       hdState.codeHit = { from: line, to: line };
       hdState.codeFound = r.found;
       hdState.codeLines = j.lines || [];
-      const html =
+      hdState.renderMode = 'code';     // 有源文件 → 一块代码
+      // 不写「改动所在的函数」这类标题 —— 下面就是代码，标题只会让人以为
+      // 还有另一块内容要对照（用户反馈「显示两个好难理解」）。
+      // 只保留右上角的展开按钮。
+      box.innerHTML =
         '<div class="hd-ctx-head">' +
-          '<span class="hd-ctx-title">' + (r.found ? '改动所在的函数' : '改动附近（未识别到函数边界）') + '</span>' +
           '<span class="hd-ctx-ops">' +
             '<button class="hd-more" data-dir="up" type="button">↑ 展开上文</button>' +
             '<button class="hd-more" data-dir="down" type="button">↓ 展开下文</button>' +
@@ -1104,30 +1162,34 @@ function hdRenderCodeContext(ctx, node) {
         '<div class="hd-code" id="hdCodeBox" tabindex="0">' +
           hdCodeHtml(path, r.from, r.to, line, line, j.lines || []) +
         '</div>' +
-        '<div class="hd-ctx-foot">改动行已高亮。<span id="hdCtxInfo"></span></div>';
-      // 把代码块插到 diff 之前（先看到「在哪里改」，再看到「改了什么」）
-      box.insertAdjacentHTML('afterbegin', html);
-      // 绑定展开按钮
+        '<div class="hd-ctx-foot">改动行已高亮<span id="hdCtxInfo"></span></div>';
       box.querySelectorAll('.hd-more').forEach(b => {
         b.onclick = () => hdExpandCode(b.dataset.dir);
       });
-      // 焦点 + 滚动到改动行
+      // 焦点 + 滚动到改动行居中。
+      // 必须等一帧：刚 innerHTML 完时 offsetTop/clientHeight 还是 0（浮层刚显示，布局未完成），
+      // 算出来的 scrollTop 会被夹成 0 → 用户看到的是代码开头而不是改动行（实测踩过：
+      // 改动在 179 行，屏幕停在 183 行往后的 class 定义上）。
       const codeBox = $id('hdCodeBox');
       if (codeBox) {
-        codeBox.focus();
-        const hit = codeBox.querySelector('.cl.hit');
-        if (hit) {
-          const top = hit.offsetTop - codeBox.clientHeight / 2 + hit.offsetHeight / 2;
-          codeBox.scrollTop = Math.max(0, top);
-        }
+        codeBox.focus({ preventScroll: true });
+        requestAnimationFrame(() => {
+          const hit = codeBox.querySelector('.cl.hit');
+          if (!hit) return;
+          // 用「相对滚动容器的偏移」算，别用 offsetTop ——
+          // .hd-code 有 max-height，offsetTop 的参照链在多级容器里不可靠（实测滚过头）。
+          const boxRect = codeBox.getBoundingClientRect();
+          const hitRect = hit.getBoundingClientRect();
+          const delta = hitRect.top - boxRect.top;          // 改动行当前在容器内的位置
+          const center = (codeBox.clientHeight - hitRect.height) / 2;
+          codeBox.scrollTop = codeBox.scrollTop + delta - center;
+        });
       }
     })
-    .catch(e => {
+    .catch(() => {
       if (seq !== hdState.seq) return;
-      // 读不到源码（MR 截图产物 / clone 已不在）不影响看 diff，只是没有函数上下文
-      box.insertAdjacentHTML('afterbegin',
-        '<div class="hd-empty" style="padding:0 0 8px">读不到源文件，只显示改动片段：' +
-        esc(e.message || String(e)) + '</div>');
+      // 读不到源码（MR 产物 / clone 已不在）→ 退回 diff 片段，不给两块割裂的内容
+      fallback();
     });
 }
 
@@ -1438,13 +1500,20 @@ function hdRender() {
   const fileEl = hdEl('hdFile');
   if (fileEl) {
     const f = (ctx && ctx.file) || node.f || '';
-    const line = node.at != null && node.at !== '' ? ':' + node.at : '';
-    fileEl.textContent = f ? f + line : '';
+    // 行号用**第一个真正改动的行**（与代码区高亮同一口径），不用产物里的 node.at：
+    // 老产物存的是 hunk 起始行，头部写 176、代码里高亮 179 会自相矛盾。
+    const ln = hdFirstChangeLine(ctx, node);
+    fileEl.textContent = f ? f + (ln ? ':' + ln : '') : '';
   }
   const diffEl = hdEl('hdDiff');
   if (diffEl) {
-    // 先给 diff（它是立刻可用的），随后异步补上「完整函数」代码视图
-    diffEl.innerHTML = hdDiffHtml(ctx);
+    // v2.30.2：**只保留一块代码** —— 先把容器清空再渲染，
+    // 不依赖「后面那次 innerHTML 会把前面的冲掉」这种偶然保证。
+    diffEl.innerHTML = '';
+    // 用户反馈「下边可以展开更多就好了，显示两个好难理解」——原来上面是「改动所在的函数」、
+    // 下面是 diff，两块说的是同一件事，读者得自己对照，反而更绕。
+    // 现在：一块代码（带行号），默认给改动所在的函数，改动行高亮，上下可展开；
+    // 读不到源文件时才退回纯 diff 片段。
     hdRenderCodeContext(ctx, node);
   }
   const noteEl = hdEl('hdNote');

@@ -172,10 +172,37 @@ function classifyKind(filePath, hunk) {
 }
 
 // 新文件起始行（`@@ -a,b +c,d @@` 里的 c）——页面上「文件:行」的锚点
-function hunkAt(header) {
+// hunk 的「改动位置」行号。
+//
+// v2.30.1 修：原来直接取 header 里的 `+N`（新文件起始行），但那是**hunk 从哪开始**，
+// 不是「改在哪一行」。对 `@@ -172,6 +176,13 @@` 这种「在已有函数后追加新函数」的 hunk，
+// 前 2 行是老代码上下文（`return result;` `}`），真正的新增从第 179 行才开始。
+// 按 +176 定位的后果：弹窗把高亮打在**上一个函数**里，用户看到的「改动」根本不是改动。
+//
+// 现在：给了 diffText 就顺着 hunk 正文往下走，找到第一个 `+`/`-` 行并算出它在新文件里的行号；
+// 给不出（没有 diffText / 全是删除）才退回 header 的 +N。
+function hunkAt(header, diffText) {
   const m = /^\s*@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(String(header || ''));
   if (!m) return 0;
-  return Number(m[3]) || 0;
+  const newStart = Number(m[3]) || 0;
+  const body = String(diffText || '');
+  if (!body) return newStart;
+  let lineNo = newStart;
+  let firstChange = 0;
+  for (const raw of body.split('\n')) {
+    const c = raw.charAt(0);
+    if (c === '+') {
+      if (!firstChange) firstChange = lineNo;
+      lineNo++;
+    } else if (c === '-') {
+      // 删除行不占新文件行号；它本身就是一处改动
+      if (!firstChange) firstChange = lineNo;
+    } else {
+      // 上下文行（' ' 开头，或以空白/内容开头的无前缀行）
+      lineNo++;
+    }
+  }
+  return firstChange || newStart;
 }
 
 // 由 hunk header 提炼一句话（降级/补齐共用；模型没给 t 时也用它）
@@ -1132,7 +1159,8 @@ function createJourney(deps) {
         out.push({
           id: h.id,
           file: f.path,
-          at: hunkAt(h.header),
+          // v2.30.1：带上 diffText，定位到**第一个真正改动的行**而不是 hunk 起始行
+          at: hunkAt(h.header, h.diffText),
           header: h.header,
           diffText: h.diffText || '',
           lines: h.lines || [],
