@@ -347,6 +347,22 @@ function buildStore() {
         tip.left >= 0 && tip.right <= tip.vw && tip.top >= 0 && tip.bottom <= tip.vh &&
         /改动量/.test(tip.text) && /影响面/.test(tip.text) && /复杂度/.test(tip.text),
         JSON.stringify(tip && { op: tip.opacity, box: [tip.left, tip.top, tip.right, tip.bottom], vw: tip.vw, vh: tip.vh }));
+
+      // AT6b：浮层要**盖在自己所在的正文区**，不能横跨到左侧导航上。
+      // 实测过一次：中央区的浮层往左展开，从 x=31 起、宽 340px，直接压在模块卡片上，
+      // 观感像「浮层跑错地方」。改成优先向右展开后不会再压导航。
+      const overlapNav = await page.evaluate(() => {
+        const h = document.querySelector('#center .att-help');
+        if (!h) return null;
+        h.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        const tr = h.querySelector('.att-tip').getBoundingClientRect();
+        const nav = document.querySelector('.nav');
+        if (!nav) return null;
+        const nr = nav.getBoundingClientRect();
+        return { tipLeft: Math.round(tr.left), navRight: Math.round(nr.right), overlap: tr.left < nr.right - 2 };
+      });
+      await R.checkAsync('AT6b 浮层不压左侧导航（盖自己所在的正文区）',
+        !!overlapNav && overlapNav.overlap === false, JSON.stringify(overlapNav));
       await page.evaluate(() => { const h = document.querySelector('#center .att-help'); if (h) h.blur(); });
 
       // 注：不单写「窄屏钳制」断言。证据栏在 ≤1100px 时整块 display:none，而 >1100px 时

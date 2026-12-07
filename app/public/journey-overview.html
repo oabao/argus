@@ -1017,12 +1017,14 @@ function placeAttTip(h) {
   var vw = window.innerWidth;
   var vh = window.innerHeight;
 
-  // 水平：优先右对齐问号（往左展开，不会盖住右侧正文）；
-  // 左侧放不下时改为左对齐问号（往右展开）
-  var x = r.right - tw + 8;
-  if (x < 8) x = r.left - 8;
-  if (x + tw > vw - 8) x = vw - 8 - tw;
+  // 水平：优先**向右**展开（贴问号左边对齐），这样浮层盖的是自己所在的正文区，
+  // 不会横跨到别的面板上把邻栏内容盖住（实测：中央区的问号往左展开时会压在左侧导航上，
+  // 观感像「浮层跑错地方」）。
+  // 右侧放不下才改为右对齐问号（往左展开），最后再钳制到视口内。
+  var x = r.left - 8;
+  if (x + tw > vw - 8) x = r.right - tw + 8;
   if (x < 8) x = 8;
+  if (x + tw > vw - 8) x = vw - 8 - tw;
 
   // 垂直：贴在问号下方；下方不够则翻到上方
   var h2 = t.offsetHeight || 240;
@@ -1047,11 +1049,16 @@ function placeAttTip(h) {
     if (h) placeAttTip(h);
   }, true);
 });
-// 视口尺寸变化时重新摆一次（浮层可见的那一个）
-window.addEventListener('resize', function () {
+// 浮层可见期间，锚点位置可能变（页面滚动、右侧证据栏内容变高导致重排）。
+// fixed 坐标系固定在视口上，锚点一动浮层就飘到别处去了（实测：截图里浮层跑到左侧导航上，
+// 遮住了模块卡片）。所以滚动与窗口尺寸变化时都重新摆一次。
+function replaceVisibleTip() {
   var h = document.querySelector('.att-help:hover, .att-help:focus');
   if (h) placeAttTip(h);
-});
+}
+window.addEventListener('resize', replaceVisibleTip);
+// 捕获阶段监听，覆盖内部各个滚动容器（左侧导航、证据栏、中央区都是独立滚动区）
+window.addEventListener('scroll', replaceVisibleTip, true);
 
 load();
 </script>
