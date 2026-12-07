@@ -100,11 +100,31 @@ function buildStore() {
     };
     flowcharts[id] = { file: f, at: new Date().toISOString(), agent: 'stub', structure: { summary: '入口透传参数', callers: [] } };
   });
+  // v2.31：弹窗右侧的评论区要读产物里的 store.comments[hunkId]（与主界面同一份）。
+  // **每个节点都给一条**：页面上第一个 .step 不一定是 order[0]（模块按阅读顺序重排过），
+  // 只给 order[0] 造会出现「点到的那个正好没评论」（前面 v2.30 踩过同样的坑）。
+  const comments = {};
+  order.forEach((id, i) => {
+    comments[id] = [{
+      id: 'c' + i, hunkId: id, file: nodes[id].f, type: 'suggestion',
+      author: '张明宝', status: 'published', body: '这里应该判空（' + i + '）', parentId: null,
+      mentions: [], resolvedBy: null, resolvedAt: null, via: 'human',
+      createdAt: new Date().toISOString()
+    }];
+  });
+  // v2.31：走读进度（与抽屉同一份 journeyProgress）。
+  // 前一个「已确认」、第二个「看过」，用来验证总览页的三态标记：
+  // 抽屉里点过的 ✓ 在总览页必须能看出来（用户反馈的正是这一点）。
+  const progress = {
+    visited: [order[0], order[1]],
+    confirmed: [order[0]],
+    at: new Date().toISOString()
+  };
   return {
     repo: '/tmp/argus-demo-repo', base: 'main', target: 'feature/col-reader',
-    hunks, contexts, flowcharts, threads: {}, comments: {}, findings: [],
+    hunks, contexts, flowcharts, threads: {}, comments, findings: [],
     meta: { generatedAt: new Date().toISOString() },
-    journey, journeyProgress: { visited: [], confirmed: [], at: null }
+    journey, journeyProgress: progress
   };
 }
 
@@ -537,7 +557,59 @@ function buildStore() {
           built.slice(0, 120));
       }
 
-      // 流程图页签（iframe 懒加载）
+      // ===== v2.31：右侧常驻评论区（用户要求：切页签位置不变、评论多时自己滚动）=====
+      {
+        const side = await page.evaluate(() => {
+          const el = document.getElementById('hdSide');
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            width: Math.round(r.width), left: Math.round(r.left),
+            hasList: !!document.getElementById('hdCmList'),
+            hasInput: !!document.getElementById('hdCmBody'),
+            hasSend: !!document.getElementById('hdCmSend'),
+            hasType: !!document.getElementById('hdCmType'),
+            cmCount: document.querySelectorAll('#hdCmList .hd-cm').length,
+            countText: (document.getElementById('hdCmCount') || {}).textContent || '',
+          };
+        });
+        R.checkAsync('OV-CM1 弹窗右侧有常驻评论区（列表 + 输入框 + 类型 + 发布）',
+          !!side && side.width > 150 && side.hasList && side.hasInput && side.hasSend && side.hasType,
+          JSON.stringify(side && { w: side.width, list: side.hasList, input: side.hasInput }));
+        R.checkAsync('OV-CM2 已有评审意见会显示出来（与主界面同一份 comments）',
+          !!side && side.cmCount > 0 && /张明宝|这里应该判空/.test(
+            await page.evaluate(() => (document.getElementById('hdCmList') || {}).innerText || '')),
+          JSON.stringify(side && { cm: side.cmCount, txt: side.countText }));
+
+        // 切页签后评论区位置不能变（这就是用户的核心要求）
+        const leftBefore = side ? side.left : -1;
+        const posAfter = await (async () => {
+          const out = [];
+          for (const t of ['note', 'flow', 'diff']) {
+            await page.click('.hd-tab[data-hdt="' + t + '"]');
+            await sleep(320);
+            out.push(await page.evaluate(() => {
+              const el = document.getElementById('hdSide');
+              const r = el.getBoundingClientRect();
+              return { tab: document.querySelector('.hd-tab.on').dataset.hdt,
+                left: Math.round(r.left), w: Math.round(r.width) };
+            }));
+          }
+          return out;
+        })();
+        R.checkAsync('OV-CM3 切到任何页签，评论区位置与宽度都不变',
+          posAfter.every(p => p.left === leftBefore && p.w > 150),
+          JSON.stringify({ before: leftBefore, after: posAfter }));
+
+        // 空内容发布：给可读提示，不报错
+        await page.click('#hdCmSend');
+        await sleep(250);
+        const emptyErr = await page.evaluate(() => (document.getElementById('hdCmErr') || {}).textContent || '');
+        R.checkAsync('OV-CM4 没写内容就发布，给出可读提示（不是静默失败）',
+          /写点什么|不能为空/.test(emptyErr), emptyErr);
+      }
+
+    // 流程图页签（iframe 懒加载）
       await page.click('.hd-tab[data-hdt="flow"]');
       await sleep(900);
       const flowOk = await page.evaluate(() => {
@@ -556,6 +628,56 @@ function buildStore() {
       R.checkAsync('OV-JUMPg Esc 关闭弹窗，仍留在总览页（可以接着看下一步）',
         after.closed && /journey-overview\.html/.test(after.url), JSON.stringify(after));
     }
+
+      // ===== v2.31：走读进度三态必须与抽屉一致 =====
+      // **必须重新加载一次页面**：前面测弹窗时打开过节点，会把 visited 写进页面的
+      // HD_PROGRESS（本地写入），那样就算「不读服务端进度」也能通过 —— 假通过（踩过）。
+      // 重新加载后，页面只剩下服务端给的进度，才是真实检验。
+      await page.reload({ waitUntil: 'networkidle' });
+      await sleep(1000);
+    {
+      // 逐个模块点开统计：已确认的那个节点未必在第一个模块里
+      // （实测：first module 里是 0 已确认 + 1 看过，绿圈全在第二个模块）。
+      const modCount = await page.$$eval('#navBody [data-mod]', els => els.length);
+      let prog = { total: 0, confirmed: 0, visited: 0, unread: 0, greenCircles: 0, mcProg: [] };
+      for (let i = 0; i < modCount; i++) {
+        await page.evaluate(idx => {
+          const els = document.querySelectorAll('#navBody [data-mod]');
+          if (els[idx]) els[idx].click();
+        }, i);
+        await sleep(420);
+        const one = await page.evaluate(() => {
+          const steps = [...document.querySelectorAll('.step[data-hunk]')];
+          const dots = steps.map(s => ({
+            cls: s.className,
+            bg: getComputedStyle(s, '::before').backgroundColor,
+          }));
+          return {
+            total: steps.length,
+            confirmed: steps.filter(s => s.classList.contains('st-confirmed')).length,
+            visited: steps.filter(s => s.classList.contains('st-visited')).length,
+            unread: steps.filter(s => s.classList.contains('st-unread')).length,
+            greenCircles: dots.filter(d => /rgb\(21, ?128, ?61\)/.test(d.bg)).length,
+            mcProg: [...document.querySelectorAll('.mc-prog')].map(x => x.textContent).filter(Boolean),
+          };
+        });
+        prog.total += one.total;
+        prog.confirmed += one.confirmed;
+        prog.visited += one.visited;
+        prog.unread += one.unread;
+        prog.greenCircles += one.greenCircles;
+        if (!prog.mcProg.length) prog.mcProg = one.mcProg;
+      }
+      R.checkAsync('OV-PG1 总览页的走读步骤有进度三态（已确认/看过/未读）',
+        prog.total > 0 && prog.confirmed > 0 && prog.unread > 0,
+        JSON.stringify(prog));
+      R.checkAsync('OV-PG2 已确认的步骤，序号圆圈真的变绿（不是只加了个看不见的类名）',
+        prog.greenCircles === prog.confirmed,
+        JSON.stringify({ confirmed: prog.confirmed, green: prog.greenCircles }));
+      R.checkAsync('OV-PG3 模块卡片上显示读了多少（已确认 N/M）',
+        prog.mcProg.some(t => /已确认\s*\d+\/\d+/.test(t)), JSON.stringify(prog.mcProg.slice(0, 3)));
+    }
+
   } finally {
     if (browser) await browser.close();
     inst.stop();

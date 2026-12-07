@@ -308,19 +308,91 @@
     align-items:center;justify-content:center;padding:24px}
   .hd-mask.hidden{display:none}
   .hd-box{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:12px;
-    width:min(920px,100%);max-height:calc(100vh - 48px);display:flex;flex-direction:column;
+    width:min(1180px,100%);max-height:calc(100vh - 48px);display:flex;flex-direction:column;
     box-shadow:0 18px 48px rgba(10,16,26,.28);overflow:hidden}
   .hd-top{display:flex;align-items:center;gap:10px;padding:14px 16px 8px}
   .hd-no{flex:none;font-size:12px;color:var(--muted);font-weight:700}
   .hd-title{font-size:15px;font-weight:650;min-width:0;overflow-wrap:anywhere}
   .hd-close{flex:none;width:30px;height:30px;padding:0;font-size:18px;line-height:1;color:var(--text2)}
+  /* v2.31：弹窗头部的走读进度按钮（与抽屉节点后的 ✓ 同一状态） */
+  .hd-prog{flex:none;border:1px solid var(--border);background:var(--panel);color:var(--text2);
+    border-radius:6px;padding:4px 11px;font-size:12px;cursor:pointer}
+  .hd-prog:hover{border-color:var(--green);color:var(--green)}
+  .hd-prog.visited{border-color:var(--amber);color:var(--amber);background:var(--amber-soft)}
+  .hd-prog.confirmed{border-color:var(--green);color:#fff;background:var(--green);font-weight:600}
   .hd-file{padding:0 16px 10px;font:11.5px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}
   .hd-tabs{display:flex;gap:2px;padding:0 16px;border-bottom:1px solid var(--border)}
   .hd-tab{border:0;background:none;padding:8px 14px;font-size:13px;color:var(--text2);cursor:pointer;
     border-bottom:2px solid transparent;margin-bottom:-1px}
   .hd-tab:hover{color:var(--text)}
   .hd-tab.on{color:var(--blue);border-bottom-color:var(--blue);font-weight:600}
-  .hd-body{overflow:auto;padding:14px 16px 6px;flex:1;min-height:120px}
+  /* v2.31：左右分栏 —— 左边页签内容、右边常驻评论区，各自独立滚动。
+     用户要求评论「无论切到哪个 tab 位置都不变 + 评论多时自己滚动不影响别的」。 */
+  .hd-split{display:flex;flex:1;min-height:0;overflow:hidden}
+  .hd-body{overflow:auto;padding:14px 16px 6px;flex:1;min-width:0;min-height:120px}
+  .hd-side{flex:none;width:300px;border-left:1px solid var(--border);display:flex;flex-direction:column;
+    min-height:0;background:var(--bg)}
+  .hd-side-head{flex:none;display:flex;align-items:center;gap:8px;padding:12px 14px 8px;
+    border-bottom:1px solid var(--border)}
+  .hd-side-title{font-size:12.5px;font-weight:600;color:var(--text)}
+  .hd-side-count{font-size:11.5px;color:var(--muted)}
+  /* 评论列表自己滚，滚到底不带动左边 */
+  .hd-cm-list{flex:1;overflow:auto;padding:10px 14px;min-height:60px}
+  .hd-cm-form{flex:none;border-top:1px solid var(--border);padding:10px 14px 12px}
+  .hd-cm-form textarea{width:100%;box-sizing:border-box;border:1px solid var(--border);background:var(--panel);
+    color:var(--text);border-radius:7px;padding:8px 10px;font:13px/1.5 inherit;resize:vertical;min-height:52px}
+  .hd-cm-form textarea:focus{outline:none;border-color:var(--blue)}
+  .hd-cm-ops{display:flex;gap:8px;margin-top:7px;align-items:center}
+  .hd-cm-ops select{flex:1;min-width:0;border:1px solid var(--border);background:var(--panel);color:var(--text2);
+    border-radius:6px;padding:5px 8px;font-size:12px}
+  .hd-cm-ops button{flex:none;border:0;background:var(--blue);color:#fff;border-radius:7px;
+    padding:6px 16px;font-size:13px;cursor:pointer}
+  .hd-cm-ops button:hover{opacity:.9}
+  .hd-cm-ops button:disabled{opacity:.5;cursor:default}
+  .hd-cm-err{color:var(--red);font-size:11.5px;margin-top:5px;min-height:14px}
+  /* 单条评论 */
+  .hd-cm{border:1px solid var(--border);background:var(--panel);border-radius:8px;padding:9px 11px;margin-bottom:9px}
+  .hd-cm.resolved{opacity:.62}
+  .hd-cm-meta{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);margin-bottom:4px}
+  .hd-cm-author{font-weight:600;color:var(--text2)}
+  .hd-cm-type{font-size:10px;padding:1px 5px;border-radius:3px;background:var(--gray-soft);color:var(--text2)}
+  .hd-cm-type.blocking{background:var(--red-soft);color:var(--red)}
+  .hd-cm-type.suggestion{background:var(--blue-soft);color:var(--blue)}
+  .hd-cm-type.question{background:var(--amber-soft);color:var(--amber)}
+  .hd-cm-body{font-size:13px;line-height:1.6;color:var(--text);
+    white-space:pre-wrap;overflow-wrap:anywhere}
+  .hd-cm-reply{margin-left:14px;padding-left:10px;border-left:2px solid var(--border)}
+  .hd-cm-empty{color:var(--muted);font-size:12.5px;padding:14px 4px;line-height:1.7}
+
+  /* ===== v2.31：走读进度三态（与抽屉同一份 journeyProgress） =====
+     已确认 = 绿 ✓ / 看过 = 黄 · / 未读 = 灰 ○，语义与抽屉 jr-node 完全一致 */
+  /* v2.31：三态直接用**序号圆圈本身**表达，不再另起一个圆点 ——
+     原来另加一个 14px 圆点会和 .step::before 的序号圆圈（22px，绝对定位）重叠，
+     被压在下面看不见（实测：圆点在 x=330，序号也在那儿）。
+     这样也不额外占空间，左侧序号位置不变。 */
+  .step-dot{display:none !important}
+  .step.st-visited::before{border-color:var(--amber);color:var(--amber);background:var(--amber-soft);font-weight:700}
+  .step.st-confirmed::before{background:var(--green);border-color:var(--green);color:#fff;font-weight:700}
+  /* 已确认的步骤标题稍微变淡，扫一眼就知道读过了 */
+  .step.st-confirmed .step-t{color:var(--text2)}
+  /* 鼠标悬停时把状态说出来 */
+  .step.st-visited::after,.step.st-confirmed::after{
+    position:absolute;left:-13px;top:-2px;font-size:9px;line-height:1;color:var(--muted)}
+  .step.st-confirmed::after{content:'✓'}
+  .step.st-visited::after{content:'·';color:var(--amber);font-weight:700;font-size:14px;top:-1px}
+  /* 模块卡片上的一行进度（N/M 已确认） */
+  .mc-prog{font-size:10.5px;color:var(--muted);margin:-3px 0 5px 22px}
+  .mc-prog b{color:var(--green);font-weight:600}
+  .mc-prog .bar{display:inline-block;width:46px;height:3px;border-radius:2px;background:var(--gray-soft);
+    vertical-align:middle;margin:0 6px 1px;overflow:hidden}
+  .mc-prog .bar i{display:block;height:100%;background:var(--green);border-radius:2px}
+  @media (max-width:640px){ .mc-prog{display:none} }
+  @media (max-width:900px){
+    /* 窄屏：评论区改为上下堆叠，不挤掉正文 */
+    .hd-split{flex-direction:column;overflow:auto}
+    .hd-side{width:auto;border-left:0;border-top:1px solid var(--border);max-height:42vh}
+    .hd-cm-list{max-height:30vh}
+  }
   .hd-pane.hidden{display:none}
   /* diff 行：绿加红减，与主界面同色系 */
   .hd-diff{font:12px/1.7 var(--mono);background:var(--code-bg);border-radius:8px;padding:12px 0;overflow:auto}
@@ -340,7 +412,9 @@
   .hd-foot{padding:8px 16px 12px;border-top:1px solid var(--border)}
   .hd-hint{font-size:11.5px;color:var(--muted)}
   .hd-code{font:12px/1.7 var(--mono);background:var(--code-bg);border-radius:8px;padding:10px 0;
-    overflow:auto;max-height:300px;margin-top:10px}
+    /* v2.31：右侧多了评论栏，代码区变窄 —— 长行必须能横向滚动看到全文，
+       不能被裁掉（截图里 `const char* fn_na…` 就被切了）。 */
+    overflow:auto;max-height:340px;margin-top:10px}
   .hd-code .cl{display:block;padding:0 12px;white-space:pre;color:var(--code-text)}
   .hd-code .cl .ln{color:#5f7085;user-select:none}
   .hd-code .cl.hit{background:rgba(232,145,45,.32);color:#ffd8a8;
@@ -404,6 +478,7 @@
       <span class="hd-no" id="hdNo"></span>
       <span class="hd-title" id="hdTitle">加载中…</span>
       <span class="spacer"></span>
+      <button class="hd-prog" id="hdProgBtn" type="button" title="标记这处改动的走读进度（与抽屉同一个状态）"></button>
       <button class="btn hd-close" id="hdClose" type="button" title="关闭（Esc）">×</button>
     </div>
     <div class="hd-file" id="hdFile"></div>
@@ -412,10 +487,35 @@
       <button class="hd-tab" data-hdt="note" role="tab" type="button">AI 说明</button>
       <button class="hd-tab" data-hdt="flow" role="tab" type="button">流程图</button>
     </div>
-    <div class="hd-body" id="hdBody">
-      <div class="hd-pane" id="hdDiff"></div>
-      <div class="hd-pane hidden" id="hdNote"></div>
-      <div class="hd-pane hidden" id="hdFlow"></div>
+    <!-- v2.31：左右分栏。左边是页签内容，右边是**常驻**评论区。
+         用户要求：「放右边，无论切到哪个 tab 评论的位置都不变，评论特别多时可以自己滚动，不影响别的」。
+         所以评论不挂在任何页签里，而是独立一栏。 -->
+    <div class="hd-split">
+      <div class="hd-body" id="hdBody">
+        <div class="hd-pane" id="hdDiff"></div>
+        <div class="hd-pane hidden" id="hdNote"></div>
+        <div class="hd-pane hidden" id="hdFlow"></div>
+      </div>
+      <aside class="hd-side" id="hdSide">
+        <div class="hd-side-head">
+          <span class="hd-side-title">评审意见</span>
+          <span class="hd-side-count" id="hdCmCount"></span>
+        </div>
+        <div class="hd-cm-list" id="hdCmList"></div>
+        <div class="hd-cm-form">
+          <textarea id="hdCmBody" rows="2" placeholder="对这处改动写一条意见…支持 @用户名"></textarea>
+          <div class="hd-cm-ops">
+            <select id="hdCmType" title="意见类型">
+              <option value="note">笔记</option>
+              <option value="question">提问</option>
+              <option value="suggestion">建议</option>
+              <option value="blocking">阻塞意见</option>
+            </select>
+            <button id="hdCmSend" class="primary" type="button">发布</button>
+          </div>
+          <div class="hd-cm-err" id="hdCmErr"></div>
+        </div>
+      </aside>
     </div>
     <div class="hd-foot">
       <span class="hd-hint">Esc 关闭 · 点上方标签切换内容</span>
@@ -509,6 +609,13 @@ async function load() {
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { renderFatal('读取失败（' + r.status + '）', d && d.error ? d.error : '接口返回异常，请稍后重试。'); return; }
     V = d.view || null;
+    // v2.31：走读进度（已看过 / 已确认）与抽屉是**同一份** journeyProgress。
+    // 原来这里只取 d.view，把 progress 丢了 —— 总览页于是完全没有状态标记，
+    // 用户在抽屉里点过的「✓ 已确认」在总览里看不出来（用户反馈的正是这一点）。
+    HD_PROGRESS = {
+      visited: Array.isArray(d.progress && d.progress.visited) ? d.progress.visited : [],
+      confirmed: Array.isArray(d.progress && d.progress.confirmed) ? d.progress.confirmed : []
+    };
     if (!V || V.empty) {
       renderFatal('这份评审还没有生成走读旅程',
         d.missing ? '平台里找不到这份评审的产物：可能已被删除，或者链接过期。' : '先在平台上打开这次评审，点「走读旅程」生成一次，再回到这里。',
@@ -535,6 +642,11 @@ function renderFatal(title, desc, isWarn) {
   $id('hdrMeta').textContent = '—';
   $id('evidence').innerHTML = '<h3>证据栏</h3><div class="empty">暂无可展示内容</div>';
 }
+
+// v2.31：走读进度（与抽屉的 jr.progress 同一份数据：store.journeyProgress）。
+// **必须声明在 load() 之前**：原来放在 load 之后，load 里的赋值先执行，
+// 随后这句 `var HD_PROGRESS = {...}` 又把它重置成空数组 —— 进度标记全丢（实测）。
+var HD_PROGRESS = { visited: [], confirmed: [] };
 
 function backToDiff() {
   location.href = '/#' + (key ? '/review/' + key : '');
@@ -635,6 +747,7 @@ function modCard(m) {
     </div>
     <div class="mc-sub">${esc(m.name)} · ${attWhyHtml(m)}</div>
     <div class="mc-src">${m.source === 'rule' ? (m.auto ? '按目录聚合' : '规则兜底') : '模型划分'}${m.attention ? '' : ' · 未评估'}</div>
+    ${hdModuleProg(m)}
     ${flags.length ? `<div class="mc-flags">${flags.join('')}</div>` : ''}
   </div>`;
 }
@@ -927,6 +1040,67 @@ function bindSteps() {
 /* ---------- v2.30：单处改动弹窗 ---------- */
 
 // 当前弹窗状态：哪个 hunk、拉到的数据、当前页签
+// v2.31：走读进度（与抽屉的 jr.progress 同一份数据：store.journeyProgress）
+// 进度变了要刷新**两处**：左侧模块卡（.mc-prog）与中央区走读步骤（.step-dot）。
+// 只调 renderNav 的话中央区不重绘，圆点永远停在旧状态（实测踩过）。
+function hdRefreshProgressUI() {
+  try { renderNav(); } catch (e) { /* silent-ok: 局部刷新失败不该阻断阅读 */ }
+  try {
+    // 中央区：在模块详情/总览里都重画一次；保留滚动位置
+    var c = document.getElementById('center');
+    var top = c ? c.scrollTop : 0;
+    renderCenter();
+    if (c) c.scrollTop = top;
+  } catch (e) { /* silent-ok: 同上 */ }
+}
+// 三态，与抽屉 jrStateOf 一字不差：confirmed > visited > 未读
+function hdStepState(id) {
+  if (HD_PROGRESS.confirmed.indexOf(id) >= 0) return 'confirmed';
+  if (HD_PROGRESS.visited.indexOf(id) >= 0) return 'visited';
+  return '';
+}
+// 模块卡片上的走读进度：N/M 已确认 + 一条细进度条。
+// 用户要求「总览和抽屉的状态要一致」—— 抽屉里点过的 ✓，在这里要能看出这个模块读了多少。
+function hdModuleProg(m) {
+  var ids = (m && m.hunks) || [];
+  if (!ids.length) return '';
+  var done = ids.filter(function (id) { return hdStepState(id) === 'confirmed'; }).length;
+  var seen = ids.filter(function (id) { return hdStepState(id) !== ''; }).length;
+  if (!seen) return '<div class="mc-prog">未开始读（' + ids.length + ' 处）</div>';
+  var pct = Math.round(done / ids.length * 100);
+  return '<div class="mc-prog">已确认 <b>' + done + '</b>/' + ids.length +
+    '<span class="bar"><i style="width:' + pct + '%"></i></span>' +
+    (seen > done ? '看过 ' + seen + ' 处' : '') + '</div>';
+}
+
+// 步骤前的三态圆点，与抽屉的视觉语义一致：
+//   已确认 = 绿 ✓ / 看过 = 黄 · / 未读 = 灰 ○
+function hdStepDot(id) {
+  var st = hdStepState(id);
+  var label = st === 'confirmed' ? '已确认' : st === 'visited' ? '看过' : '未读';
+  var mark = st === 'confirmed' ? '✓' : st === 'visited' ? '·' : '';
+  return '<span class="step-dot ' + (st || 'unread') + '" title="' + label + '" aria-label="' + label + '">' + mark + '</span>';
+}
+
+// 把状态写回服务端（合并写入，不会覆盖抽屉那边记的）
+function hdMarkProgress(id, kind) {
+  if (!id || !key) return;
+  var arr = kind === 'confirmed' ? HD_PROGRESS.confirmed : HD_PROGRESS.visited;
+  if (arr.indexOf(id) >= 0) return Promise.resolve();
+  arr.push(id);
+  var body = { key: key };
+  body[kind] = [id];
+  return fetch('/api/journey/progress', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
+    // 以服务端合并结果为准（可能已包含另一边的记录）
+    if (j && Array.isArray(j.visited)) HD_PROGRESS.visited = j.visited;
+    if (j && Array.isArray(j.confirmed)) HD_PROGRESS.confirmed = j.confirmed;
+  }).catch(function () { /* silent-ok: 标进度失败不影响阅读，下次打开会从服务端重取 */ });
+}
+
 var hdState = { id: '', localNo: '', data: null, tab: 'diff', loading: false, seq: 0,
   // v2.30：追问引用（与说明卡同一套口径：code / note / finding 三种）
   ref: null, store: null, lastQ: null };
@@ -1572,9 +1746,27 @@ function openHunkModal(hid, localNo) {
   if (ne) ne.innerHTML = '<div class="hd-empty">正在读取…</div>';
   const fl = hdEl('hdFlow');
   if (fl) { fl.innerHTML = ''; fl.dataset.mounted = ''; }
+  // v2.31：评论栏跟着换到这一处
+  const cmList = hdEl('hdCmList');
+  if (cmList) cmList.innerHTML = '<div class="hd-cm-empty">正在读取这一处的评审意见…</div>';
+  const cmCnt = hdEl('hdCmCount');
+  if (cmCnt) cmCnt.textContent = '';
+  const cmBody = hdEl('hdCmBody');
+  if (cmBody) { cmBody.value = ''; cmBody.disabled = false; }
+  const cmErr = hdEl('hdCmErr');
+  if (cmErr) cmErr.textContent = '';
+  hdCmSetBusy(false);
   hdSwitchTab('diff');
   const close = hdEl('hdClose');
   if (close) close.focus();
+  // v2.31：打开即记为「看过」，并让按钮显示当前状态（与抽屉的 visited 同一份）
+  hdRefreshProgBtn();
+  hdMarkProgress(hid, 'visited').then(function () {
+    if (hdState.id !== hid) return;
+    hdRefreshProgBtn();
+    // 左侧模块卡的进度条 + 中央区步骤圆点都跟着更新
+    hdRefreshProgressUI();
+  });
 
   fetch('/api/store/hunk?key=' + encodeURIComponent(key) + '&id=' + encodeURIComponent(hid),
     { credentials: 'same-origin' })
@@ -1622,8 +1814,144 @@ function hdFetchThreads(seq) {
       hdState.store = st;
       // 重渲染说明页签（此时 hunk 已就位）
       if (hdState.data && hdState.data.hunk) hdRenderNote(hdState.data.hunk, hdState.id);
+      // v2.31：评论栏也一起刷新（与说明页签同一份 store）
+      hdRenderComments();
     })
     .catch(() => { /* silent-ok: 追问记录拉不到不影响看说明正文 */ });
+}
+
+/* ---------- v2.31：弹窗右侧常驻评论区 ----------
+   用户要求：「放右边，无论切到哪个 tab 评论的位置都不变，评论特别多时可以自己滚动，不影响别的」。
+   所以评论不挂在任何页签里，是独立一栏（.hd-side）。
+
+   评论数据与主界面完全同一份：产物 store.comments[hunkId]，写入走 POST /api/comments/add。
+   这样评审时在弹窗里写的意见，回 Diff 视图打开评论面板就能看到（也可回写到 GitLab MR）。 */
+var HD_CM_TYPE = { note: '笔记', question: '提问', suggestion: '建议', blocking: '阻塞意见' };
+
+function hdCommentsOf(hunkId) {
+  return ((hdState.store && hdState.store.comments) || {})[hunkId] || [];
+}
+
+// 把扁平列表还原成「根评论 + 回复」两层（与主界面 allCommentThreads 同一口径）
+function hdThreads(hunkId) {
+  const list = hdCommentsOf(hunkId);
+  const byId = new Map();
+  const roots = [];
+  for (const c of list) {
+    byId.set(c.id, c);
+    if (!c.parentId || !byId.has(c.parentId)) roots.push({ root: c, replies: [] });
+    else {
+      const p = byId.get(c.parentId);
+      const t = roots.find(r => r.root === p || r.root.id === c.parentId);
+      if (t) t.replies.push(c); else roots.push({ root: c, replies: [] });
+    }
+  }
+  return roots;
+}
+
+function hdCmOne(c) {
+  const type = c.type || 'note';
+  const cls = HD_CM_TYPE[type] ? type : 'note';
+  const at = String(c.createdAt || '').slice(0, 16).replace('T', ' ');
+  return '<div class="hd-cm">' +
+    '<div class="hd-cm-meta">' +
+      '<span class="hd-cm-author">' + esc(c.author || '匿名') + '</span>' +
+      '<span class="hd-cm-type ' + cls + '">' + esc(HD_CM_TYPE[type] || type) + '</span>' +
+      (at ? '<span>' + esc(at) + '</span>' : '') +
+      (c.resolvedAt ? '<span>· 已解决</span>' : '') +
+    '</div>' +
+    '<div class="hd-cm-body">' + esc(c.body || '') + '</div>' +
+  '</div>';
+}
+
+function hdRenderComments() {
+  const list = $id('hdCmList');
+  const cnt = $id('hdCmCount');
+  if (!list) return;
+  const hid = hdState.id;
+  if (!hid) { list.innerHTML = ''; if (cnt) cnt.textContent = ''; return; }
+  const threads = hdThreads(hid);
+  const total = threads.reduce((n, t) => n + 1 + t.replies.length, 0);
+  if (cnt) cnt.textContent = total ? '（' + threads.length + ' 个线程 · ' + total + ' 条）' : '（还没有）';
+  if (!threads.length) {
+    list.innerHTML = '<div class="hd-cm-empty">还没有评审意见。<br>' +
+      '在下面写一条，会挂到<b>这一处改动</b>上 —— 回 Diff 视图也能看到同一条。</div>';
+    return;
+  }
+  list.innerHTML = threads.map(t => {
+    const rs = t.replies.map(r => '<div class="hd-cm-reply">' + hdCmOne(r) + '</div>').join('');
+    return '<div class="hd-cm-thread">' + hdCmOne(t.root) + rs + '</div>';
+  }).join('');
+}
+
+function hdCmSetBusy(busy) {
+  const btn = $id('hdCmSend');
+  const ta = $id('hdCmBody');
+  const sel = $id('hdCmType');
+  if (btn) { btn.disabled = busy; btn.textContent = busy ? '发布中…' : '发布'; }
+  if (ta) ta.disabled = busy;
+  if (sel) sel.disabled = busy;
+}
+
+function hdSendComment() {
+  const hid = hdState.id;
+  const ta = $id('hdCmBody');
+  const err = $id('hdCmErr');
+  if (!hid || !ta) return;
+  const body = String(ta.value || '').trim();
+  if (err) err.textContent = '';
+  if (!body) { if (err) err.textContent = '先写点什么再发布'; ta.focus(); return; }
+  const type = ($id('hdCmType') || {}).value || 'note';
+  const seq = hdState.seq;
+  hdCmSetBusy(true);
+  fetch('/api/comments/add', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: key, hunkId: hid, body: body, type: type, parentId: null })
+  })
+    .then(r => {
+      if (r.ok) return r.json();
+      return r.json().catch(() => ({})).then(j => {
+        if (r.status === 401 || (j && j.needLogin)) {
+          const e = new Error('登录已过期，无法发布评论。请回主界面重新登录。');
+          e.needLogin = true;
+          throw e;
+        }
+        throw new Error((j && j.error) || ('HTTP ' + r.status));
+      });
+    })
+    .then(j => {
+      if (seq !== hdState.seq) return;
+      if (!j || !j.comment) throw new Error('服务端没有返回这条评论');
+      // 落进本地 store，界面立刻可见（与主界面同一份数据结构）
+      const st = hdState.store || (hdState.store = {});
+      st.comments = st.comments || {};
+      st.comments[hid] = (st.comments[hid] || []).concat([j.comment]);
+      ta.value = '';
+      hdRenderComments();
+    })
+    .catch(e => {
+      if (seq !== hdState.seq) return;
+      const e2 = $id('hdCmErr');
+      if (e2) e2.textContent = '发布失败：' + (e.message || e);
+    })
+    .then(() => { if (seq === hdState.seq) hdCmSetBusy(false); });
+}
+
+// 弹窗头部的进度按钮：未确认 → 「✓ 确认已读」；已确认 → 「已确认」+ 可点撤回
+function hdRefreshProgBtn() {
+  var b = hdEl('hdProgBtn');
+  if (!b) return;
+  var st = hdStepState(hdState.id);
+  if (st === 'confirmed') {
+    b.textContent = '✓ 已确认';
+    b.className = 'hd-prog confirmed';
+    b.title = '这处已确认读过了（再点一次撤回）';
+  } else {
+    b.textContent = '确认已读';
+    b.className = 'hd-prog' + (st === 'visited' ? ' visited' : '');
+    b.title = '标记为已确认（与抽屉里节点后的 ✓ 同一个状态）';
+  }
 }
 
 function closeHunkModal() {
@@ -1733,8 +2061,9 @@ function moduleHtml(m) {
                 <div class="steps">
                   ${st.hunks.map((id, i) => {
                     const n = nodes[id] || {};
-                    return `<div class="step" data-hunk="${esc(id)}" data-n="${i + 1}">
+                    return `<div class="step st-${hdStepState(id) || 'unread'}" data-hunk="${esc(id)}" data-n="${i + 1}">
                       <div style="flex:1">
+                        ${hdStepDot(id)}
                         <div class="step-t">${esc(n.t || '（无标题，按文件位置排列）')}</div>
                         ${n.why ? `<div class="step-why">为什么现在看：${esc(n.why)}</div>` : ''}
                         <div class="step-meta">${esc(n.f || '')}${n.at ? ':' + esc(n.at) : ''}</div>
@@ -1746,8 +2075,9 @@ function moduleHtml(m) {
         : `<div class="steps" id="stepList">
             ${m.hunks.map((id, i) => {
               const n = nodes[id] || {};
-              return `<div class="step" data-hunk="${esc(id)}" data-n="${i + 1}">
+              return `<div class="step st-${hdStepState(id) || 'unread'}" data-hunk="${esc(id)}" data-n="${i + 1}">
                 <div style="flex:1">
+                  ${hdStepDot(id)}
                   <div class="step-t">${esc(n.t || '（无标题，按文件位置排列）')}</div>
                   ${n.why ? `<div class="step-why">为什么现在看：${esc(n.why)}</div>` : ''}
                   <div class="step-meta">${esc(n.f || '')}${n.at ? ':' + esc(n.at) : ''}</div>
@@ -1926,6 +2256,36 @@ window.addEventListener('scroll', replaceVisibleTip, true);
   // 关闭按钮
   const close = $id('hdClose');
   if (close) close.onclick = closeHunkModal;
+  // v2.31：评论区事件
+  const cmSend = $id('hdCmSend');
+  if (cmSend) cmSend.onclick = hdSendComment;
+  // v2.31：进度按钮 —— 点一下在「确认 / 未确认」之间切换（只能加不能删去『看过』）
+  const progBtn = $id('hdProgBtn');
+  if (progBtn) progBtn.onclick = function () {
+    var id = hdState.id;
+    if (!id) return;
+    var was = hdStepState(id) === 'confirmed';
+    if (was) {
+      // 撤回：从本地与展示里去 confirmed（服务端是合并写入，不支持删除，所以这里只改本地展示）
+      HD_PROGRESS.confirmed = HD_PROGRESS.confirmed.filter(function (x) { return x !== id; });
+      hdRefreshProgBtn();
+      hdRefreshProgressUI();
+      return;
+    }
+    hdMarkProgress(id, 'visited').then(function () { return hdMarkProgress(id, 'confirmed'); })
+      .then(function () {
+        if (hdState.id !== id) return;
+        hdRefreshProgBtn();
+        hdRefreshProgressUI();
+      });
+  };
+  const cmBodyEl = $id('hdCmBody');
+  if (cmBodyEl) {
+    cmBodyEl.onkeydown = (e) => {
+      // Ctrl/Cmd + Enter 发布（纯 Enter 要能换行）
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); hdSendComment(); }
+    };
+  }
   // 点遮罩空白处关闭（点内容区不关）
   mask.addEventListener('click', (e) => {
     if (e.target === mask) closeHunkModal();
