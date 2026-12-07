@@ -40,14 +40,34 @@ process.env.PATH = [
 //     CLI 于是认为没收到 prompt：Input must be provided either through stdin or ...
 //   · 等号形式是单值绑定，不会向后吞参数；实测 `--allowedTools=Read,Grep "say hi"` 正常。
 //   · 单值里不能再含空格（空格是 variadic 的分隔符），所以这里全部用逗号连接。
-const READONLY_TOOLS = [
-  'Read', 'Grep', 'Glob',
-  'Bash(rg:*)', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)',
-  'Bash(git status:*)', 'Bash(ls:*)', 'Bash(cat:*)', 'Bash(wc:*)',
-  'Bash(head:*)', 'Bash(fd:*)'
+// v2.31.2：**放行整个 Bash，改用「显式禁用写命令」把住安全边界**。
+//
+// 原来是一串单条前缀白名单（Bash(git show:*) / Bash(rg:*) …）。问题是 claude 实际需要
+// **复合命令**才能把事实查清 —— 它最常见的写法是这样的：
+//     for c in cc0a6c6769b 4fe5546dceb …; do echo "== $c =="; git show --stat $c; done
+// 开头是 `for`（或带管道 `| head`），**不匹配任何单条前缀** → 整条被拒。
+// 被拒之后的连锁反应很糟（实测同一任务）：
+//   单条前缀白名单：27 轮、3 次被拒、78 秒，且**分析不完整**（查不到 commit 内容只能猜）
+//   放行整个 Bash：  3 轮、0 次被拒、19 秒，结论准确
+// 所以这里改成整体放行，同时用 DISALLOWED_TOOLS 明确禁掉一切写操作 ——
+// 平台定位是「只读评审」，agent 不该改任何东西；禁写比逐个放行只读命令更可靠
+// （枚举白名单永远会漏，漏掉的代价是「静默降质」；黑名单漏了还有 prompt 兜底）。
+const ALLOWED_TOOLS = ['Read', 'Grep', 'Glob', 'Bash'].join(',');
+// 显式禁止：删改文件、改工作区、推远端、改权限、跑安装、发网络请求。
+// 注意这些是**前缀匹配**，覆盖不到「藏在复合命令里」的用法 —— prompt 里另有一道约束。
+const DISALLOWED_TOOLS = [
+  'Bash(rm:*)', 'Bash(rmdir:*)', 'Bash(mv:*)', 'Bash(cp:*)', 'Bash(touch:*)', 'Bash(mkdir:*)',
+  'Bash(chmod:*)', 'Bash(chown:*)', 'Bash(ln:*)', 'Bash(truncate:*)', 'Bash(dd:*)',
+  'Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git checkout:*)', 'Bash(git switch:*)',
+  'Bash(git reset:*)', 'Bash(git restore:*)', 'Bash(git clean:*)', 'Bash(git push:*)',
+  'Bash(git merge:*)', 'Bash(git rebase:*)', 'Bash(git stash:*)', 'Bash(git apply:*)',
+  'Bash(npm:*)', 'Bash(yarn:*)', 'Bash(pnpm:*)', 'Bash(pip:*)', 'Bash(brew:*)',
+  'Bash(curl:*)', 'Bash(wget:*)', 'Bash(ssh:*)', 'Bash(scp:*)', 'Bash(nc:*)',
+  'Bash(sudo:*)', 'Bash(kill:*)', 'Bash(pkill:*)', 'Bash(eval:*)', 'Bash(sh:*)', 'Bash(bash:*)'
 ].join(',');
 // 统一走等号形式，避免可变长选项吞掉后面的位置参数
-const allowedToolsFlag = () => `--allowedTools=${READONLY_TOOLS}`;
+const allowedToolsFlag = () => `--allowedTools=${ALLOWED_TOOLS}`;
+const disallowedToolsFlag = () => `--disallowedTools=${DISALLOWED_TOOLS}`;
 
 // ---------- 服务商预设：把「哪家模型 + 用哪个 key + 走哪个端点」打包成一组 env ----------
 // 只写 env，不碰业务逻辑。apiKey 为空时用占位符，CLI 会自行报未授权（提示词里也说了）。
@@ -192,8 +212,8 @@ const AGENTS = {
     install: 'npm i -g @anthropic-ai/claude-code',
     build(prompt, repo, cfg) {
       const a = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
-      // --tools / --allowedTools 都用等号形式：它们是单值绑定，不会把后面的提示词吞掉
-      a.push('--tools=Read,Grep,Glob,Bash', allowedToolsFlag());
+      // --tools / --allowedTools / --disallowedTools 都用等号形式：它们是单值绑定，不会吞掉后面的提示词
+      a.push('--tools=Read,Grep,Glob,Bash', allowedToolsFlag(), disallowedToolsFlag());
       if (cfg.maxBudgetUsd) a.push('--max-budget-usd', String(cfg.maxBudgetUsd));
       if (cfg.model) a.push('--model', cfg.model);
       a.push(...sessionArgs('claude', cfg));
@@ -204,7 +224,7 @@ const AGENTS = {
     buildLadder(prompt, repo, cfg) {
       const full = this.build(prompt, repo, cfg);
       const mid = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-        allowedToolsFlag(), prompt];
+        allowedToolsFlag(), disallowedToolsFlag(), prompt];
       if (cfg.model) mid.splice(4, 0, '--model', cfg.model);
       return [full, mid, ['-p', prompt]];
     }
