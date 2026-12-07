@@ -101,7 +101,8 @@ const R = createRunner('独立总览页：接口与接线（O1~O15）');
       guest.status === 200 && guest.json && guest.json.view && guest.json.view.ok,
       `status=${guest.status} body=${String(guest.text).slice(0, 120)}`);
     const guestWrite = await httpJson(P, 'POST', '/api/journey/progress', { key, visited: ['d1'] });
-    await R.checkAsync('访客只能读：写进度仍然 401（总览页不提供写操作）',
+    // v2.31：总览页现在**允许登录用户**写评论与进度，但访客（未登录）仍然只能读。
+    await R.checkAsync('访客只能读：写进度仍然 401（总览页的写操作只对登录用户开放）',
       guestWrite.status === 401, `status=${guestWrite.status}`);
 
     // ---------- 接线层：页面真的在用这个接口 ----------
@@ -111,9 +112,22 @@ const R = createRunner('独立总览页：接口与接线（O1~O15）');
       /await\s+fetch\(\s*['"]\/api\/journey\/view/.test(page),
       '页面没有真的发起该请求（注释里出现不算）');
 
-    await R.checkAsync('O15e2 总览页没有任何写操作接口（只读大画布）',
-      !/fetch\(\s*['"][^'"]*\/(api\/journey\/(generate|order|progress)|api\/comments)/.test(page),
-      '页面里出现了写接口调用');
+    // v2.31：产品约定**变了**（用户拍板）。
+    // 原来：总览页是「只读大画布」，一个写接口都不许调。
+    // 现在：用户在总览页走读时要能**就地写评审意见、标走读进度** ——
+    //   「走读到哪就在哪留意见」比回 Diff 视图再找位置自然得多。
+    // 但仍然禁止两类**重操作**：生成（花钱、要跑模型）与改人工顺序（会改变别人的阅读路径）。
+    // 这两类必须回 Diff 视图（或抽屉）执行，且由权限矩阵把关。
+    await R.checkAsync('O15e2 总览页不许调「生成 / 改顺序」这类重操作（评论与进度已按 v2.31 放开）',
+      !/fetch\(\s*['"][^'"]*\/api\/journey\/(generate|order)/.test(page),
+      '页面里出现了生成或改顺序的调用（这两个必须回 Diff 视图执行）');
+
+    // 放开的前提是**权限仍然在**：访客（未登录）写评论必须 401。
+    // 上面第 103 行已断言「访客写进度 401」；这里补评论那条，成对守住。
+    const guestComment = await httpJson(P, 'POST', '/api/comments/add', { key, hunkId: 'd1', body: '访客试图评论', type: 'note' });
+    await R.checkAsync('访客只能读：总览页放开的写接口对访客仍然 401（评论 + 进度）',
+      guestWrite.status === 401 && guestComment.status === 401,
+      `progress=${guestWrite.status} comment=${guestComment.status}`);
 
     await R.checkAsync('O15f 总览页自带空态与错误态（不是白屏）',
       /renderFatal/.test(page) && /还没有生成走读旅程/.test(page), '缺少空态/错误态');
