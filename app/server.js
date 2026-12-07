@@ -322,12 +322,13 @@ const GUEST_READ_APIS = new Set([
   'GET /api/code',
   'GET /api/journey',
   // v2.22.0（§7.5.1）：独立总览页的数据 —— 与 GET /api/journey 同级别的只读内容
-  'GET /api/journey/view',
-  // v2.30：总览页里点走读步骤弹窗要读「这一处的改动/说明/流程图」。
-  // 与 GET /api/store 同级别（纯只读：loadStore 后直接返回，不落盘、不调模型、不写 GitLab）。
-  // 不加的话会出现「总览能看、点开弹窗全白」——总览页本身是静态文件，访客能打开，
-  // 但它依赖的数据接口被 401 挡住，用户只会以为功能坏了。
-  'GET /api/store/hunk'
+  'GET /api/journey/view'
+  // v2.30 记：曾想把 GET /api/store/hunk 也加进来（弹窗读单条说明要用它），
+  // 但 c3-authz 守着「匿名访问必须 401」——那条断言是对的：
+  // 单条说明含完整正文与追问记录，比 /api/store 的元信息敏感，
+  // 不能因为「总览页是静态文件、访客能打开」就顺带放行数据接口。
+  // 改成让弹窗在 401 时**给出可操作的提示**（见 journey-overview.html 的 401 文案），
+  // 而不是放宽鉴权。用例侧则改用已登录实例（见 u20-journey-overview.js）。
 ]);
 
 function isGuestReadAllowed(method, pathname) {

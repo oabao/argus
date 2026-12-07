@@ -109,7 +109,12 @@ function buildStore() {
 }
 
 (async () => {
-  const inst = await startInstance({ register: false });
+  // v2.30：改成**开启登录并注册账号**的实例。
+  // 原因：弹窗读 /api/store/hunk（单条说明含完整正文与追问记录，比 /api/store 的元信息敏感），
+  // 它是登录接口 —— c3-authz 守着「匿名访问必须 401」，那条断言是对的，不能为了让本用例
+  // 跑通就放宽鉴权（我一开始就是这么干的，被 c3-authz 抓回来了）。
+  // 正确做法：本用例按真实用户走 —— 先登录，再开总览页。
+  const inst = await startInstance({ register: true });
   let browser = null;
   try {
     const dir = path.join(inst.dir, 'data', 'reviews');
@@ -119,6 +124,15 @@ function buildStore() {
     browser = await chromium.launch({ headless: true, executablePath: EXE });
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await ctx.newPage();
+    // 登录（harness 已注册 argus_qa / qa-pass-123456）
+    await page.goto(inst.url, { waitUntil: 'domcontentloaded' });
+    await sleep(900);
+    if (await page.isVisible('#loginMask').catch(() => false)) {
+      await page.fill('#loginUser', 'argus_qa');
+      await page.fill('#loginPass', 'qa-pass-123456');
+      await page.click('#btnLoginGo');
+      await sleep(1200);
+    }
     const errs = [];
     page.on('pageerror', e => errs.push(String(e.message)));
     const url = `http://127.0.0.1:${inst.port}/journey-overview.html?key=${KEY}`;
