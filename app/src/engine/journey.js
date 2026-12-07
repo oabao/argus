@@ -402,57 +402,135 @@ function mergeKnowledge(base, extra, hunkFiles) {
 const MODULE_N_KEYS = ['n', 'name', 'module', 'm'];
 const MODULE_SUMMARY_KEYS = ['summary', 'desc', 'description', 'text'];
 
+// v2.30.3：模块名长度上限**只能有一个口径**。
+// 实测（starrocks 65 处）：模块名 27 字被截到 24，而节点 m 里写的是原文，
+// 回填 hunks 时两边对不上 → 一个 hunks 为空的幽灵模块 + 一个简介退化成通用句的模块。
+// 现在「模块名 / 节点 m / 填肉提示词下发的清单」全部走 moduleNameOf()（同一常量、同一套 cut 归一）。
+const MODULE_N_MAX = 60;
+
+// 模块名的唯一归一入口（normalizeModules 入库 + 填肉提示词清单共用，确保「照抄」能对上）
+function moduleNameOf(m) {
+  return pickField(m, MODULE_N_KEYS, MODULE_N_MAX);
+}
+
+// 从骨架（或已有产物）的 modules 里取「可以下发给模型的模块名清单」。
+// 与入库用的是同一个归一函数 —— 模型照抄的就是入库后的字符串，不会因为空白/长度对不上。
+function moduleNamesOf(modules) {
+  const out = [];
+  for (const m of (Array.isArray(modules) ? modules : [])) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+    const n = moduleNameOf(m);
+    if (!n || out.includes(n) || out.length >= MODULE_MAX) continue;
+    out.push(n);
+  }
+  return out;
+}
+
+// 这个模块名是不是「目录兜底」产生的（fe / be / docs / sql-analyzer 这类）？
+// 判据：该模块的改动里**过半的文件确实落在该目录下**（dirKeyOf / moduleOf / 路径前缀任一命中）。
+// 为什么必须判：兜底模块要如实标 source:'rule' + auto:true，
+// 否则总览页会把「按目录分的」当成「模型划分」，用户根本分辨不出来（本轮报障的直接原因之一）。
+function isDirKeyModule(name, ids, nodes) {
+  const n = String(name == null ? '' : name).trim();
+  if (!n || n === '未归类' || n === '根目录') return false;
+  const files = [];
+  for (const id of (ids || [])) {
+    const nd = (nodes || {})[id] || {};
+    const f = String(nd.f || nd.file || '');
+    if (f) files.push(f);
+  }
+  if (!files.length) return false;
+  const prefix = n.replace(/\/+$/, '') + '/';
+  let hit = 0;
+  for (const f of files) {
+    if (dirKeyOf(f) === n || moduleOf(f) === n || f.startsWith(prefix)) hit++;
+  }
+  return hit * 2 >= files.length;
+}
+
+// 兜底模块的简介：必须带事实（处数 / 文件数 / 二级目录数 / 主要文件）。
+// 旧文案「本次改动涉及该模块的若干处代码」零信息量 —— 用户在总览页第 4 段看到的正是它。
+function dirFallbackSummary(name, ids, nodes) {
+  const n = String(name == null ? '' : name).trim();
+  const files = [];
+  for (const id of (ids || [])) {
+    const nd = (nodes || {})[id] || {};
+    const f = String(nd.f || nd.file || '');
+    if (f && !files.includes(f)) files.push(f);
+  }
+  const count = (ids || []).length;
+  if (!files.length) return `${n}：按目录归集的 ${count} 处改动（没有文件位置信息）。`;
+  const dirs = new Set(files.map(f => dirKeyOf(f)));
+  let sm = `${n}：按目录归集的 ${count} 处改动，涉及 ${files.length} 个文件`;
+  if (dirs.size > 1) sm += `（跨 ${dirs.size} 个二级目录）`;
+  const top = files.slice(0, 3).map(f => f.split('/').filter(Boolean).pop() || f);
+  return sm + `，主要为 ${top.join('、')}${files.length > top.length ? ' 等' : ''}。`;
+}
+
 function normalizeModules(raw, nodes) {
   const used = new Set(Object.values(nodes || {}).map(n => String((n && n.m) || '')));
   const out = [];
   const list = Array.isArray(raw) ? raw : [];
+  // 模块名 → 节点 id：回填 hunks 与「兜底简介」都要用，先算好（不必等到最后再反查）
+  const byMod = new Map();
+  Object.keys(nodes || {}).forEach((id) => {
+    const mn = String((nodes[id] && nodes[id].m) || '');
+    if (!mn) return;
+    if (!byMod.has(mn)) byMod.set(mn, []);
+    byMod.get(mn).push(String(id));
+  });
   // v2.15.37：**模型给的模块不再因为「没有节点引用它」被丢掉**。
   // 实测（starrocks 65 处）：骨架给了 6 个模块，但填肉只填出 5 个节点的 m，剩下全落「未归类」，
   // 于是 6 个模块被整份过滤成 0 —— 用户看到「本次没有模块划分」，可模型明明给了。
   // 现在的口径：模型给的模块都保留（被引用的排前面），
   // 节点里出现但模型没给模块的，用「该模块：本次改动涉及 N 处代码」补一条（往下 order 侧补）。
-  const push = (n, summary) => {
+  const push = (n, summary, fallback) => {
     if (!n || out.some(x => x.n === n)) return;
+    const hunks = byMod.get(n) || [];
     let sm = summary || '';
     if (sm && !/[。！？.!?）」』"]$/.test(sm)) sm += '。';
-    if (!sm) sm = n + '：本次改动涉及该模块的若干处代码。';
-    out.push({ n, summary: sm });
+    if (!sm) {
+      // 模型给了模块名但没写简介 → 至少把处数说清；一处都没归入 → 如实说「没归入」。
+      sm = fallback
+        ? dirFallbackSummary(n, hunks, nodes)
+        : (hunks.length
+          ? `${n}：本次改动涉及 ${hunks.length} 处代码。`
+          : `${n}：模型给出了这个模块，但本次没有改动归入。`);
+    }
+    // v2.30.3：兜底模块必须打标（source:'rule' + auto:true），否则前端当「模型划分」渲染
+    const mod = { n, summary: sm, hunks: hunks.slice(), source: fallback ? 'rule' : 'model' };
+    if (fallback) mod.auto = true;
+    out.push(mod);
   };
   for (const m of list) {
     if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
-    const n = pickField(m, MODULE_N_KEYS, 24);
+    const n = moduleNameOf(m);
     if (!n || !used.has(n)) continue;
-    push(n, pickField(m, MODULE_SUMMARY_KEYS, 200));
+    push(n, pickField(m, MODULE_SUMMARY_KEYS, 200), false);
     if (out.length >= MODULE_MAX) return out;
   }
   for (const m of list) {
     if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
-    const n = pickField(m, MODULE_N_KEYS, 24);
+    const n = moduleNameOf(m);
     if (!n) continue;
-    push(n, pickField(m, MODULE_SUMMARY_KEYS, 200));
+    push(n, pickField(m, MODULE_SUMMARY_KEYS, 200), false);
     if (out.length >= MODULE_MAX) break;
   }
-  // 节点引用了、但模型没给 summary 的模块：补一条（顺序按首次出现）
+  // 节点引用了、但模型没给 summary 的模块：补一条（顺序按首次出现）。
+  // v2.30.3：这里要区分「目录兜底」与「模型自己起的名」——
+  //   · 目录兜底（fe/be/docs/test、sql-analyzer…）→ source:'rule' + auto:true，简介带事实；
+  //   · 模型自己起的语义名（填肉给的、骨架没列）→ 仍算模型划分，但简介同样不写空话。
   for (const n of used) {
     if (!n || n === '未归类' || out.length >= MODULE_MAX) continue;
-    push(n, '');
+    push(n, '', isDirKeyModule(n, byMod.get(n) || [], nodes));
   }
   // v2.28 **重要修复**：模块必须带 hunks（本模块包含哪些节点 id）。
   // 实测（starrocks 65 处，真实 agent 跑）：journeyPipeline 用 `m.hunks` 统计
   // covered / completeness / hunkCoverage / uncategorized，但这里只产出 {n, summary}，
   // 于是**所有覆盖率指标恒为 0、未归类恒为 100%** —— 质量面板全线失真。
   // 归属关系直接从 nodes 反查（节点自己写了 m = 所属模块名），不重新聚类。
-  {
-    const byMod = new Map();
-    Object.keys(nodes || {}).forEach((id) => {
-      const mn = String((nodes[id] && nodes[id].m) || '');
-      if (!mn) return;
-      if (!byMod.has(mn)) byMod.set(mn, []);
-      byMod.get(mn).push(String(id));
-    });
-    for (const m of out) {
-      if (!Array.isArray(m.hunks)) m.hunks = byMod.get(m.n) || [];
-    }
+  for (const m of out) {
+    if (!Array.isArray(m.hunks)) m.hunks = (byMod.get(m.n) || []).slice();
   }
   return out;
 }
@@ -592,7 +670,7 @@ function normalizeJourney(raw, hunks, meta) {
     if (!given || !orderedByModel.has(id)) patched++;
     const t = cut(given ? rn.t : '', T_MAX) || headerSummary(h, (h.lines || []).length);
     const why = given ? cut(rn.why, WHY_MAX) : '';
-    const mod = given ? cut(rn.m, 24) : '';
+    const mod = given ? cut(rn.m, MODULE_N_MAX) : '';
     nodes[id] = {
       t,
       ...(why ? { why } : {}),
@@ -887,11 +965,14 @@ const MEAT_SYSTEM =
 const MEAT_RULES = [
   '1. t 写「做了什么」（≤36 字），不要写「优化了代码」这种空话。',
   '2. why 写「为什么在这个位置读它」（≤80 字）：它在链路里的角色、读它之前应该已经看懂什么。',
-  '3. m 写所属模块名，尽量沿用骨架里已有的模块名，不要新造碎片模块。',
+  // v2.30.3：原来是「尽量沿用骨架里已有的模块名」——但填肉提示词里**从来没给过**那份清单，
+  // 规则不可满足，模型只能自己编（或留空），于是 53/65 个节点落到目录兜底（fe/be）。
+  // 现在清单随每批下发（见 buildMeat 的【可用模块名】），这里改成硬约束。
+  '3. m 必须从上面【可用模块名】里原文照抄一个；没有清单时给空字符串 ""。不要改写、不要新造模块名。',
   '4. edges 只对我列出的「跳过说明」项输出：说明从前一节点跳到本节点时中间被跳过的逻辑（≤80 字），' +
     '只能依据我给的区间信息写，禁止编造具体代码。',
   // v2.15.37：实测 65 处里有一半节点只给了 t 没给 why → 抽屉里「为什么现在读」整列是空的
-  '5. **每一处都必须同时给 t 和 why**（why 不能空、不能写「略」）；m 用骨架里已有的模块名原文。'
+  '5. **每一处都必须同时给 t 和 why**（why 不能空、不能写「略」）；m 按上面【可用模块名】原文照抄。'
 ].join('\n');
 
 const MEAT_SHAPE =
@@ -1593,11 +1674,15 @@ function createJourney(deps) {
   }
 
   // ③ 填肉：按「处数 + 字符预算」组批（v2.15.38）；edges 只对 gapInfo().need===true 的相邻对索要
-  async function buildMeat(ordered, pairs, payload, ctx) {
+  // v2.30.3：modules 参数 = 骨架模块（主链路传 sk.modules、局部重试传 prev.modules）。
+  // **必须每批都下发清单**：填肉是分批调的（BATCH_SIZE=6，65 处 → 11 批），
+  // 不下发的话每批各自起名，11 套命名互不相认，对齐器再强也救不回来。
+  async function buildMeat(ordered, pairs, payload, ctx, modules) {
     const nodes = {};
     const edges = {};
     let agentName = '';
     let got = 0;
+    const modNames = moduleNamesOf(modules);
     const plans = planMeatBatches(ordered, BATCH_SIZE, meatBatchChars());
     const total = Math.max(1, plans.length);
     for (let bi = 0; bi < total; bi++) {
@@ -1621,6 +1706,13 @@ function createJourney(deps) {
       const user = [
         `本批 ${batch.length} 处改动（每处都要有 nodes 条目，一个都不能漏）：`,
         meatBlock(batch),
+        '',
+        // v2.30.3 根因修复：骨架的模块名清单必须随提示词下发。
+        // 实测（starrocks 65 处）：模型给了 6 个语义模块名，但填肉一次都没看到它们，
+        // 只能自己编 → 53/65 个节点对不上，最终按目录兜底成 fe/be（用户看到零信息量文案）。
+        modNames.length
+          ? `【可用模块名】m 只能用这些之一（原文照抄，不要改写、不要新造）：${modNames.join('、')}`
+          : '【本次没有可用模块名】m 给空字符串 ""，不要自己编模块名。',
         '',
         MEAT_RULES,
         pairBlock,
@@ -1825,7 +1917,7 @@ function createJourney(deps) {
         const gap = gapInfo(ordered[i - 1], ordered[i]);
         if (gap.need) pairs.push({ prev: ordered[i - 1], cur: ordered[i], gap });
       }
-      const meat = await buildMeat(ordered, pairs, payload, ctx);
+      const meat = await buildMeat(ordered, pairs, payload, ctx, prev.modules);
       const merged = Object.assign({}, reuseNodes, meat.nodes || {});
       const filledM = alignModules(merged, prev.modules, byId);
       if (filledM && ctx) ctx.report(`  · ${filledM} 个节点的模块名已归一到现有模块`);
@@ -2229,7 +2321,7 @@ function createJourney(deps) {
         }
         ctx.report(`② 骨架完成：逻辑顺序 ${ordered.length} 步、模块 ${(sk.modules || []).length} 个、` +
           `知识点 ${(sk.knowledge || []).length} 条；需写跳过说明 ${pairs.length} 处`);
-        const meat = await buildMeat(ordered, pairs, payload, ctx);
+        const meat = await buildMeat(ordered, pairs, payload, ctx, sk.modules);
         // 阶段⑦：逐节点说明（设计文档的 nodeText）。填肉成败要看「拿到文案的节点数」
         {
           const gotText = Object.values((meat && meat.nodes) || {})
@@ -2496,6 +2588,10 @@ module.exports = {
   changedLinesOf,
   normalizeKnowledge,
   normalizeModules,
+  moduleNameOf,
+  moduleNamesOf,
+  isDirKeyModule,
+  dirFallbackSummary,
   alignModules,
   dirKeyOf,
   planMeatBatches,
@@ -2516,7 +2612,7 @@ module.exports = {
   resolveHunkKey,
   normalizeNodesPayload,
   skeletonBatchLimit,
-  KINDS, LEVELS, GAP_LINES, BATCH_SIZE, KNOWLEDGE_MAX,
+  KINDS, LEVELS, GAP_LINES, BATCH_SIZE, KNOWLEDGE_MAX, MODULE_MAX, MODULE_N_MAX,
   JOURNEY_VERSION, SKELETON_BATCH, SKELETON_BATCH_ENV, NOTE_MAX, PATCH_HUNK_MAX,
   SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS,
   SKELETON_SYSTEM, SKELETON_RULES, SKELETON_SHAPE, MEAT_SYSTEM, MEAT_RULES, MEAT_SHAPE,
