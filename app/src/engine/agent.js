@@ -327,7 +327,12 @@ function createAgent(deps) {
     const skey = reuseOn ? String(payload.sessionKey || payload.repoPath || payload.repo || '') : '';
     const reuseId = skey ? pickSession(skey) : null;
     if (skey) sessionLocks.set(skey, true);
-    const opts = reuseId ? Object.assign({}, cfg.options, { sessionId: reuseId }) : cfg.options;
+    // v2.31.3：payload.noTools 优先 —— 让调用方按任务类型决定「给不给 agent 工具」。
+    // 纯文案任务（写节点文案/补知识点/结构化抽取）不该给工具：模型看到工具就会去用，
+    // 实测 13~31 轮、50~200 秒；同一个任务不给工具只要 1 轮、5 秒。
+    const opts = Object.assign({}, cfg.options,
+      reuseId ? { sessionId: reuseId } : {},
+      payload && payload.noTools ? { noTools: true } : {});
     let res;
     try {
       // v2.22.2：预设生效但没带 API Key 时，桥接发出的请求没有 Authorization ——

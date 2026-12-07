@@ -1285,7 +1285,13 @@ function createJourney(deps) {
   async function askJson({ system, user, repoPath, filePath, ctx }) {
     if (agentReady()) {
       const r = await agent.agentExplain({
-        kind: 'journey', repoPath, filePath: filePath || '', header: '', diffText: user, question: system
+        kind: 'journey', repoPath, filePath: filePath || '', header: '', diffText: user, question: system,
+        // v2.31.3：**不给工具**。走 journey 的 askJson 都是「照着我给的片段写文案/抽结构」，
+        // 三处 system 提示里都写了 NO_EXPLORE_NOTE（不要读文件、不要 Grep、不要用任何工具）。
+        // 但桥接原来一律给全套工具 → 模型看到能用就去用：实测 13~31 轮、50~200 秒，
+        // 而同样的任务不给工具只要 1 轮、5 秒。而且它读的工作区**不是本次对比的版本**，
+        // 读到的内容还会污染结论（这正是 NO_EXPLORE_NOTE 想防的）。
+        noTools: true
       });
       const answer = String((r && r.answer) == null ? '' : r.answer);
       return { json: extractJson(answer), via: 'agent', model: r.agent || r.model || 'agent', raw: answer };

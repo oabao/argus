@@ -213,7 +213,13 @@ const AGENTS = {
     build(prompt, repo, cfg) {
       const a = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
       // --tools / --allowedTools / --disallowedTools 都用等号形式：它们是单值绑定，不会吞掉后面的提示词
-      a.push('--tools=Read,Grep,Glob,Bash', allowedToolsFlag(), disallowedToolsFlag());
+      if (cfg.noTools) {
+        // 纯文本任务（写文案/补知识点/结构化抽取）：一个工具都不给。
+        // 这类任务的提示词本来就写着「不要读文件、不要 Grep」，给工具只会让模型白跑十几轮。
+        a.push('--tools=');
+      } else {
+        a.push('--tools=Read,Grep,Glob,Bash', allowedToolsFlag(), disallowedToolsFlag());
+      }
       if (cfg.maxBudgetUsd) a.push('--max-budget-usd', String(cfg.maxBudgetUsd));
       if (cfg.model) a.push('--model', cfg.model);
       a.push(...sessionArgs('claude', cfg));
@@ -223,8 +229,10 @@ const AGENTS = {
     // 不同版本/分支支持的 flag 不一致时逐级降级
     buildLadder(prompt, repo, cfg) {
       const full = this.build(prompt, repo, cfg);
-      const mid = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-        allowedToolsFlag(), disallowedToolsFlag(), prompt];
+      const mid = cfg.noTools
+        ? ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools=', prompt]
+        : ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+          allowedToolsFlag(), disallowedToolsFlag(), prompt];
       if (cfg.model) mid.splice(4, 0, '--model', cfg.model);
       return [full, mid, ['-p', prompt]];
     }
@@ -660,6 +668,13 @@ function effectiveConfig(cfg, override) {
     rejectedEnvKeys: overrideEnv.rejected,
     customCmd: o.customCmd || cfg.customCmd,
     timeoutMs: Number(o.timeoutMs || cfg.timeoutMs || 180000),
+    // v2.31.3：**这个任务要不要给 agent 工具**。
+    // 用户实测：填肉这类「照着片段写文案」的任务，提示词里写着「不要用任何工具」，
+    // 但桥接一律给全套工具 → 模型看到能用就去用，反复读文件/查 git：
+    //   给全套工具：13~31 轮、50~200 秒、有时直接超时
+    //   不给工具：  1 轮、5 秒
+    // 所以必须按任务类型传：noTools=true 时不加 --tools（纯文本作答）。
+    noTools: o.noTools === true || o.noTools === 'true',
     maxBudgetUsd: o.maxBudgetUsd != null && o.maxBudgetUsd !== '' ? Number(o.maxBudgetUsd) : cfg.maxBudgetUsd,
     costrictBare: o.bare != null ? !!o.bare : !!(aCfg.bare || cfg.costrictBare),
     opencodeVariant: o.variant || aCfg.variant || cfg.opencodeVariant || '',
