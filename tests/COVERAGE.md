@@ -8,11 +8,11 @@
 
 ## 总览
 
-- 条目总数：**322**
-- 已覆盖 ✅ 322（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
-- P0 条目 137 条：可跑 137 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
+- 条目总数：**383**
+- 已覆盖 ✅ 383（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
+- P0 条目 183 条：可跑 183 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
   注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。
-- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 322 条，不可跑 0 条（其中部分覆盖 0 条）——
+- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 383 条，不可跑 0 条（其中部分覆盖 0 条）——
   所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
 
 | 状态 | 含义 | 判定口径 |
@@ -26,14 +26,14 @@
 
 | 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 功能 | 164 | 164 | 0 | 0 | 0 | 0 |
+| 功能 | 205 | 205 | 0 | 0 | 0 | 0 |
 | UI布局 | 30 | 30 | 0 | 0 | 0 | 0 |
-| 准确性 | 46 | 46 | 0 | 0 | 0 | 0 |
+| 准确性 | 62 | 62 | 0 | 0 | 0 | 0 |
 | 健壮性 | 33 | 33 | 0 | 0 | 0 | 0 |
 | 安全 | 26 | 26 | 0 | 0 | 0 | 0 |
 | 兼容 | 3 | 3 | 0 | 0 | 0 | 0 |
 | 发布 | 7 | 7 | 0 | 0 | 0 | 0 |
-| **合计** | 322 | 322 | 0 | 0 | 0 | 0 |
+| **合计** | 383 | 383 | 0 | 0 | 0 | 0 |
 
 ## 按区域
 
@@ -41,14 +41,15 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 仓库接入 | 14 | 14 | 0 | 0 | 0 | 0 |
 | 走读视图 | 15 | 15 | 0 | 0 | 0 | 0 |
-| AI 说明 | 30 | 30 | 0 | 0 | 0 | 0 |
+| AI 说明 | 35 | 35 | 0 | 0 | 0 | 0 |
 | 改动流程图 | 11 | 11 | 0 | 0 | 0 | 0 |
 | AI 评审发现 | 23 | 23 | 0 | 0 | 0 | 0 |
-| 走读旅程 | 24 | 24 | 0 | 0 | 0 | 0 |
+| 走读旅程 | 33 | 33 | 0 | 0 | 0 | 0 |
+| AI说明 | 2 | 2 | 0 | 0 | 0 | 0 |
 | 协作 | 7 | 7 | 0 | 0 | 0 | 0 |
 | 知识库 | 8 | 8 | 0 | 0 | 0 | 0 |
 | 规则库 | 2 | 2 | 0 | 0 | 0 | 0 |
-| GitLab | 16 | 16 | 0 | 0 | 0 | 0 |
+| GitLab | 17 | 17 | 0 | 0 | 0 | 0 |
 | 报告 | 9 | 9 | 0 | 0 | 0 | 0 |
 | 团队与权限 | 18 | 18 | 0 | 0 | 0 | 0 |
 | 数据与部署 | 10 | 10 | 0 | 0 | 0 | 0 |
@@ -71,6 +72,15 @@
 | 任务队列 | 5 | 5 | 0 | 0 | 0 | 0 |
 | 本地 Agent | 1 | 1 | 0 | 0 | 0 | 0 |
 | 发布打包 | 1 | 1 | 0 | 0 | 0 | 0 |
+| 多 GitLab 实例 | 20 | 20 | 0 | 0 | 0 | 0 |
+| 并发与任务控制 | 1 | 1 | 0 | 0 | 0 | 0 |
+| 任务状态管理 | 5 | 5 | 0 | 0 | 0 | 0 |
+| 任务状态 | 2 | 2 | 0 | 0 | 0 | 0 |
+| 复核与举证 | 3 | 3 | 0 | 0 | 0 | 0 |
+| 说明卡 | 1 | 1 | 0 | 0 | 0 | 0 |
+| 增量影响判定 | 5 | 5 | 0 | 0 | 0 | 0 |
+| 增量判定 | 1 | 1 | 0 | 0 | 0 | 0 |
+| 模块关注度 | 6 | 6 | 0 | 0 | 0 | 0 |
 
 ## 仓库接入（14 条：✅14 ⚠️0 ❌0 🔧0）
 
@@ -111,7 +121,7 @@
 | VIEW-14 | 说明卡：悬停预览 / 点击钉住 / 再点取消 / 拖选文本不误触发 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js` | u9 对 #card 断言说明卡显隐状态机：悬停预览出现、点击钉住后移开鼠标不消失、再点取消钉住后移出即收；卡内 mouse down-move-up 拖选文本不会误收起卡片 |
 | VIEW-16 | 上下文行可继续展开（diff 折叠行加载更多） | 功能 | P2 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 文档承诺「上下文行可继续展开」，无用例（含折叠行展开后行号是否连续） |
 
-## AI 说明（30 条：✅30 ⚠️0 ❌0 🔧0）
+## AI 说明（35 条：✅35 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -129,6 +139,11 @@
 | EXP-11 | 文件过滤：跳过目录 / 跳过非代码文档，说明与检查同口径、按仓库记忆 | 功能 | P0 | ✅ 已覆盖 | `tests/matrix/m1-shape-matrix.js`<br>`app/test/filter_test.js`<br>`app/test/ui_skipdir.js` | m1 用「过滤矩阵仓库」（docs/ 下 .py+.md、docs 外非代码文件）把四组开关拆开验：不开/只开 skipDirs/只开 skipNonCode/全开，每组三层证据（任务标签、进度播报「按过滤规则跳过 N 个文件（目录过滤 x、非代码文档 y）」、产物 hunk 集合）；N 只算被规则跳过的文件数、两条规则同时命中只算 1 次。同口径：假模型录制入参，说明与检查送进模型的**文件集合与 hunk 集合分别相等**，被过滤文件一次没进模型，两侧播报一字不差。口径备忘：.md 被 pathfilter 归为非代码（与 03-AI说明 一致），per-repo 记忆在浏览器 localStorage，服务端只有全局默认——纯前端回填归 ui_skipdir |
 | EXP-16 | 停止语义：当前文件跑完再停、已生成保留、可按「只补缺失」续跑 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_live_progress.js`<br>`app/test/job_background_test.js` |  |
 | EXP-19 | agent 读的必须是目标提交：工作区 / 临时 worktree / 建不出来如实告知 | 准确性 | P0 | ✅ 已覆盖 | `app/test/worktree_test.js` |  |
+| EXP-22 | 增量重生成：明确变化的全量重跑；未变动的由确定性影响集判定（保守：怀疑就算受影响）；影响集标为过时 | 准确性 | P0 | ✅ 已覆盖 | `app/test/incremental_regen_test.js`<br>`tests/checks/c34-mr-incremental.js` | v2.26 用户口径（拍板）：明确变化的 diff 全量重新生成说明和检查；未变动的 diff 过一遍本次改动对其有没有影响，有影响就重跑，采用保守逻辑；不要异步，先把影响集标为过时再全部重跑（宁愿看不到，也不要看到错的）。实现：① 位置无关指纹迁移（contentFingerprint + relocateOrphans）消灭假变化，覆盖行号移动/合并/拆分/重命名，改写则保留数据不删；② 零 LLM 静态分析（engine/impact）：从 diff 提取符号（函数/类/字段/配置键/环境变量/API 路径/表名/事件名/模块）→ 扫仓库找引用 → 命中进影响集；③ 说明重跑集 = 真实变化，检查重跑集 = 真实变化 + 依赖受影响 + 同文件其他（两侧边界不同，绝不合成一个）；④ 影响集写 store.stale 标过时、findingStates 记四态，检查成功才摘标记。判不出来（提不到符号 / 全局型符号搜不到引用 / 仓库扫不完 / 仓库不可读）一律保守扩大并写原因。验收点见 tests/acceptance/incremental-regen.md |
+| EXP-23 | 说明产物必须带结构化证据块（certainty / source / evidence），且五段式（新增「一句话结论」） | 准确性 | P0 | ✅ 已覆盖 | `app/test/explain_certainty_test.js`<br>`app/test/explainer_parse_test.js` | v2.27《说明与检查角色分工规范》2.2/2.3 + 契约第二章：说明原来只有四段散文，平台无法判断「这句断言有没有依据」，择优只能退回比字数。现在五段式 + 一个 ```json 证据块：certainty = confirmed（有 path:line 的代码证据）/ inferred（只从 diff 推断）/ unknown（无法确定）。硬约束：模型直连没有工具，物理上不可能 confirmed —— 自报 confirmed 一律由平台降级为 inferred 并记录违规；只降不升（inferred/unknown 永不因证据多而被抬高）。解析保留向后兼容：老四段产物（无 headline、无证据块）照旧能解析，新入口 parseHunkSectionsFull 额外返回证据；证据块从正文里剥掉（说明卡不能出现裸 JSON）；坏 JSON 不抛异常、不吞掉整节。验收点见 tests/acceptance/evidence-quality.md |
+| EXP-24 | 平台确定性校验（第②关）：证据路径/行号必须真实，能力越界判伪证据并降级 certainty | 准确性 | P0 | ✅ 已覆盖 | `app/test/evidence_check_test.js` | v2.27 规范第六章第②关 + 契约第四章（§4.1 证据块格式 / §4.2 能力越界 / §4.3 状态一致性）。engine/evidenceCheck.js 纯 Node 零依赖，不经模型：① evidence[].path 必须是仓库内真实存在的文件（越出根目录判 E_PATH_ESCAPE）；② line 必须在文件实际行数内、startLine ≤ endLine；③ certainty=confirmed 必须 ≥1 条带 path:line 的 kind=code 证据；④ 命令执行痕迹（go test/npm test/make/pytest/cargo test/exitCode 等）判伪证据，certainty 强制降为 unknown 并记结构化日志；⑤ source=model 却标 confirmed 降级为 inferred；附加：自述来源与平台记录不一致（E_SOURCE_LIE）、revision 与目标版本不符、quote 在文件里找不到（仅提示）。平台不编译不执行 —— 这一层就是用来拦「声称编译/测试通过」的伪证据。验收清单 tests/acceptance/evidence-quality.md（含形态矩阵） |
+| EXP-25 | 检查侧结论来源四态：本轮重新检查 / 内容未变复用 / 未发现依赖变化暂复用 / 尚未重新验证 | 准确性 | P0 | ✅ 已覆盖 | `app/test/finding_states_test.js` | v2.27 规范 §3.5 + 第四章（出处：《增量重生成与并行度设计》§1.4）。要防的错误只有一个：把「复用了上次的结论」显示成「本轮检查过，没问题」。四态各自独立成值（不许退化成「检查过/没检查过」的布尔）：检查真的跑完才写 fresh（文件级失败时 fileFindings 为 null，不摘 stale、不写 fresh）；复用旧结论时分「内容未变复用」与「判不出依赖变化（inconclusive）暂复用」两种，不能合并；受影响但还没跑完的写 pending（尚未重新验证，旧结论不算数）。守卫用例按源码结构锁住四态文案、悬停说明与写入条件 |
+| EXP-26 | 流程图的前置条件是「组合里有本地 agent」，不再被 viaAgent 卡住；来源标注按真实产出 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-flowchart-preset-agent.js` | 用户报障（2026-12-04 真实 MR）：webhook URL 写了 flowchart=1 却一张流程图都没有。根因是三处判据各说各话：前端/webhook 入口判「组合有 agent 且 viaAgent」，引擎判「payload.viaAgent」——而组合勾了 ≥2 个生成器时说明走「逐处择优」，viaAgent 已不代表「有没有 agent 参与」，于是静默不画；同一字段还让收尾的来源标注把 agent 深读的说明标成「模型直连」（INV-7 失真）。修法：三处统一为「勾选里有本地 agent 即可」，来源标注改看真实产出（agentFiles）。c47 真跑说明任务（临时 git 仓库 + 假 agent/假模型 + 真落盘）断言产物里到底有没有流程图，F1~F7：择优路径生成 / 整窗深读生成 / 没勾就不生成 / 没 agent 不冒充 / 三处判据同源 / 来源标注真实 / 测试与文档排除口径不变。 |
 | INTENT-SCOPE | 「本次改动背景」草稿按 (仓库+基准分支+目标分支) 隔离：切分支不串、切回来还在 | 修复 | P0 | ✅ 已覆盖 | `tests/ui/u17-intent-scope.js` | 用户实测（截图）：切了分支，成本确认窗里的「本次改动背景」还是上一个分支填的内容 → 把错误背景送进模型上下文，拿 A 分支的目标去评 B 分支的改动，必然出「偏离需求」类误报。根因：浏览器端草稿记忆只按仓库存（localStorage 键 crv_intent:<repo>），切分支照样命中。修法：键扩成 crv_intent:<repo>::<base>::<target>，读写 5 处调用点全部带分支（生成窗 / 检查窗 / currentIntent 兜底 / 两处写入）；旧键不再读取并顺手清掉（分不清所属分支，宁可空着让用户重填）。服务端 meta.intent 本来按 key(repo,base,target) 隔离，不受影响。u17 按 tests/acceptance/intent-scope.md 写（10 通过 1 跳过）：A1 切分支为空、C1 不填直接生成时发给服务端的 intent 为空（并旁证系统确实提醒过「没填背景」）、A2 切回恢复、D1 同分支不清空、B1/B2 检查侧与生成侧一致且共用一份。修复前 A1/C1/B1 三条红，即为反向验证。A3（只换 base）因测试仓库只有一个 base 无法构造，已在用例里显式 skip 并注明由键含 base 字段保证。 |
 | CRIT-08 | 折叠态的「按意见重写」只在展开面板里；5 分零意见不提供重写 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u21-critic-collapse.js` | v2.22.3 用户反馈：审稿意见常驻展开遮住说明 |
 | CTX-01 | 追问/划词的上下文完整性：划词追问带该处改动上下文、截断如实标注、选区超限有提示 | 修复 | P1 | ✅ 已覆盖 | `tests/checks/c17-agent-context.js` | 用户实测疑问：划词追问传给后端的只有选中几行，上下文可能不全。核实：sel 产物原来只存 {file,lines,hunkHeader,code}，hunkContext 首次分析后即丢；客户端 hunkContextOf 固定取 hunk 头 120 行再截 1600 字符，提示词却写「完整改动」；说明卡追问的大 hunk（>120 行）不标注截断；选区超 80 行/6000 字符静默无反应。修法：sel 存 hunkContext；sel-ask 的模型消息带【该处改动的上下文】；上下文围绕选区取（200 行/6000 字符）并回报 total/shown，prompt 写「共 N 行、仅前 M 行」；/api/ask 同样标注 ctx.truncated；超限改为 toast 提示。c17 用假模型端点抓请求体断言。 |
@@ -190,7 +205,7 @@
 | VER-02 | 检查发现的版本：编辑标题/说明/依据追加版本、可切历史只读、可恢复；重查按标题续链 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c18-versions.js` | finding/edit 只允许改 title/description/evidence/suggestion（严重度/分类属模型结论不动），追加 manual 版本；finding/version、finding/restore 同说明口径；序号越界 400（列表刷新后不会改错条目）。重查时 mergeFindingList 按「标题归一化」把新旧发现对上，同一问题续链、新问题从 v1 起。权限：说明编辑 developer（与追问同），发现编辑 reviewer（与处置同）—— c18 覆盖 developer 可改说明但改发现 403、viewer 改说明 403。 |
 | FND-12 | LLM 仲裁：近似重复交主模型终审、失败回退确定性合并不丢发现 | 功能 | P2 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 仲裁关：提示词无仲裁要求；仲裁开 + 并行两评审器 → 调用数从 2 增到 ≥3（真的多发了合并请求） |
 
-## 走读旅程（24 条：✅24 ⚠️0 ❌0 🔧0）
+## 走读旅程（33 条：✅33 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -199,6 +214,12 @@
 | JR-03 | 骨架分批：169 处也能排出逻辑顺序 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/journey_test.js` | v2.15.11 事故 |
 | JR-04 | 降级三态（no-llm / order-by-path / skeleton-invalid / nodes-missing / partial） | 健壮性 | P0 | ✅ 已覆盖 | `app/test/ui_journey_degrade.js` |  |
 | JR-22 | 独立总览页：GET /api/journey/view（空态 200、非法 key 400、只读访客可读、页面真的调接口） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c40-journey-overview.js` | 旅程优化 P1（§7.5.1 独立大画布） |
+| JR-25 | MR 评审也能生成走读旅程，且 agent 读的是该 MR 源码版本、结果落回眼前这份 MR 产物 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c52-journey-mr.js`<br>`app/test/journey_mr_test.js` | v2.25 用户报障：MR 里「只生成旅程」按钮是灰的。根因＝/api/journey/generate 没有 mr 分支，拿 gitlab-mr:<pid>!<iid> 当仓库路径校验必 400「仓库无效」，前端只好禁用三个入口。修法：带 mr 时先把该 MR 源码拉到本地检出（clone/fetch/补分支，不动用户工作区），再用检出当 repo、以 base=目标分支/target=源分支走原流程；key 仍用 MR 产物 key（不落到本地检出路径的命名空间）。另修：MR 任务的 agent 必须读源分支提交的临时检出（此前读检出目录的默认分支）。验收点见 tests/acceptance/journey-mr.md |
+| JR-26 | 失败恢复：阶段状态模型 + 六类细分降级 + 六个分类重试入口（设计 §5.1/§5.2/§5.3） | 功能 | P0 | ✅ 已覆盖 | `app/test/journey_recovery_test.js`<br>`tests/checks/c51-journey-recovery.js` | 设计文档第 5 章此前整章未实现：journeyPipeline 的 createPipeline/qualityStats 是孤岛（没有任何调用方），用户只会看到一句「部分降级」，且点重新生成等于整份重来。修法：把阶段状态接进 runHandler（旁路记录，不改生成逻辑），产物落 journey.stages 与 stats.degradedKinds；stats.degraded（旧字段，整份兜底）与 degradedKinds（哪些阶段退化）严格分开，互不回写 —— 回写会让「模型完全可用、只是没给知识点」被误判成整份降级（实测踩过，journey_test 4 条红）。六类降级各有独立判据：少量节点补齐不算降级（模型漏 1~2 个是常态），大面积补齐才算 coverage-fallback（阈值：≥3 个且占一半以上）。六个重试入口用 stage 参数：file-order / module / batch / node-text / full / text-only，未知值 400；局部重试一律不重排全局顺序、不覆盖人工顺序。 |
+| JR-27 | 人工调整：恢复 AI 顺序 + 恢复上一次人工顺序（设计 §8.4） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c51-journey-recovery.js`<br>`app/test/journey_recovery_test.js` | §8.4 要求「支持恢复 AI 顺序和恢复上一次人工顺序」，此前只有「拖」没有「退」——拖乱了只能重新生成整份，还可能写好文案一起被重写。修法：生成时记 journey.aiOrder；覆盖旧 manual 时推进 manualHistory（上限 5）；新增 POST /api/journey/order-restore，to ∈ ai\|prev-manual。恢复 AI 顺序 = 删除 manual（当前 manual 先入 history，可反悔）；恢复上一次 = 从 history 取最近一条。两者都**只改 manual/order，绝不重建 nodes**（J10 逐字断言）。没有可恢复内容时 400 并说清缺什么（不静默当成某种默认）。 |
+| JR-28 | 大型项目可读性：模块标注（风险/主链路/测试/优先级）+ 逻辑步骤层级（设计 §6.1/§6.3） | 功能 | P0 | ✅ 已覆盖 | `app/test/journey_recovery_test.js`<br>`app/test/journey_view_test.js` | 设计 §6.1 要求模块卡默认展示改动数量/风险/是否有主链路/是否有测试/推荐优先级，点开模块后展开 3~10 个逻辑步骤（每步对应多个文件或 hunk），最后才是 Diff；§6.3 明确禁止「用一条几百步的线性列表替代模块聚合」。此前模块详情把全部 hunk 平铺，上千处改动就是一屏长列表。修法：buildSteps 按「文件 + 行号相邻」切段、超过 10 段时合并最小相邻段、保证步骤覆盖全部 hunk 一个不丢；模块卡补 hasTest/hasMainChain/priority 三个标注。**风险等级沿用既有的 riskOfModule（角色+改动量，带 riskWhy 可解释）**，曾另写过一版按文件类型的判定，被 buildView 覆盖导致两套口径打架（实测配置+业务同改判出 low），已删。 |
+| JR-30 | 结构校验与事实边界：知识点 where 必须引用本次 diff 里的真实文件（设计 §9.1/§9.2） | 准确性 | P0 | ✅ 已覆盖 | `app/test/journey_test.js` | v2.24：模型幻觉的路径会让「在代码里」指向仓库里不存在的文件。口径＝只认 diff 里的文件（忽略行号/相对路径/仅文件名），对不上摘掉 where 但保留知识点；无 diff 上下文时不校验（宁保留不误删） |
+| JR-31 | 总览页举证必须渲染出来：节点带文件路径，模块与逻辑步骤的「N 个文件」不为 0 | 准确性 | P0 | ✅ 已覆盖 | `app/test/journey_view_test.js` | v2.25 用户报障：总览页「关联文件（0 个 / 2 处）」自相矛盾、证据栏显示「该模块的节点没有文件位置信息」、步骤头「N 处 · 0 个文件」、每条 hunk 路径行空白。根因：normalizeJourney 构造 nodes 时只写 t/why/m/k，从不写 f，而 buildModule/buildSteps 都按 nd.f 取。修法：节点补 f（文件路径）与 at（起始行）。用例走真实 normalizeJourney（原来所有用例手工塞 f，把 bug 掩盖了）。 |
 | JR-05 | 知识点：别名容错 + 空则补一次 + 为空给原因 | 功能 | P1 | ✅ 已覆盖 | `app/test/journey_test.js` |  |
 | JR-06 | 设计说明区块：排序原则/前后 3 步/跳转/自检 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey_design.js` |  |
 | JR-07 | 人工顺序（拖动）+ 覆盖确认 + 位置记忆 | 功能 | P1 | ✅ 已覆盖 | `app/test/ui_journey.js` |  |
@@ -218,6 +239,16 @@
 | JR-21 | 独立总览页：三种阅读模式（快速⊂标准⊆穷尽）+ 缩放式模块地图 + 模块收敛≤30 且不丢改动 | 功能 | P1 | ✅ 已覆盖 | `app/test/journey_view_test.js`<br>`tests/ui/u20-journey-overview.js` | 旅程优化 P1（§7.5.1 独立大画布） |
 | JR-23 | 独立总览页：事实边界（推断要标注、规则兜底要说明来源、不把推测写成调用图） | 功能 | P1 | ✅ 已覆盖 | `app/test/journey_view_test.js`<br>`tests/checks/c40-journey-overview.js` | 旅程优化 P1（§7.5.1 独立大画布） |
 | JR-24 | 说明卡关卡后抽屉保持关闭；用户主动重开时步数/缩放/筛选/滚动不丢 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u10-journey-gaps.js`<br>`tests/ui/u11-layering-combos.js` | v2.22.0 全量回归暴露并修复的既有缺陷（详见 tests/acceptance/journey-overview.md） |
+| JR-29 | 质量校验闭环：§9.3 十三个质量指标（覆盖率/各阶段成功率/重试成功率/人工重排等） | 功能 | P1 | ✅ 已覆盖 | `app/test/journey_recovery_test.js`<br>`app/test/journey_view_test.js` | 设计 §9.3 要求记录 13 个指标，并强调「重点不是只看任务成功，而是判断用户是否得到一份可信、可继续使用的旅程」。此前 qualityStats 只算覆盖率与来源分布（且未被主流程调用）。修法：扩展到 13 个指标并接进生成流程（stats.quality 一次算好，前端不重算）；不适用时返回 null 而不是 100（retrySuccess 在没重试时不能假装「全成功」，findingLink 在没有发现时不能算 100%）—— 这条是「指标不许说谎」的关键。 |
+| UI-JR-01 | 旅程抽屉头部不许把正文挤没（降级列表撑高时） | 形态 | P1 | ✅ 已覆盖 | `app/test/jr_head_layout_test.js` | 用户报（截图）：降级提示列出多类退化步骤后，下边内容被遮住、滚动只能看一行。根因：.jr-head 设 flex-shrink:0，而 .jr-drawer 是固定高的 flex column —— 头部只能挤占正文，把可滚动的 .jr-body 压到剩一行（滚动条还在，但滚的是那个一行高的区域）。修：.jr-head 改 flex:0 1 auto + max-height:45vh + overflow-y:auto。实测正文区从一行恢复到 290px 且可滚动（内容 505px > 可见 290px）。 |
+| UI-JR-02 | 模块归属显式化：覆盖率/未归类等质量指标不再恒为 0 | 准确性 | P1 | ✅ 已覆盖 | `app/test/journey_modules_hunks_test.js` | starrocks 65 处真实 agent 旅程暴露：journeyPipeline 用 m.hunks 统计 covered/completeness/hunkCoverage/uncategorized，但 normalizeModules 只产出 {n,summary}，于是所有覆盖率指标恒为 0、未归类恒为 100%，质量面板全线失真（用户看到「覆盖率 0%」会以为旅程什么都没覆盖，实际 65 个节点都有模块归属）。修：normalizeModules 末尾按节点自身的 m 反查归属，回填每个模块的 hunks（不重新聚类、不伪造）。实测覆盖率 0% → 100%，11 个模块正确统计（如「BE 聚合函数实现」11 处）。 |
+
+## AI说明（2 条：✅2 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| EX-01 | 多生成器择优走硬门槛：被推翻的候选不得当选，全部不合格时如实标注 | 准确性 | P0 | ✅ 已覆盖 | `app/test/explainpick_gate_test.js` | v2.25（契约 §3.4）：旧算法 score=support-counter 直接比分数，导致「写得越具体越容易被扣分、只说不知道反而安全」。新口径：硬门槛优先（格式/无 refuted/有证据），全部不合格时取错误最少的并标 gatePassed=false。同时锁定 PICK_SYSTEM 不得声称能读仓库（防模型编造命令输出——真实事故里它输出了假的 go test 结果）。 |
+| EX-02 | 并行度配置不设业务上限（分布式部署要能调上去），空串回落默认 | 易用性 | P1 | ✅ 已覆盖 | `app/test/concurrency_no_cap_test.js` | v2.26 用户拍板：原来 CONCURRENCY_RANGE 把并发锁死在 model[1,10]/agent[1,4]/score[1,10]，前端输入框也有 max；分布式部署时单机上限是错的约束，已全部去掉，只保下限 1 + 防 1e9 的兜底 1000。顺带修了一个真缺陷：clampInt 原来直接把空串 Number('') 当 0 → 夹成并发 1，于是 yaml 里 `model:` 留空会让整份评审慢到没法用且看不出原因，现在空串回落默认值。 |
 
 ## 协作（7 条：✅7 ⚠️0 ❌0 🔧0）
 
@@ -251,7 +282,7 @@
 | RUL-01 | 维度开关 + 自定义规则注入提示词 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | RUL-02 | 停用维度不进提示词；自定义规则原文注入检查提示词 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js`<br>`app/test/e2e_team.js` |  |
 
-## GitLab（16 条：✅16 ⚠️0 ❌0 🔧0）
+## GitLab（17 条：✅17 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -263,6 +294,7 @@
 | GL-13 | 深链未登录只读：只能看手上这一份，写接口一律 401 | 安全 | P0 | ✅ 已覆盖 | `tests/checks/c36-deeplink-readonly.js` | 验收点 R1~R5：访客放行 getlab/open、store、comments 等只读接口但拿不到 history/repos/settings/gitlab-projects；写接口 401；登录后恢复 |
 | GL-14 | 平台处置/重新生成后自动同步回 GitLab 那一条评论 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c35-mr-single-note.js` | 验收点 S1/S3：findings/act 后自动 upsert，连续处置只 edit 不新增；GitLab 故障不影响平台操作 |
 | GL-16 | 评审结论写进 MR 描述顶部固定区块（不被提交记录刷走） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c38-mr-desc-block.js` | 验收点 M1~M8：不动用户正文、幂等单区块、删除后可恢复、挪位置原位替换、更新失败不影响评审、评论区保留为时间流水。背景：GitLab MR 讨论区是时间正序且 CE 无置顶，评论一定会沉 |
+| GL-17 | 推新提交后只重跑该重跑的：确定性影响集 + 行号移动不删评论/发现 + 检查与说明分集 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c34-mr-incremental.js`<br>`app/test/incremental_regen_test.js` | v2.26：webhook 增量路径接上计划书（planIncremental）。此前 ① 说明侧只按 hunkId 判增量（内容没变只是行号变了被当成新改动重跑，真被影响的老改动从不重跑）；② 检查侧连 hunkIds 入参都没有，永远全量；③ orphan 清理连带删 threads/findings/comments（用户实测：文件开头插 5 行 → 同一文件 0/2 处说明幸存）。现在：指纹迁移先认领搬家（配不上才删、有重叠则保留）、静态分析算影响集（零 LLM）、说明与检查各跑各的重跑集。c34 的 C2/C8 锁重跑清单口径与手动入口不被扩，C10 端到端锁「行号移动不丢数据」 |
 | GL-01 | 导入 MR（合成 diff 头）+ 打开 MR | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | GL-02 | 回写评论（范围 1/2/3）+ Webhook 幂等 | 功能 | P1 | ✅ 已覆盖 | `app/test/run_tests.js` |  |
 | GL-04 | merge 事件自动归档进报告中心 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 假 GitLab 导入 MR → merge webhook（X-Gitlab-Token 校验）→ 报告中心 +1 条、archivedBy=merge、同 MR 同头提交重放幂等 |
@@ -554,6 +586,95 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | PACK-01 | 安装包里的本地 agent 桥接必须整目录带走（含 lib/），闸门递归比对 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c43-pack-bridge-tree.js` | v2.22.4 用户报障：装完 Cannot find module ./lib/session-args；打包脚本写死只 cp 两个文件 |
 
+## 多 GitLab 实例（20 条：✅20 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| ACC-GM-01 | 新增 GitLab 实例（不改文件、不重启、刷新仍在） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_instance_store_test.js`<br>`tests/checks/c48-instance-panel-ui.js` | c47 走真实 HTTP 建两个实例并断言刷新后仍在；store 单测覆盖落盘与 rev |
+| ACC-GM-02 | 编辑实例，保存即生效 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_webhook_route_test.js`<br>`tests/checks/c48-instance-panel-ui.js` | c47 验证「令牌留空不改」与改名；gateway 单测用 id:rev 缓存证明「保存即生效」 |
+| ACC-GM-03 | 删除实例（其它实例不受影响、历史保留） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_instance_store_test.js`<br>`tests/checks/c48-instance-panel-ui.js` | c47 删除后产物仍可打开（instanceMissing）；store 单测断言不级联删 mrNote/webhookSeen |
+| ACC-GM-04 | 每实例独立 secret，可重新生成；A 的 secret 打 B 地址被拒 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_webhook_route_test.js` | c47 断言 401 WEBHOOK_BAD_SECRET 且文案带 B 的实例名；route 单测覆盖 W7/W8 |
+| ACC-GM-05 | 每实例独立评审组合 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_instance_store_test.js`<br>`tests/checks/c48-instance-panel-ui.js` | store 单测覆盖「preset 空串=清空 / 传值必须是团队组合」；c47 覆盖 personal 被拒 |
+| ACC-GM-06 | personal 组合的生效边界（不许静默按默认组合跑） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_instance_store_test.js`<br>`tests/checks/c48-instance-panel-ui.js` | 后端在保存时拒绝 personal 组合（口径变更），升级兜底标 presetInvalid=personal 且 webhook 不按它跑并写评论原因 |
+| ACC-GM-07 | 测试连接三选一结论 | 功能 | P0 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`app/test/gitlab_webhook_route_test.js` | client.testConnection 的 token_invalid / unreachable 分类在 route 单测中用到；状态点由 store.setStatus 落盘 |
+| ACC-GM-08 | 多实例 webhook 路由（每条地址带实例标识） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_webhook_route_test.js` | c47 断言 gl 精确路由；route 单测覆盖 W1–W10 全矩阵 |
+| ACC-GM-09 | 产物与评论不跨实例串（同 pid!iid） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_identity_test.js` | c47 同 projectId=7&iid=3 两实例：不同产物 key、不同 mrNote 记录、不同幂等键 |
+| ACC-GM-10 | 权限：viewer 只读、developer 可改、越权 403 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`tests/checks/c48-instance-panel-ui.js` | ROUTE_PERMS 8 条登记 + c6-wiring 的「写操作必须有显式权限」；403 文案沿用统一 authGate |
+| ACC-GM-11 | token / secret 永不回显明文 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_instance_store_test.js`<br>`tests/checks/c48-instance-panel-ui.js` | c47 断言保存响应里没有明文令牌；store 单测对 DTO 做白名单断言；唯一明文出口是 reveal-secret（写审计 + 10s 节流） |
+| ACC-GM-12 | 老地址继续可用 + 多实例时 400 引导 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_webhook_route_test.js` | c47 断言 1 实例老地址 200、2 实例老地址 400 且列出两个实例名 |
+| ACC-GM-13 | 配置持久化与生效时机（写失败必须报错） | 功能 | P0 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`tests/checks/c47-gitlab-multi-instance.js` | store 单测：meta.put 抛错 → INSTANCE_SAVE_FAILED；c47 删除实例后读列表仍是一致状态 |
+| ACC-GM-20 | 实例的组合只能选团队组合（保存硬闸门 + 历史遗留 personal 的可见降级） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_instance_store_test.js` | T15：保存时 assertTeamPreset 用 presets.get（不过可见性），组合不存在→404 INSTANCE_PRESET_NOT_FOUND、存在但非团队→400 INSTANCE_PRESET_NOT_TEAM，且被拒时 rev 不变；presetInvalid 只在显式传 preset 时重算。T16：历史遗留 personal 不入队、不回落 mode，写 MR 评论 + 描述并返回 200 INSTANCE_PRESET_NOT_TEAM |
+| ACC-GM-14 | 实例状态一眼可见 | 功能 | P1 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`app/test/gitlab_webhook_route_test.js` | 状态点四态（ok/untested/token_invalid/unreachable）由 setStatus 落盘，DTO 回 status.state |
+| ACC-GM-15 | 从 MR 页直达本实例配置 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js` | MR 页入口由前端 T13 实现；后端提供 open 响应的 instanceId/instanceName 与实例级组合保存接口 |
+| ACC-GM-16 | 组合被删/失效时的处置 | 功能 | P1 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`app/test/gitlab_webhook_route_test.js` | toDto.presetStatus 给出 missing/stale 与缺失名单；webhook 守卫在失效时写评论且不跑 |
+| ACC-GM-17 | 关闭单个实例的自动评审 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_webhook_route_test.js` | c47 断言 200 + ignored + INSTANCE_AUTOREVIEW_OFF；route 单测覆盖 W6 |
+| ACC-GM-18 | 实例名称与地址的辨识度 | 功能 | P1 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js` | 同名/同地址都允许保存（Q1），但保存响应带 warnings |
+| ACC-GM-19 | 首次升级的平滑引导（config.yaml 自动呈现为「默认」实例） | 功能 | P1 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`tests/checks/c47-gitlab-multi-instance.js` | store 单测覆盖 M1–M7：播种幂等、删光不再长回、已有实例不播种 |
+
+## 并发与任务控制（1 条：✅1 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| CTRL-11 | 任务内并行度：全局是天花板、不设业务上限、只有一处配置；并发下不串、单点失败不拖垮、取消能及时生效 | 功能 | P0 | ✅ 已覆盖 | `app/test/intra_concurrency_test.js`<br>`app/test/concurrency_test.js` | v2.26 用户口径：所有 diff 的所有任务原来都是串行的，需要任务内部并行且可配；在不超过全局并行度的基础上尽量跑满；并行度是**全局默认参数**，不按仓库/任务覆盖；不设配置上限（后续可能分布式部署），只保下限 1。实现：settings.concurrency.intra（model/agent/score）→ 生效值 = min(任务内, 全局)，文件级 = min(生效 model, 生效 agent)；explainer/detector 外层逐文件循环改有界并发池（core/pool，唯一实现），入口读一次；runConfig 记 {global,intra,effective,fileLimit}；intra=1 时完全退化为串行。验收点见 tests/acceptance/intra-concurrency.md |
+
+## 任务状态管理（5 条：✅5 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| TS-01 | 抢占式调度：新提交到达即停止旧任务，以最新 diff 建新任务（1.1–1.4 / 铁律 1–5） | 功能 | P0 | ✅ 已覆盖 | `app/test/task_state_test.js`<br>`tests/checks/c60-task-state.js` | 规范第一章。旧实现是「同 key 有任务在跑就跳过不入队」—— 正是铁律 1 明令禁止的做法；现在改为发取消 → 等其退出（默认 6 秒，config.gitlab.autoReview.preemptWaitMs 可配）→ 以最新 diff 建新任务；等待超时则把旧任务标 abandoned 并照常启动新任务（铁律 4），旧 run 的迟到写入由 runId 隔离丢弃（铁律 10）。同一目标版本同类型已在跑时只推进目标版本、不重复建（A8）。决策全部由 core/taskstate.preemptDecision 给出（纯函数），路由层只负责执行。 |
+| TS-02 | 完成判定：8 个充分条件 + 第六章流程（3.3 / 铁律 11、12、13） | 准确性 | P0 | ✅ 已覆盖 | `app/test/task_state_test.js`<br>`tests/checks/c60-task-state.js` | 规范 3.3/第六章。删掉「本次没建任务就写已完成」的老逻辑：完成必须由「过滤后每一处产物都适用于当前版本」证明。「有产物 ≠ 已覆盖」—— 本次归类判为需重建的锚点即使产物还在也算缺失；产物无 sourceHeadSha 且内容指纹不可迁移时一律算来源不明（5.1），不得用来证明完成。执行结果与发布结果分开（5.3）：评论没写出去是 publication=pending，不重跑 agent。结论文案严格按 3.4 表，不确定时只写「正在评审 / 状态未知」。 |
+| TS-03 | 过滤顺序：先过滤再用过滤后的集合判定；过滤后为空不建任务、写「无需评审」（2.3 / 铁律 6、7） | 功能 | P0 | ✅ 已覆盖 | `app/test/task_state_test.js`<br>`tests/checks/c60-task-state.js` | 规范 2.3。webhook 侧 staleInfo 改用过滤后的 files 计算；过滤后为空 → 不建任务、状态 completed_with_skips、评论「本次改动共 N 个文件，全部位于跳过范围（规则：…），无需评审」；原始 diff 为空 → completed_no_changes；跳过目录命中全部代码文件时额外点名「请检查跳过目录配置」。trigger 侧过滤后为空不再返回 400（那会让 webhook 记 failures 并把评论改成「评审未能完成」），webhook 调用时返回结构化 noTask 结论，人工触发仍给可操作提示。两层是冗余双保险：api 层就地早退（不 clone）与 trigger 层 noTask 各自有用例钉住（c60 B6-5/R4-5 钉前者，TR-1~3 钉后者）。 |
+| TS-04 | 状态机与一致性：说明/检查/合并三态分离、来源标识、写入隔离（3.2 / 5.1 / 5.2 / 5.3） | 功能 | P0 | ✅ 已覆盖 | `app/test/task_state_test.js`<br>`tests/checks/c60-task-state.js` | 规范 3.2：explanationState / inspectionState 两侧各自算（重建集合不共用），overallState 按 blocked > preempting > running > queued > partially_failed > 完成族合并，任一侧 canceled/abandoned 时不得报完成。5.1：产物（说明与检查）统一在 explainer._mergeSave 盖 sourceHeadSha；任务携带 runId / inputHeadSha / inputHunkIds / triggerSource 快照（缺 runId/triggerSource 直接失败）。5.2：_mergeSave 按 meta.currentRuns[kind] 判写入是否仍有效，旧 run 的迟到写入丢弃。 |
+| TS-05 | 验收：A1–A8 / B1–B12 / C1–C5 全场景用例 + 真实 GitLab 时序验证 | 功能 | P0 | ✅ 已覆盖 | `app/test/task_state_test.js`<br>`tests/checks/c60-task-state.js` | 规范第四章 30 个场景逐条钉成断言（app/test/task_state_test.js），并在隔离实例上跑真实 webhook 时序（tests/checks/c60-task-state.js 38 条：抢占/停止超时/A7 连续推送/只改文档/部分跳过/跳过配置命中全部/完成判定/快照/A6）。另在真实 GitLab（127.0.0.1:8929 / root/argusrepo）上按 A3 与 B5/B6 各验一次，过程与结论见 tests/acceptance/task-state.md。 |
+
+## 任务状态（2 条：✅2 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| TS-06 | 临时检出的释放不能拖住任务终态（释放加超时，超时放行） | 可靠性 | P0 | ✅ 已覆盖 | `app/test/ws_release_timeout_test.js` | 实测事故：说明已跑完（进度已打「完成：共 N 处说明，已保存」），但 handler finally 里 releaseAgentWorkspace 卡住（git 在临时检出上挂起）→ 任务永久 running、队列槽被占、MR 评论停在「进行中」两小时，且同一份评审再也起不了新任务。修：释放包 Promise.race + 15s 超时（unref）+ 失败捕获；actx.cleanup 同样包 try/catch。 |
+| TS-07 | 僵尸任务租约：卡死的 running 不再永久阻挡新任务 | 准确性 | P0 | ✅ 已覆盖 | `app/test/job_lease_test.js` | 规范 §5.4 要求「running 可能因进程崩溃成为僵尸，队列需提供心跳与租约」。实测：inqueue.js 注释里写着 heartbeat/claim/complete 契约，但**实现和调用都不存在**，updatedAt 只在任务开始时写一次 → 进程死掉后任务永远停在 running。事故：任务 4e878cbbe14a 卡死，/api/journey/generate 一直回 activeJob 把新请求挡回去（用户点按钮「没反应」），而 /api/jobs 因口径不同显示空闲 —— 两接口自相矛盾。修：新增 _isStale（running 且 updatedAt/startedAt 超过租约 30 分钟即失效，可用 CRV_JOB_LEASE_MS 覆盖），listByKey(activeOnly) 过滤掉失效任务；pending 与已完成态不误判，时间戳缺失时保守不判死。 |
+
+## 复核与举证（3 条：✅3 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| VF-01 | 复核结果不可伪装：空结果六态 + 命令来源 + 审查时间线 | 准确性 | P0 | ✅ 已覆盖 | `app/test/verify_state_test.js`<br>`app/test/finding_panel_render_test.js` | 用户报：详情面板 ③反例搜索/④复现证据 只写「(无)」，不知道是报错还是没查。更严重的是 agent 失败会静默降级为模型直连，模型自述的 cmd/output 被前端标成「实际执行的命令」——而平台从不执行命令（verify.js 无 execFile/spawn），这是伪证据。修：① 六态(searched_none/not_attempted/not_applicable/blocked/tool_error/found)，空搜索不算搜索、不说明理由不许用 not_applicable/blocked；② realToolExecution=false 时模型命令一律不收；verifierType 记实际执行者；③ 新增⑧审查时间线（只追加、按时间、报错原文可见）；④ severityDecision 记录定级依据（不做评分矩阵，避免伪精确）。 |
+| VF-02 | 复核能力预检：点复核前就能知道这次能不能取证 | 准确性 | P0 | ✅ 已覆盖 | `app/test/verify_capability_test.js` | 问题：平台有两条复核路径（本地 agent 可读仓库取证 / 模型直连只能逻辑推断），此前界面几乎不可区分。agent 桥接挂掉会静默降级，模型照样说「我检查了相关文件」，用户以为有取证、据此驳回正确发现。降级信息只在审查时间线里，要点开详情展开才看得到。修：新增 GET /api/findings/verify/capability，把「配置意图 + agent 实际可用性」合成四档（evidence/degraded/logic_only/unknown）；详情面板打开即自动探测、显示徽标，degraded 档在可见区域明说「会降级」，并给「测试能力」手动重测入口。只在配置要 agent 时才真探测。 |
+| VF-03 | 真实工具轨迹可落库可复核（agent 执行了什么、返回了什么） | 准确性 | P0 | ✅ 已覆盖 | `app/test/tool_trace_shape_test.js`<br>`app/test/agent_bridge_test.js` | 这轮端到端实跑挖出 8 层断链，任何一层断都让用户看不到过程：①agent.ask 方法不存在（复核从未走过 agent）②桥接跑旧代码 0.4.2③MR 传逻辑标识被桥接 400④不检查返回内容（Not logged in 伪装成 JSON 解析失败）⑤verifier/realToolExecution 在调用前求值（时序 bug）⑥contract.js 落库白名单把 timeline/toolTrace/六态/定级理由全丢⑦tool_result 事件硬编码 name 致参数与返回分家⑧claude 的 tool_result 包在 type:user 消息的 content 字段里（原实现只认顶层 type:tool_result，永不命中）。全链路实测通过：verifier=agent/claude，时间线 3 步，工具调用 4 次且返回有内容（Bash 90 字、Grep 969 字）。 |
+
+## 说明卡（1 条：✅1 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| UI-CARD-01 | 说明卡只有一个滚动区（追问不挤掉底部按钮） | 形态 | P1 | ✅ 已覆盖 | `app/test/card_scroll_test.js` | 用户报（截图）：追问之后有遮盖 —— 说明区一个滚动条、追问区又一个（.card-thread 有 max-height:200px + overflow:auto），追问一长就把下方「引用AI 说明/查看详细流程图/评论此改动/仅生成此文件」挤出可视区，按钮被切一半。修：把 cardBody 与 cardThread 包进 .card-scroll（唯一滚动区），.card-body 与 .card-thread 改 overflow:visible、thread 去掉 max-height；放大态同步。头部与 .card-actions 仍固定（保留 v2.9.4 意图：拖拽手柄与关闭按钮不能被滚走）。实测：threadOverflowY=visible、threadMaxHeight=none、actionsInsideCard=true、scrollable=true。 |
+
+## 增量影响判定（5 条：✅5 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| IJ-01 | 判定单位是「函数」：1.4 四级定位降级 + 同一函数内多处改动合并 + 「改了个数字」也算影响 | 准确性 | P0 | ✅ 已覆盖 | `app/test/impact_function_test.js`<br>`app/test/impact_e2e_test.js` | docs/增量影响判定规范.md 第一章。v2.26 的判定单位是 diff hunk，于是 `- if (retry < 3) {` → `+ if (retry < 5) {` 这类改动「没引入新符号」，被判成什么都没影响。现在：① engine/impact.locateFunction 按 1.4 四级降级定位（hunk 头上下文 → 向上扫定义行（缩进/花括号配平 + 定义行正则，带类名限定）→ 流程图产物 codeFlow.self → 退化为「文件+改动」标低置信，任何情况下都不退回 hunk 粒度）；② 同一函数的多个 hunk 合并成一个判定对象；③ 函数行为变化即视为影响，并把定位到的函数名/所属类名补进关联符号集（否则「改了个数字」的改动仍然关联不到调用方）；④ behaviorChanged：纯注释/纯格式化/仅局部变量重命名 → false（说明可复用，检查仍重建），函数改名 → true（调用方会失效）。用例含 hunk 头/向上扫/Python 缩进/单行函数/流程图/退化 六种定位形态。 端到端证明见 app/test/impact_e2e_test.js（真实 git 仓库：改一个数字 → 定位函数 → 引用方进检查集、无关文件不进）。 |
+| IJ-03 | 聚类中心（策略 B）：5 种算法可选、结果必须可复现、clusterMax 与饱和策略、B-4 加权相似度 | 功能 | P0 | ✅ 已覆盖 | `app/test/impact_cluster_test.js` | 规范第二章 B-1～B-4。engine/impactCluster.js 零依赖纯 JS：kmeans / kmeans++（默认，farthest-first 播种）/ hierarchical（平均连接 + 距离阈值切割）/ dbscan（eps=1-阈值，噪声点单独成簇）/ graph-community（带权标签传播，零依赖下用相似度图 + 稳定顺序传播实现「同族社区」）/ none。**确定性**是硬约束：所有集合先排序、输入按稳定 key 排序后再聚类、并列一律取小下标、随机数只用固定种子 LCG —— 用例锁「同输入两次逐字节一致」与「输入顺序打乱结果不变」。clusterMax 上限 + merge/full/strict 三种饱和策略；相似度按 B-4 加权（契约 4 > 符号 = 调用链 3 > 同模块 1.5 > 业务标签 1 > 文本 0.5），分母取**全权重和**，因此「同一模块」最多 0.12、「仅文本」最多 0.04，永远到不了默认阈值 0.6。 |
+| IJ-04 | 四种策略 + 规模闸门 E + 九条安全阀（安全阀优先于任何策略判定） | 功能 | P0 | ✅ 已覆盖 | `app/test/impact_strategy_test.js` | 规范第二 / 四章。strategy 可配 full / cluster / callchain / semantic；策略 E 是前置闸门（变动函数数 80 / 文件数 30 / 比例 0.35，触及公共契约无条件全量）。安全阀 9 条逐条有断言：契约、函数无法定位、描述缺证据、调用链取不全、仓库扫描截断、agent/模型失败、判定置信度低于阈值、规模超阈值、聚类命中但簇内有缺证据成员 —— 命中任一条都不得判「无影响」，判定记录里的 safeValveTriggered 逐条落账。另锁「判定记录」字段完整（repoKey / configSource / strategy / changedFunctions / changedFiles / changedRatio / contractTouched / rebuilt / safeValveTriggered / reasons），供事后核对与阈值校准。 另含回归守卫 B5：MR 检出目录可见文件很少时「变动比例」不得当闸门（否则每次增量都退化成全量）。 |
+| IJ-05 | 仓库复合标识 + 仓库级配置逐字段覆盖（同名仓库不许串台） | 功能 | P0 | ✅ 已覆盖 | `app/test/repo_key_test.js` | 规范第六章。新增 core/repoKey.js：`<来源>:<实例>:<全路径>`（gitlab 用 path_with_namespace 或从 web_url 解析；local 用绝对路径并在**存配置时**归一化：展开 ~ / 去尾斜杠 / 折叠重复分隔符）。于是 `team-a/payment` 与 `team-b/payment`、两个本地同名目录都是不同键 —— 用例直接锁「team-a/payment 配的 full 不会落到 team-b/payment」。配置两级逐字段合并（不是整份替换），configSource 逐字段记 'repo'/'global'/'default'；校验按 6.5：未知字段忽略并记日志、越界静默夹取、策略名非法回落、clusterMax<clusterTarget 以 clusterMax 为准、仓库键无法解析则不匹配任何仓库。 |
+| IJ-02 | 结构化描述（第三章）：版本化 JSON + evidence，来源优先级流程图 → agent → 静态扫描 → 模型推断 | 准确性 | P1 | ✅ 已覆盖 | `app/test/impact_function_test.js` | 规范第三章。engine/impact.describeHunk 产出 schemaVersion=1 的完整描述（function/symbols/modules/callers/callees/bizChain/contracts/behaviorChanged/evidence/source/confidence），来源按 3.2 优先级合并（流程图产物最可信，其节点 loc 也转成代码证据）。3.3：无 evidence 的描述不参与「安全复用」—— reusable=false，来源降级为 infer、置信度压到 ≤0.4，判定时由安全阀 3 直接纳入重建。主键仍是 function/symbols/callers/callees/contracts，bizChain 只作辅助标签。 |
+
+## 增量判定（1 条：✅1 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| IJ-06 | 流程图结构化载荷随产物落盘并回读（增量聚类的信号来源） | 准确性 | P1 | ✅ 已覆盖 | `app/test/impact_fc_structure_test.js` | v2.27：explainer 此前把校验后的 codeFlow.callers/callees、bizChain、impacts 只用于渲染 HTML，渲染完就丢，导致判定侧 flowcharts 入参恒为 null、聚类命中率恒为 0（实测静态描述命中率 0%、复用 69%、重建 34%），『增量』实际退化为『符号引用闭包+同文件』。现在 structure 随 flowcharts[id] 落盘，trigger 侧从 store 读回。用例钉住产出→落盘→回读整条链路。 |
+
+## 模块关注度（6 条：✅6 ⚠️0 ❌0 🔧0）
+
+| 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| ATT-01 | 改动量只数正式代码行（空行 / 纯注释不计） | 功能 | P0 | ✅ 已覆盖 | `app/test/module_attention_test.js` | 标准 §2.1。diff 里的 + / - 行先剔除空行与纯注释（//、/*、*、<!--、-- 等），剩下的才是「正式代码行数」。用例锁住：一段含 6 行注释 + 3 行空行 + 4 行代码的 diff，codeLines 必须是 4 而不是 13。意义：注释多的文件不该被算成「改动量大」。 |
+| ATT-02 | 影响面：全局默认值三路信号（名字 / 注解 / 注册调用） | 功能 | P0 | ✅ 已覆盖 | `app/test/module_attention_test.js` | 标准 §2.2。识别「改了全局默认值」不只靠 default_ 前缀：真实项目里配置项常叫 jdbc_connection_timeout_ms，靠 @ConfField 注解才能识别。三路信号任一命中即判 iGlobal=3：① 变量名 default_/DEFAULT_/global + 同 hunk 赋值；② @ConfField/@Config/@Value 等配置注解；③ Config.add/registerConf/define 注册调用。用例还锁住 lockTimeout/threadName 这类字段名不得误报（标准 §2.2 降误报规则）。 |
+| ATT-03 | 等级合成：与行数脱钩（9 行改配置判高 / 多行纯测试判低） | 功能 | P0 | ✅ 已覆盖 | `app/test/module_attention_test.js` | 标准 §3 + §6 反例边界。这是整套标准最核心的诉求：① 命中全局默认值即使只有 1 个 hunk、1 个文件、<10 行也要判「高关注」；② 纯测试/文档/构建改动且 I=0、C=0 时，不管行数多少都判「低关注」（降档规则）。用例用 starrocks 真实 MR 场景验算：9 行的 FE 配置改动 → 高，226 行的测试与构建 → 低。 |
+| ATT-05 | 评估结果必须随旅程产物落盘并透传到视图与界面 | 功能 | P0 | ✅ 已覆盖 | `app/test/module_attention_test.js` | 评估必须在**生成阶段**做，因为 diff 原文（diffText）只在那时存在于内存里，落盘产物不含；查看阶段调 /api/diff 拿不到 diffText（实测 0/65）。链路上有两个易丢点：① journey.normalizeJourney 写入 m.attention；② journeyView 的 buildModule 重建对象时要带上 attention（曾因只挑 id/name/summary/hunks/nodes 而丢失）。用例锁住「视图层 modules[].attention 必须存在且含 volume/impact/complexity 三段」。 |
+| ATT-04 | 复杂度：模板特化 / 并发锁 / 递归 / 单处 ≥200 行 | 功能 | P1 | ✅ 已覆盖 | `app/test/module_attention_test.js` | 标准 §2.3。C=3：template<、std::mutex/lock_guard/unique_lock、std::atomic、condition_variable、std::thread、compare_exchange，或单个 hunk 正式代码 ≥200 行；C=2：template/mutex/atomic/spinlock/volatile 等弱信号；C=1：单处 ≥50 行。测试/文档/构建类文件默认 C=0。 |
+| ATT-06 | 界面必须给得出「凭什么」（命中的原始代码行）与评级标准（问号浮层） | 功能 | P1 | ✅ 已覆盖 | `app/test/module_attention_test.js` | 标准 §5「必须附证据」。用户看到「影响面：改了全局默认值」时，必须能核对到 Config.java:308 那行原文，否则又是一句空话。界面三处一致性要求：① 中央区详情给三段依据 + 命中的原始代码行；② 右侧证据栏给精简版（同一份数字）；③ 问号浮层给完整判定规则，hover 与键盘聚焦都要能打开，且浮层必须完整留在视口内（曾实测证据栏 340px 浮层被右侧裁掉）。全站措辞统一为「关注等级」——平台不编译不执行，不能暗示「代码有缺陷」。 |
+
 ## P0 缺口（阻断发版）
 
 当前没有 P0 缺口。
@@ -565,6 +686,7 @@
 ## 清单校验
 
 - **提示**（不影响发版，但建议核对）：
+  - EX-02：type 不在约定集合内（易用性）
   - UI-18：type 不在约定集合内（修复）
   - UI-19：type 不在约定集合内（修复）
   - AG-01：type 不在约定集合内（修复）
@@ -578,6 +700,9 @@
   - INTENT-SCOPE：type 不在约定集合内（修复）
   - AI-EXPLAIN-TRACE：type 不在约定集合内（正确性）
   - GL-15：type 不在约定集合内（正确性）
+  - TS-06：type 不在约定集合内（可靠性）
+  - UI-JR-01：type 不在约定集合内（形态）
+  - UI-CARD-01：type 不在约定集合内（形态）
 
 ## 怎么跑
 

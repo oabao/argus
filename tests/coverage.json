@@ -3878,7 +3878,7 @@
       "note": "v2.22.7 用户报障：同 MR 点两次出现两个说明任务；深链看不到进度"
     },
     {
-      "id": "EXP-06",
+      "id": "EXP-26",
       "area": "AI 说明",
       "title": "流程图的前置条件是「组合里有本地 agent」，不再被 viaAgent 卡住；来源标注按真实产出",
       "type": "功能",
@@ -4154,7 +4154,7 @@
       "note": "T15：保存时 assertTeamPreset 用 presets.get（不过可见性），组合不存在→404 INSTANCE_PRESET_NOT_FOUND、存在但非团队→400 INSTANCE_PRESET_NOT_TEAM，且被拒时 rev 不变；presetInvalid 只在显式传 preset 时重算。T16：历史遗留 personal 不入队、不回落 mode，写 MR 评论 + 描述并返回 200 INSTANCE_PRESET_NOT_TEAM"
     },
     {
-      "id": "JR-01",
+      "id": "JR-26",
       "area": "走读旅程",
       "title": "失败恢复：阶段状态模型 + 六类细分降级 + 六个分类重试入口（设计 §5.1/§5.2/§5.3）",
       "type": "功能",
@@ -4167,7 +4167,7 @@
       "note": "设计文档第 5 章此前整章未实现：journeyPipeline 的 createPipeline/qualityStats 是孤岛（没有任何调用方），用户只会看到一句「部分降级」，且点重新生成等于整份重来。修法：把阶段状态接进 runHandler（旁路记录，不改生成逻辑），产物落 journey.stages 与 stats.degradedKinds；stats.degraded（旧字段，整份兜底）与 degradedKinds（哪些阶段退化）严格分开，互不回写 —— 回写会让「模型完全可用、只是没给知识点」被误判成整份降级（实测踩过，journey_test 4 条红）。六类降级各有独立判据：少量节点补齐不算降级（模型漏 1~2 个是常态），大面积补齐才算 coverage-fallback（阈值：≥3 个且占一半以上）。六个重试入口用 stage 参数：file-order / module / batch / node-text / full / text-only，未知值 400；局部重试一律不重排全局顺序、不覆盖人工顺序。"
     },
     {
-      "id": "JR-02",
+      "id": "JR-27",
       "area": "走读旅程",
       "title": "人工调整：恢复 AI 顺序 + 恢复上一次人工顺序（设计 §8.4）",
       "type": "功能",
@@ -4180,7 +4180,7 @@
       "note": "§8.4 要求「支持恢复 AI 顺序和恢复上一次人工顺序」，此前只有「拖」没有「退」——拖乱了只能重新生成整份，还可能写好文案一起被重写。修法：生成时记 journey.aiOrder；覆盖旧 manual 时推进 manualHistory（上限 5）；新增 POST /api/journey/order-restore，to ∈ ai|prev-manual。恢复 AI 顺序 = 删除 manual（当前 manual 先入 history，可反悔）；恢复上一次 = 从 history 取最近一条。两者都**只改 manual/order，绝不重建 nodes**（J10 逐字断言）。没有可恢复内容时 400 并说清缺什么（不静默当成某种默认）。"
     },
     {
-      "id": "JR-03",
+      "id": "JR-28",
       "area": "走读旅程",
       "title": "大型项目可读性：模块标注（风险/主链路/测试/优先级）+ 逻辑步骤层级（设计 §6.1/§6.3）",
       "type": "功能",
@@ -4193,7 +4193,7 @@
       "note": "设计 §6.1 要求模块卡默认展示改动数量/风险/是否有主链路/是否有测试/推荐优先级，点开模块后展开 3~10 个逻辑步骤（每步对应多个文件或 hunk），最后才是 Diff；§6.3 明确禁止「用一条几百步的线性列表替代模块聚合」。此前模块详情把全部 hunk 平铺，上千处改动就是一屏长列表。修法：buildSteps 按「文件 + 行号相邻」切段、超过 10 段时合并最小相邻段、保证步骤覆盖全部 hunk 一个不丢；模块卡补 hasTest/hasMainChain/priority 三个标注。**风险等级沿用既有的 riskOfModule（角色+改动量，带 riskWhy 可解释）**，曾另写过一版按文件类型的判定，被 buildView 覆盖导致两套口径打架（实测配置+业务同改判出 low），已删。"
     },
     {
-      "id": "JR-04",
+      "id": "JR-29",
       "area": "走读旅程",
       "title": "质量校验闭环：§9.3 十三个质量指标（覆盖率/各阶段成功率/重试成功率/人工重排等）",
       "type": "功能",
@@ -4206,7 +4206,7 @@
       "note": "设计 §9.3 要求记录 13 个指标，并强调「重点不是只看任务成功，而是判断用户是否得到一份可信、可继续使用的旅程」。此前 qualityStats 只算覆盖率与来源分布（且未被主流程调用）。修法：扩展到 13 个指标并接进生成流程（stats.quality 一次算好，前端不重算）；不适用时返回 null 而不是 100（retrySuccess 在没重试时不能假装「全成功」，findingLink 在没有发现时不能算 100%）—— 这条是「指标不许说谎」的关键。"
     },
     {
-      "id": "JR-05",
+      "id": "JR-30",
       "area": "走读旅程",
       "title": "结构校验与事实边界：知识点 where 必须引用本次 diff 里的真实文件（设计 §9.1/§9.2）",
       "type": "准确性",
@@ -4218,7 +4218,7 @@
       ]
     },
     {
-      "id": "JR-06",
+      "id": "JR-31",
       "area": "走读旅程",
       "title": "总览页举证必须渲染出来：节点带文件路径，模块与逻辑步骤的「N 个文件」不为 0",
       "type": "准确性",
@@ -4269,7 +4269,7 @@
       ]
     },
     {
-      "id": "CTRL-05",
+      "id": "CTRL-11",
       "area": "并发与任务控制",
       "title": "任务内并行度：全局是天花板、不设业务上限、只有一处配置；并发下不串、单点失败不拖垮、取消能及时生效",
       "type": "功能",
@@ -4382,7 +4382,7 @@
       ]
     },
     {
-      "id": "TS-01",
+      "id": "TS-07",
       "area": "任务状态",
       "title": "僵尸任务租约：卡死的 running 不再永久阻挡新任务",
       "type": "准确性",
@@ -4552,6 +4552,78 @@
       "note": "规范第六章。新增 core/repoKey.js：`<来源>:<实例>:<全路径>`（gitlab 用 path_with_namespace 或从 web_url 解析；local 用绝对路径并在**存配置时**归一化：展开 ~ / 去尾斜杠 / 折叠重复分隔符）。于是 `team-a/payment` 与 `team-b/payment`、两个本地同名目录都是不同键 —— 用例直接锁「team-a/payment 配的 full 不会落到 team-b/payment」。配置两级逐字段合并（不是整份替换），configSource 逐字段记 'repo'/'global'/'default'；校验按 6.5：未知字段忽略并记日志、越界静默夹取、策略名非法回落、clusterMax<clusterTarget 以 clusterMax 为准、仓库键无法解析则不匹配任何仓库。",
       "cases": [
         "app/test/repo_key_test.js"
+      ]
+    },
+    {
+      "id": "ATT-01",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "title": "改动量只数正式代码行（空行 / 纯注释不计）",
+      "note": "标准 §2.1。diff 里的 + / - 行先剔除空行与纯注释（//、/*、*、<!--、-- 等），剩下的才是「正式代码行数」。用例锁住：一段含 6 行注释 + 3 行空行 + 4 行代码的 diff，codeLines 必须是 4 而不是 13。意义：注释多的文件不该被算成「改动量大」。",
+      "cases": [
+        "app/test/module_attention_test.js"
+      ]
+    },
+    {
+      "id": "ATT-02",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "title": "影响面：全局默认值三路信号（名字 / 注解 / 注册调用）",
+      "note": "标准 §2.2。识别「改了全局默认值」不只靠 default_ 前缀：真实项目里配置项常叫 jdbc_connection_timeout_ms，靠 @ConfField 注解才能识别。三路信号任一命中即判 iGlobal=3：① 变量名 default_/DEFAULT_/global + 同 hunk 赋值；② @ConfField/@Config/@Value 等配置注解；③ Config.add/registerConf/define 注册调用。用例还锁住 lockTimeout/threadName 这类字段名不得误报（标准 §2.2 降误报规则）。",
+      "cases": [
+        "app/test/module_attention_test.js"
+      ]
+    },
+    {
+      "id": "ATT-03",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "title": "等级合成：与行数脱钩（9 行改配置判高 / 多行纯测试判低）",
+      "note": "标准 §3 + §6 反例边界。这是整套标准最核心的诉求：① 命中全局默认值即使只有 1 个 hunk、1 个文件、<10 行也要判「高关注」；② 纯测试/文档/构建改动且 I=0、C=0 时，不管行数多少都判「低关注」（降档规则）。用例用 starrocks 真实 MR 场景验算：9 行的 FE 配置改动 → 高，226 行的测试与构建 → 低。",
+      "cases": [
+        "app/test/module_attention_test.js"
+      ]
+    },
+    {
+      "id": "ATT-04",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "title": "复杂度：模板特化 / 并发锁 / 递归 / 单处 ≥200 行",
+      "note": "标准 §2.3。C=3：template<、std::mutex/lock_guard/unique_lock、std::atomic、condition_variable、std::thread、compare_exchange，或单个 hunk 正式代码 ≥200 行；C=2：template/mutex/atomic/spinlock/volatile 等弱信号；C=1：单处 ≥50 行。测试/文档/构建类文件默认 C=0。",
+      "cases": [
+        "app/test/module_attention_test.js"
+      ]
+    },
+    {
+      "id": "ATT-05",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "title": "评估结果必须随旅程产物落盘并透传到视图与界面",
+      "note": "评估必须在**生成阶段**做，因为 diff 原文（diffText）只在那时存在于内存里，落盘产物不含；查看阶段调 /api/diff 拿不到 diffText（实测 0/65）。链路上有两个易丢点：① journey.normalizeJourney 写入 m.attention；② journeyView 的 buildModule 重建对象时要带上 attention（曾因只挑 id/name/summary/hunks/nodes 而丢失）。用例锁住「视图层 modules[].attention 必须存在且含 volume/impact/complexity 三段」。",
+      "cases": [
+        "app/test/module_attention_test.js"
+      ]
+    },
+    {
+      "id": "ATT-06",
+      "area": "模块关注度",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "title": "界面必须给得出「凭什么」（命中的原始代码行）与评级标准（问号浮层）",
+      "note": "标准 §5「必须附证据」。用户看到「影响面：改了全局默认值」时，必须能核对到 Config.java:308 那行原文，否则又是一句空话。界面三处一致性要求：① 中央区详情给三段依据 + 命中的原始代码行；② 右侧证据栏给精简版（同一份数字）；③ 问号浮层给完整判定规则，hover 与键盘聚焦都要能打开，且浮层必须完整留在视口内（曾实测证据栏 340px 浮层被右侧裁掉）。全站措辞统一为「关注等级」——平台不编译不执行，不能暗示「代码有缺陷」。",
+      "cases": [
+        "app/test/module_attention_test.js"
       ]
     }
   ]

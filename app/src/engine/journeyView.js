@@ -66,7 +66,9 @@ function normalizeModules(journey) {
     out.push(buildModule({
       id: 'm' + (out.length + 1), name,
       summary: String(m.summary || m.desc || ''),
-      hunks: hs, nodes
+      hunks: hs, nodes,
+      // v2.29：把生成时算好的关注度评估带下来（这里重建对象，不显式搬就会丢）
+      attention: m.attention || null
     }));
   }
 
@@ -268,7 +270,10 @@ function buildModule(m) {
     // 目录自动聚类（模型没给模块名）：卡片上要说清「这是按目录分的，不是业务模块」
     auto: !!m.auto,
     // 折叠组（模块太多时合并的最小一批）
-    collapsed: m.collapsed || null
+    collapsed: m.collapsed || null,
+    // v2.29：关注度评估结果（生成时算好存在产物里，这里原样透传 —— 不重算，
+    // 因为总览接口拿不到 diff 原文）。老产物没有这个字段，前端显示「未评估」。
+    attention: m.attention || null
   };
 }
 
@@ -679,6 +684,21 @@ function modulesForMode(mods, mode, orderOf) {
    总入口：一次算好总览页需要的全部数据
    ============================================================ */
 
+/**
+ * v2.29：把关注度评估结果拼成一句人话（老字段 riskWhy 复用）。
+ * 三段分别对应「改动量 / 影响面 / 复杂度」，界面与 tooltip 都用同一份口径。
+ */
+function buildAttentionWhy(a) {
+  if (!a) return '';
+  const v = a.volume || {};
+  const parts = [
+    `改动量：${v.hunks || 0} 处 / ${v.files || 0} 个文件 / ${v.codeLines || 0} 行正式代码`,
+    `影响面：${(a.impact && a.impact.text) || '未检出'}`,
+    `复杂度：${(a.complexity && a.complexity.text) || '未检出'}`
+  ];
+  return parts.join('；');
+}
+
 function buildView(journey, opts) {
   const o = opts || {};
   const j = journey && typeof journey === 'object' ? journey : null;
@@ -695,13 +715,20 @@ function buildView(journey, opts) {
   let mods = normalizeModules(j);
   mods = mods.map(m => {
     const role = roleOfModule(m);
+    // v2.29：关注度评估在**生成时**已算好并存在 m.attention 里
+    // （因为它需要 diff 原文，而总览接口拿不到 diffText）。
+    // 这里的 riskOfModule 只作为**老产物的兼容兜底** —— 新产物一律以 attention 为准。
+    const att = m.attention && typeof m.attention === 'object' ? m.attention : null;
     const rk = riskOfModule({ ...m, role });
+    const lv = att ? att.level : rk.lv;
     return {
-      ...m, role, risk: rk.lv,
-      riskText: rk.lv === 'high' ? '高风险' : (rk.lv === 'mid' ? '中风险' : '低风险'),
-      riskWhy: rk.why,
-      // v2.24（§6.1）：拿到 risk 之后才算阅读优先级（它依赖风险等级）
-      priority: modulePriorityOf({ risk: rk.lv, count: m.count, hasMainChain: m.hasMainChain, hasTest: m.hasTest })
+      ...m, role,
+      attention: att,
+      // 兼容字段：老界面/老用例仍读 risk/riskText/riskWhy，保持可用
+      risk: lv,
+      riskText: att ? att.levelText : (rk.lv === 'high' ? '高风险' : (rk.lv === 'mid' ? '中风险' : '低风险')),
+      riskWhy: att ? buildAttentionWhy(att) : rk.why,
+      priority: modulePriorityOf({ risk: lv, count: m.count, hasMainChain: m.hasMainChain, hasTest: m.hasTest })
     };
   });
   mods = collapseModules(mods, o.maxModules || MODULE_SHOW_MAX);

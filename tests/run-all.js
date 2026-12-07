@@ -117,7 +117,13 @@ const LEGACY = [
   // v2.28：僵尸任务的租约判定（规范 §5.4）
   'job_lease_test.js',
   // v2.28：说明卡只有一个滚动区（追问不再挤掉底部按钮）
-  'card_scroll_test.js'
+  'card_scroll_test.js',
+  // v2.29：模块关注度三维评估（docs/模块关注度评估标准.md）
+  //   ① 行过滤：只数正式代码（空行/注释不计）
+  //   ② 影响面：全局默认值三路信号（名字 / @ConfField 注解 / 注册调用）、接口契约、重点链路
+  //   ③ 合成：9 行改配置项必须判高；纯测试多行必须判低（与行数脱钩）
+  //   ④ 反例边界：lockTimeout 等字段名不得误报并发
+  'module_attention_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

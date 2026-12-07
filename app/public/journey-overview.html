@@ -143,13 +143,18 @@
   .role-c{font-size:11px;color:var(--muted)}
   .sub2{font-size:12px;color:var(--text2);margin:-4px 0 12px}
   .modcard{border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;
-           background:var(--panel);cursor:pointer}
+           background:var(--panel);cursor:pointer;min-width:0;overflow-wrap:anywhere}
   .modcard:hover{border-color:var(--blue)}
   .modcard.on{border-color:var(--blue);box-shadow:0 0 0 2px var(--blue-soft)}
   .mc-hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .mc-n{font-size:12px;color:var(--muted);font-weight:700;min-width:14px}
-  .mc-title{font-size:13.5px;font-weight:650;flex:1;min-width:180px}
-  .mc-sub{font-size:11px;color:var(--muted);margin:3px 0 5px 22px}
+  .mc-title{font-size:13.5px;font-weight:650;flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+  .mc-sub{font-size:11px;color:var(--muted);margin:3px 0 5px 22px;
+    /* v2.29：关注依据可能很长（"含模板特化 / 并发 / 锁 / 原子操作；22 处 / 7 个文件 / 316 行"），
+       窄屏下中文长串无法自动断行会把卡片撑破（实测 900px 时溢出）—— 强制可断行。 */
+    word-break:break-word;overflow-wrap:anywhere}
+  /* 来源标签（模型划分 / 规则兜底 / 按目录聚合）字号更小、更弱，避免与关注依据抢注意力 */
+  .mc-src{font-size:10px;color:var(--muted);margin:-3px 0 5px 22px;letter-spacing:.2px;word-break:break-word}
   .mc-row{font-size:12px;color:var(--text2);margin-top:3px}
   .mc-k{font-size:10.5px;color:var(--muted);background:var(--gray-soft);border-radius:3px;padding:0 5px;margin-right:6px}
   .risk{font-size:11px;padding:1px 7px;border-radius:4px;font-weight:600;white-space:nowrap}
@@ -245,6 +250,57 @@
     .nav{width:100%;border-right:0;border-bottom:1px solid var(--border);max-height:230px}
     .quality .qcell{padding:6px 9px}
   }
+
+  /* ===== v2.29：模块关注度评估 ===== */
+  .att-help{position:relative;display:inline-flex;align-items:center;justify-content:center;
+    width:15px;height:15px;border-radius:50%;border:1px solid var(--border-2);color:var(--muted);
+    font-size:10px;font-weight:700;cursor:help;margin-left:6px;user-select:none;line-height:1;flex:none}
+  .att-help:hover,.att-help:focus{border-color:var(--primary);color:var(--primary);background:var(--primary-soft);outline:none}
+  /* 浮层用 fixed 定位，坐标由 JS 实测后写进 --tip-x / --tip-y。
+     为什么不用 absolute 挂问号：问号只有 15px 宽，浮层 340px，挂在这么窄的锚点上
+     不管往左还是往右都会溢出 —— 证据栏 300px 宽且在最右端时右侧直接被裁掉（实测）。
+     fixed + 实测坐标可以保证「永远贴在问号下方，且完整留在视口内」。 */
+  .att-tip{position:fixed;left:var(--tip-x,0);top:var(--tip-y,0);width:340px;
+    max-width:min(340px,calc(100vw - 24px));
+    background:#1a2332;color:#e8ecf5;font-size:11.5px;font-weight:400;line-height:1.7;
+    padding:10px 12px;border-radius:7px;box-shadow:0 8px 24px rgba(0,0,0,.28);
+    opacity:0;visibility:hidden;transition:opacity .12s;z-index:200;text-align:left;pointer-events:none}
+  /* 小三角：位置同样由 JS 对齐到问号中心（--arrow-x） */
+  .att-tip::before{content:'';position:absolute;left:var(--arrow-x,16px);bottom:100%;margin-left:-5px;
+    border:5px solid transparent;border-bottom-color:#1a2332}
+  .att-help:hover .att-tip,.att-help:focus .att-tip{opacity:1;visibility:visible}
+  .att-tip b{color:#fff;font-weight:600}
+  .att-tip-sec{margin-bottom:5px}
+  .att-tip-sec b{color:#9ec1ff}
+  .att-tip-note{margin-top:7px;padding-top:7px;border-top:1px solid rgba(255,255,255,.14);color:#9aa4b8;font-size:11px}
+
+  .att-box{border:1px solid var(--border);border-radius:8px;padding:11px 13px;background:var(--panel)}
+  .att-box.att-high{border-left:3px solid var(--sev-blocker,#d1242f)}
+  .att-box.att-mid{border-left:3px solid var(--sev-minor,#b26a00)}
+  .att-box.att-low{border-left:3px solid var(--ok,#1a9d6a)}
+  .att-lv{margin-bottom:6px}
+  .att-badge{display:inline-block;font-size:11.5px;font-weight:600;padding:1px 9px;border-radius:999px;border:1px solid}
+  .att-high .att-badge{color:var(--sev-blocker,#d1242f);background:rgba(209,36,47,.08);border-color:var(--sev-blocker,#d1242f)}
+  .att-mid .att-badge{color:var(--sev-minor,#b26a00);background:rgba(178,106,0,.08);border-color:var(--sev-minor,#b26a00)}
+  .att-low .att-badge{color:var(--ok,#1a9d6a);background:rgba(26,157,106,.08);border-color:var(--ok,#1a9d6a)}
+  .att-facts{list-style:none;margin:0;padding:0;font-size:12.5px;color:var(--text-2);line-height:1.85}
+  /* v2.29：卡片/列表里的小徽标（替代原来的「高/中/低风险」红黄绿小块）。
+     用伪元素圆点 + 文字，尺寸与旧 .risk 标签接近，不改变既有排版节奏。 */
+  .att-pill{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1.5;
+    padding:0 6px;border-radius:999px;border:1px solid transparent;white-space:nowrap;flex:none}
+  .att-pill::before{content:'';width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}
+  .att-pill.att-high{color:var(--sev-blocker,#d1242f);background:rgba(209,36,47,.07);border-color:rgba(209,36,47,.28)}
+  .att-pill.att-mid{color:var(--sev-minor,#b26a00);background:rgba(178,106,0,.08);border-color:rgba(178,106,0,.28)}
+  .att-pill.att-low{color:var(--ok,#1a9d6a);background:rgba(26,157,106,.07);border-color:rgba(26,157,106,.24)}
+  .att-facts li{display:flex;gap:7px}
+  .att-facts li::before{content:'·';color:var(--muted)}
+  .att-facts b{color:var(--text);font-weight:600;flex:none}
+  .att-ev{margin-top:9px;border-top:1px dashed var(--border);padding-top:8px}
+  .att-ev-h{font-size:11.5px;color:var(--muted);margin-bottom:5px}
+  .att-pre{margin:0 0 5px;font-family:var(--mono,ui-monospace,Menlo,monospace);font-size:11px;line-height:1.6;
+    color:var(--text-2);background:var(--bg,#f7f8fb);border-radius:5px;padding:7px 9px;
+    white-space:pre-wrap;word-break:break-all;overflow-x:auto}
+  .att-hi{background:#fff3cd;color:#7a4a00;padding:0 2px;border-radius:2px}
 </style>
 </head>
 <body>
@@ -294,6 +350,38 @@ const $id = s => document.getElementById(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const key = new URLSearchParams(location.search).get('key') || '';
 const RISK_TEXT = { high: '高风险', mid: '中风险', low: '低风险' };
+
+/* v2.29：全站措辞统一为「关注」。
+   为什么改：原来到处写「高风险」，但平台不编译不执行，物理上判不出「有没有缺陷」，
+   这个词会让用户以为平台在下质量结论。现在统一为「高关注」——
+   表达的是「优先看哪里」，与 docs/模块关注度评估标准.md 的口径一致。
+   老产物没有 attention 字段时回退到 risk 字段，只换标签文字，不改变含义。 */
+const ATT_TEXT = { high: '高关注', mid: '中关注', low: '低关注' };
+function attLevelOf(m) {
+  if (m && m.attention && m.attention.level) return m.attention.level;
+  return (m && m.risk) || 'low';
+}
+function attBadgeHtml(m, cls) {
+  const lv = attLevelOf(m);
+  const extra = cls ? ' ' + cls : '';
+  const a = m && m.attention;
+  const tip = a ? ('关注等级：' + (a.levelText || ATT_TEXT[lv])) : '老产物：按改动处数粗判，重新生成旅程可获得三维评估';
+  return `<span class="att-pill att-${lv}${extra}" title="${esc(tip)}">${esc(a ? (a.levelText || ATT_TEXT[lv]) : ATT_TEXT[lv])}</span>`;
+}
+
+/* 列表里的一行依据（模块清单/导航卡用）。
+   有新评估 → 用三维依据里最关键的一条（影响面优先，其次复杂度）；
+   老产物 → 回退原来的 riskWhy，措辞从「风险依据」改为「关注依据」。 */
+function attWhyHtml(m) {
+  const a = m && m.attention;
+  if (!a) return `关注依据：${esc((m && m.riskWhy) || '按改动处数粗判')}`;
+  const parts = [];
+  if (a.impact && a.impact.score >= 2) parts.push(esc(a.impact.text));
+  if (a.complexity && a.complexity.score >= 2) parts.push(esc(a.complexity.text));
+  const v = a.volume || {};
+  parts.push(`${v.hunks || 0} 处 / ${v.files || 0} 个文件 / ${v.codeLines || 0} 行正式代码`);
+  return `关注依据：${parts.join('；')}`;
+}
 
 /* ---------- 加载 ---------- */
 async function load() {
@@ -390,13 +478,13 @@ function mapHtml() {
   const max = Math.max(...V.reading.map(m => m.count), 1);
   return `<div class="map">` + V.reading.map(m => {
     const w = 46 + Math.round((m.count / max) * 54);
-    return `<div class="cell ${m.risk}" data-mod="${esc(m.id)}" style="min-width:${w}px" title="${esc(m.name)}">
+    return `<div class="cell ${attLevelOf(m)}" data-mod="${esc(m.id)}" style="min-width:${w}px" title="${esc(m.name)}">
       <span class="cn">${esc(m.name)}</span><span class="cc">${m.count} 处</span></div>`;
   }).join('') + `</div>
   <div class="legend">
-    <span><i style="background:var(--red)"></i>高风险</span>
-    <span><i style="background:var(--amber)"></i>中风险</span>
-    <span><i style="background:var(--gray)"></i>低风险</span>
+    <span><i style="background:var(--red)"></i>高关注</span>
+    <span><i style="background:var(--amber)"></i>中关注</span>
+    <span><i style="background:var(--gray)"></i>低关注</span>
     <span>块尺寸 = 改动量</span>
   </div>`;
 }
@@ -417,10 +505,11 @@ function modCard(m) {
     <div class="mc-hd">
       <span class="mc-n">${m.readNo}.</span>
       <span class="mc-title">${esc(changeText(m))}</span>
-      <span class="risk ${m.risk}">${RISK_TEXT[m.risk] || m.risk}</span>
+      ${attBadgeHtml(m)}
       <span class="cnt">${m.count} 处</span>
     </div>
-    <div class="mc-sub">${esc(m.name)} · ${m.source === 'rule' ? (m.auto ? '按目录聚合' : '规则兜底') : '模型划分'}</div>
+    <div class="mc-sub">${esc(m.name)} · ${attWhyHtml(m)}</div>
+    <div class="mc-src">${m.source === 'rule' ? (m.auto ? '按目录聚合' : '规则兜底') : '模型划分'}${m.attention ? '' : ' · 未评估'}</div>
     ${flags.length ? `<div class="mc-flags">${flags.join('')}</div>` : ''}
   </div>`;
 }
@@ -464,8 +553,8 @@ function modulesPageHtml() {
       ${shown.map((m, i) => `<div class="modcard" data-mod="${esc(m.id)}">
         <div class="mc-hd"><span class="mc-n">${g.role === 'core' ? esc(String(m.readNo || (i + 1))) + '.' : '·'}</span>
           <span class="mc-title">${esc(changeText(m))}</span>
-          <span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span><span class="cnt">${m.count} 处</span></div>
-        <div class="mc-sub">${esc(m.name)} · 风险依据：${esc(m.riskWhy)}</div>
+          ${attBadgeHtml(m)}<span class="cnt">${m.count} 处</span></div>
+        <div class="mc-sub">${esc(m.name)} · ${attWhyHtml(m)}</div>
         ${m.summary ? `<div class="mc-row">${esc(m.summary)}</div>` : ''}
       </div>`).join('')}
       ${g.modules.length > shown.length ? `<div class="ballast">另有 ${g.modules.length - shown.length} 个 · 切到标准模式看全部</div>` : ''}
@@ -475,7 +564,7 @@ function modulesPageHtml() {
     <h2>模块清单</h2>
     <div class="sub">${V.modules.length} 个模块 · ${V.total} 处改动 · 顺序由依赖决定：先看谁的改动是后面改动的输入。</div>
     <div class="sec">${groups}</div>
-    <div class="ballast">点任一模块可看它的走读步骤与风险依据；想看「这次改动解决什么问题、影响面在哪」请回「总览」。</div>
+    <div class="ballast">点任一模块可看它的走读步骤与关注依据；想看「这次改动解决什么问题、影响面在哪」请回「总览」。</div>
   </div>`;
 }
 
@@ -588,7 +677,7 @@ function overviewHtml() {
             <div class="chain-hd">
               <span class="chain-i">${i + 1}</span>
               <span class="chain-t">${esc(n.name)}</span>
-              ${m ? `<span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span><span class="cnt">${m.count} 处</span>` : ''}
+              ${m ? `${attBadgeHtml(m)}<span class="cnt">${m.count} 处</span>` : ''}
               <span class="src-tag ${n.whatSrc === 'model' ? 'model' : 'rule'}">${n.whatSrc === 'model' ? '模型说明' : '规则补齐'}</span>
             </div>
             <div class="chain-line"><span class="cl-k">做了什么</span>${esc(n.what)}</div>
@@ -618,8 +707,8 @@ function overviewHtml() {
           ${shown.map((m, i) => `<div class="modcard" data-mod="${esc(m.id)}">
             <div class="mc-hd"><span class="mc-n">${g.role === 'core' ? esc(String(m.readNo || (i + 1))) + '.' : '·'}</span>
               <span class="mc-title">${esc(changeText(m))}</span>
-              <span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span><span class="cnt">${m.count} 处</span></div>
-            <div class="mc-sub">${esc(m.name)} · 风险依据：${esc(m.riskWhy)}</div>
+              ${attBadgeHtml(m)}<span class="cnt">${m.count} 处</span></div>
+            <div class="mc-sub">${esc(m.name)} · ${attWhyHtml(m)}</div>
             ${m.summary ? `<div class="mc-row">${esc(m.summary)}</div>` : ''}
           </div>`).join('')}
           ${g.modules.length > shown.length ? `<div class="ballast">另有 ${g.modules.length - shown.length} 个 · 切到标准模式看全部</div>` : ''}
@@ -632,7 +721,7 @@ function overviewHtml() {
       <h3>主要影响面（${V.impacts.length}）· 测试与评审重点在这里</h3>
       <div class="impacts">
         ${V.impacts.map(x => `<div class="rk ${x.lv}">
-          <div class="rk-t"><span class="risk ${x.lv}">${RISK_TEXT[x.lv]}</span>${esc(x.t)}
+          <div class="rk-t"><span class="att-pill att-${x.lv}">${ATT_TEXT[x.lv] || x.lv}</span>${esc(x.t)}
             <span class="imp-dir ${x.dir}">${esc(x.dirText)}</span></div>
           <div class="rk-d">${esc(x.d)}</div></div>`).join('')}
       </div>
@@ -690,13 +779,77 @@ function bindSteps() {
   });
 }
 
+/* v2.29：模块关注度评估区块（docs/模块关注度评估标准.md）
+   设计要点：
+   - 只给结论 + 三段依据，不铺判定规则（规则进问号浮层）
+   - 每个命中的判断都能看到原始代码行 —— 用户能核对「凭什么」
+   - 老产物没有 attention 字段时显示「未评估」，不猜 */
+const ATT_LEVEL_TEXT = { high: '高关注', mid: '中关注', low: '低关注' };
+const ATT_LEVEL_CLS = { high: 'att-high', mid: 'att-mid', low: 'att-low' };
+
+/* 评级标准的浮层文案。中央区与右侧证据栏共用同一份，避免两处标准写歪。
+   完整标准：docs/模块关注度评估标准.md（这里只给用户看得懂的最小说明） */
+const ATT_TIP_HTML = `
+  <b>怎么判的</b>
+  <div class="att-tip-sec"><b>① 改动量</b>：文件数 / 改动位置数 / 正式代码行数（剔除空行与注释），任一达标即取该档：文件 3/5 个、位置 4/10 处、代码 100/500 行分别对应中/高</div>
+  <div class="att-tip-sec"><b>② 影响面</b>：全局默认值或接口契约 → 最高；重点链路（事务/调度/权限等）→ 次之；仅正式代码 → 一般</div>
+  <div class="att-tip-sec"><b>③ 复杂度</b>：模板特化 / 并发锁 / 原子操作、或单处 ≥200 行 → 最高；泛型锁等结构 → 次之；单处 ≥50 行 → 一般</div>
+  <div class="att-tip-sec"><b>合成</b>：影响面或复杂度最高档 → 高；改动量最高且影响面次之 → 高；影响面/复杂度中档或改动量次之 → 中；其余 → 低</div>
+  <div class="att-tip-note">只有测试 / 文档 / 构建改动且无影响面、无复杂度 → 低关注（不改变运行行为）。<br>
+  平台只读、不编译、不执行，此分级只表示「优先看哪里」，不代表代码有缺陷。</div>`;
+
+function attentionHtml(m) {
+  const a = m && m.attention;
+  if (!a) {
+    return `<div class="sec"><h3>关注等级</h3>
+      <div class="ballast">未评估（该产物生成于评估功能上线前，重新生成旅程后可获得关注等级）</div></div>`;
+  }
+  const v = a.volume || {};
+  const imp = a.impact || {};
+  const cpx = a.complexity || {};
+  const lv = a.level || 'low';
+
+  const evBlock = (items, label) => {
+    const list = Array.isArray(items) ? items.filter(Boolean).slice(0, 2) : [];
+    if (!list.length) return '';
+    return `<div class="att-ev">
+      <div class="att-ev-h">${esc(label)}</div>
+      ${list.map(x => `<pre class="att-pre">${esc(String(x.file || '').split('/').slice(-1)[0])}
+  <span class="att-hi">${esc(String(x.line || ''))}</span></pre>`).join('')}
+    </div>`;
+  };
+
+  let ev = '';
+  if (imp.why === 'global') ev = evBlock(a.evidence && a.evidence.globalDefault, '命中的配置项');
+  else if (imp.why === 'contract') ev = evBlock(a.evidence && a.evidence.contract, '命中的接口');
+  else if (imp.why === 'core') ev = evBlock(a.evidence && a.evidence.core, '命中的重点链路代码');
+  if (!ev && cpx.score >= 2) ev = evBlock(a.evidence && a.evidence.complex, '命中的复杂结构');
+
+  return `<div class="sec">
+    <h3>关注等级
+      <span class="att-help" tabindex="0" aria-label="关注等级的判定标准">?
+        <span class="att-tip">${ATT_TIP_HTML}</span>
+      </span>
+    </h3>
+    <div class="att-box ${ATT_LEVEL_CLS[lv]}">
+      <div class="att-lv"><span class="att-badge">${esc(a.levelText || ATT_LEVEL_TEXT[lv])}</span></div>
+      <ul class="att-facts">
+        <li><b>改动量</b>：${v.hunks || 0} 处 / ${v.files || 0} 个文件 / ${v.codeLines || 0} 行正式代码</li>
+        <li><b>影响面</b>：${esc(imp.text || '未检出')}</li>
+        <li><b>复杂度</b>：${esc(cpx.text || '未检出')}</li>
+      </ul>
+      ${ev}
+    </div>
+  </div>`;
+}
+
 function moduleHtml(m) {
   const nodes = (V.nodes || {});
   return `<div class="doc">
     <h2>${esc(changeText(m))}</h2>
     <div class="sub">
       ${esc(m.name)} · ${m.count} 处改动 · ${m.files.length} 个文件 ·
-      <span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span>
+      ${attBadgeHtml(m)}
       <span class="src-tag ${m.source === 'model' ? 'model' : 'rule'}">${m.source === 'model' ? '模型划分' : (m.auto ? '按目录聚合' : '规则兜底')}</span>
     </div>
 
@@ -705,12 +858,7 @@ function moduleHtml(m) {
       ${m.summary ? `<p class="lede">${esc(m.summary)}</p>` : `<div class="ballast">该模块没有生成说明（模型未覆盖），只按文件位置列出改动。</div>`}
     </div>
 
-    <div class="sec">
-      <h3>风险与验证（为什么是「${RISK_TEXT[m.risk]}」）</h3>
-      <div class="risks"><div class="rk ${m.risk}">
-        <div class="rk-t"><span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span>风险等级判定依据</div>
-        <div class="rk-d">${esc(m.riskWhy)}</div></div></div>
-    </div>
+    ${attentionHtml(m)}
 
     <div class="sec">
       <h3>走读步骤（点击定位到 Diff）</h3>
@@ -760,6 +908,36 @@ function moduleHtml(m) {
   </div>`;
 }
 
+/* 右侧证据栏的关注等级：比中央区精简（证据栏窄，只放结论 + 一行依据 + 命中的原始代码行）。
+   问号浮层在 renderEvidence 的 <h3> 里，这里只出内容。 */
+function evidenceAttHtml(m) {
+  const a = m && m.attention;
+  if (!a) return `<div class="ballast" style="padding:0 0 2px">未评估（该产物生成于评估功能上线前，重新生成旅程后可获得）</div>`;
+  const v = a.volume || {};
+  const imp = a.impact || {};
+  const cpx = a.complexity || {};
+  const lv = a.level || 'low';
+
+  // 证据优先取「影响面」的命中（那是判高关注的主因），没有再看复杂度
+  let evList = [];
+  if (imp.why === 'global') evList = (a.evidence && a.evidence.globalDefault) || [];
+  else if (imp.why === 'contract') evList = (a.evidence && a.evidence.contract) || [];
+  else if (imp.why === 'core') evList = (a.evidence && a.evidence.core) || [];
+  if (!evList.length && cpx.score >= 2) evList = (a.evidence && a.evidence.complex) || [];
+  evList = evList.filter(Boolean).slice(0, 1);
+
+  return `<div class="att-box ${ATT_LEVEL_CLS[lv]}" style="margin:0 0 4px">
+    <div class="att-lv"><span class="att-badge">${esc(a.levelText || ATT_LEVEL_TEXT[lv])}</span></div>
+    <ul class="att-facts">
+      <li>${v.hunks || 0} 处 · ${v.files || 0} 个文件 · ${v.codeLines || 0} 行代码</li>
+      <li>${esc(imp.text || '未检出')}</li>
+      <li>${esc(cpx.text || '未检出')}</li>
+    </ul>
+    ${evList.map(x => `<pre class="att-pre">${esc(String(x.file || '').split('/').slice(-1)[0])}
+<span class="att-hi">${esc(String(x.line || ''))}</span></pre>`).join('')}
+  </div>`;
+}
+
 /* ---------- 证据栏 ---------- */
 function renderEvidence() {
   const e = $id('evidence');
@@ -774,10 +952,12 @@ function renderEvidence() {
     ${files.length ? files.map(f => `<div class="ev-item"><span class="p">${esc(f)}</span></div>`).join('')
       : '<div class="ballast">该模块的节点没有文件位置信息</div>'}
     ${m.files.length > files.length ? `<div class="ballast">仅显示前 ${files.length} 个 · 切到穷尽模式看全部</div>` : ''}
-    <h3 style="margin-top:18px">风险</h3>
-    <div class="rk ${m.risk}" style="padding:6px 8px">
-      <div class="rk-t" style="font-size:12px"><span class="risk ${m.risk}">${RISK_TEXT[m.risk]}</span>${esc(m.riskWhy)}</div>
-    </div>
+    <h3 style="margin-top:18px">关注等级
+      <span class="att-help" tabindex="0" aria-label="关注等级的判定标准">?
+        <span class="att-tip">${ATT_TIP_HTML}</span>
+      </span>
+    </h3>
+    ${evidenceAttHtml(m)}
     <h3 style="margin-top:18px">返回</h3>
     <button class="btn" type="button" id="evBack">回到总览</button>`;
   const b = $id('evBack');
@@ -803,7 +983,16 @@ function setMode(m) {
 }
 
 /* ---------- 事件 ---------- */
-document.querySelectorAll('#tabs .tab').forEach(t => t.onclick = () => { state.tab = t.dataset.tab; renderAll(); });
+// v2.28 **修复**：切页签时必须**退出模块详情**。
+// 用户报：点进模块（或走读步骤）之后再点「总览 / 模块」，页面毫无反应。
+// 原因：renderCenter 的第一分支是 `if (state.moduleSel) → 渲染模块详情`，
+// 而这里只改了 state.tab，没清 moduleSel —— 页签切换被模块详情挡住了。
+// 语义上也该如此：页签是「看全局视图」，不是「在某个模块里切页签」。
+document.querySelectorAll('#tabs .tab').forEach(t => t.onclick = () => {
+  state.tab = t.dataset.tab;
+  state.moduleSel = null;
+  renderAll();
+});
 document.querySelectorAll('#modeSeg button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
 $id('btnTheme').onclick = () => {
   state.theme = state.theme === 'light' ? 'dark' : 'light';
@@ -813,6 +1002,55 @@ $id('btnTheme').onclick = () => {
 $id('btnBack').onclick = backToDiff;
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && state.moduleSel) { state.moduleSel = null; renderAll(); }
+});
+
+// v2.29：关注等级浮层定位。
+// 浮层 position:fixed，坐标每次悬停实测后写入 CSS 变量：
+//   x 先尝试「与问号左对齐」，若右侧放不下就改为右对齐问号，再把 x 钳制在 [8, 视口宽-8-浮层宽]；
+//   y 默认贴在问号下方，下方空间不足则翻到上方。
+// 这样中央区（左半边）与证据栏（最右端 300px）两种情况都能完整显示，不需要靠"猜方向"。
+function placeAttTip(h) {
+  var t = h.querySelector('.att-tip');
+  if (!t) return;
+  var r = h.getBoundingClientRect();
+  var tw = Math.min(340, window.innerWidth - 24);
+  var vw = window.innerWidth;
+  var vh = window.innerHeight;
+
+  // 水平：优先右对齐问号（往左展开，不会盖住右侧正文）；
+  // 左侧放不下时改为左对齐问号（往右展开）
+  var x = r.right - tw + 8;
+  if (x < 8) x = r.left - 8;
+  if (x + tw > vw - 8) x = vw - 8 - tw;
+  if (x < 8) x = 8;
+
+  // 垂直：贴在问号下方；下方不够则翻到上方
+  var h2 = t.offsetHeight || 240;
+  var y = r.bottom + 7;
+  if (y + h2 > vh - 8) {
+    var up = r.top - 7 - h2;
+    y = up >= 8 ? up : Math.max(8, vh - 8 - h2);
+  }
+
+  // 小三角指向问号中心，但不能超出浮层左右边界
+  var ax = r.left + r.width / 2 - x;
+  ax = Math.max(12, Math.min(tw - 12, ax));
+
+  t.style.setProperty('--tip-x', x + 'px');
+  t.style.setProperty('--tip-y', y + 'px');
+  t.style.setProperty('--arrow-x', ax + 'px');
+}
+
+['mouseover', 'focusin'].forEach(function (ev) {
+  document.addEventListener(ev, function (e) {
+    var h = e.target && e.target.closest ? e.target.closest('.att-help') : null;
+    if (h) placeAttTip(h);
+  }, true);
+});
+// 视口尺寸变化时重新摆一次（浮层可见的那一个）
+window.addEventListener('resize', function () {
+  var h = document.querySelector('.att-help:hover, .att-help:focus');
+  if (h) placeAttTip(h);
 });
 
 load();

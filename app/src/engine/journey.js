@@ -598,6 +598,26 @@ function normalizeJourney(raw, hunks, meta) {
   const modules = normalizeModules(r.modules, nodes);
   const knowledge = normalizeKnowledge(r.knowledge, hunkList.map(h => h.file));
 
+  // ④.5 v2.29：模块关注度评估（docs/模块关注度评估标准.md）
+  // 为什么放在这里：评估需要 diff 原文（算正式代码行数、扫敏感面关键词），
+  // 而 diffText 只在**生成时**有（hunkList 带它），产物落盘时不含。
+  // 所以必须在这里算好、随 modules 一起存，总览页只读结果，不再重算。
+  let attentionError = '';
+  try {
+    const attentionMod = require('./moduleAttention');
+    const byId = Object.create(null);
+    for (const h of hunkList) byId[h.id] = h;
+    for (const mod of modules) {
+      mod.attention = attentionMod.evaluateModule(mod, { hunksById: byId });
+    }
+  } catch (e) {
+    // 评估失败不能阻断旅程生成：留空，界面显示「未评估」（不猜）。
+    // 但也不能一声不响 —— 评估崩了说明代码有 bug，必须留下痕迹让人能看到。
+    for (const mod of modules) mod.attention = null;
+    attentionError = String((e && e.message) || e).slice(0, 200);
+    console.warn('[journey] 模块关注度评估失败，本次产物标注为未评估：' + attentionError);
+  }
+
   const coversAll = order.length === ids.length && inOrder.size === ids.length;
   const j = {
     v: JOURNEY_VERSION,

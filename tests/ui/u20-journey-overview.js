@@ -149,6 +149,41 @@ function buildStore() {
       modView.slice(0, 300));
     await page.keyboard.press('Escape');
     await sleep(200);
+    // v2.28：**进了模块详情之后，页签仍然要能用**。
+    // 用户报：点进模块（或走读步骤）后再点总览/模块就跳不回去了。
+    // 根因：切页签只改 state.tab，没清 state.moduleSel，而 renderCenter 第一分支就是
+    //       "有 moduleSel 就渲染模块详情" —— 页签切换被模块详情挡住。
+    {
+      const enterModule = async () => {
+        await page.evaluate(() => {
+          const m = document.querySelector('#navBody [data-mod]') || document.querySelector('[data-mod]');
+          if (m) m.click();
+        });
+        await sleep(800);
+        return page.evaluate(() => !!document.querySelector('#center .step[data-hunk]'));
+      };
+      for (const tabName of ['总览', '模块', '地图']) {
+        const inMod = await enterModule();
+        await page.evaluate((t) => {
+          const el = [...document.querySelectorAll('#tabs .tab')].find(x => x.textContent.trim() === t);
+          if (el) el.click();
+        }, tabName);
+        await sleep(700);
+        const after = await page.evaluate(() => ({
+          inModule: !!(document.getElementById('center') || {}).querySelector?.('.step[data-hunk]'),
+          h2: ((document.getElementById('center') || {}).querySelector?.('h2') || {}).textContent || ''
+        }));
+        await R.checkAsync('OV-EXIT 进模块后点「' + tabName + '」能切出模块详情', inMod && !after.inModule,
+          JSON.stringify({ inMod, after }));
+      }
+      // 回到总览，给后续断言一个确定起点
+      await page.evaluate(() => {
+        const el = [...document.querySelectorAll('#tabs .tab')].find(x => x.textContent.trim() === '总览');
+        if (el) el.click();
+      });
+      await sleep(600);
+    }
+
     // v2.28：三个页签的**中央区必须真的不同**。
     // 用户实测「总览和模块感觉也没啥差别」—— 因为原来只有左侧导航在变，中央区永远渲染同一份 HTML。
     {
