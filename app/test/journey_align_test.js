@@ -288,6 +288,33 @@ async function runJourney(repo, fake) {
     assert.strictEqual(j.nodes.a.m, m.n, '节点 m 与模块名必须完全一致');
   });
 
+  /* ---------------- T6：阶段来源不许被覆盖成 model ---------------- */
+  console.log('\n-- T6 moduleCluster 阶段的来源必须如实（agent 做的不能被记成 model） --');
+  // 分两层断言：
+  //   ① 机制层：markStage 是合并更新，不传 source 就保留旧值（这是实现依赖的前提）
+  //   ② 调用点：journey.js 里那条 partial 记录**不能传 source**
+  // 只断言①会假通过 —— 改回硬写 source:'model' 时①照样绿（我踩过）。
+  await ok('T6a markStage 是合并更新：不传 source 会保留原值', async () => {
+    const { createPipeline } = require('../src/engine/journeyPipeline');
+    const p = createPipeline();
+    p.markStage('moduleCluster', { status: 'success', source: 'agent' });
+    p.markStage('moduleCluster', { status: 'partial', reason: '只有 1/8 个节点归入' });
+    assert.strictEqual(p.stages.moduleCluster.status, 'partial');
+    assert.strictEqual(p.stages.moduleCluster.source, 'agent', 'source 应保留 agent');
+    assert.ok(/1\/8/.test(String(p.stages.moduleCluster.reason || '')));
+  });
+
+  await ok('T6b journey.js 的那条 partial 记录不许硬写 source（否则 agent 的活记成 model）', async () => {
+    const fs = require('fs');
+    const src = fs.readFileSync(path.join(__dirname, '..', 'src/engine/journey.js'), 'utf8');
+    // 找出所有「status: 'partial' ... reason: why」的 moduleCluster 调用，断言其中没有 source
+    const calls = [...src.matchAll(/markStage\(\s*'moduleCluster'\s*,\s*\{[^}]*\}/g)].map(m => m[0]);
+    assert.ok(calls.length > 0, '应能找到 moduleCluster 的 markStage 调用');
+    const bad = calls.filter(c => /status:\s*'partial'/.test(c) && /source:/.test(c));
+    assert.strictEqual(bad.length, 0,
+      '记录 partial 时不应传 source（要保留上方记的真实来源）；违规调用：' + JSON.stringify(bad));
+  });
+
   console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
   process.exit(fail ? 1 : 0);
 })();

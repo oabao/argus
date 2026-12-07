@@ -2384,7 +2384,12 @@ function createJourney(deps) {
             const why = lowNodeCover
               ? `只有 ${realCovered}/${totalNodes} 个节点归入了模型给出的模块，其余按目录兜底`
               : `${emptyMods}/${modelMods} 个模型模块没有任何节点（模块名与节点未对上），这些改动按目录兜底`;
-            pipe.markStage('moduleCluster', { status: 'partial', source: 'model', reason: why });
+            // v2.30.3：**不要在这里传 source**。
+            // 上方（约 2245）已按实际来源记过 'agent' / 'model'；markStage 是合并更新
+            // （journeyPipeline.js:299 用 Object.assign 合并旧值），不传就保留原值。
+            // 原来硬写 source:'model' 会把 agent 做的记成 model ——
+            // 「这一阶段到底是谁做的」失真，排查「agent 明明跑了为什么模块划分还是差」时会被误导。
+            pipe.markStage('moduleCluster', { status: 'partial', reason: why });
             if (ctx) ctx.report('⚠ 模块划分不完整：' + why);
           }
         }
