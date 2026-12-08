@@ -22,7 +22,12 @@ function repoNameFromUrl(url) {
 function cloneRepo(gitUrl, targetDir, options) {
   const opts = options || {};
   const auth = normalizeAuth(opts.auth);
-  if (!auth) return cloneRepoLegacy(gitUrl, targetDir, opts);
+  if (!auth) return cloneRepoLegacy(gitUrl, targetDir, opts);   // 老路径原样，不做任何前置校验
+  try {
+    assertAuthTargetUsable(gitUrl);   // 地址不合法 → 直接拒，不启动 git（否则用户会看到误导性的「凭据无效」）
+  } catch (e) {
+    return Promise.reject(e);         // 用 reject 而不是同步 throw：调用方一律 .then/.catch 或 await
+  }
   const inv = authInvocation(auth, gitUrl, { proxy: opts.proxy });
   const args = inv.args.concat(['clone']);
   if (opts.branch) args.push('--branch', String(opts.branch));
@@ -76,6 +81,11 @@ function fetchRepo(repo, onLog, options) {
   const gitUrl = String(opts.gitUrl || '');
   if (!gitUrl) {
     return Promise.reject(gitAuthError('target'));
+  }
+  try {
+    assertAuthTargetUsable(gitUrl);   // 同上：地址不合法就别让 git 去跑一遍再报「凭据无效」
+  } catch (e) {
+    return Promise.reject(e);
   }
   const inv = authInvocation(auth, gitUrl, { proxy: opts.proxy });
   const args = inv.args.concat([
@@ -138,6 +148,9 @@ const GIT_FAIL_TEXT = Object.freeze({
   tls: '证书验证失败：请检查 GitLab 的 HTTPS 证书（或改用受信任的地址）',
   timeout: '拉取超时：请检查网络与仓库大小后重试',
   notfound: '仓库不存在或无权访问：请确认项目地址与账号权限',
+  // 认证模式专用：地址连主机都解析不出来。必须和 auth 区分开 ——
+  // 混进「凭据无效」会让用户反复改密码（改完还是错），而真正的修法是去看实例地址配置。
+  badurl: '仓库地址不合法：无法从克隆地址解析出主机，已拒绝发送凭据（请检查实例的 GitLab 地址，尤其是端口与反代路径）',
   unknown: '无法完成拉取：请检查 GitLab 地址、网络与凭据'
 });
 
@@ -230,6 +243,41 @@ function cleanProxy(v) {
   if (!s) return '';
   if (CONTROL_CHAR_RE.test(s)) return '';   // 控制字符会破坏 -c 参数的边界
   return s.slice(0, 300);
+}
+
+/**
+ * 认证模式的前置校验：仓库地址必须能解析出主机。
+ *
+ * 为什么要有这一层（不只是「authInvocation 里已经失败关闭了」）：
+ * 失败关闭之后，畸形地址会表现为「无凭据 → git 报 terminal prompts disabled → 归到认证失败」，
+ * 用户看到的是**「凭据无效」** —— 于是他去改密码，改完还是错，陷入死循环。
+ * 而「仓库地址不合法」是**可行动**的（去看实例 baseUrl / 端口 / 反代路径）。
+ * 所以在这里就拒掉：**连 git 子进程都不启动**，错误码明确。
+ *
+ * 只对认证模式生效（调用方在 auth 非空时才调）：本地仓库评审等老路径一行都不受影响。
+ * @param {string} gitUrl
+ * @returns {string} 解析出的 host（小写）
+ * @throws {Error} code=INSTANCE_GIT_URL_INVALID / gitCode=badurl / gitFriendly=true
+ */
+function assertAuthTargetUsable(gitUrl) {
+  const raw = String(gitUrl == null ? '' : gitUrl).trim();
+  let host = '';
+  if (raw) {
+    try {
+      const u = new URL(raw);
+      // 只认 http(s)：ssh / 本地路径形态不走认证模式（由调用方决定，这里只兜「别把凭据发出去」）
+      host = /^https?:$/.test(u.protocol) ? u.host.toLowerCase() : '';
+    } catch (e) {
+      /* silent-ok: 解析失败由下面统一抛 INSTANCE_GIT_URL_INVALID；这里不需要额外报错 */
+      host = '';
+    }
+  }
+  if (!host) {
+    const err = gitAuthError('badurl');
+    err.code = 'INSTANCE_GIT_URL_INVALID';   // 与 gitlab/gitAuth.js 的 allowGitTarget 同码，前端按码高亮
+    throw err;
+  }
+  return host;
 }
 
 /**
@@ -360,6 +408,11 @@ function lsRemote(gitUrl, options) {
   const opts = options || {};
   const url = String(gitUrl || '');
   if (!url) return Promise.reject(gitAuthError('target'));
+  try {
+    assertAuthTargetUsable(url);      // test-git 也是同一口径：地址不合法先拒，别让用户以为凭据错了
+  } catch (e) {
+    return Promise.reject(e);
+  }
   const auth = normalizeAuth(opts.auth) || { mode: 'none', username: '', secret: '', host: '' };
   const inv = authInvocation(auth, url, { proxy: opts.proxy });
   const args = inv.args.concat(['ls-remote', '--heads', '--', url]);
@@ -544,5 +597,6 @@ module.exports = {
   ensureLocalBranch, fileLines, repoNameFromUrl, cloneRepo, fetchRepo,
   // v2.34：拉代码凭据相关（ls-remote 探测 / 错误分类 / 认证描述归一）
   lsRemote, classifyGitFailure, gitAuthError, normalizeAuth, authInvocation, cleanProxy,
+  assertAuthTargetUsable,
   GIT_AUTH_MODES, GIT_FAIL_TEXT, DEFAULT_GIT_TIMEOUT_MS
 };

@@ -879,6 +879,56 @@ function startHangServer() {
     assert.strictEqual(await runHelper({ ARGUS_GIT_HOST: 'gitlab.corp' }, stdinOk), '', '没有凭据 env 时不许输出');
   });
 
+  await ok('D18 ★ 地址不合法 → 前置拒绝（错误码是「地址不合法」而不是「凭据无效」，且没启动 git）', async () => {
+    // 为什么这条重要：失败关闭之后，畸形地址会被归到「凭据无效」，用户会去改密码、
+    // 改完还是错（真正的病因在实例地址配置）。所以要在入口就拒掉，且**不启动 git**。
+    const bin = path.join(TMP, 'fakebin3');
+    fs.mkdirSync(bin, { recursive: true });
+    const dumpFile = path.join(TMP, 'spawn-dump-badurl.json');
+    const fake = path.join(bin, 'git');
+    fs.writeFileSync(fake, [
+      '#!/usr/bin/env node',
+      "require('fs').writeFileSync(process.env.FAKE_GIT_DUMP3, 'spawned');",
+      'process.exit(0);'
+    ].join('\n'));
+    fs.chmodSync(fake, 0o755);
+
+    const prevPath = process.env.PATH;
+    const prevDump = process.env.FAKE_GIT_DUMP3;
+    process.env.PATH = bin + path.delimiter + prevPath;
+    process.env.FAKE_GIT_DUMP3 = dumpFile;
+    const auth = { mode: 'password', username: 'u', secret: 'p' };
+    const checkErr = (e) => {
+      assert.strictEqual(e.code, 'INSTANCE_GIT_URL_INVALID', '错误码不对：' + e.code);
+      assert.strictEqual(e.gitCode, 'badurl', '分类不对：' + e.gitCode);
+      assert.ok(/仓库地址不合法/.test(e.message), '文案要可行动（点明地址不合法）：' + e.message);
+      assert.ok(!/凭据无效/.test(e.message), '不许混成「凭据无效」（会把用户引去改密码）');
+      return true;
+    };
+    try {
+      // ① cloneRepo：认证模式 + 畸形地址 → 直接拒
+      await assert.rejects(() => git.cloneRepo('not-a-url', path.join(TMP, 'badurl-clone'), { auth }), checkErr);
+      assert.ok(!fs.existsSync(dumpFile), '前置校验失败时绝不该启动 git 子进程');
+      // ② 非 http(s)（ssh 形态）在认证模式下同样拒（这种地址不可能带 http 凭据）
+      await assert.rejects(() => git.cloneRepo('git@host:g/r.git', path.join(TMP, 'badurl-ssh'), { auth }), checkErr);
+      assert.ok(!fs.existsSync(dumpFile), 'ssh 地址也不该启动 git（认证模式下）');
+      // ③ fetchRepo：同样前置
+      await assert.rejects(() => git.fetchRepo(TMP, null, { auth, gitUrl: 'not-a-url' }), checkErr);
+      assert.ok(!fs.existsSync(dumpFile), 'fetch 的前置校验失败也不该启动 git');
+      // ④ lsRemote（test-git 用的那条路）同口径
+      await assert.rejects(() => git.lsRemote('not-a-url', { auth }), checkErr);
+      // ⑤ 老路径（不传 auth）**不受影响**：仍然交给 git 去跑（这里假 git 会留痕 = 确实被调用了）
+      await git.cloneRepo('not-a-url', path.join(TMP, 'badurl-legacy'), {});
+      assert.ok(fs.existsSync(dumpFile), '无认证的老调用必须原样交给 git（不能因为加校验把本地评审搞挂）');
+      // ⑥ 纯函数也自证：合法地址返回 host
+      assert.strictEqual(git.assertAuthTargetUsable('http://h:1/a.git'), 'h:1');
+      assert.throws(() => git.assertAuthTargetUsable('not-a-url'), checkErr);
+    } finally {
+      process.env.PATH = prevPath;
+      if (prevDump === undefined) delete process.env.FAKE_GIT_DUMP3; else process.env.FAKE_GIT_DUMP3 = prevDump;
+    }
+  });
+
   await srvA.close();
   await srvB.close();
   console.log(`\n结果：${pass} 通过，${fail} 失败`);
