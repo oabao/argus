@@ -2271,6 +2271,151 @@ function createApi(deps) {
       } catch (e) { return instFail(e, 'INSTANCE_GIT_FAILED'); }
     }
 
+    // A10 认领实例（写：developer，v2.34.2）
+    //
+    // 要解决的问题：升级前创建的 MR 产物 `store.mr.instanceId` 为空。而「多实例下绝不猜归属」
+    // （adoptInstanceForLegacy 的 547 行）在 0 个/≥2 个启用实例时直接放弃补写，于是界面上
+    // **没有任何地方可以让用户说出「这份产物属于哪套 GitLab」** —— 徽章显示「未知实例」，
+    // 点「生成 AI 说明」被 400「当前有多套 GitLab 接入…」挡住，这份产物就彻底死了。
+    // 这个接口把「选择权」明确地交回用户，但**不放弃校验**：
+    //   ① 实例必须存在且启用（否则 404 / 400）；
+    //   ② 只在归属为空时允许（已有归属 → 409，`force:true` 才改绑，绝不静默覆盖）；
+    //   ③ **必须用该实例的令牌真的查到 projectId + iid 这个 MR**（查不到 → 400）——
+    //      没有这条，用户随便点一个实例就能把产物绑到一个不存在的 MR 上，之后每次回写
+    //      都往虚空里发评论，而且再也没法纠正（归属一旦写进去就有值了）。
+    //
+    // 为什么不复用 /api/gitlab/instances/test：那个只证明「这套 GitLab 连得上」，
+    // 证明不了「这个 MR 在它上面」。两个实例各有 projectId=1/iid=1 是完全可能的
+    // （实测环境 8930/8931 就是），所以只能在**具体 MR 粒度**上校验。
+    //
+    // 请求：{ key, instanceId, force? }
+    // 响应：200 { ok, key, instanceId, instanceName, previousInstanceId, rebind, mr, warnings }
+    //       4xx/5xx { ok:false, code, error }（code 见下）
+    if (req.method === 'POST' && pathname === '/api/gitlab/instances/adopt') {
+      const miss = needInstances();
+      if (miss) return miss;
+      const b = body || {};
+      const key = String(b.key == null ? '' : b.key).trim();
+      const instanceId = String(b.instanceId == null ? '' : b.instanceId).trim();
+      // force 只接受真正的布尔 true：字符串 "false" 不能被当成「确认改绑」
+      const force = b.force === true;
+
+      if (!key) {
+        return json(res, 400, {
+          ok: false, code: 'ARTIFACT_KEY_REQUIRED',
+          error: '请提供要认领的评审产物（key 为空）。'
+        });
+      }
+      // ① 实例存在且启用
+      if (!identity.isValidInstanceId(instanceId)) {
+        return json(res, 404, { ok: false, code: 'INSTANCE_NOT_FOUND', error: '找不到这个 GitLab 实例：它可能已被删除，请刷新面板。' });
+      }
+      const rec = await instances.get(instanceId);
+      if (!rec) {
+        return json(res, 404, { ok: false, code: 'INSTANCE_NOT_FOUND', error: '找不到这个 GitLab 实例：它可能已被删除，请刷新面板。' });
+      }
+      if (!rec.enabled) {
+        return json(res, 400, {
+          ok: false, code: 'INSTANCE_DISABLED',
+          error: `实例「${rec.name || rec.id}」已停用：先到「GitLab 集成」面板把它打开，再来认领这份产物。`
+        });
+      }
+      // ② 产物必须是 MR 产物（本地仓库的评审没有 MR 可认领）
+      const adStore = await loadStore(key);
+      if (!adStore) {
+        return json(res, 404, { ok: false, code: 'ARTIFACT_NOT_FOUND', error: '这份评审产物不存在（可能已被删除），请刷新后重试。' });
+      }
+      if (!adStore.mr) {
+        return json(res, 400, { ok: false, code: 'ARTIFACT_NOT_MR', error: '这份产物不是 MR 评审（没有可认领的 MR），本地仓库的评审不需要指定实例。' });
+      }
+      const before = String(adStore.mr.instanceId || '').trim();
+      const prevName = before ? String(((await instances.get(before)) || {}).name || before) : '';
+      if (before && before !== rec.id && !force) {
+        return json(res, 409, {
+          ok: false, code: 'INSTANCE_ALREADY_ADOPTED',
+          currentInstanceId: before, currentInstanceName: prevName,
+          error: `这份产物已属于实例「${prevName || before}」。如果当初选的不是它，请点「仍然改绑」确认（会重新校验该实例上有没有这个 MR）。`
+        });
+      }
+      // ③ 可信度：用**该实例**的令牌查这个 MR 是否真的存在
+      const projectId = adStore.mr.projectId;
+      const iid = adStore.mr.iid;
+      if (projectId === undefined || projectId === null || projectId === ''
+        || iid === undefined || iid === null || iid === '') {
+        return json(res, 400, {
+          ok: false, code: 'ARTIFACT_MR_INCOMPLETE',
+          error: '这份产物缺少 projectId / iid，无法确认它在哪套 GitLab 上：请在对应实例里重新导入这个 MR。'
+        });
+      }
+      const adClient = instanceClientOf(rec.id);
+      if (!adClient || typeof adClient.getMR !== 'function') {
+        return json(res, 502, {
+          ok: false, code: 'INSTANCE_UNREACHABLE',
+          error: '该实例的客户端不可用（地址或访问令牌为空）：请先到面板补上地址与令牌。'
+        });
+      }
+      let remote = null;
+      let probeErr = '';
+      try { remote = await adClient.getMR(projectId, iid); }
+      catch (e) { probeErr = (e && e.message) || '查询 MR 失败'; }
+      if (!remote) {
+        // 404 = 这个 MR 在该实例上不存在（用户选错了实例）→ 400；其余 = 实例不可达/令牌失效 → 502
+        if (/HTTP 404\b/.test(probeErr)) {
+          return json(res, 400, {
+            ok: false, code: 'INSTANCE_MR_NOT_FOUND',
+            instanceId: rec.id, instanceName: rec.name || '',
+            error: `该实例（${rec.name || rec.id}）上找不到这个 MR（!${iid}），请确认选对了实例。`
+          });
+        }
+        return json(res, 502, {
+          ok: false, code: 'INSTANCE_UNREACHABLE', instanceId: rec.id,
+          error: '无法用该实例查询这个 MR：' + (probeErr || '未知错误')
+        });
+      }
+      // 附加判断（不阻断，只提示）：两个实例都有 projectId=1/iid=1 时，只有分支/标题能区分，
+      // 对不上就把差别如实告诉用户 —— 硬拦会让人无路可走（比如 MR 目标分支被改过）。
+      const warnings = [];
+      const cmp = (label, a, bb) => {
+        const x = String(a == null ? '' : a);
+        const y = String(bb == null ? '' : bb);
+        if (x && y && x !== y) warnings.push(`${label}不一致：产物里是「${x}」，该实例上是「${y}」`);
+      };
+      cmp('源分支', adStore.mr.sourceBranch, remote.source_branch);
+      cmp('目标分支', adStore.mr.targetBranch, remote.target_branch);
+      cmp('标题', adStore.mr.title, remote.title);
+
+      // ④ 写入归属（只改 store.mr.instanceId，不搬 key、不改 store.repo —— 设计 §4.4-①）
+      if (before !== rec.id) {
+        adStore.mr = Object.assign({}, adStore.mr, { instanceId: rec.id });
+        await saveStore(key, adStore);
+      }
+      // 审计：谁把哪份产物认领/改绑到了哪个实例（不记任何密钥）
+      try {
+        if (runlog && typeof runlog.write === 'function') {
+          runlog.write({
+            kind: 'audit', level: 'info', path: '/api/gitlab/instances/adopt', status: 200,
+            actor: actorOf(me),
+            res: `认领实例归属：${key} → ${rec.id}（${rec.name || ''}）`
+              + (before && before !== rec.id ? `，原归属 ${before}` : '') + (force ? '，force' : '')
+          });
+        }
+      } catch (e) { /* silent-ok: 运行日志写不进去不该让「已经落盘的认领」失败 */ }
+      return json(res, 200, {
+        ok: true, key,
+        instanceId: rec.id, instanceName: rec.name || '',
+        previousInstanceId: before, rebind: !!(before && before !== rec.id),
+        mr: {
+          projectId: String(projectId),
+          iid: remote.iid === undefined ? iid : remote.iid,
+          title: String(remote.title || ''),
+          sourceBranch: String(remote.source_branch || ''),
+          targetBranch: String(remote.target_branch || ''),
+          webUrl: String(remote.web_url || '')
+        },
+        warnings
+      });
+    }
+
     // ================= Webhook（MR 事件 → 幂等自动评审；merge → 自动归档报告） =================    // v2.6.33（加固 2）：幂等改为「先 await 占位（state:'running'）→ 执行 → done」，
     // 并发到达的同一事件只有一个真正执行（webhookClaim 内含进程内互斥 + 落盘状态双保险）。
 

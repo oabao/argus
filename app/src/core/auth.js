@@ -99,6 +99,11 @@ const ROUTE_PERMS = {
   'POST /api/gitlab/instances/regenerate-secret': 'owner',
   'POST /api/gitlab/instances/reveal-secret': 'owner',
   'GET /api/gitlab/instances/audit': 'owner',
+  // v2.34.2 认领实例归属（旧产物「该属于哪套 GitLab」）：写产物、会出网校验 MR 是否存在。
+  // 定 developer 而不是 owner：它**不碰密钥、不改实例档案**，只把「这份评审挂在哪个实例下」
+  // 记清楚 —— 与 /api/gitlab/import（导入 MR 同样会写产物 + 出网）同级；
+  // 若定成 owner，团队里真正干活的 developer 反而修不了自己的死产物。
+  'POST /api/gitlab/instances/adopt': 'developer',
   // 取消任务：有副作用（会中断正在跑的生成/评审）→ developer
   'POST /api/job/cancel': 'developer',
   // 模型连通性测试：发起外部请求但只读、最小消耗 → developer

@@ -112,6 +112,10 @@
     <span id="mrBadge" class="mr-badge hidden" title="当前评审对象是 GitLab Merge Request；点击回到 GitLab 那个 MR"></span>
     <!-- v2.23（P1-2）：这个 MR 来自哪套 GitLab + 用的是哪个组合；点一下打开该实例的配置 -->
     <span id="mrInstanceChip" class="chip hidden" title="这个 MR 来自哪个 GitLab 实例；点击打开该实例的配置"></span>
+    <!-- v2.34.2：旧产物（store.mr.instanceId 为空）+ 多实例时，徽章只能显示「未知实例」。
+         没有这个入口，用户面对的就是「界面上没有任何地方可以选择它属于哪套 GitLab」——
+         点「生成 AI 说明」只会撞 400。只在「空归属 + 启用实例 ≥2」时出现（单实例会自动认领）。 -->
+    <button id="mrInstancePick" class="mini hidden" title="这份评审创建于旧版本，没有记录所属 GitLab 实例：点这里选择它属于哪一套">选择实例</button>
     <span id="reviewMeta" class="rb-meta"></span>
     <!-- v2.18：当前评审组合（只读徽章）。正常态显示「组合：X · 并行×N」（说明/检查不同则两个都显示），
          异常态变红并直达修复/新建 —— 置灰按钮的原因必须出现在按钮旁边，不能只藏在没打开的弹窗里 -->

@@ -2026,6 +2026,31 @@
     if (!state.files.length) {
       const box = document.createElement('div');
       box.className = 'diff-empty';
+      // v2.34.2：MR 态下「没有差异」有三种完全不同的原因，不能都用「这两个分支一模一样」解释：
+      //   ① 旧产物没记录实例 + 多实例 → 平台不敢猜归属，于是**连 diff 都拉不到**（用户看到的就是
+      //      一片空白，且当时界面上没有任何地方能说出「它属于哪套 GitLab」）；
+      //   ② 实例已删除 → 同样拉不到；
+      //   ③ 真的没有差异。
+      // ①必须在这里给出出口：评审条整条是隐藏的（updateReviewBar 在 files 为空时直接 hidden），
+      // 所以「选择实例」按钮不能只放在评审条上 —— 那样恰好是最需要它的场景看不见。
+      const mrCur = state.mr || null;
+      const mrNoInst = !!mrCur && !String(mrCur.instanceId || '').trim();
+      const enabledN = (state.glInstances || []).filter(x => x.enabled).length;
+      if (mrNoInst && (enabledN >= 2 || !state.glInstancesLoaded)) {
+        box.innerHTML =
+          '<div class="de-icon">?</div>' +
+          '<div class="de-title">这份 MR 评审还没记录所属的 GitLab 实例</div>' +
+          '<div class="hint">它创建于旧版本（当时还没有「多实例」）。现在接了多套 GitLab，'
+          + '平台无法安全地猜它属于哪一套，所以没有去拉取差异。<br>'
+          + '选一下它属于哪个实例，平台会先确认该实例上确实有这个 MR，再把差异拉回来。</div>' +
+          '<button class="ghost" id="btnEmptyPickInst">选择实例</button>';
+        box.querySelector('#btnEmptyPickInst').addEventListener('click', () => { pickMrInstance(); });
+        view.appendChild(box);
+        updateLoadStat();
+        // 实例表还没加载时补一次，否则 enabledN 恒为 0 会让按钮的显隐判断失真
+        if (!state.glInstancesLoaded) loadInstances().then(() => renderDiff()).catch(() => { /* silent-ok: 读不到实例表就保持这条说明，不阻断页面 */ });
+        return;
+      }
       box.innerHTML =
         '<div class="de-icon">✓</div>' +
         '<div class="de-title">这两个分支没有差异</div>' +
@@ -4341,13 +4366,25 @@
       const reason = d.reason || (err && err.reason) || '';
       const msg = (err && err.message) || '估算失败';
       const missIds = Array.isArray(d.missing) ? d.missing.map(x => x.id || x) : [];
+      // v2.34.2：用户就是在这一句上撞墙的（「当前有多套 GitLab 接入，请先选择要操作哪一个实例」），
+      // 而当时界面上根本没有「选择」的地方。所以红字旁边必须直接给出那个入口 ——
+      // 只把错误说清楚却不说去哪修，等于把人锁在门外。
+      const needInst = (err && err.code === 'INSTANCE_REQUIRED') || d.code === 'INSTANCE_REQUIRED';
       $('costBody').innerHTML =
         `<div class="msg" style="margin:0">${esc(msg)}</div>` +
-        (missIds.length ? `<div>失效工具：<b>${missIds.map(x => esc(x)).join('、')}</b></div>` : '');
+        (missIds.length ? `<div>失效工具：<b>${missIds.map(x => esc(x)).join('、')}</b></div>` : '') +
+        (needInst ? '<div style="margin-top:6px"><button id="costPickInst" class="mini primary">去选择这份产物的实例</button>'
+          + '<span class="hint" style="margin-left:6px">这份评审创建于旧版本，需要你告诉平台它属于哪套 GitLab</span></div>' : '');
+      if (needInst) {
+        const pickBtn = $('costPickInst');
+        if (pickBtn) pickBtn.addEventListener('click', () => { pickMrInstance(); });
+      }
       lastPriceNote = '';
-      $('costNote').textContent = reason === 'PRESET_STALE'
-        ? '组合引用的工具已不在池里了：先点上面的「修复组合」修好它，这里会自动重新估价。'
-        : '估算没成功，可直接点「确认生成」——服务端会在入队前再判断一次。';
+      $('costNote').textContent = needInst
+        ? '先点上面的「去选择这份产物的实例」告诉平台它属于哪套 GitLab，选完这里会自动重新估价。'
+        : (reason === 'PRESET_STALE'
+          ? '组合引用的工具已不在池里了：先点上面的「修复组合」修好它，这里会自动重新估价。'
+          : '估算没成功，可直接点「确认生成」——服务端会在入队前再判断一次。');
       $('skipNote').textContent = '';
       return;
     }
@@ -11859,17 +11896,39 @@
   }
 
   // ---------- MR 工具条：这个 MR 来自哪套 GitLab + 用的是哪个组合（P1-2）----------
+  // v2.34.2：「选择实例」按钮的显隐。**只在「归属为空 + 启用实例 ≥2」时出现** ——
+  // 恰好 1 个启用实例时后端会自动认领（adoptInstanceForLegacy），让用户选纯属多余动作。
+  function syncMrInstancePick(mr) {
+    const btn = $('mrInstancePick');
+    if (!btn) return;
+    const empty = !!mr && !String(mr.instanceId || '').trim();
+    const enabledN = (state.glInstances || []).filter(x => x.enabled).length;
+    btn.classList.toggle('hidden', !(empty && enabledN >= 2));
+  }
+
   function renderMrInstanceChip() {
     const chip = $('mrInstanceChip');
     if (!chip) return;
     const mr = state.mr || null;
-    if (!mr) { chip.classList.add('hidden'); chip.textContent = ''; return; }
+    if (!mr) { chip.classList.add('hidden'); chip.textContent = ''; syncMrInstancePick(null); return; }
     const instId = String(mr.instanceId || '');
     // 深链直接进评审时面板还没打开过 → 先给一句占位，再拉一次实例表把名称/组合补上
     if (instId && !state.glInstancesLoaded) {
       chip.textContent = '实例：读取中…';
       chip.classList.remove('hidden');
+      syncMrInstancePick(mr);
       loadInstances().then(() => renderMrInstanceChip()).catch(() => { /* silent-ok: 读不到就停在「读取中…」，不阻断评审浏览 */ });
+      return;
+    }
+    // v2.34.2：旧产物（没有实例段）也必须知道「现在启用了几套」，否则无法判断该不该给「选择实例」
+    // 这个唯一出口。这里补一次实例表；`glInstancesLoaded` 置位后走正常分支，不会来回打转
+    // （loadInstances 失败时同样会置位并留下 glInstancesError）。
+    if (!instId && !state.glInstancesLoaded) {
+      chip.textContent = '实例：旧产物（未记录）';
+      chip.title = '这份评审创建于旧版本，未记录所属 GitLab 实例';
+      chip.classList.remove('hidden');
+      syncMrInstancePick(mr);
+      loadInstances().then(() => renderMrInstanceChip()).catch(() => { /* silent-ok: 读不到实例表就退回「没有实例」的判断，不阻断评审浏览 */ });
       return;
     }
     const one = instId ? glInstanceById(instId) : null;
@@ -11881,9 +11940,11 @@
       else presetName = '按模式跑（未指定组合）';
     }
     if (!instId) {
-      // 旧产物（升级前建的、且当时有多实例）—— 如实说，不猜
+      // 旧产物（升级前建的、且当时有多实例）—— 如实说，不猜；旁边给「选择实例」
       chip.textContent = '实例：旧产物（未记录）';
       chip.title = '这份评审创建于旧版本，未记录所属 GitLab 实例';
+      // 上一次渲染可能留过 instId：不清掉的话，点徽章会打开「另一个实例」的配置
+      delete chip.dataset.instId;
     } else if (!one) {
       chip.textContent = `实例：${instName}（已删除）`;
       chip.title = '这个 GitLab 实例已被删除：评审仍可查看，但不会再用它回写评论';
@@ -11893,6 +11954,70 @@
       chip.dataset.instId = instId;
     }
     chip.classList.remove('hidden');
+    syncMrInstancePick(mr);
+  }
+
+  /**
+   * v2.34.2：让用户说出「这份旧产物属于哪套 GitLab」，然后由服务端校验 + 落盘。
+   *
+   * 为什么用 prompt 而不是自建下拉：这个入口只在「升级前创建 + 多实例」时出现，
+   * 但一出现就必须**绝对可靠**（自建下拉要处理遮罩层级/键盘/移动端/滚动，收益远小于风险）。
+   * 校验不在这里做：服务端会用**该实例的令牌**去查 projectId+iid 是否存在，
+   * 查不到就 400 —— 前端就算选错也给不出「绑到不存在的 MR」这种结果。
+   */
+  async function pickMrInstance() {
+    const mr = state.mr || null;
+    if (!mr) { toast('当前没有打开的 MR 评审'); return; }
+    if (!state.glInstancesLoaded) { try { await loadInstances(); } catch (e) { /* 下面按空表兜底并给出可操作提示 */ } }
+    const list = (state.glInstances || []).filter(x => x.enabled);
+    if (!list.length) {
+      toast((state.glInstancesError ? ('读不到实例表：' + state.glInstancesError) : '还没有启用任何 GitLab 实例')
+        + '：请先到「GitLab 集成」面板新增或打开一个');
+      return;
+    }
+    const cur = String(mr.instanceId || '');
+    const lines = list.map((x, i) => `${i + 1}. ${x.name || x.id}（${x.baseUrl || ''}）${x.id === cur ? '  ← 当前' : ''}`).join('\n');
+    // 恰好 1 个启用实例时后端会自动认领，不必打断用户 —— 直接用它
+    const ans = list.length === 1 ? '1' : prompt(
+      '这份评审创建于旧版本，没有记录它属于哪套 GitLab。\n'
+      + '选一个实例，平台会先用它的令牌确认这个 MR 确实存在，再记下归属：\n\n'
+      + lines + '\n\n请输入序号：', '1');
+    if (ans === null) return;    // 用户按了取消
+    const idx = Number(String(ans).trim()) - 1;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) { toast(`请输入 1~${list.length} 之间的序号`); return; }
+    const target = list[idx];
+    const payload = { key: state.key, instanceId: target.id };
+    const send = (force) => api('/api/gitlab/instances/adopt',
+      force ? Object.assign({}, payload, { force: true }) : payload);
+    try {
+      let r = null;
+      try {
+        r = await send(false);
+      } catch (e) {
+        // 已有归属（用户当初选错了）→ 明确问一句再改绑，绝不静默覆盖
+        if (e && e.code === 'INSTANCE_ALREADY_ADOPTED') {
+          if (!confirm((e.message || '这份产物已经有归属。') + '\n\n仍然改绑到「' + (target.name || target.id) + '」吗？')) return;
+          r = await send(true);
+        } else { throw e; }
+      }
+      // 归属写回本地 state：徽章与之后的 mr 请求（/api/estimate、/api/generate）都读它
+      state.mr = Object.assign({}, state.mr, { instanceId: r.instanceId });
+      if (state.store && state.store.mr) {
+        state.store.mr = Object.assign({}, state.store.mr, { instanceId: r.instanceId });
+      }
+      renderMrInstanceChip();
+      const warn = Array.isArray(r.warnings) && r.warnings.length ? ('（注意：' + r.warnings.join('；') + '）') : '';
+      toast('已认领到「' + (r.instanceName || target.id) + '」' + warn);
+      // 刚才挡住用户的那句 400 现在可以消掉了：清掉错误痕迹并重算一次估价
+      state.estimateError = null;
+      // 认领前如果连 diff 都没拉到（评审条整条是隐藏的），认领后必须**重新打开一次**：
+      // 否则用户选完了还是空白页 —— 那和没修一样
+      if (!state.files.length && state.key) {
+        try { await loadMr(state.key); } catch (e) { toast('已认领，但重新拉取差异失败：' + ((e && e.message) || e)); }
+      }
+      if ($('costMask') && !$('costMask').classList.contains('hidden')) refreshCostEstimate();
+      refreshEstimate();
+    } catch (e) { toast('认领失败：' + ((e && e.message) || e)); }
   }
 
   (function bindMrInstanceChip() {
@@ -11903,6 +12028,13 @@
       if (!id) { toast('这份评审没有记录所属实例（旧产物或实例已删除）'); return; }
       openGitlab(id);
     });
+  })();
+
+  (function bindMrInstancePick() {
+    const btn = $('mrInstancePick');
+    if (!btn) return;
+    // 包一层：不要把 PointerEvent 当参数传给 pickMrInstance
+    btn.addEventListener('click', () => { pickMrInstance(); });
   })();
 
   $('btnGlInstAdd').addEventListener('click', () => startAddInstance());
