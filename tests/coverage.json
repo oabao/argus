@@ -4734,6 +4734,32 @@
       "cases": [
         "tests/checks/c54-explain-survey.js"
       ]
+    },
+    {
+      "id": "EXP-30",
+      "area": "AI 说明",
+      "title": "手动「生成 AI 说明」与 MR 触发一致：默认组合来自该 MR 所属 GitLab 实例的当前配置",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "用户原话：「通过MR创建的任务用户点击生成AI说明时默认使用MR创建的那个任务的配置……确保用户手动点生成AI说明和MR触发的效果一致」。配置同源口径：MR 态打开成本确认窗时 #genPresetSelect 默认选中「该 MR 所属 GitLab 实例的 autoReview.preset」（读实例**当前**配置，不冻结 MR 创建时的历史快照——webhook 下次触发同样读当前配置，两边才同源）；实例已删 / 无 preset → 回退产物 meta.runConfig.preset.id → 再回退原有默认；用户手动改下拉以用户为准。形态矩阵：常态 / 多实例（3 套 GitLab、两套不同 preset 不串台）/ 单实例（含老地址升级）/ 实例已删除 / 用户改组合 / 非 MR 态行为不变。明确只对齐 preset 与最终 intent；via、headSha/runId、paths/hunkIds、confirmCost、autoCritic/flowchart/journey/skipDirs/skipNonCode、explain/onActions、mode 逐条写明不对齐理由。c64 的 A1~A8、E1/E2/E6 覆盖配置来源与反向验证（去掉实例 preset 接线 / 去掉回落 / 提交改读冻结默认值 → 对应用例必须红）。",
+      "cases": [
+        "tests/checks/c64-manual-mr-parity.js",
+        "tests/acceptance/manual-mr-parity.md"
+      ]
+    },
+    {
+      "id": "EXP-31",
+      "area": "AI 说明",
+      "title": "手动「生成 AI 说明」与 MR 触发一致：MR 描述/提炼背景默认填进本次改动背景且最终 intent 不重复注入",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "背景同源口径：MR 态 #genIntent 默认填 state.mr.background（webhook 提炼后落盘）→ 回退 state.mr.description 原文 → 回退原有 meta.intent / 草稿；界面注明「这段来自 MR 描述，自动评审也会带上」。不重复注入：webhook 轮把合并后的背景写进 meta.intent，手动轮原样预填再合并会重复，故在 intentPreparer.prepare 之前用 mrbackground.stripLeadingBackground(intentRaw, mrBg) 剥掉自动前缀，最终 payload.intent = assembleBackground(mrBackground, intentPrep.intent)。MR 态手动轮复用 store.mr.background 不重新调 LLM，webhook 轮仍按最新 MR 描述重新提炼。c64 的 C4-1~C4-5（剥前缀五分支：空背景 / 完全相等 / 前缀+补充 / 完全改写 / 截断带省略号）、C1-1~C1-4（原样预填 / 追加 / 清空 / 完全改写，背景只出现一次）、C5-1~C5-3（多实例背景不串台）、C2-1/C2-2（手动不重提炼）、C3-1/C3-2（webhook 仍提炼、空描述不调模型）、B1~B3/A8/B7/D-1 回归，以及 E3/E4/E5 反向验证（旧行为确实重复注入 2 次 / 确实会调模型 / 去掉剥前缀接线判据变假）逐条覆盖。",
+      "cases": [
+        "tests/checks/c64-manual-mr-parity.js",
+        "tests/acceptance/manual-mr-parity.md"
+      ]
     }
   ]
 }
