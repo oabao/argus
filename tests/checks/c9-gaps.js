@@ -109,7 +109,8 @@ function startStub() {
   // GitLab 的连接参数只从 config.yaml 读（不是 settings），所以起实例时注入
   const inst = await startInstance({
     register: false,
-    config: 'gitlab:\n  baseUrl: ' + 'http://127.0.0.1:' + stub.port + '\n  token: glpat-qa-token-000000\n  webhookSecret: wh-secret-c9\n  projectId: 42'
+    // 假令牌：故意不带 `glpat-` 前缀（本文件随包分发，带真实前缀会被打包的密钥闸门拦下）
+    config: 'gitlab:\n  baseUrl: ' + 'http://127.0.0.1:' + stub.port + '\n  token: fake-token-qa-000000\n  webhookSecret: wh-secret-c9\n  projectId: 42'
   });
   let repo = null;
   try {

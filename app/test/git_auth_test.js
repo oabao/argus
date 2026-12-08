@@ -37,6 +37,15 @@ async function ok(name, fn) {
   catch (e) { fail++; console.log('  ✗ ' + name + ' —— ' + ((e && e.message) || e)); }
 }
 
+// 测试用的假凭据（**故意做成一眼就知道是假的形态**）：
+//   · 不带 `glpat-` / `sk-` 这类真实前缀 —— app/test 会随包分发（scripts/pack-linux.sh 里
+//     copy_tree 把整个 app/test 拷进包），带前缀的字符串会被打包的密钥闸门判成「疑似密钥」
+//     而中止出包。那道闸门是对的（宁可误报也不能让真密钥过），所以这里改测试、不改闸门；
+//   · 不含任何真实口令 —— 测试代码也会被打包、被同事读到，真实凭据出现在这里就是泄漏。
+// 断言一律引用常量：两处各写一份字符串，改一处忘另一处就变成假绿。
+const FAKE_TOKEN = 'fake-token-for-test-NOT-A-REAL-KEY';
+const FAKE_PASSWORD = 'test-password-not-real';
+
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-gitauth-'));
 function cleanup() { try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (e) { /* 忽略 */ } }
 
@@ -143,12 +152,12 @@ function startHangServer() {
   await ok('A1 AES-256-GCM：加密→解密可还原；每次 IV 都不同（同一明文两次密文不同）', async () => {
     const box = secretCryptoLib.createSecretCrypto({ key: Buffer.alloc(32, 7) });
     const aad = { instanceId: 'gli_11112222', field: 'gitAuth.secret', baseUrl: 'http://gitlab.corp:8929' };
-    const e1 = box.encrypt('Argus@2026', aad);
-    const e2 = box.encrypt('Argus@2026', aad);
+    const e1 = box.encrypt(FAKE_PASSWORD, aad);
+    const e2 = box.encrypt(FAKE_PASSWORD, aad);
     assert.notStrictEqual(e1.iv, e2.iv, 'IV 必须每次随机');
     assert.notStrictEqual(e1.ct, e2.ct, '同一明文两次密文必须不同');
-    assert.strictEqual(box.decrypt(e1, aad), 'Argus@2026');
-    assert.ok(!JSON.stringify(e1).includes('Argus@2026'), '信封里不许出现明文');
+    assert.strictEqual(box.decrypt(e1, aad), FAKE_PASSWORD);
+    assert.ok(!JSON.stringify(e1).includes(FAKE_PASSWORD), '信封里不许出现明文');
   });
 
   await ok('A2 AAD 绑定实例：密文被挪到另一个 instanceId / 另一个字段 / 改了地址 → 解密必须失败', async () => {
@@ -307,14 +316,14 @@ function startHangServer() {
     const { store } = newStore(meta);
     const r = await store.save({
       name: 'n', baseUrl: 'http://h:1', token: 'glpat-1',
-      gitAuth: { mode: 'password', username: 'root', secret: 'Argus@2026' }
+      gitAuth: { mode: 'password', username: 'root', secret: FAKE_PASSWORD }
     }, OWNER);
     assert.strictEqual(r.instance.gitAuth.secretConfigured, true);
     assert.strictEqual(r.instance.gitAuth.username, 'root');
     const rec = await store.get(r.instance.id);
-    assert.strictEqual(rec.gitAuth.secret, 'Argus@2026', '实体层（内部用）必须能拿到明文');
+    assert.strictEqual(rec.gitAuth.secret, FAKE_PASSWORD, '实体层（内部用）必须能拿到明文');
     const dtoText = JSON.stringify(await store.getDto(r.instance.id, {}));
-    assert.ok(!dtoText.includes('Argus@2026'), 'DTO 里出现了密码明文');
+    assert.ok(!dtoText.includes(FAKE_PASSWORD), 'DTO 里出现了密码明文');
     assert.ok(!dtoText.includes('Argus'), 'DTO 里出现了密码片段（连掩码都不该有）');
     assert.ok(dtoText.includes('******'), '应给固定掩码');
   });
@@ -323,12 +332,12 @@ function startHangServer() {
     const meta = memMeta();
     const { store } = newStore(meta);
     const r = await store.save({
-      name: 'n', baseUrl: 'http://h:1', token: 'glpat-SUPERSECRETTOKEN',
-      gitAuth: { mode: 'password', username: 'root', secret: 'Argus@2026' }
+      name: 'n', baseUrl: 'http://h:1', token: FAKE_TOKEN,
+      gitAuth: { mode: 'password', username: 'root', secret: FAKE_PASSWORD }
     }, OWNER);
     const onDisk = JSON.stringify(meta.get('gitlabInstance', r.instance.id));
-    assert.ok(!onDisk.includes('glpat-SUPERSECRETTOKEN'), '令牌明文落盘了：' + onDisk.slice(0, 300));
-    assert.ok(!onDisk.includes('Argus@2026'), '密码明文落盘了：' + onDisk.slice(0, 300));
+    assert.ok(!onDisk.includes(FAKE_TOKEN), '令牌明文落盘了：' + onDisk.slice(0, 300));
+    assert.ok(!onDisk.includes(FAKE_PASSWORD), '密码明文落盘了：' + onDisk.slice(0, 300));
     assert.ok(/"tokenEnc"/.test(onDisk) && /"secretEnc"/.test(onDisk), '应写成密文信封');
   });
 

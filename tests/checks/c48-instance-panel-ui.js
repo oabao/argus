@@ -65,6 +65,12 @@ function startFakeGitlab() {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// 假令牌（**故意不带 `glpat-` 前缀**）：本文件随包分发，带真实前缀的字符串会被
+// scripts/pack-linux.sh 的密钥闸门判成「疑似密钥」而中止出包（那道闸门是对的，改测试不改闸门）。
+// 下面「页面上只有掩码」的断言由它推出期望值，不另写一份字面量。
+const FAKE_TOKEN_SEED = 'fake-token-config-import-0001';
+const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.mask() 同口径：前 4 位 + ***
+
 (async () => {
   R.begin();
   let inst = null, fake = null, browser = null;
@@ -76,7 +82,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       config: [
         'gitlab:',
         '  baseUrl: http://127.0.0.1:' + fake.port,
-        '  token: glpat-config-import-0001',
+        '  token: ' + FAKE_TOKEN_SEED,
         '  webhookSecret: ui-secret-0001',
         '  autoReview:',
         '    explain: true'
@@ -199,7 +205,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     // ---------- P0-11：明文令牌不进 DOM ----------
     const htmlNow = await page.content();
     await R.checkAsync('P0-11 页面 HTML 里搜不到原始令牌明文（只有掩码）',
-      !htmlNow.includes('glpat-config-import-0001') && /glpa\*\*\*/.test(htmlNow),
+      !htmlNow.includes(FAKE_TOKEN_SEED) && htmlNow.includes(FAKE_TOKEN_MASK),
       '页面里出现了明文令牌');
 
     // ---------- P1-1：测试连接（认到的账号显示出来）----------
@@ -233,7 +239,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
       draft.hasForm && /留空表示不修改/.test(draft.ph), JSON.stringify(draft));
     await page.fill('#glInstList [data-gl-f="name"]', '客户现场');
     await page.fill('#glInstList [data-gl-f="baseUrl"]', 'http://127.0.0.1:' + fake.port);
-    await page.fill('#glInstList [data-gl-f="token"]', 'glpat-new-instance-9999');
+    await page.fill('#glInstList [data-gl-f="token"]', 'fake-token-new-instance-9999');
     await page.click('#glInstList [data-gl-inst-save]');
     await sleep(900);
     const list2 = await page.evaluate(() => [...document.querySelectorAll('#glInstList .gl-inst .gl-inst-name')].map(x => x.textContent));
