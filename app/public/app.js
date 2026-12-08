@@ -4634,14 +4634,28 @@
     });
   });
 
-  // MR 模式：给「生成说明 / 运行 AI 检查 / 成本预估」统一附带的 mr 标识。
-  // 服务端拿到 {projectId, iid} 后会把源码拉到本地（resolveMrRepo），用 MR 的真实分支
-  // 覆盖 repo/base/target 再走完整评审链路 —— 不再把 gitlab-mr:<pid>!<iid> 当本地仓库路径。
+  // MR 模式：给「生成说明 / 运行 AI 检查 / 成本预估 / 走读旅程」统一附带的 mr 标识。
+  // 服务端拿到 {projectId, iid, instanceId} 后会把源码拉到本地（resolveMrRepo），用 MR 的真实
+  // 分支覆盖 repo/base/target 再走完整评审链路 —— 不再把 gitlab-mr:<pid>!<iid> 当本地仓库路径。
   // 非 MR 模式返回 null（调用方用 `...(mr ? { mr } : {})` 附带，本地请求体保持一字不变）。
+  //
+  // v2.34.2 修：**必须带上 instanceId**。服务端的实例解析是「绝不猜归属」：
+  //   显式给了 id → 必须存在；没给 → 0 个启用实例 502 / 恰好 1 个用它 / ≥2 个 400 INSTANCE_REQUIRED。
+  // 之前这里只传 projectId/iid，多实例部署下所有走 mr 的请求都被判成「没选实例」——
+  // 界面工具条明明已经显示了「实例：poc.srcplatform.com/」（它用的是 state.mr.instanceId），
+  // 点「生成 AI 说明」却弹「请先选择要操作哪一个实例」。单实例时靠「1 个 → 用它」的兜底
+  // 才不会暴露，所以用例一直测不出来。
+  //
+  // 空值语义：instanceId 为空时**绝不**塞空字符串 —— 后端 `String(x || '').trim()` 之后
+  // 二者等价，但「键存在」会被读代码的人当成「明确指定过」，留着只会误导。
+  // 只在有值时补这个键，非 MR / 老产物（升级前的 store 没有 instanceId）的请求体保持原样。
   function mrPayload() {
     const m = state.mr;
     if (!m || m.projectId == null || m.iid == null) return null;
-    return { projectId: m.projectId, iid: m.iid };
+    const out = { projectId: m.projectId, iid: m.iid };
+    const instId = String(m.instanceId == null ? '' : m.instanceId).trim();
+    if (instId) out.instanceId = instId;
+    return out;
   }
 
   // hunkIds：增量重建，只处理这批改动（内容变过 = 新锚点）
