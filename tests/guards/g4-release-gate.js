@@ -129,7 +129,11 @@ function packageMatchesWorkspace(ver) {
     } else {
       const changed = run('git', ['diff', '--name-only', latest.head + '..HEAD']).out
         .split('\n').map(s => s.trim()).filter(Boolean);
-      const ALLOW = /^(\.gitignore|scripts\/|docs\/|tests\/reports\/|README\.md|tests\/README\.md)/;
+      // v2.33：`.workbuddy/` 是**项目记忆**（工作日志 / 长期约定），纯记录文档，不参与任何被测行为。
+      // 它和 docs/ 同类：写一条日志不该逼着整套测试重跑 25 分钟。
+      // 但**只放文档**（.md/.json/.txt），不放任何会被 require 的脚本 ——
+      // 否则「改完记忆顺便塞个 .js」就能绕过「报告必须对应当前代码」这条铁律。
+      const ALLOW = /^(\.gitignore|scripts\/|docs\/|tests\/reports\/|README\.md|tests\/README\.md|\.workbuddy\/[^\n]*\.(md|json|txt)$)/;
       const bad = changed.filter(p => !ALLOW.test(p));
       R.check('报告对应的代码没有被后续改动（允许只改报告/脚本/文档）', bad.length === 0,
         `报告 ${latest.head} → HEAD ${hd} 之间改了：${bad.slice(0, 6).join('、')}`);
