@@ -8,11 +8,11 @@
 
 ## 总览
 
-- 条目总数：**390**
-- 已覆盖 ✅ 390（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
-- P0 条目 187 条：可跑 187 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
+- 条目总数：**392**
+- 已覆盖 ✅ 392（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
+- P0 条目 189 条：可跑 189 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
   注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。
-- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 390 条，不可跑 0 条（其中部分覆盖 0 条）——
+- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 392 条，不可跑 0 条（其中部分覆盖 0 条）——
   所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
 
 | 状态 | 含义 | 判定口径 |
@@ -26,14 +26,14 @@
 
 | 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 功能 | 209 | 209 | 0 | 0 | 0 | 0 |
+| 功能 | 210 | 210 | 0 | 0 | 0 | 0 |
 | UI布局 | 30 | 30 | 0 | 0 | 0 | 0 |
 | 准确性 | 65 | 65 | 0 | 0 | 0 | 0 |
 | 健壮性 | 33 | 33 | 0 | 0 | 0 | 0 |
-| 安全 | 26 | 26 | 0 | 0 | 0 | 0 |
+| 安全 | 27 | 27 | 0 | 0 | 0 | 0 |
 | 兼容 | 3 | 3 | 0 | 0 | 0 | 0 |
 | 发布 | 7 | 7 | 0 | 0 | 0 | 0 |
-| **合计** | 390 | 390 | 0 | 0 | 0 | 0 |
+| **合计** | 392 | 392 | 0 | 0 | 0 | 0 |
 
 ## 按区域
 
@@ -72,7 +72,7 @@
 | 任务队列 | 5 | 5 | 0 | 0 | 0 | 0 |
 | 本地 Agent | 1 | 1 | 0 | 0 | 0 | 0 |
 | 发布打包 | 1 | 1 | 0 | 0 | 0 | 0 |
-| 多 GitLab 实例 | 20 | 20 | 0 | 0 | 0 | 0 |
+| 多 GitLab 实例 | 22 | 22 | 0 | 0 | 0 | 0 |
 | 并发与任务控制 | 1 | 1 | 0 | 0 | 0 | 0 |
 | 任务状态管理 | 5 | 5 | 0 | 0 | 0 | 0 |
 | 任务状态 | 2 | 2 | 0 | 0 | 0 | 0 |
@@ -438,7 +438,7 @@
 | ROB-02 | 关浏览器任务继续；重启断点续跑 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/job_background_test.js` |  |
 | ROB-05 | 并发：两仓库同时生成互不影响；同仓库两分支不丢更新 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/concurrency_test.js` |  |
 | ROB-08 | 解析出的 path 必须能在真实仓库回取，否则占位块永远「加载中」（假路径） | 健壮性 | P0 | ✅ 已覆盖 | `tests/matrix/m2-diffpath-fuzz.js`<br>`tests/matrix/m1-shape-matrix.js` | m2 随机 60 组 + 重命名/删除/空格/中文定向（属性 P1/P2）；m1 3.2/3.3 在真实 HTTP 链路上验同形态 |
-| ROB-03 | 请求超时原地重试；模型端点返回 HTML 有明确报错 | 健壮性 | P1 | ✅ 已覆盖 | `app/test/timeout_test.js` |  |
+| ROB-03 | 请求超时原地重试；模型端点返回 HTML 有明确报错 | 健壮性 | P1 | ✅ 已覆盖 | `app/test/timeout_test.js`<br>`app/test/api_timeout_test.js` |  |
 | ROB-04 | 二进制 / 纯模式变更（chmod、0 字节）的处理 | 健壮性 | P1 | ✅ 已覆盖 | `app/test/diffparse_test.js`<br>`tests/matrix/m1-shape-matrix.js` | m1 3.6 二进制 png → skipped=binary；3.7 0 字节 + 纯 chmod → skipped=mode-only。原条目里的「空 diff」不在本条，见 ROB-09 |
 | ROB-07 | 服务进程不在时提示「无法连接本地服务（127.0.0.1:端口）」而非永久转圈 | 健壮性 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 前端断线文案无断言 |
 | ROB-09 | diff 形态边界：纯重命名（内容不变、无 hunk）/ 两分支无差异 / 超长行 / CRLF | 健壮性 | P1 | ✅ 已覆盖 | `tests/matrix/m1-shape-matrix.js` | m1 8.3 纯重命名（R + oldPath + hunks=0 + skipped=mode-only）、8.4 该 path 仍可取回；8.5 20 万字符单行不丢 hunk、8.7 回取后 >10 万字符内容完整；8.6 CRLF 不丢 hunk、8.8 回取后行仍以 + 开头；空 diff 见 7.1~7.5；8.2 是三者同仓的集合断言 |
@@ -590,7 +590,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | PACK-01 | 安装包里的本地 agent 桥接必须整目录带走（含 lib/），闸门递归比对 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c43-pack-bridge-tree.js` | v2.22.4 用户报障：装完 Cannot find module ./lib/session-args；打包脚本写死只 cp 两个文件 |
 
-## 多 GitLab 实例（20 条：✅20 ⚠️0 ❌0 🔧0）
+## 多 GitLab 实例（22 条：✅22 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -603,11 +603,13 @@
 | ACC-GM-07 | 测试连接三选一结论 | 功能 | P0 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`app/test/gitlab_webhook_route_test.js` | client.testConnection 的 token_invalid / unreachable 分类在 route 单测中用到；状态点由 store.setStatus 落盘 |
 | ACC-GM-08 | 多实例 webhook 路由（每条地址带实例标识） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_webhook_route_test.js` | c47 断言 gl 精确路由；route 单测覆盖 W1–W10 全矩阵 |
 | ACC-GM-09 | 产物与评论不跨实例串（同 pid!iid） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_identity_test.js` | c47 同 projectId=7&iid=3 两实例：不同产物 key、不同 mrNote 记录、不同幂等键 |
-| ACC-GM-10 | 权限：viewer 只读、developer 可改、越权 403 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`tests/checks/c48-instance-panel-ui.js` | ROUTE_PERMS 8 条登记 + c6-wiring 的「写操作必须有显式权限」；403 文案沿用统一 authGate |
+| ACC-GM-10 | 权限：viewer 只读、owner 可改、越权 403 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`tests/checks/c48-instance-panel-ui.js` | ROUTE_PERMS 登记 + c6-wiring 的「写操作必须有显式权限」；403 文案沿用统一 authGate。v2.34 起 save/delete/test/test-git/regenerate-secret/reveal-secret 提到 owner —— 这些接口能改服务地址与凭据，等于决定令牌被发往哪台服务器（developer 若能改地址就是提权） |
 | ACC-GM-11 | token / secret 永不回显明文 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_instance_store_test.js`<br>`tests/checks/c48-instance-panel-ui.js` | c47 断言保存响应里没有明文令牌；store 单测对 DTO 做白名单断言；唯一明文出口是 reveal-secret（写审计 + 10s 节流） |
 | ACC-GM-12 | 老地址继续可用 + 多实例时 400 引导 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_webhook_route_test.js` | c47 断言 1 实例老地址 200、2 实例老地址 400 且列出两个实例名 |
 | ACC-GM-13 | 配置持久化与生效时机（写失败必须报错） | 功能 | P0 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`tests/checks/c47-gitlab-multi-instance.js` | store 单测：meta.put 抛错 → INSTANCE_SAVE_FAILED；c47 删除实例后读列表仍是一致状态 |
 | ACC-GM-20 | 实例的组合只能选团队组合（保存硬闸门 + 历史遗留 personal 的可见降级） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js`<br>`app/test/gitlab_instance_store_test.js` | T15：保存时 assertTeamPreset 用 presets.get（不过可见性），组合不存在→404 INSTANCE_PRESET_NOT_FOUND、存在但非团队→400 INSTANCE_PRESET_NOT_TEAM，且被拒时 rev 不变；presetInvalid 只在显式传 preset 时重算。T16：历史遗留 personal 不入队、不回落 mode，写 MR 评论 + 描述并返回 200 INSTANCE_PRESET_NOT_TEAM |
+| ACC-GM-21 | 后台拉代码凭据：默认复用访问令牌；该实例不允许时填账号密码；清空后不回退到令牌 | 功能 | P0 | ✅ 已覆盖 | `app/test/git_auth_test.js` | 用户需求原话：「当前配置的 gitlab 地址拉代码需要在后台登录，能不能在增加 gitlab 时填入 gitlab 的账号密码」。三种 mode：apiToken（默认，用户什么都不用填）/ password（账号密码，只写不读，界面只显示「已配置」）/ none（不发凭据，也不借用宿主机凭据）。git_auth_test 的 C1–C10 断言：secret 空串=保留原值、clearGitCredential 才清除、清除后 mode 落到 none（不回退到更高权限的令牌）、password 模式缺 username/secret 一律 400、落盘为密文且 DTO 只给 ******。 |
+| ACC-GM-22 | 凭据不外送：不进 argv/URL/.git/config/日志；目标必须同源；换服务地址必须重填凭据 | 安全 | P0 | ✅ 已覆盖 | `app/test/git_auth_test.js` | 这段是本次的安全核心，用例（git_auth_test D1–D18 + A1–A7）对着真实 git over HTTP Basic 验证：① 凭据只经 spawn 的 env 进了 credential helper，argv 里没有明文/base64/URL userinfo（D13、D14 用假 git 落盘真实 argv）；② 认证模式下 stderr 不进 onLog（D10/D16），但内部分类仍读到原始 stderr；③ 宿主与仓库级 credential.helper 一次都不被调用（D4）；跨源在 spawn 前就拒（D5）、重定向被 git 挡住且目标零请求（D6）；④ 换 baseUrl 而未同次重填凭据 → 400 INSTANCE_CREDENTIAL_REBIND_REQUIRED（C6），且密文 AAD 绑定 instanceId+字段+地址，改库也解不开（C7）；地址算不出主机时失败关闭、不注入凭据（D17）；地址不合法在入口拒且不启动 git（D18）；⑤ 令牌与密码 AES-256-GCM 加密落盘、明文老数据启动时自动迁移（C3、C8），主密钥独立文件 0600 且日志不打密钥本体（A5–A7）。 |
 | ACC-GM-14 | 实例状态一眼可见 | 功能 | P1 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`app/test/gitlab_webhook_route_test.js` | 状态点四态（ok/untested/token_invalid/unreachable）由 setStatus 落盘，DTO 回 status.state |
 | ACC-GM-15 | 从 MR 页直达本实例配置 | 功能 | P1 | ✅ 已覆盖 | `tests/checks/c47-gitlab-multi-instance.js` | MR 页入口由前端 T13 实现；后端提供 open 响应的 instanceId/instanceName 与实例级组合保存接口 |
 | ACC-GM-16 | 组合被删/失效时的处置 | 功能 | P1 | ✅ 已覆盖 | `app/test/gitlab_instance_store_test.js`<br>`app/test/gitlab_webhook_route_test.js` | toDto.presetStatus 给出 missing/stale 与缺失名单；webhook 守卫在失效时写评论且不跑 |

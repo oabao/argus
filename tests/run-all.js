@@ -127,7 +127,21 @@ const LEGACY = [
   // v2.30：总览页点走读步骤 → 原地弹窗。弹窗「改动」页签默认展示改动所在的完整函数，
   // 函数边界在前端识别（hdFuncRange），这个用例钉住它的判据：
   // 模板声明不能吞成整份文件、带函数体的要给全、找不到时给有限窗口。
-  'journey_func_range_test.js'
+  'journey_func_range_test.js',
+  // v2.34：后台拉代码凭据（gitAuth）+ 凭据落盘加密。D1–D18 全是安全断言：
+  //   凭据不进 argv / 不进 .git/config / 不进 onLog、跨源在 spawn 前拒绝、重定向被拒、
+  //   宿主与仓库级 credential.helper 一次都不被调用、并发实例不串凭据、超时能退出、
+  //   换地址必须重填凭据、AAD 绑定实例+地址、明文老数据自动迁移。
+  // 此前漏登记（本清单是显式数组，不是扫目录），等于发版闸门没在守「凭据会不会漏」。
+  'git_auth_test.js',
+  // 顺手补登记的三个同样漏跑的（各自 24/16/9 条，均自测全绿、耗时 < 1s、不产垃圾文件）：
+  //   journey_view_manual_test —— 名字里的 manual 指「人工顺序」，不是「手动跑」；
+  //   t02-preset-exec —— 组合执行；journey_align —— 旅程对齐
+  'journey_view_manual_test.js', 't02-preset-exec.js', 'journey_align_test.js',
+  // v2.34.1（用户报障「设置里配了 3600 秒，复核仍 120 秒就断」）：前端 api() 的超时可覆盖 ——
+  // 两参调用仍是 120s / 第三参生效 / 非法值回落 / 超时文案用实际上限 / 长任务上限按设置算；
+  // 并锁住 6 个「同步等 agent」的调用点（复核 / 解读 / 追问 / 划词 / 重写），防止再写回裸调用。
+  'api_timeout_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

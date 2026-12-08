@@ -981,7 +981,8 @@
       "priority": "P1",
       "status": "covered",
       "cases": [
-        "app/test/timeout_test.js"
+        "app/test/timeout_test.js",
+        "app/test/api_timeout_test.js"
       ]
     },
     {
@@ -4014,7 +4015,7 @@
     {
       "id": "ACC-GM-10",
       "area": "多 GitLab 实例",
-      "title": "权限：viewer 只读、developer 可改、越权 403",
+      "title": "权限：viewer 只读、owner 可改、越权 403",
       "type": "功能",
       "priority": "P0",
       "status": "covered",
@@ -4022,7 +4023,7 @@
         "tests/checks/c47-gitlab-multi-instance.js",
         "tests/checks/c48-instance-panel-ui.js"
       ],
-      "note": "ROUTE_PERMS 8 条登记 + c6-wiring 的「写操作必须有显式权限」；403 文案沿用统一 authGate"
+      "note": "ROUTE_PERMS 登记 + c6-wiring 的「写操作必须有显式权限」；403 文案沿用统一 authGate。v2.34 起 save/delete/test/test-git/regenerate-secret/reveal-secret 提到 owner —— 这些接口能改服务地址与凭据，等于决定令牌被发往哪台服务器（developer 若能改地址就是提权）"
     },
     {
       "id": "ACC-GM-11",
@@ -4152,6 +4153,30 @@
         "app/test/gitlab_instance_store_test.js"
       ],
       "note": "T15：保存时 assertTeamPreset 用 presets.get（不过可见性），组合不存在→404 INSTANCE_PRESET_NOT_FOUND、存在但非团队→400 INSTANCE_PRESET_NOT_TEAM，且被拒时 rev 不变；presetInvalid 只在显式传 preset 时重算。T16：历史遗留 personal 不入队、不回落 mode，写 MR 评论 + 描述并返回 200 INSTANCE_PRESET_NOT_TEAM"
+    },
+    {
+      "id": "ACC-GM-21",
+      "area": "多 GitLab 实例",
+      "title": "后台拉代码凭据：默认复用访问令牌；该实例不允许时填账号密码；清空后不回退到令牌",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "用户需求原话：「当前配置的 gitlab 地址拉代码需要在后台登录，能不能在增加 gitlab 时填入 gitlab 的账号密码」。三种 mode：apiToken（默认，用户什么都不用填）/ password（账号密码，只写不读，界面只显示「已配置」）/ none（不发凭据，也不借用宿主机凭据）。git_auth_test 的 C1–C10 断言：secret 空串=保留原值、clearGitCredential 才清除、清除后 mode 落到 none（不回退到更高权限的令牌）、password 模式缺 username/secret 一律 400、落盘为密文且 DTO 只给 ******。",
+      "cases": [
+        "app/test/git_auth_test.js"
+      ]
+    },
+    {
+      "id": "ACC-GM-22",
+      "area": "多 GitLab 实例",
+      "title": "凭据不外送：不进 argv/URL/.git/config/日志；目标必须同源；换服务地址必须重填凭据",
+      "type": "安全",
+      "priority": "P0",
+      "status": "covered",
+      "note": "这段是本次的安全核心，用例（git_auth_test D1–D18 + A1–A7）对着真实 git over HTTP Basic 验证：① 凭据只经 spawn 的 env 进了 credential helper，argv 里没有明文/base64/URL userinfo（D13、D14 用假 git 落盘真实 argv）；② 认证模式下 stderr 不进 onLog（D10/D16），但内部分类仍读到原始 stderr；③ 宿主与仓库级 credential.helper 一次都不被调用（D4）；跨源在 spawn 前就拒（D5）、重定向被 git 挡住且目标零请求（D6）；④ 换 baseUrl 而未同次重填凭据 → 400 INSTANCE_CREDENTIAL_REBIND_REQUIRED（C6），且密文 AAD 绑定 instanceId+字段+地址，改库也解不开（C7）；地址算不出主机时失败关闭、不注入凭据（D17）；地址不合法在入口拒且不启动 git（D18）；⑤ 令牌与密码 AES-256-GCM 加密落盘、明文老数据启动时自动迁移（C3、C8），主密钥独立文件 0600 且日志不打密钥本体（A5–A7）。",
+      "cases": [
+        "app/test/git_auth_test.js"
+      ]
     },
     {
       "id": "JR-26",
