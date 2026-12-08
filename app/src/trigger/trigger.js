@@ -233,6 +233,24 @@ function mrStoreMeta(mr, background) {
   };
 }
 
+/**
+ * MR 缓存目录名：`<instanceId>-<projectId>`（v2.34）。
+ * 以前用 pathWithNamespace（如 `demo/x`）：两个实例上的同名仓库会落到**同一个目录** ——
+ * 后到者直接复用前者的工作区、remote 与对象库，评审会把 A 实例的代码当成 B 实例的代码。
+ * 旧命名的目录一律不自动接管（名字不同 → 各用各的），宁可重下一份也不猜。
+ *
+ * 放在模块级并导出：这条命名规则是「测试与实现必须同源」的典型 ——
+ * 用例里若手写一遍字符串，规则一改就又出现「实现对了、用例没跟上」（v2.34 全量回归就是这么红的）。
+ * @param {string} instanceId 实例 id（`gli_xxxxxxxx`）；不合法 → `noinst`
+ * @param {string|number} projectId
+ * @returns {string}
+ */
+function mrCacheDirName(instanceId, projectId) {
+  const inst = /^gli_[0-9a-f]{8}$/.test(String(instanceId || '')) ? String(instanceId) : 'noinst';
+  const pid = String(projectId == null ? '' : projectId).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 40) || '0';
+  return inst + '-' + pid;
+}
+
 function createTriggerService(deps) {
   const artifacts = deps.artifacts;
   const queue = deps.queue;
@@ -1355,27 +1373,6 @@ function createTriggerService(deps) {
   }
 
   /**
-   * MR 缓存目录名：`<instanceId>-<projectId>`（v2.34）。
-   * 以前用 pathWithNamespace（如 `demo/x`）：两个实例上的同名仓库会落到**同一个目录** ——
-   * 后到者直接复用前者的工作区、remote 与对象库，评审会把 A 实例的代码当成 B 实例的代码。
-   * 旧命名的目录一律不自动接管（名字不同 → 各用各的），宁可重下一份也不猜。
-   * @param {string} instanceId
-   * @param {string|number} projectId
-   * @returns {string}
-   */
-  function mrCacheDirName(instanceId, projectId) {
-    const inst = /^gli_[0-9a-f]{8}$/.test(String(instanceId || '')) ? String(instanceId) : 'noinst';
-    const pid = String(projectId == null ? '' : projectId).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 40) || '0';
-    return inst + '-' + pid;
-  }
-
-  /**
-   * 认证模式下的拉取总超时（毫秒）。
-   * 配置项：`config.gitlab.pullTimeoutSec`（秒）。没配就用 git.js 的默认 120 秒。
-   * 为什么要可配：内网大仓首次 clone 可能要几分钟，而 120 秒对「网络不通」来说是刚好合适。
-   * @returns {number|undefined} undefined = 用默认值
-   */
-  /**
    * 认证模式下拉取用的显式代理（`config.gitlab.pullProxy`）。
    * 为什么要这个配置项：认证模式下屏蔽了用户级 gitconfig，只在 `~/.gitconfig` 里配了
    * `http.proxy` 的部署会失去代理，而报错只会说「网络不可达」。这里给一个显式入口。
@@ -1386,6 +1383,12 @@ function createTriggerService(deps) {
     return String((config && config.gitlab && config.gitlab.pullProxy) || '').trim();
   }
 
+  /**
+   * 认证模式下的拉取总超时（毫秒）。
+   * 配置项：`config.gitlab.pullTimeoutSec`（秒）。没配就用 git.js 的默认 120 秒。
+   * 为什么要可配：内网大仓首次 clone 可能要几分钟，而 120 秒对「网络不通」来说是刚好合适。
+   * @returns {number|undefined} undefined = 用默认值
+   */
   function gitPullTimeoutMs() {
     const sec = Number((config && config.gitlab && config.gitlab.pullTimeoutSec) || 0);
     if (!(sec > 0)) return undefined;
@@ -1703,6 +1706,8 @@ function createTriggerService(deps) {
 
 module.exports = {
   createTriggerService, diffFilesCached, _diffCache: diffCache,
+  // v2.34：MR 缓存目录命名规则（测试与实现同源，避免两处各写一份）
+  mrCacheDirName,
   // v2.19（T05）：成本提示的两把尺子（前端就地确认条与后端确认窗必须同源）
   estimateCalls, estimateMinutes
 };

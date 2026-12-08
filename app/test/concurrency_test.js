@@ -24,6 +24,9 @@ const http = require('http');
 const { spawn, execFileSync } = require('child_process');
 
 const APP_SRC = path.join(__dirname, '..');
+// v2.34：MR 缓存目录命名规则从实现里取（**不在测试里手写一遍字符串**）——
+// 两处各写一份，规则一改就会出现「实现对了、用例没跟上」的假红/假绿。
+const triggerLib = require(path.join(APP_SRC, 'src/trigger/trigger'));
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-conc-'));
 const APP = path.join(WORK, 'app');
 const DATA = path.join(WORK, 'data');
@@ -338,14 +341,27 @@ async function httpJson(port, method, pathname, body) {
     check('场景三：两个 MR 都入队成功（无 502）',
       !!(mr1.json && mr1.json.jobId && mr2.json && mr2.json.jobId),
       JSON.stringify({ a: mr1.status, b: mr2.status, ra: mr1.json, rb: mr2.json }));
-    const targetDir = path.join(DATA, 'repos', 'root', 'concurrent-mr');
+    // v2.34：缓存目录改成 `<instanceId>-<projectId>`（防不同实例同名仓库串台），
+    // 所以期望路径必须从**实例 id** 现算 —— 原来写死的 repos/root/concurrent-mr 已经不成立了。
+    const glList = (await httpJson(port, 'GET', '/api/gitlab/instances')).json || {};
+    const seedInstanceId = ((glList.instances || [])[0] || {}).id || '';
+    check('场景三：拿到播种实例的 id（否则期望路径无从算起）',
+      /^gli_[0-9a-f]{8}$/.test(String(seedInstanceId)), JSON.stringify(glList.instances || []).slice(0, 200));
+    const expectedName = triggerLib.mrCacheDirName(seedInstanceId, 1);   // 假 GitLab 返回的项目 id = 1
+    const targetDir = path.join(DATA, 'repos', expectedName);
     let valid = false;
     try { execFileSync('git', ['-C', targetDir, 'rev-parse', '--is-inside-work-tree'], { stdio: 'pipe' }); valid = true; } catch (e) { valid = false; }
-    check('场景三：最终目录是合法 git 仓库', valid, targetDir);
+    check('场景三：最终目录是合法 git 仓库（按「实例+项目」命名：' + expectedName + '）', valid, targetDir);
     let branches3 = '';
     try { branches3 = execFileSync('git', ['-C', targetDir, 'branch', '--format=%(refname:short)'], { stdio: 'pipe' }).toString(); } catch (e) { branches3 = ''; }
     check('场景三：两个 source 分支的本地分支都已补建（feat-a / feat-b）',
       branches3.includes('feat-a') && branches3.includes('feat-b'), JSON.stringify(branches3));
+    // 反向断言：旧命名（pathWithNamespace）的目录**不存在**。
+    // 没有这条，以后有人把 mrCacheDirName 改回按项目名，上面两条仍然绿 —— 而「不同实例同名仓库串台」
+    // 这个漏洞就悄悄回来了。旧目录也绝不能仅仅因为同名就被接管。
+    const legacyDir = path.join(DATA, 'repos', 'root', 'concurrent-mr');
+    check('场景三：旧命名目录（repos/root/concurrent-mr）不存在 —— 不同实例的同名仓库不共用目录',
+      !fs.existsSync(legacyDir), legacyDir);
 
     // 两个任务并行，总耗时应明显小于串行（每个请求 400ms + 逐 hunk），只做量级提示不作断言
     console.log('  · 两个任务总耗时 ' + ((Date.now() - tStart) / 1000).toFixed(1) + 's（假模型每次请求 400ms）');

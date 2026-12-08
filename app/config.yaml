@@ -89,6 +89,12 @@ gate:
 #   # 拼链接用它。必须填**同事浏览器能打开的地址**（局域网 IP 或域名）；填 127.0.0.1 只有本机能开。
 #   # 不填也能自动评审，只是评论里写明「暂无回链」。
 #   publicBaseUrl: http://192.168.1.10:8799
+#   # 拉代码（v2.34）：后台拉 MR 源码时的总超时（秒，默认 120）。内网大仓首次 clone 慢就调大。
+#   pullTimeoutSec: 180
+#   # 拉代码用的 HTTP 代理（v2.34，可选）：留空 = 不下发，git 自己读进程环境变量里的
+#   # HTTPS_PROXY / NO_PROXY（内网 GitLab 记得放进 NO_PROXY）。只在「代理只配在 ~/.gitconfig 里」
+#   # 这类环境变量方式不适用的情况下才需要填。
+#   pullProxy: http://proxy.corp:8080
 #   autoReview:
 #     mode: single        # single | parallel（多模型/多 agent 并行自动评审）；preset 指定时本项失效
 #     explain: true       # 自动评审同时生成 AI 说明（不填视同 true）
