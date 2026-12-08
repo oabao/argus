@@ -4254,6 +4254,123 @@
     openCostModal('paths', paths, null, null, genPrefs().viaAgent);
   }
 
+  // ==========================================================================
+  // v2.34.2：MR 产物手动点「生成 AI 说明」与 webhook 触发对齐（只对齐 preset 与最终 intent）
+  //
+  // 口径（已拍板）：
+  //   · 组合读「该 MR 所属实例当前的 autoReview.preset」，不冻结历史快照 —— webhook 下次
+  //     触发也读实例当前配置，同源才一致；产物不新增 autoReviewSnapshot 字段。
+  //   · 「默认」不是「强制」：只预选，用户改 genPresetSelect 下拉以用户为准；后端 preset
+  //     解析一字不改（保留「不指定」的权利与互斥约束）。
+  //   · 不对齐字段：via / headSha / runId / paths / hunkIds / confirmCost / autoCritic /
+  //     flowchart / journey / skipDirs / skipNonCode / explain / onActions / mode —— 这些是
+  //     「来源标记 / 本次开关 / 触发门槛」，本就该随触发方式不同，强行对齐会抹掉来源语义、
+  //     剥夺用户本次的选择。
+  // ==========================================================================
+
+  // 不改 index.html（本轮前端只动 app.js）：按需在锚点后插一个可见 hint，重复开窗复用同一节点。
+  function setMrParityHint(id, anchorId, text) {
+    let el = $(id);
+    if (!el) {
+      const anchor = $(anchorId);
+      if (!anchor || !anchor.parentNode) return;
+      el = document.createElement('div');
+      el.id = id;
+      el.className = 'hint';
+      el.style.cssText = 'margin-top:4px;color:#0a7d55;';
+      anchor.parentNode.insertBefore(el, anchor.nextSibling);
+    }
+    if (text) { el.textContent = text; el.classList.remove('hidden'); }
+    else { el.textContent = ''; el.classList.add('hidden'); }
+  }
+
+  // 单一真源：成本窗「本次改动背景」的默认值。故意不调用 IIFE 内其它 helper —— 整个函数
+  // 只依赖 state / localStorage / 内置对象，可被单独抠出来就地求值做单测。
+  // MR 态优先级：① state.mr.background（已提炼的项目背景，省一次 LLM）
+  //   → ② state.mr.description（MR 描述原文；poolEmpty 产物在 api.js:2672 完整保留
+  //      description，只是没有 background 与 runConfig，这里截断到 2000 字）
+  //   → ③ 产物记下的 meta.intent → ④ 本机按仓库/分支记的草稿。
+  // 非 MR 态只走 ③④，与原逻辑等价。① 与 ③ 在 webhook 轮是同一份提炼背景
+  // （explainer.js:1863 把它写进 meta.intent），优先级链天然只取一次，不额外拼接。
+  function resolveDefaultIntent() {
+    const store = state.store || {};
+    const storeMeta = store.meta || {};
+    const flatMeta = state.meta || {};
+    const metaIntent = String(storeMeta.intent || flatMeta.intent || '');
+    let memIntent = '';
+    try {
+      const r = String(state.repo || '');
+      const b = String(state.base || '').trim();
+      const t = String(state.target || '').trim();
+      memIntent = localStorage.getItem('crv_intent:' + r + '::' + b + '::' + t) || '';
+    } catch (e) { memIntent = ''; }
+    const fallback = String(metaIntent || memIntent || '');
+    const m = state.mr;
+    if (!m) return fallback;
+    const bg = typeof m.background === 'string' ? m.background.trim() : '';
+    if (bg) return bg;
+    const desc = typeof m.description === 'string' ? m.description.trim() : '';
+    if (desc) return desc.slice(0, 2000);
+    return fallback;
+  }
+
+  // 组合预选的单一真源。主路径读该 MR 所属实例【当前】autoReview.preset（按 instanceId
+  // 索引，绝不拿实例列表的第一项兜底，多实例才不会串台）；实例已删 / 没有有效 preset 时，
+  // 尽力回落到产物 meta.runs[] 里 via === 'webhook' 且 at 最早一条的 runConfig.preset.id；
+  // runs[] 里没有 webhook 条目 → 不指定，交回现有 pickPresetFallback() 的默认规则。
+  // 绝不读 store.meta 里被每次入队覆盖的 runConfig（trigger.js:514，那是最后一次 run，
+  // 不是 MR 创建那次）；meta.runs[]（:515-517，cap 20）才保留历史。
+  // 校验口径：id 必须存在于 state.presets、scope === 'team'、issues 为空。
+  function resolveMrPresetDefault() {
+    const m = state.mr;
+    if (!m) return null;
+    const instId = String(m.instanceId || '').trim();
+    if (!instId) return null;
+    const list = state.presets || [];
+    const validId = (raw) => {
+      const id = String(raw || '').trim();
+      if (!id) return '';
+      const p = list.find(x => x && x.id === id);
+      if (!p || p.scope !== 'team') return '';
+      const issues = Array.isArray(p.issues) ? p.issues : (presetIssues(p) || []);
+      return issues.length ? '' : id;
+    };
+    const one = glInstanceById(instId);
+    const instName = (one && one.name) || m.instanceName || instId;
+    const autoReview = (one && one.autoReview) || {};
+    const fromInstance = validId(autoReview.preset);
+    if (fromInstance) return { id: fromInstance, source: 'instance', instName, one: one || null };
+    const runs = (state.store && state.store.meta && Array.isArray(state.store.meta.runs))
+      ? state.store.meta.runs : [];
+    const hooks = runs.filter(r => r && ((r.runConfig && r.runConfig.via) || r.via) === 'webhook')
+      .slice().sort((a, b) => String((a && a.at) || '').localeCompare(String((b && b.at) || '')));
+    for (const h of hooks) {
+      const rc = (h && h.runConfig) || {};
+      const pid = validId(rc.preset && rc.preset.id);
+      if (pid) return { id: pid, source: 'runs', instName, one: one || null };
+    }
+    return { id: '', source: 'fallback', instName, one: one || null };
+  }
+
+  // 在 renderPresetPicker('explain') 之前把预选写进 state.genPresetId；下拉、/api/estimate、
+  // /api/generate 三处读的是同一份变量。给 genPresetSelect 下拉旁一句可见说明（不静默）。
+  function applyMrPresetDefault() {
+    const d = resolveMrPresetDefault();
+    if (!d) { setMrParityHint('genMrPresetHint', 'genPresetHint', ''); return; }
+    if (d.id) state.genPresetId = d.id;
+    const chosen = presetById(d.id);
+    const chosenName = chosen ? chosen.name : (d.id || '沿用现有默认');
+    let text = '';
+    if (d.id) {
+      text = '已按该 MR 所属实例「' + d.instName + '」预选组合「' + chosenName + '」，可修改';
+      if (d.source === 'runs') text += '（实例未指定可用组合，沿用产物最早一次 webhook 运行的组合）';
+    } else {
+      text = '该 MR 所属实例「' + d.instName + '」未指定可用组合，已按默认规则选择，可修改';
+    }
+    if (!d.one) text += '；该实例已删除，按产物运行历史回落';
+    setMrParityHint('genMrPresetHint', 'genPresetHint', text);
+  }
+
   function openCostModal(defaultScope, fixedPaths, fixedEst, fixedHunks, viaAgent) {
     if (!state.key) return;
     const scopeAll = defaultScope === 'all';
@@ -4278,10 +4395,20 @@
     $('txtSkipDirs').value = readSkipMem(state.repo).join(', ');
     syncSkipMemChip('skipMemChip');
     $('skipNote').textContent = '';
-    // v2.10.0：预填上次填过的「本次改动背景」（本评审产物里的优先，其次按仓库记的草稿）
-    $('genIntent').value = String((state.store && state.store.meta && state.store.meta.intent)
-      || readIntentMem(state.repo, state.base, state.target) || '');
+    // v2.10.0：预填上次填过的「本次改动背景」。
+    // v2.34.2：MR 态改由单一函数 resolveDefaultIntent() 按
+    //   state.mr.background → state.mr.description → state.store.meta.intent → 本机草稿
+    // 取值（非 MR 态仍是原来的「产物 meta.intent / readIntentMem 草稿」两级，行为一字不变）。
+    // 取不到字段时安全回退，不抛异常；可见说明别让用户以为这是自己上次的草稿。
+    $('genIntent').value = resolveDefaultIntent();
     syncIntentCount('genIntent', 'genIntentCount');
+    const mrIntentFromMr = !!(state.mr && (
+      (typeof state.mr.background === 'string' && state.mr.background.trim()) ||
+      (typeof state.mr.description === 'string' && state.mr.description.trim())
+    ));
+    setMrParityHint('genMrIntentHint', 'genIntentCount', mrIntentFromMr
+      ? '这段来自 MR 描述，自动评审也会带上；可在后面补充本次改动说明'
+      : '');
     if (!fixedOnly) {
       document.querySelector('input[name="genScope"][value="' + (scopeAll ? 'all' : 'missing') + '"]').checked = true;
     }
@@ -4290,8 +4417,16 @@
     // 组合还没加载过时先 await 一次（避免空下拉闪一下再填满）。
     $('chkGenRemember').checked = true;
     $('genDefaultChip').classList.add('hidden');
+    // v2.34.2：MR 态在 renderPresetPicker('explain') 之前把「该实例当前组合」写进
+    // state.genPresetId（默认、可改）。只在这次开窗的首渲染应用一次：用户之后手改下拉
+    // 以用户选中值为准，绝不被默认值盖回去。
+    let mrPresetApplied = false;
     const renderGenPreset = () => {
       if ($('costMask').classList.contains('hidden')) return;   // 已经关窗，别改写下一次的状态
+      if (!mrPresetApplied) {
+        mrPresetApplied = true;
+        try { applyMrPresetDefault(); } catch (e) { /* silent-ok: 预选失败不阻断确认窗 */ }
+      }
       renderPresetPicker('explain');
       renderPresetSummary('explain');
       renderPresetWarn();
@@ -4305,8 +4440,19 @@
       syncCostGoState();
       refreshCostEstimate();
     };
-    if (!state.presetsLoaded) loadPresets().then(renderGenPreset);
-    else renderGenPreset();
+    // 组合表与实例表都要最新再渲染（参考 openGitlab :12056 的 await 做法）：既不让空下拉
+    // 闪一下，也不让实例 autoReview.preset 还没到就先按 localStorage 旧值画一遍。
+    // 非 MR 态只保留原来「组合没加载就先 await loadPresets」的口径，行为一字不变。
+    const bootGenPreset = async () => {
+      const jobs = [];
+      if (!state.presetsLoaded) jobs.push(loadPresets());
+      if (state.mr && String(state.mr.instanceId || '').trim()) jobs.push(loadInstances(true));
+      if (jobs.length) {
+        try { await Promise.all(jobs); } catch (e) { /* silent-ok: 各 loader 内部已兜底，失败照常渲染 */ }
+      }
+      renderGenPreset();
+    };
+    bootGenPreset();
     lastPriceNote = '';
     syncFcRow(); // v2.6：流程图只在勾了本地 Agent 时可用
     // v2.6.31：流程图勾选记忆上次选择；本评审已有流程图产物时默认重建（保持覆盖语义）

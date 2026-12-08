@@ -55,8 +55,11 @@ function assembleBackground(mrBg, intent) {
 //   · 以 mrBg 开头       → 去掉开头及紧随的分隔符（assembleBackground 用 '\n\n'）后返回剩余；
 //   · 不以 mrBg 开头     → 原样返回（用户完全改写，别动他的文字）；
 //   · 背景超预算被 assembleBackground 裁过（末字换成 '…'，见 :35）：精确前缀会失配，
-//     若 mrBg 以 '…' 结尾，额外用「去掉省略号的稳定前缀」再比一次。只认这一处省略号，
-//     不做模糊/正则通配，避免把用户正文里恰好相同的短前缀误删。
+//     两种形态都要容忍 —— ① mrBg 自身以 '…' 结尾时，用去掉省略号的稳定前缀再比一次；
+//     ② 老产物里被裁过的是 intentRaw 的开头（「背景前缀 + '…'」），而 mrBg 是完整背景时，
+//     只认「'…' 前的串是 mrBg 的非空前缀」且「'…' 后紧跟分隔符」两条再剥。
+//     只认这一处省略号，不做模糊/正则通配：别的实例背景、正文里恰好出现的省略号都不动
+//     （「别过度匹配」——多实例串台与用户正文被误删都靠这三条约束挡住）。
 function stripLeadingBackground(intentRaw, mrBg) {
   const raw = String(intentRaw == null ? '' : intentRaw);
   const bg = String(mrBg == null ? '' : mrBg).trim();
@@ -65,10 +68,20 @@ function stripLeadingBackground(intentRaw, mrBg) {
   if (!text) return raw;
   if (text === bg) return '';
   if (text.startsWith(bg)) return stripLeadingJoiner(text.slice(bg.length));
+  // ① mrBg 自身被裁断：去掉末字省略号后用稳定前缀比对
   if (bg.endsWith('…')) {
     const stablePrefix = bg.slice(0, -1);
     if (stablePrefix && text.startsWith(stablePrefix)) {
       return stripLeadingJoiner(text.slice(stablePrefix.length));
+    }
+  }
+  // ② intentRaw 开头被裁断：'…' 前必须是 mrBg 的前缀，'…' 后必须紧跟分隔符
+  const ellipsisAt = text.indexOf('…');
+  if (ellipsisAt >= 4) {
+    const stablePrefix = text.slice(0, ellipsisAt);
+    const rest = text.slice(ellipsisAt + 1);
+    if (bg.startsWith(stablePrefix) && /^\s/.test(rest)) {
+      return stripLeadingJoiner(rest);
     }
   }
   return raw;
