@@ -2206,7 +2206,10 @@ function createApi(deps) {
         let proj = null;
         let apiError = '';
         try { proj = await client.getProject(projectId); }
-        catch (e) { apiError = (e && e.message) || '取项目失败'; }
+        catch (e) {
+          /* silent-ok: 不是静默 —— 错误已存入 apiError，下方 !gitUrl 分支把它作为 502 的 api.message 回给调用方 */
+          apiError = (e && e.message) || '取项目失败';
+        }
         const gitUrl = String((proj && (proj.httpUrlToRepo || proj.sshUrlToRepo)) || '');
         if (!gitUrl) {
           const why = apiError || '取不到该项目的克隆地址（http_url_to_repo）';

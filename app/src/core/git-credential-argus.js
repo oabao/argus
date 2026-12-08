@@ -62,9 +62,13 @@ function main() {
     if (closed) return;
     closed = true;
     const host = fieldOf(buf, 'host');
-    const wantHost = String(process.env.ARGUS_GIT_HOST || '').trim();
-    // 目的校验：父进程说过「只对这台 host 发凭据」。对不上就闭嘴。
-    const allowed = !(wantHost && host && host.toLowerCase() !== wantHost.toLowerCase());
+    const wantHost = String(process.env.ARGUS_GIT_HOST || '').trim().toLowerCase();
+    // 目的校验（**失败关闭**）：父进程已经校验过「这个仓库地址属于这个实例」，并把它写进
+    // ARGUS_GIT_HOST。这里必须三个条件同时成立才吐凭据：
+    //   ① 父进程给了期望 host；② git 报了它这次要连的 host；③ 两者一致。
+    // 少任何一条都闭嘴 —— 「host 为空就放行」等于不校验，那是重定向 / insteadOf 改写时
+    // 凭据被送到别处的入口。
+    const allowed = !!wantHost && !!host && host.toLowerCase() === wantHost;
     const payload = allowed ? ('username=' + user + '\npassword=' + secret + '\n') : '';
     if (!payload) { process.exit(0); return; }
     // 用回调确认写完再退出：直接 process.exit 可能截断管道里的输出
@@ -85,6 +89,9 @@ function main() {
 try {
   process.exitCode = main();
 } catch (e) {
-  // 兜底：helper 出任何问题都不许把秘密或堆栈打到 stderr（stderr 会被 git 转述进日志）
+  // 兜底：helper 出任何问题都不许把堆栈或秘密写到 stderr（stderr 会被 git 转述进日志，
+  // 等于把「凭据/路径/内部状态」送进用户可见的错误文案）。
+  // 返回 0 = 什么都不提供 = git 按「没有凭据」失败，由上层 classifyGitFailure 归到认证失败并给固定文案。
+  /* silent-ok: 异常必须吞（写 stderr 才是更大的事故）；「没凭据」这个后果由上层分类上报，不是静默失败 */
   process.exitCode = 0;
 }

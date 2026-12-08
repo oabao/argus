@@ -165,7 +165,16 @@ function loadKeyMaterial(opts) {
     const key = crypto.randomBytes(KEY_BYTES);
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(file, key.toString('hex') + '\n', { encoding: 'utf8', mode: 0o600 });
-    try { fs.chmodSync(file, 0o600); } catch (e) { /* Windows 上可能不支持：已尽力 */ }
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch (e) {
+      // 安全，不是风格：权限没设上 = 同机的其它账号能读到主密钥，已存的令牌/密码全部可解。
+      // 但也不能因此让首次启动失败（那等于产品直接不可用），所以留痕 + 给出可执行的补救动作。
+      log('warn', `未能把主密钥文件权限设为 0600（${(e && e.message) || '未知原因'}）：` +
+        `同机的其他账号可能读到它，已保存的令牌/密码因此可能被解密。` +
+        `请手动执行 chmod 600 把 ${file} 收紧，或改用环境变量 ARGUS_SECRET_KEY 提供主密钥（不落盘）。`);
+      /* silent-ok: 已在上面 log.warn 明确记录；Windows 上 chmod 语义有限，不能因此让首次启动失败 */
+    }
     log('info', `已生成凭据加密主密钥：${file}（请随数据目录一起备份；换机器时必须带上它，否则已保存的令牌/密码将无法解密）`);
     return { key, keyId: keyIdOf(key), source: 'file-new' };
   } catch (e) {

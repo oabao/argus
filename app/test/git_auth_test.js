@@ -23,7 +23,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawn } = require('child_process');
 
 const APP = path.join(__dirname, '..');
 const git = require(path.join(APP, 'src/core/git'));
@@ -204,6 +204,32 @@ function startHangServer() {
     assert.ok(!text.includes(hex), '日志里出现了主密钥本体');
     assert.ok(!text.includes(hex.slice(0, 16)), '日志里出现了主密钥片段');
     assert.ok(!text.includes(m.keyId), '日志里出现了密钥指纹（不必要的信息也別留）');
+  });
+
+  await ok('A7 ★ 主密钥文件权限设不上时必须留痕（这是安全问题，不能静默过去）', async () => {
+    // chmod 在 Windows 上语义有限，实测不了；用子进程把 fs.chmodSync 打桩成抛错，专测那条 warn 分支
+    const dir = path.join(TMP, 'key-chmod-fail');
+    fs.mkdirSync(dir, { recursive: true });
+    const script = [
+      "const fs = require('fs');",
+      "fs.chmodSync = () => { throw new Error('EPERM: operation not permitted'); };",
+      'const logs = [];',
+      'const lib = require(' + JSON.stringify(path.join(APP, 'src/gitlab/secretCrypto')) + ');',
+      'const m = lib.loadKeyMaterial({ dataDir: ' + JSON.stringify(dir) + ', env: {}, log: (lv, msg) => logs.push(lv + "|" + msg) });',
+      'process.stdout.write(JSON.stringify({ logs, ok: !!m }));'
+    ].join('\n');
+    const res = JSON.parse(execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' }));
+    // ① 不能因此让首次启动失败（那等于产品不可用）
+    assert.strictEqual(res.ok, true, '权限设不上也必须能启动');
+    // ② 但必须留下一条能看懂、能照做的警告
+    const warn = (res.logs || []).find(l => l.indexOf('warn|') === 0) || '';
+    assert.ok(warn, '权限设不上时必须有 warn 日志，实际：' + JSON.stringify(res.logs));
+    assert.ok(/0600/.test(warn), '警告要点明「没设成 0600」：' + warn);
+    assert.ok(/chmod/.test(warn), '警告要给可执行的补救动作（chmod）：' + warn);
+    assert.ok(/其他账号/.test(warn), '警告要说清后果（同机其他账号可读）：' + warn);
+    // ③ 日志里依然不许出现密钥本体
+    const keyLine = (res.logs || []).join('\n');
+    assert.ok(!/[0-9a-f]{64}/.test(keyLine), '警告里出现了密钥本体');
   });
 
   // ==========================================================================
@@ -802,6 +828,55 @@ function startHangServer() {
     // （这里能归到 auth 就证明 classifyGitFailure 真的读到了 stderr）
     assert.strictEqual(err.gitCode, 'auth', '分类失效：说明内部 stderr 缓冲没了，实际 ' + err.gitCode);
     assert.strictEqual(err.message, git.GIT_FAIL_TEXT.auth);
+  });
+
+  await ok('D17 ★ host 算不出来时失败关闭：不注入凭据、不挂我们的 helper，调用被拒（不是「跳过校验继续发」）', async () => {
+    // 这条是 g3 守卫指出的 git.js:245 那个 catch 的配套断言：
+    // 「URL 解析失败 → host 留空」只有在**后续会拒绝**时才安全；
+    // 如果实现是「host 为空就跳过目的校验」，那凭据就会被送到 git 实际连上的任意服务器。
+    const auth = { mode: 'password', username: 'userA', secret: 'passA-UNFAIL-7z' };
+
+    // ① 纯函数层：算不出 host → 凭据一律不交给子进程
+    const inv = git.authInvocation(auth, 'not-a-url');
+    assert.strictEqual(inv.env.ARGUS_GIT_USER, undefined, 'host 算不出来时不许把用户名交给 git');
+    assert.strictEqual(inv.env.ARGUS_GIT_SECRET, undefined, 'host 算不出来时不许把密码交给 git');
+    assert.strictEqual(inv.env.ARGUS_GIT_HOST, undefined, '没有 host 就不该设期望 host');
+    assert.ok(inv.args.includes('credential.helper='), '仍然要清空宿主 helper（不能退回借用宿主凭据）');
+    assert.ok(!inv.args.some(a => /^credential\.helper=!/.test(String(a))), '不许挂我们自己的 helper');
+
+    // ② 同源校验对畸形地址本来就是拒的（生产路径上它先生效，这里是双保险）
+    const t = gitAuthLib.allowGitTarget('not-a-url', 'http://h:1');
+    assert.strictEqual(t.ok, false);
+    assert.strictEqual(t.code, 'INSTANCE_GIT_URL_INVALID');
+
+    // ③ 端到端：真的跑一次必须失败（而不是带着凭据发出去）
+    let err = null;
+    try { await git.lsRemote('not-a-url', { auth }); } catch (e) { err = e; }
+    assert.ok(err, '畸形地址必须失败');
+
+    // ④ helper 自身也是失败关闭的（它是最后一道：父进程出错也不能让它把凭据给出去）
+    const runHelper = (env, stdin) => new Promise(resolve => {
+      const child = spawn(process.execPath, [path.join(APP, 'src/core/git-credential-argus.js'), 'get'], {
+        env: Object.assign({}, process.env, env), stdio: ['pipe', 'pipe', 'pipe']
+      });
+      let out = '';
+      child.stdout.on('data', d => { out += String(d); });
+      child.on('close', () => resolve(out));
+      child.stdin.end(stdin);
+    });
+    const creds = { ARGUS_GIT_USER: 'u', ARGUS_GIT_SECRET: 'p' };
+    const stdinOk = 'protocol=http\nhost=gitlab.corp\n\n';
+    assert.strictEqual(await runHelper(Object.assign({ ARGUS_GIT_HOST: '' }, creds), stdinOk), '',
+      '没有期望 host 时 helper 必须闭嘴');
+    assert.strictEqual(await runHelper(Object.assign({ ARGUS_GIT_HOST: 'other.host' }, creds), stdinOk), '',
+      'host 与期望不一致时 helper 必须闭嘴');
+    assert.strictEqual(await runHelper(Object.assign({ ARGUS_GIT_HOST: 'gitlab.corp' }, creds), ''), '',
+      'git 没报 host 时 helper 也必须闭嘴');
+    // 正向控制：三条「闭嘴」不能是靠「什么都不输出」实现的
+    assert.strictEqual(await runHelper(Object.assign({ ARGUS_GIT_HOST: 'gitlab.corp' }, creds), stdinOk),
+      'username=u\npassword=p\n', 'host 一致时必须给出凭据');
+    // 没凭据 env 也一样闭嘴（不能凭空造凭据）
+    assert.strictEqual(await runHelper({ ARGUS_GIT_HOST: 'gitlab.corp' }, stdinOk), '', '没有凭据 env 时不许输出');
   });
 
   await srvA.close();

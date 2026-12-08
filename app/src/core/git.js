@@ -242,12 +242,22 @@ function cleanProxy(v) {
 function authInvocation(auth, gitUrl, options) {
   const opts = options || {};
   let host = '';
-  try { host = new URL(String(gitUrl)).host.toLowerCase(); } catch (e) { host = ''; }
+  try {
+    host = new URL(String(gitUrl)).host.toLowerCase();
+  } catch (e) {
+    /* silent-ok: 地址解析不出来时 host 留空；下面按「失败关闭」处理 —— 算不出目标主机就绝不发凭据 */
+    host = '';
+  }
+  // ★ 失败关闭（关键，别改成「host 为空就跳过目的校验」）：
+  //   helper 的目的校验完全依赖 host，host 为空等于不校验。若这里允许「host 为空也发凭据」，
+  //   那么一个畸形/伪造的仓库地址就能让凭据被送到 git 实际连上的任意服务器 —— 那正是漏洞本身。
+  //   算不出 host 就宁可不给凭据，让 git 以「无凭据」失败（上层会归类成认证失败，用户看得见）。
+  const canSend = !!(host && auth && auth.username && auth.secret);
   const args = [];
   // ① 先清空宿主的 helper 列表（空值 = reset）。漏了这一句，宿主 ~/.git-credentials 里的
   //    别的账号会被 git 拿去用 —— 现场表现是「密码填对了却用别人的身份登录」。
   args.push('-c', 'credential.helper=');
-  if (auth && auth.username && auth.secret) {
+  if (canSend) {
     args.push('-c', 'credential.helper=' + credentialHelperSpec());
   }
   args.push('-c', 'credential.interactive=never');   // 只问 helper，不弹任何交互
@@ -264,7 +274,7 @@ function authInvocation(auth, gitUrl, options) {
   env.GIT_CONFIG_NOSYSTEM = '1';         // 屏蔽系统级配置（insteadOf / helper / askpass）
   env.GIT_CONFIG_GLOBAL = os.devNull;    // 屏蔽用户级配置（同上）
   if (host) env.ARGUS_GIT_HOST = host;   // helper 用它做「目的校验」
-  if (auth && auth.username && auth.secret) {
+  if (canSend) {                         // 只在 host 算得出来时才注入凭据（失败关闭，见上方注释）
     env.ARGUS_GIT_USER = auth.username;
     env.ARGUS_GIT_SECRET = auth.secret;
   }
@@ -320,8 +330,14 @@ function runAuthGit(spec) {
     child.on('error', e => finish(reject, new Error('无法执行 git：' + (e && e.message) + '（请确认已安装 git 并在 PATH 中）')));
     timer = setTimeout(() => {
       // 超时必须真的把子进程杀掉：否则它会一直占着连接和句柄，调用方却在等一个永不返回的 Promise
-      try { child.kill('SIGTERM'); } catch (e) { /* 已经退出 */ }
-      const hard = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { /* 已经退出 */ } }, 2000);
+      try { child.kill('SIGTERM'); } catch (e) {
+        /* silent-ok: 超时后杀进程，子进程可能已自行退出（ESRCH），此处无事可做；超时本身已由 finish(reject) 上报 */
+      }
+      const hard = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch (e) {
+          /* silent-ok: 同上，兜底强杀时进程可能已经不在了；不能因此打断超时的错误上报 */
+        }
+      }, 2000);
       if (hard.unref) hard.unref();
       if (onLog) onLog('拉取超时（' + Math.round(timeoutMs / 1000) + ' 秒），已中止\n');
       finish(reject, gitAuthError('timeout'));
