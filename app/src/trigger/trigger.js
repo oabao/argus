@@ -29,7 +29,7 @@ const gitAuthLib = require('../gitlab/gitAuth');               // v2.34：拉代
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
-const { createMrBackgroundPreparer, assembleBackground } = require('../engine/mrbackground');
+const { createMrBackgroundPreparer, assembleBackground, stripLeadingBackground } = require('../engine/mrbackground');
 const { createKbSource, humanizeGitError } = require('../engine/kbsource');
 const { ensureStoreShape, findingsSummary, SEVERITIES, severityRank } = require('../core/contract');
 const { asBool, rank } = require('../core/auth');
@@ -859,7 +859,11 @@ function createTriggerService(deps) {
     // 背景说明：文本或文件（文件优先）
     const intentInput = resolveIntentInput(body);
     if (intentInput.error) return bad(400, intentInput.error);
-    const intentPrep = await intentPreparer.prepare(intentInput.raw, expectKey);
+    // v2.34.2：MR 态的 intent 提炼推迟到「MR 背景算出来之后」—— stripLeadingBackground
+    // 必须先拿到 mrBackground，才能剥掉手动开窗时被预填、会被二次注入的同一段背景。
+    // 非 MR 态保持原位置、原调用不变（行为一字不变）。
+    let intentPrep = null;
+    if (!mr) intentPrep = await intentPreparer.prepare(intentInput.raw, expectKey);
 
     // git 知识库来源：预检分支 + 实拉（mr 模式本地已有真实分支，跳过 prepareKb，与 triggerFindings 同口径）
     if (!body.mr) {
@@ -976,14 +980,49 @@ function createTriggerService(deps) {
     // 归档上一版产物（reused 已在上方短路，不会走到这里）
     await archiveCurrentVersion(expectKey);
 
-    // MR description 提炼「项目背景知识」+ 与 intent 合并（放在 reused/needConfirm 短路之后、
-    // 构造 payload 之前：避免为待确认/复用白花一次 LLM 调用；提炼失败/空 → background=''，降级为仅 intent）
+    // MR description 提炼「项目背景知识」+ 与 intent 合并（放在 reused/needConfirm/deduplicated
+    // 短路之后、构造 payload 之前：避免为待确认/复用/幂等命中白花一次 LLM 调用；
+    // 提炼失败/空 → background=''，降级为仅 intent）。
+    //
+    // v2.34.2「手动点生成 AI 说明 == webhook 触发」口径（只对齐 preset 与最终 intent 两个字段）：
+    //   · webhook 轮读「该 MR 所属实例当前的 autoReview.preset」并把 MR 描述提炼背景合进 intent；
+    //     手动轮由前端按同一实例预选组合、把同一段背景预填进 textarea，后端在此复用已落盘背景
+    //     并 strip 去重，两条链路最终 intent 一致。**不冻结历史快照**：实例配置以当前为准，
+    //     因为 webhook 下次触发也是读当前配置，同源才一致（产物不新增 autoReviewSnapshot 字段）。
+    //   · 「默认」不是「强制」：前端只预选（用户改下拉以用户为准），后端 preset 解析一字不改
+    //     （保留「不指定」的权利与 presetExpansion 里的互斥约束）。
+    //   · 不对齐字段：via / headSha / runId / paths / hunkIds / confirmCost / autoCritic /
+    //     flowchart / journey / skipDirs / skipNonCode / explain / onActions / mode ——
+    //     这些分别是「来源标记」「本次开关」「触发门槛」，本就应随触发方式不同而不同，
+    //     强行对齐会抹掉来源语义、剥夺用户本次的选择。
     let mrBackground = '';
     let backgroundFromDescription = false;
     if (mr) {
-      const mrBg = await mrBgPreparer.prepare(mr.description);
-      mrBackground = mrBg.background;
-      backgroundFromDescription = mrBg.used;
+      // 非 webhook 轮（手动 /api/generate 的 via='api' 与重跑）复用 webhook 轮已落盘的
+      // store.mr.background：既省一次 LLM，又保证两轮用的是同一段提炼背景；
+      // webhook 轮仍重新 prepare（MR 描述可能已更新，由它负责刷新）。
+      // 找不到产物 / 读取失败 / 背景为空 → 静默回落到 prepare(mr.description)，绝不阻断。
+      let reusedBg = '';
+      if (via !== 'webhook') {
+        try {
+          const prevStore = await loadStore(expectKey);
+          reusedBg = (prevStore && prevStore.mr) ? String(prevStore.mr.background || '').trim() : '';
+        } catch (e) { reusedBg = ''; /* silent-ok: 取产物失败静默回落到重新提炼 */ }
+      }
+      if (reusedBg) {
+        mrBackground = reusedBg;
+        backgroundFromDescription = true;
+      } else {
+        const mrBg = await mrBgPreparer.prepare(mr.description);
+        mrBackground = mrBg.background;
+        backgroundFromDescription = mrBg.used;
+      }
+      // 去重接线：strip 必须作用在 intentPreparer.prepare **之前** —— prepare 会把原文提炼成
+      // 要点，前缀不再等于背景原文，之后再比对必然失配。最终仍由下方 payload 里的
+      // assembleBackground(mrBackground, intentPrep.intent) 合并一次。
+      intentPrep = await intentPreparer.prepare(
+        stripLeadingBackground(intentInput.raw, mrBackground), expectKey
+      );
     }
     // 入队 payload 里的 mr 必须带实例标识：漏了会让产物算到旧 key 上（串台），
     // 而这是**静默**的 —— 所以这里硬失败，绝不悄悄退化成旧串。
@@ -1113,7 +1152,10 @@ function createTriggerService(deps) {
 
     const intentInput = resolveIntentInput(body);
     if (intentInput.error) return bad(400, intentInput.error);
-    const intentPrep = await intentPreparer.prepare(intentInput.raw, expectKey);
+    // v2.34.2：同 triggerExplain —— MR 态的 intent 提炼推迟到「MR 背景算出来之后」再 strip；
+    // 非 MR 态保持原位置、原调用不变（行为一字不变）。
+    let intentPrep = null;
+    if (!mr) intentPrep = await intentPreparer.prepare(intentInput.raw, expectKey);
 
     const agentOnly = modeEff === 'agent';
     const parallel = modeEff === 'parallel';
@@ -1237,13 +1279,35 @@ function createTriggerService(deps) {
     const baseSha = revResolve(localRepo, localBase);
     const targetSha = revResolve(localRepo, localTarget);
 
-    // MR description 提炼「项目背景知识」+ 与 intent 合并（同 triggerExplain：短路后、payload 前）
+    // MR description 提炼「项目背景知识」+ 与 intent 合并（同 triggerExplain：短路后、payload 前）。
+    // 口径与说明侧完全一致（只对齐 preset 与最终 intent；不对齐 via/headSha/runId/paths/
+    // hunkIds/confirmCost/autoCritic/flowchart/journey/skipDirs/skipNonCode/explain/onActions/mode
+    // 这些「来源标记 / 本次开关 / 触发门槛」），完整注释见上方 triggerExplain 的背景块。
     let mrBackground = '';
     let backgroundFromDescription = false;
     if (mr) {
-      const mrBg = await mrBgPreparer.prepare(mr.description);
-      mrBackground = mrBg.background;
-      backgroundFromDescription = mrBg.used;
+      // 非 webhook 轮复用 webhook 轮已落盘的 store.mr.background（省一次 LLM、两轮同源）；
+      // webhook 轮重新 prepare 以刷新 MR 描述变更。读不到/为空/异常 → 静默回落，绝不阻断。
+      let reusedBg = '';
+      if (via !== 'webhook') {
+        try {
+          const prevStore = await loadStore(expectKey);
+          reusedBg = (prevStore && prevStore.mr) ? String(prevStore.mr.background || '').trim() : '';
+        } catch (e) { reusedBg = ''; /* silent-ok: 取产物失败静默回落到重新提炼 */ }
+      }
+      if (reusedBg) {
+        mrBackground = reusedBg;
+        backgroundFromDescription = true;
+      } else {
+        const mrBg = await mrBgPreparer.prepare(mr.description);
+        mrBackground = mrBg.background;
+        backgroundFromDescription = mrBg.used;
+      }
+      // strip 在 prepare 之前（prepare 会把原文提炼成要点，之后再比对必然失配）；
+      // 最终由下方 payload 的 assembleBackground(mrBackground, intentPrep.intent) 合并一次。
+      intentPrep = await intentPreparer.prepare(
+        stripLeadingBackground(intentInput.raw, mrBackground), expectKey
+      );
     }
     if (mr && !String(mr.instanceId || '') && instances) {
       return bad(400, '这个 MR 没有所属的 GitLab 实例标识（instanceId），无法确定用哪套令牌，请重新导入后再试');

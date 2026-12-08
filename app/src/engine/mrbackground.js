@@ -21,9 +21,16 @@ const MRBG_SYS =
 
 // 纯函数：背景在前、intent 在后，总长按 BACKGROUND_JOINED_CAP 预算，只裁背景、保证 intent 完整。
 // 引擎对 payload.intent 有 slice(0,2000) 硬上限；若背景占满会把作者 intent 尾部切掉，所以在此预先预算。
+//
+// v2.34.2 防御性守卫（stripLeadingBackground 的兜底，不替代它）：
+//   调用方若已经把「同一份背景」拼进了 intent（例如用户完全改写了背景框，strip 按「不以背景开头」
+//   原样返回，或别的入口直接传了合并串），这里再拼一次就会重复注入。只认两种**精确**形态：
+//   intent 恰好等于背景，或 intent 以「背景 + '\n\n'」开头 —— 命中就直接返回 intent，跳过拼接。
+//   刻意不用 includes() / indexOf()：intent 只是碰巧含背景子串时不能误跳过（既有 12 条单测守着这条）。
 function assembleBackground(mrBg, intent) {
   const a = String(mrBg || '').trim();
   const b = String(intent || '').trim();
+  if (a && b && (b === a || b.startsWith(a + '\n\n'))) return b;
   if (!a) return b;
   if (!b) return a;
   // 2 = '\n\n' 分隔符长度；intent 已占满时没有余量给背景，直接舍弃背景
@@ -34,6 +41,42 @@ function assembleBackground(mrBg, intent) {
   // intent 一字不丢。设计稿里曾写作 slice(0, budget) + '…'（会多出 1 字），此处修正为预算内替换。
   const aTrim = budget >= 1 ? a.slice(0, budget - 1) + '…' : '';
   return aTrim + '\n\n' + b;
+}
+
+// 纯函数：剥掉 intentRaw 开头「重复注入」的 MR 背景，**必须在 intentPreparer.prepare 之前**调用。
+//
+// 背景：webhook 轮 body.intent 为空 → payload.intent 是纯提炼背景，explainer.js:1863 又把它写进
+// store.meta.intent；手动开窗时这段背景被预填进 textarea，后端若直接
+// assembleBackground(mrBackground, intent) 就会出现「背景 + 背景 + 用户补充」。
+//
+// 匹配口径（刻意收窄，别过度匹配）：
+//   · mrBg 空            → 原样返回 intentRaw（非 MR 态行为一字不变，连首尾空白都不动）；
+//   · trim 后完全相等    → 返回 ''（只剩预填背景，用户没补充）；
+//   · 以 mrBg 开头       → 去掉开头及紧随的分隔符（assembleBackground 用 '\n\n'）后返回剩余；
+//   · 不以 mrBg 开头     → 原样返回（用户完全改写，别动他的文字）；
+//   · 背景超预算被 assembleBackground 裁过（末字换成 '…'，见 :35）：精确前缀会失配，
+//     若 mrBg 以 '…' 结尾，额外用「去掉省略号的稳定前缀」再比一次。只认这一处省略号，
+//     不做模糊/正则通配，避免把用户正文里恰好相同的短前缀误删。
+function stripLeadingBackground(intentRaw, mrBg) {
+  const raw = String(intentRaw == null ? '' : intentRaw);
+  const bg = String(mrBg == null ? '' : mrBg).trim();
+  if (!bg) return raw;
+  const text = raw.trim();
+  if (!text) return raw;
+  if (text === bg) return '';
+  if (text.startsWith(bg)) return stripLeadingJoiner(text.slice(bg.length));
+  if (bg.endsWith('…')) {
+    const stablePrefix = bg.slice(0, -1);
+    if (stablePrefix && text.startsWith(stablePrefix)) {
+      return stripLeadingJoiner(text.slice(stablePrefix.length));
+    }
+  }
+  return raw;
+}
+
+// 去掉前缀后紧随的分隔符（'\n\n' 及其周围多余空白），只剥头部空白，不动正文首字。
+function stripLeadingJoiner(rest) {
+  return String(rest || '').replace(/^\s+/, '');
 }
 
 // deps: { llm }（llm.llmChat 复用主模型，不新增模型配置）
@@ -66,6 +109,7 @@ function createMrBackgroundPreparer(deps) {
 module.exports = {
   createMrBackgroundPreparer,
   assembleBackground,
+  stripLeadingBackground,
   MRBG_SYS,
   MRBG_OUT_MAX,
   MRBG_RAW_MAX,
