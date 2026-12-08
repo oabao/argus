@@ -211,6 +211,13 @@ function finalIntent(bg, raw) {
 function count(hay, needle) {
   return String(hay).split(needle).length - 1;
 }
+// 反向验证专用：忠实复刻「修复前」的朴素拼接——背景在前、原样预填的 intent 在后，
+// 中间没有任何去重守卫。不能用 assembleBackground 来模拟旧行为：它现在自带精确守卫
+// （intent === mrBg 或 startsWith(mrBg + '\n\n') 时直接返回 intent），拿它当旧行为会让
+// 「旧行为会出现 2 次背景」这条断言恒假，反向验证就没牙了。
+function naiveJoin(bg, intent) {
+  return bg ? bg + '\n\n' + intent : intent;
+}
 function fakeLlmCounter() {
   let calls = 0;
   return {
@@ -439,8 +446,8 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
       '三个实现文件都要能读到（用例不能对着空源码断言）');
     assert.ok(hasManualReuseWiring(EXPLAINER_JS + TRIGGER_JS + APP_JS),
       '手动轮应复用 store.mr.background，而不是重新调 LLM');
-    assert.ok(hasStripWiring(EXPLAINER_JS),
-      'explainer 应在 intentPreparer.prepare 之前用 stripLeadingBackground 剥掉预填背景');
+    assert.ok(hasStripWiring(EXPLAINER_JS + TRIGGER_JS),
+      '触发层/说明层应在 intentPreparer.prepare 之前用 stripLeadingBackground 剥掉预填背景');
     assert.ok(hasAssembleWiring(EXPLAINER_JS + TRIGGER_JS + APP_JS),
       '最终 payload.intent 必须由 assembleBackground(mrBackground, intent) 合并（否则会重复注入）');
     assert.ok(/createMrBackgroundPreparer|stripLeadingBackground|assembleBackground/.test(MRBG_JS),
@@ -710,7 +717,7 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
   });
 
   await okAsync('E3 反向：手动轮「原样预填再合并」的旧行为，背景确实出现 2 次（C1-1 判据有牙）', async () => {
-    const oldStyle = MRBG.assembleBackground(BG_A, MERGED_A);
+    const oldStyle = naiveJoin(BG_A, MERGED_A);
     assert.strictEqual(count(oldStyle, BG_A), 2,
       '旧行为必须真的重复注入，否则「不重复」这条断言抓不住问题');
     assert.strictEqual(count(finalIntent(BG_A, MERGED_A), BG_A), 1);
@@ -723,17 +730,18 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     assert.strictEqual(c.calls(), 1, '旧行为（重新提炼）必须有模型调用，C2-1 的 0 次判据才有效');
   });
 
-  await okAsync('E5 反向：去掉 explainer 的剥前缀接线 → C2-2 的判据不成立（C2-2 会红）', async () => {
-    const reverted = EXPLAINER_JS.replace(/stripLeadingBackground/g, 'legacyNoStrip');
-    assert.ok(hasStripWiring(EXPLAINER_JS), '前置：修复版判据为真');
+  await okAsync('E5 反向：去掉触发层/说明层的剥前缀接线 → C2-2 的判据不成立（C2-2 会红）', async () => {
+    const merged = EXPLAINER_JS + TRIGGER_JS;
+    const reverted = merged.replace(/stripLeadingBackground/g, 'legacyNoStrip');
+    assert.ok(hasStripWiring(merged), '前置：修复版判据为真（剥前缀接线可在触发层或说明层）');
     assert.ok(!hasStripWiring(reverted), '不剥前缀就会重复注入');
   });
 
   await okAsync('E7 反向：去掉去重守卫（预填原样再合并）→ 用户未改/追加两种输入下背景出现 2 次（C6/C7 会红）', async () => {
     const append = MERGED_A + '\n' + '再补一句：请顺带看日志埋点。';
-    assert.strictEqual(count(MRBG.assembleBackground(BG_A, MERGED_A), BG_A), 2,
+    assert.strictEqual(count(naiveJoin(BG_A, MERGED_A), BG_A), 2,
       '旧行为必须真的重复注入，否则「不重复」判据抓不住问题');
-    assert.strictEqual(count(MRBG.assembleBackground(BG_A, append), BG_A), 2);
+    assert.strictEqual(count(naiveJoin(BG_A, append), BG_A), 2);
     assert.strictEqual(count(finalIntent(BG_A, MERGED_A), BG_A), 1);
     assert.strictEqual(count(finalIntent(BG_A, append), BG_A), 1);
   });
