@@ -26,6 +26,10 @@
 //   QP-12 unquoteGitPath 对正常路径是恒等（不会把中文路径改坏）
 //   QP-13 无改动时返回空数组（from === to 不炸）
 //   QP-14 `-c` 本身在 diff 之前生效（不经 unquoteGitPath 兜底时原始输出就是中文）
+//   QP-15 绕过口子：源码 `git mv` 进 docs/ 时，默认列表里旧路径消失 → 加 --no-renames 才拦得住
+//   QP-16 反向（docs → app/src）两版都拦
+//   QP-17 纯文档重命名两侧都放行（--no-renames 不制造误报）
+//   QP-18 git 参数确实带了 --no-renames
 'use strict';
 const H = require('../lib/harness');
 
@@ -156,6 +160,72 @@ try {
     JSON.stringify(changedFilesBetween('main', 'main', { cwd: repo.dir })));
 } finally {
   repo.rm();
+}
+
+// ---------- 重命名绕过（QP-15…18）----------
+// 与 quotePath 同一个病根：**列表里的路径不是你以为的那个**。
+// git 的重命名检测默认是开的，`--name-only` 对一次 R100 重命名**只输出新路径**，
+// 于是 `git mv app/src/x.js docs/x.md` 在 changed 列表里只剩 `docs/x.md` ——
+// 旧源码路径彻底消失，而新路径在白名单里 → 闸门放行。
+// 结果就是「把任意源码搬进 docs/」可以绕过「报告必须对应当前代码」这条铁律，
+// 尽管 app/ 里那个文件已经没了。修法是取列表时加 `--no-renames`（宁可更严，不可漏报）。
+// 这里用独立仓库，因为要造**真实的 rename 提交**（makeRepo 只支持增/改/删）。
+const rn = makeRepo({
+  'app/src/引擎.js': 'const engine = 1;\n',
+  'app/src/服务.js': 'const server = 2;\n',
+  'docs/旧文档.md': '# 旧文档\n',
+  'docs/待改名.md': '# 待改名\n'
+});
+try {
+  const rnGit = (...a) => rn.git(...a).trim();
+  const c0 = rnGit('rev-parse', 'HEAD');
+
+  // ① 源码搬进 docs —— 绕过方向（旧路径从列表里消失）
+  rnGit('mv', 'app/src/引擎.js', 'docs/引擎.md');
+  rnGit('commit', '-q', '-m', 'c1: 把引擎源码搬进 docs');
+  const c1 = rnGit('rev-parse', 'HEAD');
+
+  const rawRn = run('git', ['diff', '--name-only', c0 + '..' + c1], { cwd: rn.dir }).out
+    .split('\n').map(s => s.trim()).filter(Boolean);
+  // 注意：这里故意**不做** unquote（那是修复的一部分），改成结构化断言 ——
+  // 默认输出既只有 1 条、又在 docs/ 下、且完全不含 app/，就已经证明「旧源码路径消失了」。
+  // （顺带说明两个坑会叠加：新路径是中文，所以这条原始输出还是转义形式。）
+  R.check('QP-15a 现场重现：默认 git 对重命名只报新路径（列表里只剩 1 条 docs/，app/src/引擎.js 消失）',
+    rawRn.length === 1 && rawRn[0].includes('docs/') && !rawRn.some(l => l.includes('app/')),
+    JSON.stringify(rawRn));
+
+  const gotRn = changedFilesBetween(c0, c1, { cwd: rn.dir });
+  R.check('QP-15b 修复后：重命名的两侧都在列表里（旧源码路径不许消失）',
+    gotRn.includes('docs/引擎.md') && gotRn.includes('app/src/引擎.js'), JSON.stringify(gotRn));
+  R.check('QP-15c 修复后：源码搬进 docs 会被闸门拦下（不能算「只改了文档」）',
+    gotRn.filter(p => !ALLOW.test(p)).length > 0 && !ALLOW.test('app/src/引擎.js'),
+    JSON.stringify(gotRn.filter(p => !ALLOW.test(p))));
+
+  // ② docs 被搬成代码 —— 安全方向（新路径本来就不在白名单，两版实现都该拦）
+  rnGit('mv', 'docs/旧文档.md', 'app/src/旧文档.js');
+  rnGit('commit', '-q', '-m', 'c2: 把文档提升成源码');
+  const c2 = rnGit('rev-parse', 'HEAD');
+  const gotPromote = changedFilesBetween(c1, c2, { cwd: rn.dir });
+  R.check('QP-16 docs 搬成代码：新路径被拦（安全方向两版都拦，加了 --no-renames 也不会漏）',
+    gotPromote.includes('app/src/旧文档.js') && !ALLOW.test('app/src/旧文档.js') &&
+    gotPromote.filter(p => !ALLOW.test(p)).length === 1,
+    JSON.stringify(gotPromote));
+
+  // ③ 纯文档重命名 —— **不许误报**（--no-renames 把一次重命名拆成删+增，两侧都必须在白名单）
+  rnGit('mv', 'docs/待改名.md', 'docs/已改名.md');
+  rnGit('commit', '-q', '-m', 'c3: 改个文档名');
+  const c3 = rnGit('rev-parse', 'HEAD');
+  const gotDocRn = changedFilesBetween(c2, c3, { cwd: rn.dir });
+  R.check('QP-17 纯文档重命名（docs/待改名.md → docs/已改名.md）两侧都放行，不误报',
+    gotDocRn.length === 2 && gotDocRn.filter(p => !ALLOW.test(p)).length === 0,
+    JSON.stringify(gotDocRn));
+
+  R.check('QP-18 g4 的 git 参数带了 --no-renames（少了它 QP-15a 就是闸门的真实行为）',
+    g4.gitChangedArgs('a', 'b').includes('--no-renames') &&
+    g4.gitChangedArgs('a', 'b').indexOf('--no-renames') > g4.gitChangedArgs('a', 'b').indexOf('diff'),
+    JSON.stringify(g4.gitChangedArgs('a', 'b')));
+} finally {
+  rn.rm();
 }
 
 const fail = R.done();
