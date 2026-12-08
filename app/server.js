@@ -190,7 +190,19 @@ const presets = createPresetStore({
 // v2.23：GitLab 实例（多实例的唯一存储与唯一取 client 的入口）。
 // 放在 presets 之后：实例的组合字段要靠它做「团队组合」校验与失效标记。
 // 从 config.yaml 的迁移是惰性的（首次读时播种一次），这里只装配，不做 IO。
-const instances = createGitlabInstanceStore({ meta, config, presets });
+// v2.34：凭据加密主密钥。优先取部署方提供的环境变量（ARGUS_SECRET_KEY / ARGUS_SECRET_KEY_FILE），
+// 否则用数据目录下独立生成的 gitlab-secrets.key（0600，与实例记录不同文件）——
+// 主密钥绝不写进实例 JSON，也绝不复用 webhookSecret（那个值会显示在面板上）。
+const { loadKeyMaterial, createSecretCrypto } = require('./src/gitlab/secretCrypto');
+const keyMaterial = loadKeyMaterial({
+  dataDir: DATA_DIR,
+  log: (level, msg) => console.log('[crypto] ' + (level === 'warn' ? '警告：' : '') + msg)
+});
+const cryptoBox = createSecretCrypto({ key: keyMaterial && keyMaterial.key });
+if (!cryptoBox.available) {
+  console.log('[crypto] 警告：没有可用的主密钥 —— 拉代码密码无法保存（历史明文令牌仍可读）');
+}
+const instances = createGitlabInstanceStore({ meta, config, presets, crypto: cryptoBox });
 const gateway = createGateway({ config, instances });
 
 const trigger = createTriggerService({ artifacts, queue, llm, kb, agent, config, auth, site, gitlab: gateway, instances, runlog, meta, presets });

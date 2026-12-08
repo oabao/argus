@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, isSafeRef, fileLines } = require('../core/git');
+const { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, isSafeRef, fileLines, lsRemote } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo, relocateOrphans } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { asBool, rank, atLeast } = require('../core/auth');
@@ -28,6 +28,8 @@ const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 // v2.27：任务状态管理规范（docs/任务状态管理规范.md）的确定性实现 —— 调度/范围/状态与结论
 const ts = require('../core/taskstate');
 const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（api 与 trigger 共用）
+// v2.34：拉代码凭据（实例 → 凭据解析 + 目标同源校验）；「测试拉代码」与自动评审/AI 走同一套
+const gitAuthLib = require('../gitlab/gitAuth');
 const { createIntentPreparer } = require('../engine/intent');
 const { createKbSource } = require('../engine/kbsource');   // v2.15.0：知识库的 git 来源
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
@@ -2158,8 +2160,115 @@ function createApi(deps) {
       } catch (e) { return instFail(e, 'INSTANCE_STORE_FAILED'); }
     }
 
-    // ================= Webhook（MR 事件 → 幂等自动评审；merge → 自动归档报告） =================
-    // v2.6.33（加固 2）：幂等改为「先 await 占位（state:'running'）→ 执行 → done」，
+    // A9 测试拉代码（写：owner，v2.34）
+    // 为什么要单独一个接口：**「API 连得上」和「git 拉得动」是两件事** —— 用户报障的实例
+    // 恰恰是「面板测试连接成功、自动评审却拉不到代码」。这个接口只回答后者。
+    // 安全口径（三条，缺一条就变成漏洞）：
+    //   ① **只接受 instanceId + projectId**：仓库地址一律由服务端用该实例的令牌解析出来
+    //      （否则任何能点这个按钮的人都能让平台「带着实例凭据」去请求任意外部地址，
+    //       这个接口就成了「带凭据的任意 URL 请求器」）；
+    //   ② 解析出的地址必须过 allowGitTarget()（同 host / 同路径前缀 / 不许 https→http 降级）；
+    //   ③ 与自动评审复用**完全相同**的凭据与 credential helper（同一条代码路径，不另写一套）。
+    if (req.method === 'POST' && pathname === '/api/gitlab/instances/test-git') {
+      const miss = needInstances();
+      if (miss) return miss;
+      const b = body || {};
+      for (const k of ['url', 'gitUrl', 'repo', 'repoUrl', 'httpUrlToRepo', 'sshUrlToRepo']) {
+        if (Object.prototype.hasOwnProperty.call(b, k)) {
+          return json(res, 400, {
+            ok: false, code: 'INSTANCE_GIT_URL_NOT_ALLOWED',
+            error: '这个接口只接受实例与项目 ID：仓库地址一律由服务端按实例解析，不接受调用方提交的地址。'
+          });
+        }
+      }
+      const instanceId = String(b.instanceId || '').trim();
+      const projectId = String(b.projectId == null ? '' : b.projectId).trim();
+      if (!identity.isValidInstanceId(instanceId)) {
+        return json(res, 404, { ok: false, code: 'INSTANCE_NOT_FOUND', error: '找不到这个 GitLab 实例：它可能已被删除，请刷新面板。' });
+      }
+      if (!projectId) {
+        return json(res, 400, { ok: false, code: 'INSTANCE_PROJECT_REQUIRED', error: '请提供要测试的项目 ID（在 GitLab 项目设置页能看到）。' });
+      }
+      try {
+        const rec = await instances.get(instanceId);
+        if (!rec) {
+          return json(res, 404, { ok: false, code: 'INSTANCE_NOT_FOUND', error: '找不到这个 GitLab 实例：它可能已被删除，请刷新面板。' });
+        }
+        const client = instanceClientOf(rec.id);
+        if (!client || typeof client.getProject !== 'function') {
+          return json(res, 502, {
+            ok: false, code: 'INSTANCE_UNREACHABLE',
+            api: { ok: false, message: '' }, git: { ok: false, skipped: true, message: '' },
+            error: '该实例的客户端不可用（地址或访问令牌为空）：请先补上地址与令牌。'
+          });
+        }
+        // ① API 侧：取克隆地址（顺带验证令牌与项目可见性）
+        let proj = null;
+        let apiError = '';
+        try { proj = await client.getProject(projectId); }
+        catch (e) { apiError = (e && e.message) || '取项目失败'; }
+        const gitUrl = String((proj && (proj.httpUrlToRepo || proj.sshUrlToRepo)) || '');
+        if (!gitUrl) {
+          const why = apiError || '取不到该项目的克隆地址（http_url_to_repo）';
+          return json(res, 502, {
+            ok: false, code: 'INSTANCE_API_FAILED',
+            api: { ok: false, message: why },
+            git: { ok: false, skipped: true, message: 'API 没通，无法测试拉代码' },
+            error: 'API 侧没取到克隆地址：' + why + '（需要 api 权限，且项目对该令牌可见）'
+          });
+        }
+        // ② 目标必须属于该实例
+        const target = gitAuthLib.allowGitTarget(gitUrl, rec.baseUrl);
+        if (!target.ok) {
+          return json(res, 502, {
+            ok: false, code: target.code,
+            api: { ok: true, message: '' },
+            git: { ok: false, mode: '', url: '', message: target.message },
+            error: target.message
+          });
+        }
+        // ③ 凭据（与自动评审同一条解析路径；缺凭据就明确说，不静默降级成「无凭据再试」）
+        let auth = null;
+        try {
+          auth = gitAuthLib.withHost(gitAuthLib.authForInstance(rec), target.host);
+        } catch (e) {
+          const message = (e && e.message) || '凭据不可用';
+          return json(res, (e && e.status) || 502, {
+            ok: false, code: (e && e.code) || 'INSTANCE_GIT_AUTH_MISSING',
+            api: { ok: true, message: '' },
+            git: { ok: false, mode: '', url: '', message },
+            error: message
+          });
+        }
+        const startedAt = Date.now();
+        try {
+          // 代理口径与自动评审一致（config.yaml 的 gitlab.pullProxy）；环境变量那条路由 git 自己处理
+          const proxy = String((config.gitlab && config.gitlab.pullProxy) || '').trim();
+          const out = await lsRemote(target.url, { auth, proxy, timeoutMs: 60000 });
+          const modeText = auth.mode === 'apiToken' ? '复用访问令牌' : (auth.mode === 'password' ? '账号密码' : '不使用凭据');
+          return json(res, 200, {
+            ok: true,
+            api: { ok: true, message: '' },
+            git: {
+              ok: true, mode: auth.mode, url: target.url,
+              refs: out.refs, branches: out.branches.slice(0, 20),
+              elapsedMs: Date.now() - startedAt
+            },
+            message: `拉代码正常（${out.refs} 个分支，凭据方式：${modeText}）`
+          });
+        } catch (e) {
+          const message = (e && e.message) || '拉取失败';
+          return json(res, 502, {
+            ok: false, code: (e && e.gitCode) ? ('GIT_' + String(e.gitCode).toUpperCase()) : 'INSTANCE_GIT_FAILED',
+            api: { ok: true, message: '' },
+            git: { ok: false, mode: auth.mode, url: target.url, message, elapsedMs: Date.now() - startedAt },
+            error: message
+          });
+        }
+      } catch (e) { return instFail(e, 'INSTANCE_GIT_FAILED'); }
+    }
+
+    // ================= Webhook（MR 事件 → 幂等自动评审；merge → 自动归档报告） =================    // v2.6.33（加固 2）：幂等改为「先 await 占位（state:'running'）→ 执行 → done」，
     // 并发到达的同一事件只有一个真正执行（webhookClaim 内含进程内互斥 + 落盘状态双保险）。
 
     // v2.20（回链）：评审收尾内部回调。webhook 触发的任务跑完/失败时由 server.js 的收尾钩子打到这里，

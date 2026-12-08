@@ -2,6 +2,7 @@
 // 原则：对「已存在的本地仓库」只跑只读子命令（rev-parse/for-each-ref/show/diff）；
 // 唯一的写操作是 clone —— 且只写进用户指定的空工作目录，绝不覆盖已有目录（由 api 层把关）。
 'use strict';
+const os = require('os');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
 
@@ -16,7 +17,28 @@ function repoNameFromUrl(url) {
 }
 
 // 克隆到 targetDir（调用方必须保证 targetDir 不存在或为空，否则先报错）
-function cloneRepo(gitUrl, targetDir, { branch, depth, onLog } = {}) {
+// v2.34：新增可选 `auth`（见本文件下方「带认证的 git 操作」）。
+// **不传 auth 时逐字沿用老实现** —— 本地仓库评审等老调用方一行都不用改，行为也不能变。
+function cloneRepo(gitUrl, targetDir, options) {
+  const opts = options || {};
+  const auth = normalizeAuth(opts.auth);
+  if (!auth) return cloneRepoLegacy(gitUrl, targetDir, opts);
+  const inv = authInvocation(auth, gitUrl, { proxy: opts.proxy });
+  const args = inv.args.concat(['clone']);
+  if (opts.branch) args.push('--branch', String(opts.branch));
+  if (opts.depth) args.push('--depth', String(opts.depth));
+  args.push('--', String(gitUrl), String(targetDir));
+  return runAuthGit({
+    args, env: inv.env, timeoutMs: opts.timeoutMs, onLog: opts.onLog,
+    startText: '正在拉取仓库（使用该实例配置的凭据）…'
+  }).then(() => ({ path: targetDir }));
+}
+
+// 老实现（无认证）：保持 v2.33 及以前的行为，包括「stderr 直接转给 onLog」。
+// 认证路径不能这么做 —— 那是把 git 原始输出（可能含 URL、远程提示）直接送到用户眼前。
+function cloneRepoLegacy(gitUrl, targetDir, options) {
+  const opts = options || {};
+  const { branch, depth, onLog } = opts;
   return new Promise((resolve, reject) => {
     const args = ['clone'];
     if (branch) args.push('--branch', String(branch));
@@ -40,8 +62,34 @@ function cloneRepo(gitUrl, targetDir, { branch, depth, onLog } = {}) {
 }
 
 // 只拉取远端最新（已存在的仓库，且工作区干净时）；失败不影响原仓库
-function fetchRepo(repo, onLog) {
+//
+// v2.34：签名扩成 `fetchRepo(repo, onLog, { auth, gitUrl, timeoutMs })`。
+// 认证模式下**必须**带 `gitUrl`（由服务端按实例解析并校验过同源），且只拉这一个目标：
+// `fetch --all` 会遍历 .git/config 里所有 remote（历史遗留的、甚至是别人塞进去的），
+// 那种情况下凭据可能被发到一个没人校验过的地址上 —— 所以认证模式改成
+// 「单一、经过校验的仓库目标 + 显式 refspec 映射到 origin/*」。
+function fetchRepo(repo, onLog, options) {
   if (isLogicalRepoId(repo)) return Promise.reject(new Error('不是磁盘上的 git 仓库（MR 逻辑标识）：' + String(repo)));
+  const opts = options || {};
+  const auth = normalizeAuth(opts.auth);
+  if (!auth) return fetchRepoLegacy(repo, onLog);
+  const gitUrl = String(opts.gitUrl || '');
+  if (!gitUrl) {
+    return Promise.reject(gitAuthError('target'));
+  }
+  const inv = authInvocation(auth, gitUrl, { proxy: opts.proxy });
+  const args = inv.args.concat([
+    '-C', String(repo), 'fetch', '--prune',
+    String(gitUrl), '+refs/heads/*:refs/remotes/origin/*'
+  ]);
+  return runAuthGit({
+    args, env: inv.env, timeoutMs: opts.timeoutMs, onLog,
+    startText: '正在拉取远端更新（使用该实例配置的凭据）…'
+  }).then(() => true);
+}
+
+// 老实现（无认证）：`fetch --all --prune`，行为不变
+function fetchRepoLegacy(repo, onLog) {
   return new Promise((resolve, reject) => {
     const child = spawn('git', ['-C', repo, 'fetch', '--all', '--prune'], { windowsHide: true });
     let err = '';
@@ -51,6 +99,265 @@ function fetchRepo(repo, onLog) {
     child.on('close', code => code === 0 ? resolve(true) : reject(new Error('拉取远端更新失败：' + err.trim().split('\n').slice(-2).join(' | '))));
   });
 }
+
+// ============================================================================
+// v2.34：带认证的 git 操作（拉代码凭据）
+//
+// 凭据怎么进 git（每一条都对应一个被否掉的错误做法）：
+//   · **不进 argv**：凭据只放子进程环境变量 ARGUS_GIT_USER / ARGUS_GIT_SECRET。
+//     argv 会出现在 `ps`、容器 inspect、审计日志里；环境变量不会（Linux 上 /proc/pid/environ
+//     只有同用户可读，而且进程退出即消失）。
+//   · **不进 URL**：URL 会进 .git/config 的 remote url 与 git 自己的错误输出。
+//     我们只把「干净 URL」传给 git，凭据由 credential helper 在握手时临时提供。
+//   · **不进 shell**：全部走 spawn + 参数数组，没有任何字符串拼接命令。
+//   · **不落盘**：helper（core/git-credential-argus.js）不写文件、不读文件，退出即忘。
+//   · **不读宿主凭据**：先用 `-c credential.helper=` 把宿主（全局/系统/仓库）的 helper 列表
+//     清空，再挂上我们自己的；同时 `GIT_CONFIG_NOSYSTEM=1` + `GIT_CONFIG_GLOBAL=/dev/null`
+//     屏蔽全局配置里的 insteadOf / helper / askpass，`GIT_TERMINAL_PROMPT=0` 禁止交互，
+//     并删掉宿主可能注入的 GIT_ASKPASS / SSH_ASKPASS / GIT_CONFIG。
+//   · **不跟随重定向**：`-c http.followRedirects=false` —— 否则 GitLab 一个 302 就能把
+//     下一步请求（含 Basic 头）指到任意地址。
+// ============================================================================
+
+const CRED_HELPER_JS = path.join(__dirname, 'git-credential-argus.js');
+const DEFAULT_GIT_TIMEOUT_MS = 120000;     // 单次 clone/fetch 的总超时（可配）
+const STDERR_TAIL_MAX = 8192;              // 内部有界缓冲：只用来分类，绝不外传
+const GIT_AUTH_MODES = Object.freeze(['apiToken', 'password', 'none']);
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;   // 控制字符会破坏 `-c key=value` 的参数边界
+
+// 失败分类 → 给用户看的固定文案。
+// 为什么只给固定文案：stderr 里区分不出 401/403/404/服务端策略，把它原样抛给用户
+// 只会让人以为「一定是密码错了」，然后反复改密码。原始输出只进上面的有界缓冲。
+const GIT_FAIL_TEXT = Object.freeze({
+  auth: '凭据无效、过期，或无权访问该仓库；请检查令牌/密码及权限',
+  target: '仓库地址不属于该实例，已拒绝发送凭据',
+  redirect: 'GitLab 返回重定向，请配置实际访问地址',
+  network: '网络不可达：请检查 GitLab 地址与网络连通性；若你的网络需要代理，' +
+    '请在服务进程的环境变量里配置 HTTPS_PROXY（内网 GitLab 记得放进 NO_PROXY），' +
+    '或在 config.yaml 的 gitlab.pullProxy 里显式指定',
+  tls: '证书验证失败：请检查 GitLab 的 HTTPS 证书（或改用受信任的地址）',
+  timeout: '拉取超时：请检查网络与仓库大小后重试',
+  notfound: '仓库不存在或无权访问：请确认项目地址与账号权限',
+  unknown: '无法完成拉取：请检查 GitLab 地址、网络与凭据'
+});
+
+/**
+ * 把 git 的 stderr 归类成 8 个桶之一（顺序即优先级：先判「更具体」的）。
+ * @param {string} text stderr 尾部（有界）
+ * @returns {string} GIT_FAIL_TEXT 的键
+ */
+function classifyGitFailure(text) {
+  const s = String(text || '');
+  if (!s) return 'unknown';
+  // 重定向：git 的两种说法 —— 「Redirects are not allowed」（新版）与
+  // 「The requested URL returned error: 302」（curl 透出的原文）。都必须在「auth」之前判。
+  if (/Redirects are not allowed|unable to update url base from redirection|requested URL returned error: 30[1278]|HTTP 30[1278]/i.test(s)) return 'redirect';
+  if (/SSL certificate|certificate verify|self.signed certificate|SSL_ERROR|unable to get local issuer|unknown ca/i.test(s)) return 'tls';
+  if (/Authentication failed|could not read (Username|Password)|terminal prompts disabled|HTTP Basic: Access denied|invalid credentials|requested URL returned error: 40[13]|403 Forbidden|401 Unauthorized|Permission denied|access denied/i.test(s)) return 'auth';
+  if (/not found|does not appear to be a git repository|repository .* not found|requested URL returned error: 404|404 Not Found/i.test(s)) return 'notfound';
+  if (/Could not resolve host|Name or service not known|nodename nor servname|Connection refused|Connection timed out|Failed to connect|Network is unreachable|No route to host|Connection reset|early EOF|The remote end hung up|Operation timed out/i.test(s)) return 'network';
+  return 'unknown';
+}
+
+/**
+ * 构造一个「已经是对用户友好的整句」的 git 错误。
+ * `gitFriendly` 是给上层（trigger）看的标记：不要再套一层 humanizeGitError
+ * —— 那层是给「原始 stderr」准备的，会把这句人话再包一次，变成没人看得懂的重复。
+ * @param {string} kind GIT_FAIL_TEXT 的键
+ * @returns {Error}
+ */
+function gitAuthError(kind) {
+  const k = Object.prototype.hasOwnProperty.call(GIT_FAIL_TEXT, kind) ? kind : 'unknown';
+  const e = new Error(GIT_FAIL_TEXT[k]);
+  e.name = 'GitOperationError';
+  e.gitCode = k;
+  e.gitFriendly = true;
+  e.status = 502;
+  return e;
+}
+
+/**
+ * 归一化认证描述。`hasCred` 为假（没用户名/没秘密/none）时按「不带凭据」执行，
+ * 但仍然是**认证感知**的调用（会清空宿主 helper、禁止交互）—— 这正是 `none` 的语义：
+ * 不发送凭据，也不偷偷借用宿主机上任何现成凭据。
+ * @param {object|null} auth
+ * @returns {{mode:string, username:string, secret:string, host:string}|null} 未传 → null（走老路径）
+ */
+function normalizeAuth(auth) {
+  if (!auth || typeof auth !== 'object') return null;
+  const mode = GIT_AUTH_MODES.includes(String(auth.mode || '')) ? String(auth.mode) : 'none';
+  const username = String(auth.username == null ? '' : auth.username);
+  const secret = String(auth.secret == null ? '' : auth.secret);
+  const hasCred = mode !== 'none' && !!username && !!secret;
+  return { mode, username: hasCred ? username : '', secret: hasCred ? secret : '', host: String(auth.host || '') };
+}
+
+/** 单引号包裹的 shell 片段（路径里可能有空格；POSIX sh / git-for-windows 的 sh 都认） */
+function shellQuote(p) {
+  return "'" + String(p).replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * credential helper 的 git 配置值：`!<node> <helper.js>`。
+ * 用 `!` 前缀（当成 shell 命令执行）：helper 是 .js，直接执行要靠 shebang + 可执行位，
+ * 而可执行位在打包/拷贝/Windows 上并不可靠 —— `!` 形式只依赖 node 的绝对路径。
+ * @returns {string}
+ */
+function credentialHelperSpec() {
+  return '!' + shellQuote(process.execPath) + ' ' + shellQuote(CRED_HELPER_JS);
+}
+
+/**
+ * 归一化「显式代理」配置（`config.gitlab.pullProxy`）。
+ *
+ * 为什么需要它：认证模式下我们用 `GIT_CONFIG_GLOBAL=/dev/null` 屏蔽了用户级 gitconfig
+ * （防 insteadOf / helper 被改写），副作用是**只在 `~/.gitconfig` 里配了 `http.proxy` 的用户
+ * 会失去代理**，而错误文案只会说「网络不可达」，用户根本猜不到原因。
+ * 这个配置项给部署方一个显式入口：`gitlab: { pullProxy: http://proxy.corp:8080 }`。
+ *
+ * 为什么**不**自动把 `HTTPS_PROXY/HTTP_PROXY` 环境变量抄进 `-c http.proxy`（实测结论，见 docs）：
+ *   · 环境变量本来就没被我删，git 自己会读，抄一遍是多余的；
+ *   · curl 出于历史安全原因**忽略大写 `HTTP_PROXY`**（只认小写 `http_proxy`）。若我们按
+ *     「HTTPS_PROXY || HTTP_PROXY」去抄，就会把 git 本来不用的代理**变成生效**，
+ *     等于凭空改变行为，甚至让本该直连的内网 GitLab 走代理而连不上；
+ *   · `-c http.proxy` 与 `NO_PROXY` 的协同虽然实测有效，但依赖 curl 版本，没必要赌。
+ * 所以：环境变量这条路保持原样（git 自己处理 NO_PROXY），只有部署方**显式**配置才下发。
+ * @param {*} v
+ * @returns {string} 空串 = 不下发
+ */
+function cleanProxy(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return '';
+  if (CONTROL_CHAR_RE.test(s)) return '';   // 控制字符会破坏 -c 参数的边界
+  return s.slice(0, 300);
+}
+
+/**
+ * 组装「认证模式」下 git 的 `-c` 参数与子进程环境。
+ * @param {{mode:string, username:string, secret:string}} auth
+ * @param {string} gitUrl 已经过同源校验的仓库地址（用来算出 ARGUS_GIT_HOST）
+ * @param {{proxy?:string}} [options] proxy = 部署方显式配置的代理（见 cleanProxy）
+ * @returns {{args:string[], env:object}}
+ */
+function authInvocation(auth, gitUrl, options) {
+  const opts = options || {};
+  let host = '';
+  try { host = new URL(String(gitUrl)).host.toLowerCase(); } catch (e) { host = ''; }
+  const args = [];
+  // ① 先清空宿主的 helper 列表（空值 = reset）。漏了这一句，宿主 ~/.git-credentials 里的
+  //    别的账号会被 git 拿去用 —— 现场表现是「密码填对了却用别人的身份登录」。
+  args.push('-c', 'credential.helper=');
+  if (auth && auth.username && auth.secret) {
+    args.push('-c', 'credential.helper=' + credentialHelperSpec());
+  }
+  args.push('-c', 'credential.interactive=never');   // 只问 helper，不弹任何交互
+  args.push('-c', 'core.askpass=');                  // 抹掉配置里的 askpass
+  args.push('-c', 'http.followRedirects=false');     // 不跟随重定向（凭据不外流）
+  // ② 代理：只下发部署方显式配置的值（原因见 cleanProxy 的注释）
+  const proxy = cleanProxy(opts.proxy);
+  if (proxy) args.push('-c', 'http.proxy=' + proxy);
+  // ③ 环境：先抹掉平台自己的秘密（尤其 ARGUS_SECRET_KEY），再按需注入
+  const env = Object.assign({}, process.env);
+  for (const k of Object.keys(env)) { if (/^ARGUS_/.test(k)) delete env[k]; }
+  delete env.GIT_ASKPASS; delete env.SSH_ASKPASS; delete env.GIT_CONFIG;
+  env.GIT_TERMINAL_PROMPT = '0';         // 绝不交互（否则无终端时挂死，有终端时弹提示）
+  env.GIT_CONFIG_NOSYSTEM = '1';         // 屏蔽系统级配置（insteadOf / helper / askpass）
+  env.GIT_CONFIG_GLOBAL = os.devNull;    // 屏蔽用户级配置（同上）
+  if (host) env.ARGUS_GIT_HOST = host;   // helper 用它做「目的校验」
+  if (auth && auth.username && auth.secret) {
+    env.ARGUS_GIT_USER = auth.username;
+    env.ARGUS_GIT_SECRET = auth.secret;
+  }
+  return { args, env };
+}
+
+/** 往有界缓冲里追加 stdout/stderr 尾部（只保留最后 STDERR_TAIL_MAX 字节） */
+function appendTail(box, chunk) {
+  box.text += chunk;
+  if (box.text.length > STDERR_TAIL_MAX * 2) box.text = box.text.slice(-STDERR_TAIL_MAX);
+}
+
+/**
+ * 认证模式下的 git 执行器：总超时 + 取消即 kill + 不把原始输出交给调用方。
+ * @param {object} spec
+ *   args      —— 完整 git 参数（含 -c）
+ *   env       —— 子进程环境
+ *   timeoutMs —— 总超时（默认 120s）
+ *   onLog     —— (text) => void：**只**收到平台自己生成的进度行，不含 git 原始输出
+ *   startText —— 开始时给用户看的进度行
+ * @returns {Promise<{stdout:string}>}
+ */
+function runAuthGit(spec) {
+  const timeoutMs = Number(spec.timeoutMs) > 0 ? Number(spec.timeoutMs) : DEFAULT_GIT_TIMEOUT_MS;
+  const onLog = typeof spec.onLog === 'function' ? spec.onLog : null;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    let child;
+    const finish = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      fn(v);
+    };
+    try {
+      child = spawn('git', spec.args, {
+        env: spec.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+      });
+    } catch (e) {
+      finish(reject, new Error('无法执行 git：' + (e && e.message) + '（请确认已安装 git 并在 PATH 中）'));
+      return;
+    }
+    if (onLog && spec.startText) onLog(spec.startText + '\n');
+    const tail = { text: '' };
+    let stdout = '';
+    child.stdout.on('data', d => {
+      stdout += String(d);
+      if (stdout.length > 4 * 1024 * 1024) stdout = stdout.slice(-1024 * 1024);
+    });
+    // stderr **不转给 onLog**：那是 git 原始输出（含 URL、remote 提示），只进有界缓冲
+    child.stderr.on('data', d => appendTail(tail, String(d)));
+    child.on('error', e => finish(reject, new Error('无法执行 git：' + (e && e.message) + '（请确认已安装 git 并在 PATH 中）')));
+    timer = setTimeout(() => {
+      // 超时必须真的把子进程杀掉：否则它会一直占着连接和句柄，调用方却在等一个永不返回的 Promise
+      try { child.kill('SIGTERM'); } catch (e) { /* 已经退出 */ }
+      const hard = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { /* 已经退出 */ } }, 2000);
+      if (hard.unref) hard.unref();
+      if (onLog) onLog('拉取超时（' + Math.round(timeoutMs / 1000) + ' 秒），已中止\n');
+      finish(reject, gitAuthError('timeout'));
+    }, timeoutMs);
+    child.on('close', code => {
+      if (code === 0) return finish(resolve, { stdout });
+      finish(reject, gitAuthError(classifyGitFailure(tail.text)));
+    });
+  });
+}
+
+/**
+ * `git ls-remote`：只读探测「这个仓库、这套凭据能不能拉」。
+ * 用于面板上的「测试拉代码」—— 与真正 clone 复用完全相同的一套认证与目标校验。
+ * @param {string} gitUrl 已校验同源的仓库地址
+ * @param {{auth?:object, timeoutMs?:number, onLog?:Function}} [options]
+ * @returns {Promise<{refs:number, branches:string[]}>}
+ */
+function lsRemote(gitUrl, options) {
+  const opts = options || {};
+  const url = String(gitUrl || '');
+  if (!url) return Promise.reject(gitAuthError('target'));
+  const auth = normalizeAuth(opts.auth) || { mode: 'none', username: '', secret: '', host: '' };
+  const inv = authInvocation(auth, url, { proxy: opts.proxy });
+  const args = inv.args.concat(['ls-remote', '--heads', '--', url]);
+  return runAuthGit({ args, env: inv.env, timeoutMs: opts.timeoutMs, onLog: opts.onLog })
+    .then(r => {
+      const lines = String(r.stdout || '').split('\n').map(x => x.trim()).filter(Boolean);
+      const branches = lines.map(line => {
+        const at = line.indexOf('\t');
+        return at >= 0 ? line.slice(at + 1) : '';
+      }).filter(Boolean);
+      return { refs: lines.length, branches };
+    });
+}
+
 
 // MR 评审的 repo 是「逻辑标识」而不是磁盘路径：repo = gitlab-mr:<projectId>!<iid>。
 // 任何把它当路径用的 git 调用都会失败（stderr 里冒 `fatal: cannot change to 'gitlab-mr:1!1'`，
@@ -216,4 +523,10 @@ function fileLines(repo, ref, p, opts) {
   return lines;
 }
 
-module.exports = { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, verifyRef, isSafeRef, ensureLocalBranch, fileLines, repoNameFromUrl, cloneRepo, fetchRepo };
+module.exports = {
+  runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, verifyRef, isSafeRef,
+  ensureLocalBranch, fileLines, repoNameFromUrl, cloneRepo, fetchRepo,
+  // v2.34：拉代码凭据相关（ls-remote 探测 / 错误分类 / 认证描述归一）
+  lsRemote, classifyGitFailure, gitAuthError, normalizeAuth, authInvocation, cleanProxy,
+  GIT_AUTH_MODES, GIT_FAIL_TEXT, DEFAULT_GIT_TIMEOUT_MS
+};

@@ -27,3 +27,8 @@ manager/packages/
 data/rsi/datasets/dev/
 data/rsi/datasets/holdout/
 data/rsi/datasets/manifest.json
+
+# v2.34：GitLab 凭据的加密主密钥（每台机器各自生成，或由部署方放置；绝不进仓库/发布包）
+# 无斜杠 = 匹配任意层级，因为数据目录可以被 site.json 指到任意位置
+gitlab-secrets.key
+*.key.tmp

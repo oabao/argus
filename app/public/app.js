@@ -9552,9 +9552,12 @@
     'POST /api/comments/add': 'developer',
     'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'developer',
     // v2.23：GitLab 实例管理（与服务端 core/auth.js 的 ROUTE_PERMS 同源 —— 两边必须一起改）
-    'POST /api/gitlab/instances/save': 'developer', 'POST /api/gitlab/instances/delete': 'developer',
-    'POST /api/gitlab/instances/test': 'developer', 'POST /api/gitlab/instances/regenerate-secret': 'developer',
-    'POST /api/gitlab/instances/reveal-secret': 'developer', 'GET /api/gitlab/instances/audit': 'owner',
+    // v2.34 安全修复：这几个写接口提到 owner（能改 baseUrl / 触发带凭据的出网请求 = 能让平台
+    // 把实例令牌发到别人的服务器）。只读列表与 Webhook 地址仍对 viewer 开放。
+    'POST /api/gitlab/instances/save': 'owner', 'POST /api/gitlab/instances/delete': 'owner',
+    'POST /api/gitlab/instances/test': 'owner', 'POST /api/gitlab/instances/regenerate-secret': 'owner',
+    'POST /api/gitlab/instances/reveal-secret': 'owner', 'POST /api/gitlab/instances/test-git': 'owner',
+    'GET /api/gitlab/instances/audit': 'owner',
     'POST /api/job/cancel': 'developer', 'POST /api/llm/test': 'developer',
     'POST /api/agent/status': 'developer',
     'POST /api/findings/generate': 'reviewer', 'POST /api/findings/act': 'reviewer',
@@ -11148,7 +11151,9 @@
   //      服务端也按「空串 = 不修改」处理 —— 两边口径必须一致，否则一次改名就把令牌清空。
   //   ③ 只读（viewer）不靠「点了才 403」：所有输入与按钮 disabled + title 写明原因。
   // =========================================================================
-  const GL_INST_RO_TITLE = '需要开发者及以上权限才能修改';
+  // v2.34：写权限收到 owner 后，这里要说明「为什么」。保留原句作为子串 ——
+  // 老口径并没有说错（developer 确实改不了别处），只是本面板更严。
+  const GL_INST_RO_TITLE = '需要所有者（owner）权限才能修改（原为「需要开发者及以上权限才能修改」：GitLab 接入配置决定凭据被发往哪台服务器）';
   const GL_SECRET_MS = 30000;          // 与后端 secrets.SECRET_REVEAL_MS 同值（两处必须一致）
 
   function glCanWrite() { return roleAllows('POST /api/gitlab/instances/save'); }
@@ -11165,6 +11170,29 @@
     if (st.state === 'token_invalid') return '令牌无效或权限不足：请更新访问令牌' + (st.message ? '（' + st.message + '）' : '');
     if (st.state === 'unreachable') return '地址不通：检查 GitLab 地址与网络' + (st.message ? '（' + st.message + '）' : '');
     return '未测试';
+  }
+  // ---------- v2.34：拉代码凭据的展示口径 ----------
+  // 一条铁律：界面**只显示「已配置」**，永不显示密码内容（连掩码都不给 —— 密码长度也是信息）。
+  const GL_GIT_AUTH_LABEL = { apiToken: '复用访问令牌', password: '账号密码', none: '不使用凭据' };
+  function glGitAuthMode(one) {
+    const m = String(((one || {}).gitAuth || {}).mode || 'apiToken');
+    return Object.prototype.hasOwnProperty.call(GL_GIT_AUTH_LABEL, m) ? m : 'none';
+  }
+  function glGitAuthHasSecret(one) { return !!((one || {}).gitAuth || {}).secretConfigured; }
+  function glGitAuthText(one) {
+    const mode = glGitAuthMode(one);
+    if (mode === 'apiToken') return '复用访问令牌（' + (one.tokenConfigured ? '令牌已配置' : '还没有令牌') + '）';
+    if (mode === 'password') {
+      const u = String(((one || {}).gitAuth || {}).username || '');
+      return '账号密码（' + (u ? u + ' · ' : '') + (glGitAuthHasSecret(one) ? '已配置' : '未配置') + '）';
+    }
+    return '不使用凭据（也不会借用宿主机的凭据）';
+  }
+  function glGitAuthModeOptions(one) {
+    const cur = glGitAuthMode(one);
+    return ['apiToken', 'password', 'none'].map(v =>
+      `<option value="${v}"${v === cur ? ' selected' : ''}>${GL_GIT_AUTH_LABEL[v]}${v === 'apiToken' ? '（推荐）' : ''}</option>`
+    ).join('');
   }
   function glInstanceById(id) { return (state.glInstances || []).find(x => x.id === id) || null; }
   function glTeamPresets() { return (state.presets || []).filter(p => p.scope === 'team'); }
@@ -11280,8 +11308,14 @@
   </div>
   <div class="gl-inst-field"><span class="k">地址</span><code class="gl-inst-addr">${esc(one.baseUrl || '')}</code></div>
   <div class="gl-inst-field"><span class="k">令牌</span>
-    <span>${one.tokenConfigured ? '已配置（' + esc(one.tokenMasked || '') + '）' : '未配置'}</span>
+    <span>${one.tokenUnreadable
+      ? '无法解密（主密钥已更换）：请重新填写令牌'
+      : (one.tokenConfigured ? '已配置（' + esc(one.tokenMasked || '') + '）' : '未配置')}</span>
     ${one.tokenUpdatedAt ? `<span class="hint">更新于 ${esc(String(one.tokenUpdatedAt).slice(0, 16).replace('T', ' '))}</span>` : ''}
+  </div>
+  <div class="gl-inst-field"><span class="k">拉代码</span>
+    <span class="gl-inst-gitauth">${esc(glGitAuthText(one))}</span>
+    ${glGitAuthHasSecret(one) ? `<span class="hint">${glGitAuthMode(one) === 'password' ? '密码已配置' : '已保存密码（当前模式未使用）'}${(one.gitAuth || {}).secretUpdatedAt ? '（更新于 ' + esc(String(one.gitAuth.secretUpdatedAt).slice(0, 16).replace('T', ' ')) + '）' : ''}</span>` : ''}
   </div>
   <div class="gl-inst-field"><span class="k">Secret</span>${secretCell}</div>
   <div class="gl-inst-field"><span class="k">组合</span>
@@ -11296,6 +11330,7 @@
   ${expanded ? instanceExpandedHtml(one, readonly) : ''}
   <div class="gl-inst-acts">
     <button class="mini" type="button" data-gl-inst-test="${idq}"${dis}${roTitle}>测试连接</button>
+    <button class="mini" type="button" data-gl-inst-testgit="${idq}" title="拿一个项目的源码地址，用该实例的凭据跑一次 git ls-remote（只读，不改任何东西）"${dis}${roTitle}>测试拉代码</button>
     <button class="mini" type="button" data-gl-inst-copy="${idq}" title="跳到下面的「Webhook 地址生成器」，并按这个实例生成"${dis}${roTitle}>生成 Webhook 地址 ↓</button>
     <button class="mini" type="button" data-gl-inst-expand="${idq}"${dis}${roTitle}>${expanded ? '收起' : '展开编辑'}</button>
     <button class="mini danger" type="button" data-gl-inst-delete="${idq}"${dis}${roTitle}>删除</button>
@@ -11316,12 +11351,21 @@
     <input type="text" data-gl-f="baseUrl" value="${esc(one.baseUrl || '')}" placeholder="http://gitlab.example.com:8929"${dis}${roTitle}>
     <label>访问令牌</label>
     <input type="text" data-gl-f="token" value="" placeholder="留空表示不修改" autocomplete="off"${dis}${roTitle}>
+    <label>拉代码凭据</label>
+    <select data-gl-f="gitAuthMode" title="后台拉代码时用什么身份"${dis}${roTitle}>${glGitAuthModeOptions(one)}</select>
+    <label>GitLab 账号</label>
+    <input type="text" data-gl-f="gitAuthUsername" value="${esc((one.gitAuth || {}).username || '')}" placeholder="例如 root（选「账号密码」时必填）" autocomplete="off"${dis}${roTitle}>
+    <label>GitLab 密码</label>
+    <input type="password" data-gl-f="gitAuthSecret" value="" placeholder="${(one.gitAuth || {}).secretUnreadable ? '原密码无法解密（主密钥已更换），请重填' : '留空表示不修改'}" autocomplete="new-password"${dis}${roTitle}>
     <label>回链基址</label>
     <input type="text" data-gl-f="publicBaseUrl" value="${esc(one.publicBaseUrl || '')}" placeholder="留空则用请求地址（同事浏览器能打开的地址）"${dis}${roTitle}>
   </div>
   <div class="hint">令牌只写不读：界面只显示掩码，留空保存不会改动已有令牌。</div>
+  <div class="hint">拉代码凭据：默认「复用访问令牌」，多数 GitLab 用它就能后台拉代码；只有拉不动时才需要填账号密码。
+    密码只写不读（保存后只显示「已配置」），留空保存不会改动已有密码。</div>
   <div class="gl-inst-edit-acts">
     <button class="mini primary" type="button" data-gl-inst-save="${idq}"${dis}${roTitle}>保存</button>
+    ${glGitAuthHasSecret(one) ? `<button class="mini danger" type="button" data-gl-inst-clearcred="${idq}" title="删除已保存的拉代码密码（不可恢复）"${dis}${roTitle}>清除拉代码密码</button>` : ''}
     <button class="mini" type="button" data-gl-inst-cancel="${idq}"${dis}${roTitle}>取消</button>
     <span class="msg" data-gl-inst-msg="${idq}"></span>
   </div>
@@ -11433,6 +11477,8 @@
       if (d.glInstCancel) { state.glInstanceEditing = ''; renderInstancePanel(); return; }
       if (d.glInstDelete) return deleteInstance(d.glInstDelete);
       if (d.glInstTest) return testInstance(d.glInstTest);
+      if (d.glInstTestgit) return testInstanceGit(d.glInstTestgit);
+      if (d.glInstClearcred) return clearInstanceCredential(d.glInstClearcred);
       if (d.glInstRegen) return confirmRegenerate(d.glInstRegen);
       if (d.glInstReveal) return revealSecretOnce(d.glInstReveal);
       if (d.glInstHidesecret) { clearSecret(); return; }
@@ -11454,6 +11500,8 @@
     // 新增用一个临时空壳卡片（不落盘）：保存成功才有 id
     state.glInstances = (state.glInstances || []).concat([{
       id: '', name: '', baseUrl: '', tokenConfigured: false, tokenMasked: '',
+      // v2.34：默认「复用访问令牌」—— 用户新增实例时什么都不用额外填
+      gitAuth: { mode: 'apiToken', username: '', secretConfigured: false, secretMasked: '', secretUpdatedAt: null },
       secretConfigured: false, secretMasked: '', publicBaseUrl: '',
       autoReview: { preset: '', mode: 'single', explain: true, onActions: ['open', 'update', 'reopen'] },
       presetStatus: { state: 'none', ok: true, name: '', scope: '', issues: [], error: '' },
@@ -11484,6 +11532,19 @@
     //   写错这一行，用户改个名字就会把令牌清空 —— 这是 PRD 6.1 的硬要求。
     const tk = val('token');
     if (tk) body.token = tk;
+    // ★ 拉代码凭据（v2.34）：密码**留空 = 不放进 body**（服务端也按「空串 = 不修改」处理）。
+    //   与令牌同一口径 —— 写错这一行，用户改个模式就会把密码清空。
+    //   trim 只用于账号；密码必须原样提交（首尾空格也是密码的一部分）。
+    const modeEl = card.querySelector('[data-gl-f="gitAuthMode"]');
+    if (modeEl) {
+      const ga = { mode: String(modeEl.value || 'apiToken') };
+      const gu = val('gitAuthUsername');
+      if (gu) ga.username = gu;
+      const secretEl = card.querySelector('[data-gl-f="gitAuthSecret"]');
+      const gs = secretEl ? String(secretEl.value || '') : '';
+      if (gs) ga.secret = gs;
+      body.gitAuth = ga;
+    }
     // 回链基址：空串 = 清空（与令牌相反，这是刻意的两套语义）
     body.publicBaseUrl = (() => {
       const el = card.querySelector('[data-gl-f="publicBaseUrl"]');
@@ -11511,10 +11572,21 @@
       // 按 code 定位到字段（前端不预先弹错，直接显示接口文案 + 高亮对应输入框）
       if (msg) msg.textContent = '';
       const code = (e && (e.code || (e.data && e.data.code))) || '';
-      const target = code === 'INSTANCE_BASEURL_INVALID' ? 'baseUrl'
-        : (code === 'INSTANCE_TOKEN_REQUIRED' ? 'token'
-          : (code === 'INSTANCE_NAME_REQUIRED' ? 'name'
-            : (code === 'INSTANCE_PRESET_NOT_TEAM' || code === 'INSTANCE_PRESET_NOT_FOUND' ? 'preset' : '')));
+      // v2.34：错误码 → 该高亮哪个输入框（新增了三个凭据相关的码）。
+      // 用查找表而不是嵌套三元：以后加字段只加一行，也不会数错括号。
+      const CODE_FIELD = {
+        INSTANCE_BASEURL_INVALID: 'baseUrl',
+        INSTANCE_TOKEN_REQUIRED: 'token',
+        INSTANCE_CREDENTIAL_REBIND_REQUIRED: 'token',
+        INSTANCE_NAME_REQUIRED: 'name',
+        INSTANCE_GIT_USERNAME_REQUIRED: 'gitAuthUsername',
+        INSTANCE_GIT_SECRET_REQUIRED: 'gitAuthSecret',
+        INSTANCE_GIT_SECRET_MODE: 'gitAuthSecret',
+        INSTANCE_BAD_GIT_AUTH_MODE: 'gitAuthMode',
+        INSTANCE_PRESET_NOT_TEAM: 'preset',
+        INSTANCE_PRESET_NOT_FOUND: 'preset'
+      };
+      const target = CODE_FIELD[code] || '';
       if (msg) msg.textContent = (e && e.message) || '保存失败';
       if (target === 'preset') {
         const sel = card.querySelector('[data-gl-inst-preset]');
@@ -11587,6 +11659,48 @@
       const hint = st === 'token_invalid' ? '请更新访问令牌' : (st === 'unreachable' ? '请检查地址与网络' : '');
       toast((e.message || '测试失败') + (hint && !new RegExp(hint.slice(2)).test(e.message || '') ? '（' + hint + '）' : ''));
     }
+  }
+
+  // v2.34：测试「拉代码」（与自动评审复用同一套凭据与目标校验）。
+  // 为什么不让用户填地址：那会把这个按钮变成「带凭据的任意 URL 请求器」。
+  // 这里只让他填**项目 ID**，地址由服务端按实例解析出来。
+  async function testInstanceGit(id) {
+    if (!glCanWrite()) { toast(GL_INST_RO_TITLE); return; }
+    const raw = window.prompt('要测试哪个项目？请输入 GitLab 项目 ID（项目首页或设置页里的数字 ID）。');
+    const pid = String(raw == null ? '' : raw).trim();
+    if (!pid) return;
+    try {
+      const r = await api('/api/gitlab/instances/test-git', { instanceId: id, projectId: pid });
+      toast(String((r && r.message) || '拉代码正常'));
+    } catch (e) {
+      const g = (e && e.data && e.data.git) || {};
+      const apiSide = (e && e.data && e.data.api) || {};
+      // 分别说清「API 通不通」与「git 能不能拉」：用户报障的实例常常是前者通、后者不通
+      const head = apiSide.ok === false ? 'API 侧就没通：' : '拉代码失败：';
+      // 「复用访问令牌」拉不动是最常见的下一步：直接告诉他换成账号密码，别让他自己猜
+      const next = (g.mode === 'apiToken' && apiSide.ok !== false)
+        ? '（这个 GitLab 可能不允许用访问令牌拉代码：请把「拉代码凭据」改成「账号密码」并填写一次密码）'
+        : '';
+      toast(head + String(g.message || (e && e.message) || '未知原因') + next);
+    }
+  }
+
+  // v2.34：清除拉代码密码（显式操作，不可恢复）
+  async function clearInstanceCredential(id) {
+    if (!glCanWrite()) { toast(GL_INST_RO_TITLE); return; }
+    const ok = confirm(
+      '清除这个实例的拉代码密码？\n\n' +
+      '① 已保存的密码立即删除，不可恢复；\n' +
+      '② 凭据方式同时改为「不使用凭据」—— 不会自动改用 API 令牌（那是另一种、更高权限的凭据）；\n' +
+      '③ 之后若后台拉代码需要密码，会失败并提示你补凭据。'
+    );
+    if (!ok) return;
+    try {
+      await api('/api/gitlab/instances/save', { id, clearGitCredential: true });
+      await loadInstances(true);
+      renderInstancePanel();
+      toast('已清除拉代码密码');
+    } catch (e) { toast('清除失败：' + String((e && e.message) || '')); }
   }
 
   // 重新生成 secret：三段确认（旧地址立即失效 / 去 GitLab 换地址 / 过渡期会被拒）

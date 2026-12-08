@@ -20,11 +20,12 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 
-const { validateRepo, isSafeRef, cloneRepo, fetchRepo, ensureLocalBranch, repoNameFromUrl } = require('../core/git');
+const { validateRepo, isSafeRef, cloneRepo, fetchRepo, ensureLocalBranch } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（与 http/api.js 共用）
 const identity = require('../gitlab/identity');                // MR 身份串的唯一真源（P0-9）
+const gitAuthLib = require('../gitlab/gitAuth');               // v2.34：拉代码凭据解析 + 目标同源校验
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
@@ -1331,6 +1332,66 @@ function createTriggerService(deps) {
   // =========================================================================
   // MR 拉源码到本地（triggerExplain / triggerFindings 的 mr 模式共用前置）
   // =========================================================================
+
+  /**
+   * 拉代码凭据解析（v2.34）。
+   * @param {object|null} inst 实例实体（已解密，含 token / gitAuth.secret）
+   * @param {string} gitUrl 从 GitLab API 拿到的克隆地址
+   * @returns {object|null} 认证描述；null = 没有实例信息 → 走老的无认证路径
+   * @throws {Error} 目标不属于该实例 / 凭据缺失或解不开（gitFriendly=true，文案直接给用户）
+   */
+  function resolvePullAuth(inst, gitUrl) {
+    if (!inst) return null;
+    // SSH / scp 形态的地址（`git@host:group/repo.git`）**不走 http 凭据**：
+    // 那种形态下「账号密码」根本没有能用的地方（走的是 SSH key），而且它是 v2.33 以前的
+    // 既有形态（有些内网实例只给 SSH 地址）。一律回到老路径 —— 本次改动不能把这类部署弄挂，
+    // 也不会把凭据发给任何人（ssh 地址上我们一个环境变量都不注入）。
+    if (!/^https?:\/\//i.test(String(gitUrl || '').trim())) return null;
+    const target = gitAuthLib.allowGitTarget(gitUrl, inst.baseUrl);
+    if (!target.ok) throw gitAuthLib.gitAuthIssue(target.code, target.message, 502);
+    const auth = gitAuthLib.authForInstance(inst);
+    // host 交给 helper 做「目的校验」：git 若因任何原因去连别的 host，helper 不会吐出凭据
+    return gitAuthLib.withHost(auth, target.host);
+  }
+
+  /**
+   * MR 缓存目录名：`<instanceId>-<projectId>`（v2.34）。
+   * 以前用 pathWithNamespace（如 `demo/x`）：两个实例上的同名仓库会落到**同一个目录** ——
+   * 后到者直接复用前者的工作区、remote 与对象库，评审会把 A 实例的代码当成 B 实例的代码。
+   * 旧命名的目录一律不自动接管（名字不同 → 各用各的），宁可重下一份也不猜。
+   * @param {string} instanceId
+   * @param {string|number} projectId
+   * @returns {string}
+   */
+  function mrCacheDirName(instanceId, projectId) {
+    const inst = /^gli_[0-9a-f]{8}$/.test(String(instanceId || '')) ? String(instanceId) : 'noinst';
+    const pid = String(projectId == null ? '' : projectId).replace(/[^0-9A-Za-z_-]/g, '_').slice(0, 40) || '0';
+    return inst + '-' + pid;
+  }
+
+  /**
+   * 认证模式下的拉取总超时（毫秒）。
+   * 配置项：`config.gitlab.pullTimeoutSec`（秒）。没配就用 git.js 的默认 120 秒。
+   * 为什么要可配：内网大仓首次 clone 可能要几分钟，而 120 秒对「网络不通」来说是刚好合适。
+   * @returns {number|undefined} undefined = 用默认值
+   */
+  /**
+   * 认证模式下拉取用的显式代理（`config.gitlab.pullProxy`）。
+   * 为什么要这个配置项：认证模式下屏蔽了用户级 gitconfig，只在 `~/.gitconfig` 里配了
+   * `http.proxy` 的部署会失去代理，而报错只会说「网络不可达」。这里给一个显式入口。
+   * 环境变量那条路保持原样（git 自己读，NO_PROXY 也由 git 处理），不重复抄进来。
+   * @returns {string} 空串 = 不下发
+   */
+  function gitPullProxy() {
+    return String((config && config.gitlab && config.gitlab.pullProxy) || '').trim();
+  }
+
+  function gitPullTimeoutMs() {
+    const sec = Number((config && config.gitlab && config.gitlab.pullTimeoutSec) || 0);
+    if (!(sec > 0)) return undefined;
+    return Math.min(Math.floor(sec), 3600) * 1000;
+  }
+
   async function resolveMrRepo(mrInput) {
     const projectId = mrInput && mrInput.projectId;
     const iid = mrInput && mrInput.iid;
@@ -1342,6 +1403,7 @@ function createTriggerService(deps) {
     // 这也是「入队 payload 里的 mr 一定带 instanceId」的唯一来源。
     let gl = gitlab;
     let instanceId = String((mrInput && mrInput.instanceId) || '');
+    let instanceRec = null;
     if (typeof gitlab.resolveForRequest === 'function') {
       const resolved = await gitlab.resolveForRequest(instanceId);
       if (!resolved || !resolved.ok) {
@@ -1349,6 +1411,7 @@ function createTriggerService(deps) {
         return bad((resolved && resolved.status) || 400, body.error || 'GitLab 实例不可用');
       }
       gl = resolved.client;
+      instanceRec = resolved.instance || null;
       instanceId = String((resolved.instance && resolved.instance.id) || instanceId);
     }
     if (!gl || typeof gl.getMRDiff !== 'function') return bad(502, 'GitLab 集成不可用');
@@ -1358,18 +1421,23 @@ function createTriggerService(deps) {
       if (instanceId) mr.instanceId = instanceId;
       const sourceProjectId = mr.sourceProjectId || mr.projectId;
       let gitUrl = '';
-      let name = '';
       if (typeof gl.getProject === 'function') {
         try {
           const proj = await gl.getProject(sourceProjectId);
           gitUrl = proj.httpUrlToRepo || proj.sshUrlToRepo || '';
-          name = proj.pathWithNamespace || repoNameFromUrl(gitUrl) || String(sourceProjectId);
         } catch (e) { /* silent-ok: getProject 失败交给下方统一的人话化 git 错误 */ }
       }
       if (!gitUrl) {
         throw new Error('无法从 GitLab 取到该项目的克隆地址（http_url_to_repo）');
       }
-      const targetDir = path.join(codeDirOf(), name || repoNameFromUrl(gitUrl) || String(sourceProjectId));
+      // v2.34：拉代码凭据 + 目标校验（两件事必须一起做，见 gitlab/gitAuth.js）。
+      //  · 没有实例记录（内嵌/单测形态）→ auth=null → 走老的无认证路径，行为不变；
+      //  · 有实例 → 先校验「这个仓库地址属于这个实例」，再把凭据交给 credential helper。
+      const auth = resolvePullAuth(instanceRec, gitUrl);
+      const proxy = gitPullProxy();
+      // v2.34：缓存目录按「实例 + 项目」隔离（原先只按项目名，两个实例的同名仓库会共用
+      // 目录与 remote —— 那是串代码，不只是串目录）。老命名方式的目录不会被自动接管。
+      const targetDir = path.join(codeDirOf(), mrCacheDirName(instanceId, sourceProjectId));
       // 同一项目（同一 targetDir）的并发 MR 冷启动会同时读到 dirState=='missing' 并都去 clone，
       // 后到者 502。整段「判断 → clone/fetch → 补分支」放进目录级锁里：后到者排队等先到者完成，
       // 再重新 dirState 判断（此时已是 repo，走 fetch）。
@@ -1379,9 +1447,15 @@ function createTriggerService(deps) {
           return bad(409, `本地已有同名非空目录（${targetDir}），不会覆盖；请清理或改用它`);
         }
         if (st === 'missing' || st === 'empty') {
-          await cloneRepo(gitUrl, targetDir, {});
+          await cloneRepo(gitUrl, targetDir, {
+            auth: auth || undefined, proxy, timeoutMs: gitPullTimeoutMs()
+          });
         } else if (st === 'repo') {
-          await fetchRepo(targetDir);
+          if (auth) {
+            await fetchRepo(targetDir, null, { auth, gitUrl, proxy, timeoutMs: gitPullTimeoutMs() });
+          } else {
+            await fetchRepo(targetDir);
+          }
         }
         if (!validateRepo(targetDir)) {
           return bad(502, '拉取源码后无法作为 git 仓库使用：' + targetDir);
@@ -1399,6 +1473,9 @@ function createTriggerService(deps) {
         return { ok: true, repo: targetDir, base: mr.targetBranch, target: mr.sourceBranch, mr };
       });
     } catch (e) {
+      // v2.34：认证路径的错误已经是给人看的整句（分类 + 固定文案，不含 git 原始输出），
+      // 不能再套一层 humanizeGitError —— 那层是给原始 stderr 用的，会把整句再包一遍。
+      if (e && e.gitFriendly && e.message) return bad(e.status || 502, e.message);
       return bad(502, humanizeGitError(e, '克隆/拉取源码'));
     }
   }

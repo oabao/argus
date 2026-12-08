@@ -81,13 +81,23 @@ const ROUTE_PERMS = {
   // v2.23 多 GitLab 实例面板：读实例列表/Webhook 地址 → viewer（只读访客能看见「接了哪几套」）；
   // 增删改 / 试连 / 重置 secret / 显示 secret 都会改变全站自动评审行为或吐出密钥 → developer；
   // 审计记录里是「谁在什么时候看过密钥」→ 只有 owner 能读（PRD 6.8）。
+  //
+  // v2.34 安全修复（漏洞 2）：这几个写接口从 developer **提到 owner**。
+  // 它们能改的东西等于「把平台持有的凭据发到哪里」：
+  //   · save      —— 能改 baseUrl（服务地址）与令牌，等于决定「原令牌被发到哪台服务器」；
+  //   · test      —— 会带着该实例的令牌出网（可以拿来探测内网可达性）；
+  //   · test-git  —— 同上，而且是**带凭据**的 git 请求；
+  //   · regenerate-secret / reveal-secret —— 能重置/取出平台 secret（webhook 验签凭据）。
+  // 一个 developer 若能改地址，就能让「写着 root 令牌的实例」去连自己的服务器 —— 这是提权。
+  // 只读面板（列表 / Webhook 地址 / 角色说明）仍留给 viewer，不影响「只读访客能看见接了哪几套」。
   'GET /api/gitlab/instances': 'viewer',
   'GET /api/gitlab/instances/webhook-url': 'viewer',
-  'POST /api/gitlab/instances/save': 'developer',
-  'POST /api/gitlab/instances/delete': 'developer',
-  'POST /api/gitlab/instances/test': 'developer',
-  'POST /api/gitlab/instances/regenerate-secret': 'developer',
-  'POST /api/gitlab/instances/reveal-secret': 'developer',
+  'POST /api/gitlab/instances/save': 'owner',
+  'POST /api/gitlab/instances/delete': 'owner',
+  'POST /api/gitlab/instances/test': 'owner',
+  'POST /api/gitlab/instances/test-git': 'owner',
+  'POST /api/gitlab/instances/regenerate-secret': 'owner',
+  'POST /api/gitlab/instances/reveal-secret': 'owner',
   'GET /api/gitlab/instances/audit': 'owner',
   // 取消任务：有副作用（会中断正在跑的生成/评审）→ developer
   'POST /api/job/cancel': 'developer',

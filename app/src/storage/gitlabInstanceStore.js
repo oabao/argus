@@ -18,6 +18,8 @@ const crypto = require('crypto');
 const identity = require('../gitlab/identity');
 const secrets = require('../gitlab/secrets');
 const backlink = require('../gitlab/backlink');
+const secretCryptoLib = require('../gitlab/secretCrypto');
+const gitAuth = require('../gitlab/gitAuth');
 
 const COLLECTION = 'gitlabInstance';
 const META_COLLECTION = 'gitlabMeta';
@@ -59,6 +61,22 @@ const ERR = {
   presetNotTeam: () => fail('INSTANCE_PRESET_NOT_TEAM', 400,
     '只能用团队组合：请到「评审组合」里把该组合改为团队可见，或另选一个团队组合'),
   revealTooFast: () => fail('INSTANCE_REVEAL_TOO_FREQUENT', 429, '显示太频繁，请 10 秒后再试'),
+  // v2.34：拉代码凭据（gitAuth）相关 —— 每条都写明「下一步做什么」
+  badGitAuthMode: () => fail('INSTANCE_BAD_GIT_AUTH_MODE', 400,
+    '拉代码凭据方式只能是「复用访问令牌」「账号密码」或「不使用凭据」。'),
+  gitUsernameRequired: () => fail('INSTANCE_GIT_USERNAME_REQUIRED', 400,
+    '选择「账号密码」时必须填 GitLab 账号（用户名），例如 root。'),
+  gitSecretRequired: () => fail('INSTANCE_GIT_SECRET_REQUIRED', 400,
+    '选择「账号密码」时必须填一次密码（保存后只显示「已配置」，不会再显示内容）。' +
+    '如果主密钥换过导致原密码无法解密，同样需要在这里重填。'),
+  gitSecretNeedsPasswordMode: () => fail('INSTANCE_GIT_SECRET_MODE', 400,
+    '要填密码请先把「拉代码凭据」改成「账号密码」：否则这个密码不会被使用。'),
+  gitCredentialRebind: () => fail('INSTANCE_CREDENTIAL_REBIND_REQUIRED', 400,
+    '更换 GitLab 地址后必须重新提供凭据：请在同一次保存里填上访问令牌（使用了密码的还要重填密码，' +
+    '或显式清除拉代码凭据）。原凭据不会被发送到新地址。'),
+  cryptoUnavailable: () => fail('INSTANCE_CRYPTO_UNAVAILABLE', 500,
+    '保存失败：服务端没有可用的主密钥，无法安全保存拉代码密码。' +
+    '请检查数据目录是否可写（会自动生成 gitlab-secrets.key），或配置环境变量 ARGUS_SECRET_KEY 后重试。'),
   saveFailed: (reason) => fail('INSTANCE_SAVE_FAILED', 500,
     `保存失败：配置没有写入磁盘（${reason}）。请检查数据目录权限后重试。`),
   storeFailed: (reason) => fail('INSTANCE_STORE_FAILED', 500, `读取 GitLab 实例失败：${reason}`)
@@ -70,6 +88,17 @@ function str(v) { return String(v == null ? '' : v).trim(); }
 function cleanName(v) {
   const s = String(v == null ? '' : v).replace(CONTROL_CHAR_RE, ' ').replace(/\s+/g, ' ').trim();
   return s.slice(0, NAME_MAX);
+}
+
+const GIT_USERNAME_MAX = 120;
+/**
+ * GitLab 账号归一：**去掉**控制字符（不能变成空格 —— 账号中间不该有空白）、截到上限。
+ * 这个值会被写进 git credential 协议的 `username=` 行，含换行就等于协议注入。
+ * @param {*} v
+ * @returns {string}
+ */
+function cleanGitUsername(v) {
+  return String(v == null ? '' : v).replace(CONTROL_CHAR_RE, '').trim().slice(0, GIT_USERNAME_MAX);
 }
 
 /** GitLab 地址归一：校验协议 + 可解析，去掉尾部斜杠。不合法返回 ''。 */
@@ -111,19 +140,34 @@ function auditId(date) {
 /**
  * 把落盘的任意对象收敛成实例实体的形状（缺字段给默认值，多余字段丢弃）。
  * 老文件 / 手改文件 / 未来字段都能读，读不炸比读得全更重要。
+ *
+ * v2.34：凭据字段有两套形态并存 ——
+ *   · `token` / `gitAuth.secret`：**明文**（老数据；以及没有主密钥时的降级形态）；
+ *   · `tokenEnc` / `gitAuth.secretEnc`：**加密信封**（新数据，见 gitlab/secretCrypto.js）。
+ * 本函数只做「形状收敛」，不解密（纯函数，测试可以直接调）；解密在 store 内部的 hydrate() 里做。
  */
 function shapeRecord(raw) {
   const one = (raw && typeof raw === 'object') ? raw : {};
   const ar = (one.autoReview && typeof one.autoReview === 'object') ? one.autoReview : {};
   const st = (one.status && typeof one.status === 'object') ? one.status : {};
+  const ga = (one.gitAuth && typeof one.gitAuth === 'object') ? one.gitAuth : {};
   const state = STATUS_STATES.includes(str(st.state)) ? str(st.state) : 'untested';
   return {
     id: str(one.id),
     name: cleanName(one.name),
     baseUrl: str(one.baseUrl).replace(/\/+$/, ''),
     token: str(one.token),
+    tokenEnc: (one.tokenEnc && typeof one.tokenEnc === 'object') ? one.tokenEnc : null,
     webhookSecret: str(one.webhookSecret),
     tokenUpdatedAt: one.tokenUpdatedAt || null,
+    // v2.34：拉代码凭据（见 gitlab/gitAuth.js 的三种 mode）
+    gitAuth: {
+      mode: gitAuth.normalizeMode(ga.mode, gitAuth.DEFAULT_GIT_AUTH_MODE),
+      username: cleanGitUsername(ga.username),
+      secret: String(ga.secret == null ? '' : ga.secret),
+      secretEnc: (ga.secretEnc && typeof ga.secretEnc === 'object') ? ga.secretEnc : null,
+      secretUpdatedAt: ga.secretUpdatedAt || null
+    },
     publicBaseUrl: str(one.publicBaseUrl),
     autoReview: {
       preset: str(ar.preset),
@@ -161,11 +205,29 @@ function shapeRecord(raw) {
 }
 
 /**
+ * 组装「凭据加密器」。
+ * 装配方（server.js）会注入一个带主密钥的实例；单测/内嵌形态可以只注入 key 或什么都不给。
+ * 拿不到主密钥时 `available=false`：此时**新密码一律拒绝保存**（见 seal()），
+ * 而历史遗留的明文 token 继续可读（否则升级即挂），启动日志会给一次告警。
+ * @param {object} deps
+ * @param {Function} log
+ * @returns {object} secretCrypto 的实例（available 可能为 false）
+ */
+function makeCryptoBox(deps, log) {
+  const d = deps || {};
+  if (d.crypto && typeof d.crypto.encrypt === 'function' && typeof d.crypto.decrypt === 'function') return d.crypto;
+  const material = d.keyMaterial || null;
+  const key = material ? material.key : d.secretKey;
+  return secretCryptoLib.createSecretCrypto({ key, log });
+}
+
+/**
  * 创建实例存储。
  * @param {object} deps
  *   meta     —— MetadataRepo（put/get/delete/list 都可能返回 Promise）
  *   config   —— 全站配置（只读；gitlab 段仅用于「首次播种」与 publicBaseUrl 回落）
  *   presets  —— 组合存储（presetStore；缺省时退回直接读 presets 集合）
+ *   crypto   —— 凭据加密器（secretCrypto.createSecretCrypto 的实例；缺省则按 secretKey 现建）
  *   now      —— 时钟（测试注入）
  *   log      —— (level, msg) => void（可选；本文件不直接 console）
  */
@@ -186,6 +248,78 @@ function createGitlabInstanceStore(deps) {
   const seed = { tried: false, pendingMarker: false };
   const revealGuard = new Map();   // instanceId -> 上次 reveal 的时间戳
 
+  // ---------- v2.34：凭据的落盘加密（信封加密，见 gitlab/secretCrypto.js） ----------
+  const cryptoBox = makeCryptoBox(d, log);
+  const aadOf = (instanceId, field, baseUrl) => ({ instanceId: str(instanceId), field: str(field), baseUrl: str(baseUrl) });
+
+  /**
+   * 解密一个字段。失败**只返回失败**，绝不返回可用值：
+   * 解不开就是解不开（主密钥换了 / 地址改了 / 密文被挪过），上层据此要求用户重填。
+   * @returns {{ok:boolean, value:string, code:string}}
+   */
+  function openSealed(envelope, field, rec) {
+    if (!envelope) return { ok: false, value: '', code: 'MISSING' };
+    if (!cryptoBox.available) return { ok: false, value: '', code: 'KEY_MISSING' };
+    try {
+      return { ok: true, value: cryptoBox.decrypt(envelope, aadOf(rec.id, field, rec.baseUrl)), code: '' };
+    } catch (e) {
+      log('warn', `实例 ${rec.id} 的 ${field} 解密失败（${(e && e.code) || 'AUTH_FAILED'}）：` + ((e && e.message) || ''));
+      return { ok: false, value: '', code: (e && e.code) || 'AUTH_FAILED' };
+    }
+  }
+
+  /** 落盘对象 → 内存实体（解密凭据；解不开就标 unreadable，不留半真半假的值） */
+  function hydrate(raw) {
+    const rec = shapeRecord(raw);
+    if (rec.tokenEnc) {
+      const r = openSealed(rec.tokenEnc, 'token', rec);
+      rec.token = r.value;
+      if (!r.ok) rec.tokenUnreadable = true;
+    }
+    if (rec.gitAuth.secretEnc) {
+      const r = openSealed(rec.gitAuth.secretEnc, 'gitAuth.secret', rec);
+      rec.gitAuth.secret = r.value;
+      if (!r.ok) rec.gitAuth.secretUnreadable = true;
+    }
+    return rec;
+  }
+
+  /**
+   * 内存实体 → 落盘对象（加密凭据，**明文不落盘**）。
+   *
+   * 两条刻意的保守行为：
+   *   ① 加密后立刻解密自检：解不开就抛错，**不删明文、不写盘** —— 否则会留下一条谁也读不出来的凭据。
+   *   ② 没有主密钥时：历史遗留的 token 明文继续按老样子落盘（升级不能挂），
+   *      但 `gitAuth.secret`（用户口令）**拒绝落盘** —— 新功能绝不退回明文。
+   * @param {object} record
+   * @returns {object} 可直接 meta.put 的对象
+   * @throws {Error} INSTANCE_CRYPTO_UNAVAILABLE（要存密码但没有主密钥）
+   */
+  function seal(record) {
+    const out = shapeRecord(record);
+    // ① API 令牌
+    if (out.token) {
+      if (cryptoBox.available) {
+        const enc = cryptoBox.encrypt(out.token, aadOf(out.id, 'token', out.baseUrl));
+        cryptoBox.decrypt(enc, aadOf(out.id, 'token', out.baseUrl));   // 自检
+        out.tokenEnc = enc;
+        out.token = '';
+      } else {
+        out.tokenEnc = null;   // 无主密钥：保持 v2.33 的老行为（明文），启动时已告警
+      }
+    }
+    // ② 拉代码密码（新增字段：绝不接受明文落盘）
+    const ga = out.gitAuth;
+    if (ga.secret) {
+      if (!cryptoBox.available) throw ERR.cryptoUnavailable();
+      const enc = cryptoBox.encrypt(ga.secret, aadOf(out.id, 'gitAuth.secret', out.baseUrl));
+      cryptoBox.decrypt(enc, aadOf(out.id, 'gitAuth.secret', out.baseUrl));   // 自检
+      ga.secretEnc = enc;
+      ga.secret = '';
+    }
+    return out;
+  }
+
   // ---------- 底层读 ----------
   async function rawList() {
     const rows = await meta.list(COLLECTION);
@@ -193,7 +327,7 @@ function createGitlabInstanceStore(deps) {
   }
   function refreshCache(rows) {
     const list = (Array.isArray(rows) ? rows : [])
-      .map(shapeRecord)
+      .map(hydrate)                       // v2.34：读的时候把凭据解密（解不开标 unreadable，不猜）
       .filter(rec => identity.isValidInstanceId(rec.id));
     // A-4：name 升序；同名时按 createdAt 升序（不引入排序字段）
     list.sort((a, b) => {
@@ -282,7 +416,7 @@ function createGitlabInstanceStore(deps) {
         createdBy: 'config-import',
         rev: 1
       });
-      await meta.put(COLLECTION, record);
+      await meta.put(COLLECTION, seal(record));
       try {
         await writeMarker(record.id);
       } catch (e) {
@@ -313,9 +447,52 @@ function createGitlabInstanceStore(deps) {
   }
 
   // ---------- 读 ----------
-  /** 预热：播种 + 刷新缓存。server.js 在 listen 回调里 await 一次；重复调用零成本。 */
+  /**
+   * v2.34：把历史遗留的**明文**凭据迁移成密文（一次性、逐个实例、先验证后删明文）。
+   *
+   * 为什么必须在启动时做而不是「下次保存时顺手做」：自动评审是后台跑起来的，
+   * 用户可能几个月不打开面板 —— 明文就这么一直躺在磁盘上。
+   * 失败只跳过这一条（不能让一个坏记录卡住整个启动），下次启动还会再试。
+   * @returns {Promise<{migrated:number, pending:number}>}
+   */
+  async function migrateAtRest() {
+    if (!cryptoBox.available) {
+      const rows = await rawList().catch(() => []);
+      const pending = (Array.isArray(rows) ? rows : []).filter(r => r && (r.token || (r.gitAuth && r.gitAuth.secret))).length;
+      if (pending) {
+        log('warn', `有 ${pending} 个 GitLab 实例的凭据仍是明文（没有可用的主密钥）：请检查数据目录可写性，或配置 ARGUS_SECRET_KEY`);
+      }
+      return { migrated: 0, pending };
+    }
+    let migrated = 0;
+    let pending = 0;
+    let rows = [];
+    try { rows = await rawList(); } catch (e) { return { migrated: 0, pending: 0 }; }
+    for (const raw of (Array.isArray(rows) ? rows : [])) {
+      if (!raw || typeof raw !== 'object') continue;
+      const hasPlainToken = !!str(raw.token) && !raw.tokenEnc;
+      const hasPlainSecret = !!(raw.gitAuth && str(raw.gitAuth.secret)) && !(raw.gitAuth && raw.gitAuth.secretEnc);
+      if (!hasPlainToken && !hasPlainSecret) continue;
+      pending++;
+      try {
+        const rec = hydrate(raw);                 // 先解出内存实体（含明文）
+        const sealed = seal(rec);                 // 加密 + 自检（解不开会抛，绝不写一条坏密文）
+        if (str(sealed.token) || (sealed.gitAuth && str(sealed.gitAuth.secret))) throw new Error('加密后仍留有明文字段');
+        await meta.put(COLLECTION, sealed);       // 只有上面全部成功，明文才离开磁盘
+        migrated++;
+        pending--;
+      } catch (e) {
+        log('warn', `实例 ${raw.id || '（无 id）'} 的凭据明文迁移失败（保持原样，下次启动重试）：` + (e && e.message));
+      }
+    }
+    if (migrated) log('info', `已把 ${migrated} 个 GitLab 实例的凭据从明文迁移为密文`);
+    return { migrated, pending };
+  }
+
+  /** 预热：播种 + 明文凭据迁移 + 刷新缓存。server.js 在 listen 回调里 await 一次；重复调用零成本。 */
   async function warmup() {
     await ensureSeeded();
+    try { await migrateAtRest(); } catch (e) { log('warn', '凭据明文迁移失败（不影响启动）：' + (e && e.message)); }
     try { return refreshCache(await rawList()); }
     catch (e) { log('warn', '读取 GitLab 实例失败：' + (e && e.message)); return cache.records; }
   }
@@ -341,7 +518,7 @@ function createGitlabInstanceStore(deps) {
     await ensureSeeded();
     const raw = await meta.get(COLLECTION, key);
     if (!raw || typeof raw !== 'object') return null;
-    const rec = shapeRecord(raw);
+    const rec = hydrate(raw);
     return identity.isValidInstanceId(rec.id) ? rec : null;
   }
 
@@ -351,7 +528,7 @@ function createGitlabInstanceStore(deps) {
     if (!identity.isValidInstanceId(key)) return null;
     try {
       const raw = meta.get(COLLECTION, key);
-      if (raw && typeof raw === 'object') return shapeRecord(raw);
+      if (raw && typeof raw === 'object') return hydrate(raw);
       if (raw === null) return cache.byId.get(key) || null;   // 同步实现返回 null = 真的没有
     } catch (e) { /* silent-ok: 同步读失败退回缓存，宁可用旧值也不要让判定抛错 */ }
     return cache.byId.get(key) || null;
@@ -466,6 +643,19 @@ function createGitlabInstanceStore(deps) {
       tokenMasked: secrets.mask(rec.token),
       tokenConfigured: !!rec.token,
       tokenUpdatedAt: rec.tokenUpdatedAt || null,
+      // v2.34：密文解不开（主密钥换了 / 库被拷到别的机器）时如实说，而不是显示「未配置」
+      // 让用户以为「我没配过」。值本身依然不出现。
+      tokenUnreadable: !!rec.tokenUnreadable,
+      // v2.34：拉代码凭据 —— 只给 mode / 账号 / 「已配置」+ 固定掩码。
+      // **永不回显**密码：面板只显示「已配置」与更新时间（用户自己也不该能把它复制走）。
+      gitAuth: {
+        mode: rec.gitAuth.mode,
+        username: rec.gitAuth.username,
+        secretConfigured: !!rec.gitAuth.secret,
+        secretMasked: rec.gitAuth.secret ? '******' : '',
+        secretUpdatedAt: rec.gitAuth.secretUpdatedAt || null,
+        secretUnreadable: !!rec.gitAuth.secretUnreadable
+      },
       secretMasked: secrets.mask(rec.webhookSecret),
       secretConfigured: !!rec.webhookSecret,
       publicBaseUrl: rec.publicBaseUrl,
@@ -599,6 +789,73 @@ function createGitlabInstanceStore(deps) {
     }
     if (!token) throw ERR.tokenRequired();
 
+    // ③b v2.34：拉代码凭据（gitAuth）
+    //     语义与 token 一致：**缺省 / 空串 = 不修改**（改个名字不能把密码洗掉）。
+    //     清除必须显式 `clearGitCredential: true` —— 只有用户明确要求才销毁凭据。
+    //     三种 mode 见 gitlab/gitAuth.js：apiToken（复用令牌，默认）/ password（账号密码）/ none。
+    const gaIn = (src.gitAuth && typeof src.gitAuth === 'object') ? src.gitAuth : null;
+    const gaPrev = prev ? prev.gitAuth : {
+      mode: gitAuth.DEFAULT_GIT_AUTH_MODE, username: '', secret: '', secretEnc: null, secretUpdatedAt: null
+    };
+    const gaHas = (k) => !!(gaIn && Object.prototype.hasOwnProperty.call(gaIn, k));
+    const clearCred = src.clearGitCredential === true || str(src.clearGitCredential) === 'true';
+
+    let gaMode = gaPrev.mode;
+    if (gaHas('mode')) {
+      const m = str(gaIn.mode);
+      if (!gitAuth.GIT_AUTH_MODES.includes(m)) throw ERR.badGitAuthMode();
+      gaMode = m;
+    }
+    let gaUsername = gaPrev.username;
+    if (gaHas('username')) gaUsername = cleanGitUsername(gaIn.username);
+    let gaSecret = gaPrev.secret;              // 明文只在内存里流转，落盘前由 seal() 加密
+    let gaSecretUpdatedAt = gaPrev.secretUpdatedAt;
+    const newSecret = gaHas('secret') ? String(gaIn.secret == null ? '' : gaIn.secret) : '';
+
+    if (clearCred) {
+      gaSecret = '';
+      gaSecretUpdatedAt = null;
+      // ★ 清除后**不许**自动回退到 API 令牌：那是更高权限的凭据。
+      //   除非用户在同一次请求里显式指定了 mode，否则落到 none（什么都不发）。
+      if (!gaHas('mode')) gaMode = 'none';
+    } else if (newSecret) {
+      // 填了密码却选了「复用令牌」= 这个密码根本不会被使用，明确拒绝而不是静默存下来
+      if (gaMode !== 'password') throw ERR.gitSecretNeedsPasswordMode();
+      gaSecret = newSecret;
+      gaSecretUpdatedAt = at;
+    }
+    if (gaMode === 'password') {
+      if (!gaUsername) throw ERR.gitUsernameRequired();
+      // 新增时必须给一次密码；修改时「留空 = 用原来那个」
+      if (!gaSecret) throw ERR.gitSecretRequired();
+    } else if (gaMode === 'apiToken') {
+      // 令牌拉代码的固定用户名（GitLab 官方口径）。这里写死，避免用户填一个不生效的值
+      gaUsername = gitAuth.API_TOKEN_USERNAME;
+    } else {
+      gaUsername = '';
+    }
+    // 旧密码解不开（主密钥换过）时 secret 为空，但信封要原样带走 —— 否则一次「改名字」
+    // 就把这条再也解不开的密文删了，用户彻底失去「换回旧主密钥还能用」的可能。
+    const keepSecretEnc = (!clearCred && !gaSecret && prev && prev.gitAuth) ? prev.gitAuth.secretEnc : null;
+
+    // ③c v2.34：**换地址 = 换服务器，原凭据一律不能继续用**。
+    // 这是用户拍板要修的漏洞：开发者改一下 baseUrl 就能把实例原来的令牌
+    // 发到自己的服务器上（令牌是原样保留的）。
+    // 两层防护：
+    //   ① 密文的 AAD 绑定了规范化地址 → 地址一变，旧密文根本解不开（底层兜底）；
+    //   ② 这里再做显式拦截，给出一句「你要做什么」的话，而不是让用户看到「令牌未配置」发懵。
+    // 为什么选「拒绝并要求同次重填」而不是「默默清空凭据」：清空会让实例在用户不知情时
+    // 失去自动评审能力（后台静默失败）；拒绝则一定会被看见。
+    const urlChanged = !isNew && prev.baseUrl !== baseUrl;
+    if (urlChanged) {
+      const tokenRetyped = !!(src.token !== undefined && src.token !== null && str(src.token));
+      // 连「解不开的旧密文」也算「有凭据」：地址一变它同样不可用，必须让用户显式处理，
+      // 而不是留一条谁也读不出来的信封跟着换地址走。
+      const hadSecret = !!(prev && prev.gitAuth && (prev.gitAuth.secret || prev.gitAuth.secretEnc));
+      const secretResolved = !hadSecret || !!newSecret || clearCred;
+      if (!tokenRetyped || !secretResolved) throw ERR.gitCredentialRebind();
+    }
+
     // ④ webhookSecret：同 token —— 空串不修改；新增时服务端生成
     let webhookSecret = prev ? prev.webhookSecret : '';
     if (src.webhookSecret !== undefined && src.webhookSecret !== null && str(src.webhookSecret)) {
@@ -669,6 +926,13 @@ function createGitlabInstanceStore(deps) {
     const record = shapeRecord({
       id: isNew ? await freshId(await rawList()) : prev.id,
       name, baseUrl, token, webhookSecret, tokenUpdatedAt, publicBaseUrl,
+      gitAuth: {
+        mode: gaMode,
+        username: gaUsername,
+        secret: gaSecret,
+        secretEnc: keepSecretEnc,
+        secretUpdatedAt: gaSecretUpdatedAt
+      },
       autoReview: { preset: presetId, mode, explain, onActions },
       presetInvalid,
       enabled,
@@ -709,8 +973,9 @@ function createGitlabInstanceStore(deps) {
     }
 
     try {
-      await meta.put(COLLECTION, record);
+      await meta.put(COLLECTION, seal(record));
     } catch (e) {
+      if (e && e.status && e.code) throw e;      // 已是给人看的整句（例如没有主密钥）
       // F1：绝不出现「保存成功」（P0-13）
       throw ERR.saveFailed((e && e.message) || '未知原因');
     }
@@ -740,8 +1005,11 @@ function createGitlabInstanceStore(deps) {
     const record = Object.assign({}, prev, {
       webhookSecret: secrets.newSecret(), updatedAt: clock(), rev: prev.rev + 1
     });
-    try { await meta.put(COLLECTION, record); }
-    catch (e) { throw ERR.saveFailed((e && e.message) || '未知原因'); }
+    try { await meta.put(COLLECTION, seal(record)); }
+    catch (e) {
+      if (e && e.status && e.code) throw e;
+      throw ERR.saveFailed((e && e.message) || '未知原因');
+    }
     try { refreshCache(await rawList()); } catch (e) { /* silent-ok: 缓存刷新失败下次读会重建 */ }
     return shapeRecord(record);
   }
@@ -797,7 +1065,7 @@ function createGitlabInstanceStore(deps) {
       updatedAt: clock(), rev: rec.rev + 1
     });
     try {
-      await meta.put(COLLECTION, record);
+      await meta.put(COLLECTION, seal(record));
       refreshCache(await rawList());
     } catch (e) {
       log('warn', `实例 ${key} 状态写入失败：` + (e && e.message));
@@ -835,5 +1103,5 @@ module.exports = {
   createGitlabInstanceStore,
   COLLECTION, META_COLLECTION, CONFIG_IMPORT_ID, AUDIT_COLLECTION,
   NAME_MAX, ON_ACTIONS, MODES, STATUS_STATES,
-  shapeRecord, cleanName, cleanBaseUrl, cleanOnActions
+  shapeRecord, cleanName, cleanBaseUrl, cleanOnActions, cleanGitUsername
 };
