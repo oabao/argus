@@ -76,12 +76,15 @@ function hasInstancePreset(src) {
   return /genPresetSelect/.test(w) && /instanceId/.test(w) &&
     /autoReview[\s\S]{0,40}preset/.test(w);
 }
-// 接线判据（研究复核后的口径）：实例已删 / 无 preset → 从 meta.runs[] 里挑
-// `via === 'webhook'` 且时间最早一条的 runConfig.preset.id；runs[] 无 webhook 条目 → 现有 UI 默认。
-// 注意 meta.runConfig 每次入队都会被覆盖，是「最后一次 run」，**不是**创建那次自动评审。
+// 接线判据（研究复核后的口径）：实例已删 / 无 preset → 回落产物最早的 webhook 运行记录，
+// 即从 meta.runs[] 里挑 runConfig.via === 'webhook' 且 at 时间最早一条的 runConfig.preset.id
+// （每条历史是 { jobId, at, kind, runConfig }，via 在 runConfig 里；取出的组合同样校验 team/存在/无 issues）；
+// runs[] 无 webhook 条目 → 回退现有 pickPresetFallback()（现有 UI 默认）。
+// `runConfig.preset.id` 允许作为「历史条目里的字段」出现，但**必须**在 genPresetSelect 窗口里
+// 同时出现 runs / meta.runs 才算数：单独读 meta.runConfig 是旧行为（每次入队被覆盖的最后一次 run）。
 function hasRunsHistoryWiring(src) {
   const w = windowOf(src, 'genPresetSelect');
-  return /\bruns\b/.test(w) && /webhook/.test(w) && /preset/.test(w);
+  return /(?:meta\.)?\bruns\b/.test(w) && /webhook/.test(w) && /preset/.test(w);
 }
 // 旧行为：直接读最后一次 run 的 meta.runConfig，不查 runs[] 历史
 function usesLastRunAsFallback(src) {
@@ -231,37 +234,64 @@ const MERGED_B = MRBG.assembleBackground(BG_B, USER_EXTRA);
 
 const INST_A = { id: 'gli_aaaa1111', autoReview: { preset: 'ps_team_strict' } };
 const INST_B = { id: 'gli_bbbb2222', autoReview: { preset: 'ps_light' } };
-const STORE_A = {
-  mr: { instanceId: INST_A.id, background: BG_A, description: '给订单表加按租户 TTL 清理' },
-  meta: { runConfig: { preset: { id: 'ps_history_a' } } }
-};
-const STORE_B = {
-  mr: { instanceId: INST_B.id, background: BG_B, description: '报表服务按周归档' },
-  meta: { runConfig: { preset: { id: 'ps_history_b' } } }
-};
 
-// ---- 研究复核后的回退口径夹具 ----
-// trigger.js 每次入队都覆盖 store.meta.runConfig（最后一次 run），meta.runs[] 才保留历史。
-// 故「实例已删」要取 runs[] 里 via==='webhook' 且时间最早的一条；runs[] 无 webhook → 现有 UI 默认。
+// ---- 研究复核后的回退口径夹具（按 trigger.js 真实结构造） ----
+// :514 每次入队覆盖 store.meta.runConfig（最后一次 run）；:515-517 meta.runs[] 才是历史，cap 20，
+// 每条是 { jobId, at, kind, runConfig }；:466 `via: o.via || 'ui'` 在 runConfig.via；
+// :496-502 runConfig.preset = { id, name, scope }。
+// 故「实例已删」只能查 meta.runs[]，按 runConfig.via==='webhook' 且 at 最早挑一条的 runConfig.preset.id。
 const UI_DEFAULT_PRESET = 'ps_ui_default';
 const DESC_A = '给订单表加按租户 TTL 清理：到期自动清理，不影响在线查询。';
 const DRAFT = '草稿：这次只看分页越界';
+
+/** 造一条真实形状的历史记录：via 在 runConfig 里，而不是条目顶层。 */
+function runEntry(jobId, at, via, presetId) {
+  return {
+    jobId, at, kind: 'explain',
+    runConfig: { via, preset: { id: presetId, name: '组合 ' + presetId, scope: 'team' } }
+  };
+}
+
+// 故意让 meta.runConfig 是「后来一次手动 run」的组合，runs[0] 是最早的 webhook 组合，两者 id 不同。
+const STORE_A = {
+  mr: { instanceId: INST_A.id, background: BG_A, description: '给订单表加按租户 TTL 清理' },
+  meta: {
+    runConfig: { via: 'api', preset: { id: 'ps_last_manual_a', name: '最后一次手动 run', scope: 'team' } },
+    runs: [
+      runEntry('j-a1', '2026-01-01T08:00:00.000Z', 'webhook', 'ps_create_webhook_a'),
+      runEntry('j-a2', '2026-01-04T08:00:00.000Z', 'webhook', 'ps_later_webhook_a'),
+      runEntry('j-a3', '2026-01-06T08:00:00.000Z', 'api', 'ps_last_manual_a')
+    ]
+  }
+};
+const STORE_B = {
+  mr: { instanceId: INST_B.id, background: BG_B, description: '报表服务按周归档' },
+  meta: {
+    runConfig: { via: 'ui', preset: { id: 'ps_last_manual_b', name: '最后一次手动 run', scope: 'team' } },
+    runs: [
+      runEntry('j-b1', '2026-01-01T08:00:00.000Z', 'webhook', 'ps_create_webhook_b'),
+      runEntry('j-b2', '2026-01-04T08:00:00.000Z', 'webhook', 'ps_later_webhook_b'),
+      runEntry('j-b3', '2026-01-06T08:00:00.000Z', 'ui', 'ps_last_manual_b')
+    ]
+  }
+};
+// 历史故意乱序：较晚的 webhook 排在数组前面，必须按 at 排序才能取到创建那次。
 const STORE_DELETED = {
   mr: { instanceId: 'gli_gone', background: BG_A, description: DESC_A },
   meta: {
-    runConfig: { preset: { id: 'ps_last_run_manual' } },   // 最后一次 run（手动轮），绝不能拿来当默认值
+    runConfig: { via: 'api', preset: { id: 'ps_last_run_manual', name: '最后一次手动 run', scope: 'team' } },
     runs: [
-      { via: 'webhook', at: '2026-01-05T08:00:00.000Z', runConfig: { preset: { id: 'ps_later_webhook' } } },
-      { via: 'webhook', at: '2026-01-01T08:00:00.000Z', runConfig: { preset: { id: 'ps_create_webhook' } } },
-      { via: 'api', at: '2026-01-06T08:00:00.000Z', runConfig: { preset: { id: 'ps_manual_run' } } }
+      runEntry('j-d2', '2026-01-05T08:00:00.000Z', 'webhook', 'ps_later_webhook'),
+      runEntry('j-d1', '2026-01-01T08:00:00.000Z', 'webhook', 'ps_create_webhook'),
+      runEntry('j-d3', '2026-01-06T08:00:00.000Z', 'api', 'ps_manual_run')
     ]
   }
 };
 const STORE_NO_WEBHOOK = {
   mr: { instanceId: 'gli_gone', background: '', description: DESC_A },
   meta: {
-    runConfig: { preset: { id: 'ps_last_run' } },
-    runs: [{ via: 'api', at: '2026-01-06T08:00:00.000Z', runConfig: { preset: { id: 'ps_api' } } }]
+    runConfig: { via: 'ui', preset: { id: 'ps_last_run', name: '最后一次 run', scope: 'team' } },
+    runs: [runEntry('j-n1', '2026-01-06T08:00:00.000Z', 'api', 'ps_api')]
   }
 };
 // poolEmpty 产物：MR 描述原文**有**，缺的只是提炼结果 store.mr.background 与配置快照 meta.runConfig
@@ -270,10 +300,14 @@ const POOL_EMPTY_STATE = {
   meta: {}
 };
 
-/** 用户期望：实例已删时按「最早一次 webhook 自动评审」的组合回落，没有 webhook 记录才用 UI 默认。 */
+/** 触发来源优先读真实结构 runConfig.via；兼容条目顶层 via 的老写法。 */
+function viaOf(run) {
+  return (run && ((run.runConfig && run.runConfig.via) || run.via)) || '';
+}
+/** 用户期望：实例已删时按「最早一次 webhook 运行记录」的组合回落，没有 webhook 记录才用 UI 默认。 */
 function expectedFallbackPreset(store) {
   const runs = (store && store.meta && Array.isArray(store.meta.runs)) ? store.meta.runs.slice() : [];
-  const hooks = runs.filter(r => r && r.via === 'webhook')
+  const hooks = runs.filter(r => viaOf(r) === 'webhook')
     .sort((a, b) => String(a.at || a.time || '').localeCompare(String(b.at || b.time || '')));
   if (!hooks.length) return UI_DEFAULT_PRESET;
   const rc = hooks[0].runConfig || {};
@@ -493,11 +527,21 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     assert.ok(hasMrGate(APP_JS), 'MR 特例要被 state.mr 门槛包住，单实例/本地仓库都不被误伤');
   });
 
-  await okAsync('A5 实例已删除 / 没配 preset → 取 meta.runs[] 中最早一次 webhook 运行的组合', async () => {
+  await okAsync('A5 实例已删除 / 没配 preset → 取 meta.runs[] 中最早一次 webhook 运行记录的组合', async () => {
     assert.ok(hasRunsHistoryWiring(APP_JS),
       '实例已删时要查运行历史 runs[]，不是读被每次入队覆盖的 meta.runConfig');
+    // 两份常规产物：runs[0] 是最早的 webhook 组合，meta.runConfig 是后来一次手动 run，两者 id 不同。
+    assert.strictEqual(expectedFallbackPreset(STORE_A), 'ps_create_webhook_a',
+      'A 产物应取 runs[0] 的 webhook 组合');
+    assert.strictEqual(expectedFallbackPreset(STORE_B), 'ps_create_webhook_b',
+      'B 产物应取 runs[0] 的 webhook 组合');
+    assert.notStrictEqual(expectedFallbackPreset(STORE_A), STORE_A.meta.runConfig.preset.id,
+      '不能误用最后一次 run 的组合');
+    assert.notStrictEqual(expectedFallbackPreset(STORE_B), STORE_B.meta.runConfig.preset.id,
+      '不能误用最后一次 run 的组合');
+    // 历史乱序的那份：必须按时间取最早一条 webhook，而不是数组第一项。
     assert.strictEqual(expectedFallbackPreset(STORE_DELETED), 'ps_create_webhook',
-      '要按「via=webhook 且时间最早」挑，而不是 runs[0] 或最后一次 run');
+      '要按「runConfig.via=webhook 且 at 最早」挑，而不是 runs[0] 或最后一次 run');
     assert.notStrictEqual(expectedFallbackPreset(STORE_DELETED), 'ps_later_webhook',
       '后来那次 webhook 也不能顶掉创建那次');
   });
@@ -519,6 +563,17 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
       '最后一次 run 的组合必须与用户期望不同，这条反向断言才有牙');
     assert.ok(hasRunsHistoryWiring(APP_JS), '实现要按 runs[] 历史找，不能图省事读 meta.runConfig');
     assert.ok(!usesLastRunAsFallback(APP_JS), '不能退化成「只看 meta.runConfig、不查 runs[]」');
+  });
+
+  await okAsync('A9b 【反向断言】两份 MR 产物都不得误用最后一次 run 的组合', async () => {
+    for (const [tag, store] of [['A', STORE_A], ['B', STORE_B]]) {
+      const lastRun = store.meta.runConfig.preset.id;
+      const wanted = expectedFallbackPreset(store);
+      assert.notStrictEqual(lastRun, wanted,
+        tag + '：最后一次 run 的组合必须与创建那次 webhook 不同，否则这条反向断言没牙');
+      assert.strictEqual(wanted, store.meta.runs[0].runConfig.preset.id,
+        tag + '：默认组合应取 runs[0] 的最早 webhook 运行记录');
+    }
   });
 
   await okAsync('A7 用户手动改组合下拉 → 以用户当前选中的为准（默认值不覆盖）', async () => {
@@ -639,10 +694,13 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     assert.ok(!hasInstancePreset(reverted), '还原成旧行为后判据必须为假');
   });
 
-  await okAsync('E2 反向：去掉 runs[] 历史回落 → A5 的判据不成立（A5 会红）', async () => {
+  await okAsync('E2 反向：去掉 meta.runs[] 回落接线 → A5 的判据不成立（去掉回落接线必红）', async () => {
     const reverted = APP_JS.replace(/\bruns\b/g, 'legacyNoHistory');
     assert.ok(hasRunsHistoryWiring(APP_JS), '前置：修复版判据为真');
     assert.ok(!hasRunsHistoryWiring(reverted), '实例已删时不查运行历史 = 旧行为');
+    // 只留 runConfig.preset.id、不留 runs/meta.runs 也不算数（那正是「读最后一次 run」的旧写法）。
+    const onlyRunConfig = APP_JS.replace(/\bruns\b/g, 'legacyNoHistory').replace(/meta\.runs/g, 'meta.legacyNoHistory');
+    assert.ok(!hasRunsHistoryWiring(onlyRunConfig), '单独出现 runConfig.preset.id 不能算回落接线');
   });
 
   await okAsync('E6 反向：提交时改读「打开窗时冻结的默认值」→ A7 的判据不成立（A7 会红）', async () => {
@@ -687,12 +745,16 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     assert.ok(finalIntent(BG_A, REWRITE).includes(REWRITE), '修复版要一字不少地保留用户新写的意图');
   });
 
-  await okAsync('E8 反向：实例已删除时改读 meta.runConfig（最后一次 run）→ A5 / A9 判据不成立（会红）', async () => {
+  await okAsync('E8 反向：实例已删除时改读 meta.runConfig（最后一次 run）→ A5 / A9 / A9b 判据不成立（会红）', async () => {
     const oldBehavior = STORE_DELETED.meta.runConfig.preset.id;
     const expected = expectedFallbackPreset(STORE_DELETED);
     assert.strictEqual(oldBehavior, 'ps_last_run_manual');
     assert.notStrictEqual(oldBehavior, expected,
       '旧行为给出的组合必须和用户期望不同，A5/A9 才能在旧实现下变红');
+    for (const [tag, store] of [['A', STORE_A], ['B', STORE_B]]) {
+      assert.notStrictEqual(store.meta.runConfig.preset.id, expectedFallbackPreset(store),
+        tag + '：误用最后一次 run 的组合时 A9b 必须红');
+    }
     assert.ok(hasRunsHistoryWiring(APP_JS), '前置：修复版接线判据为真');
     assert.ok(!usesLastRunAsFallback(APP_JS), '修复版不能是「只看 meta.runConfig、不查 runs[]」');
   });
