@@ -158,15 +158,29 @@
   // ---------- 基础 ----------
   // v2.6.30：所有请求统一带 120s 超时（AbortController）。/api/job 轮询本身是 1.2s 一次的短请求，
   // 走同一超时不会被误伤；超时 / 断网错误翻译成用户可理解、可行动的中文文案。
+  //
+  // v2.34.1（用户报障：「明明配置里有超时时间，为什么复核这里还有 120s 超时」）：
+  //   120s 只是**普通请求**的默认值。长任务（同步等本地 agent / 模型出结果）必须按设置里配的值放宽，
+  //   否则设置里写着「Agent 执行超时 3600 秒」，前端却会在第 120 秒先掐断，用户看到的就是假超时。
+  //   两种错误解法都要避免：
+  //     ① 直接把 API_TIMEOUT_MS 调大 —— 所有请求一起变迟钝，而且设置里配 3600 时依旧对不上；
+  //     ② 在前端另写死一个大数字 —— 同一个语义出现两个来源，改设置不生效，下次还会报同样的障。
+  //   所以 api() 加了**可选的第三个参数 timeoutMs**：不传 = 沿用 120s（既有调用一字不改），
+  //   传了 = 这次请求用它。长任务的取值由 longTaskTimeoutMs() 从设置里算（见下方定义）。
   const API_TIMEOUT_MS = 120000;
   // v2.7.0：401 后原动作重放 —— 团队模式下会话过期时，用户点「生成 / 归档 / 评论」会先被 401 打回，
   // 登录成功后原来的动作要能自动再跑一次，否则用户得自己回忆刚才点了什么。
   let pendingReplay = null;                     // { pathname, opts }
   const AUTH_PATHS = new Set(['/api/auth/login', '/api/auth/register', '/api/auth/logout', '/api/auth/me']);
 
-  async function api(pathname, opts) {
+  // timeoutMs 可选：不传 = API_TIMEOUT_MS（与 v2.6.30 行为完全一致）。
+  async function api(pathname, opts, timeoutMs) {
+    // limit 只用于「这次请求」的超时：非法值（undefined / 0 / 负数 / NaN / 字符串）一律回落默认值，
+    // 这样既有两参调用不会因为多写一个 null 就变成「永不超时」。
+    const wantLimit = Number(timeoutMs);
+    const limit = Number.isFinite(wantLimit) && wantLimit > 0 ? wantLimit : API_TIMEOUT_MS;
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), limit);
     let res;
     let data;
     try {
@@ -180,8 +194,11 @@
     } catch (e) {
       // 网络层错误统一翻译：浏览器原生的 "Failed to fetch" 对用户没有信息量
       if (e && e.name === 'AbortError') {
-        const err = new Error('请求超时（120 秒）未响应');
+        // 文案必须与**这次实际用的上限**一致：以前写死「120 秒」，长任务放宽到 600 秒后
+        // 超时了却仍报「120 秒」，用户会以为「我配的 600 没生效」（v2.34.1 用户报障的同一类问题）。
+        const err = new Error('请求超时（' + Math.round(limit / 1000) + ' 秒）未响应');
         err.code = 'TIMEOUT';
+        err.timeoutMs = limit;      // 调用方需要时能拿到实际上限（排障 / 提示用）
         throw err;
       }
       const err = new Error('无法连接本地服务（127.0.0.1:' + (location.port || '80') +
@@ -3435,7 +3452,9 @@
     };
     renderThread(id);
     try {
-      const r = await api('/api/explain', { key: state.key, hunkId: id, useKb: state.useKb, repo: state.repo });
+      // v2.34.1：同步等 agent / 模型出结果（后端 /api/explain 是同步返回的），用设置里的超时。
+      const r = await api('/api/explain', { key: state.key, hunkId: id, useKb: state.useKb, repo: state.repo },
+        longTaskTimeoutMs(1));
       entry.a = r.answer;
       entry.via = r.via;
       if (r.warning) toast(r.warning);
@@ -3480,7 +3499,9 @@
     renderThread(id);
     if (!arguments.length) clearCardRef();
     try {
-      const r = await api('/api/ask', { key: state.key, hunkId: id, question, useKb: state.useKb, repo: state.repo });
+      // v2.34.1：同步等 agent / 模型出结果（后端 /api/ask 是同步返回的），用设置里的超时。
+      const r = await api('/api/ask', { key: state.key, hunkId: id, question, useKb: state.useKb, repo: state.repo },
+        longTaskTimeoutMs(1));
       entry.a = r.answer;
       entry.via = r.via;
       if (r.warning) toast(r.warning);
@@ -3815,12 +3836,13 @@
     (selThreads[ctx.id] = selThreads[ctx.id] || []).push(entry);
     if (selId === ctx.id) renderSelThread();
     try {
+      // v2.34.1：同步等 agent / 模型出结果（后端 /api/sel-explain 是同步返回的），用设置里的超时。
       const r = await api('/api/sel-explain', {
         key: state.key, selId: ctx.id, file: ctx.file, lines: ctx.lines,
         hunkHeader: ctx.hunkHeader, code: ctx.code, hunkContext: ctx.hunkContext,
         hunkTruncated: ctx.hunkTruncated || 0, hunkShown: ctx.hunkShown || 0,
         useKb: state.useKb, repo: state.repo
-      });
+      }, longTaskTimeoutMs(1));
       entry.a = r.answer;
       entry.via = r.via;
       if (r.warning) toast(r.warning);
@@ -3857,9 +3879,10 @@
     (selThreads[id] = selThreads[id] || []).push(entry);
     renderSelThread();
     try {
+      // v2.34.1：同步等 agent / 模型出结果（后端 /api/sel-ask 是同步返回的），用设置里的超时。
       const r = await api('/api/sel-ask', {
         key: state.key, selId: id, question: q, useKb: state.useKb, repo: state.repo
-      });
+      }, longTaskTimeoutMs(1));
       entry.a = r.answer;
       entry.via = r.via;
       if (r.warning) toast(r.warning);
@@ -6394,6 +6417,42 @@
     llmTimeoutMs: Math.min(600, Math.max(5, 120)) * 1000,
     agentTimeoutMs: Math.min(3600, Math.max(30, 240)) * 1000
   };
+
+  // ---------- v2.34.1：长任务的客户端超时（与「设置」对齐，不在前端另写死数字）----------
+  // 背景（用户报障）：「设置里明明是 600 / 3600 秒，复核却还是 120 秒就超时」。
+  // 根因是后端同步等 agent 取证时前端固定 120s 先掐断 —— 后端读设置这件事本身是对的。
+  //
+  // 口径（与后端**同一套**来源，前端只做换算，不引入新的默认值）：
+  //   · 「Agent 执行超时」= settings.agentTimeoutMs（后端 loadSettings 由池里 main-agent
+  //     那条的 timeoutMs 派生，见 engine/llm.js 的 applyDerivedSettings；真正起作用的读点是
+  //     engine/agent.js 的 resolveAgentTimeoutMs = cfg.options.timeoutMs）。
+  //     aiAnswer() 走的是 agentConfig()（主 Agent），复核 / 解读 / 追问 / 重写全都落在这条上。
+  //   · 「模型请求超时」= settings.llmTimeoutMs（engine/llm.js 的 resolveTimeoutMs）。
+  // 为什么取「两者之和」而不是只取 agent：一次同步请求可能先走 agent（最长 agentTimeoutMs），
+  // agent 失败后 aiAnswer 内部会**退回模型直连**（最长 llmTimeoutMs），两段是串行的。
+  // 只按 agent 算，配了「agent 60s + 模型 600s」的用户会继续看到假超时。
+  //
+  // 为什么还要 units：复核接口对多条发现是**逐条串行**的（每条第 1 段 + 第 2 段都要等满），
+  // 所以上限随条数线性放大；上限 20 与后端 findings/verify 的 maxPerRun clamp 同值。
+  const LONG_TASK_MARGIN_MS = 30000;    // 余量：网络往返 + 产物序列化落盘（不是另一种超时语义）
+  const LONG_TASK_UNITS_MAX = 20;       // 与后端 findings/verify 的 maxPerRun 上限一致
+
+  // 读设置里的一个超时值（毫秒）。取不到（settingsCache 还没加载 / 用户没填 / 填了非法值）
+  // 就用 TIMEOUT_DEFAULT_MS 里那份**与后端默认值同源**的常量，不另造数字。
+  function settingTimeoutMs(key) {
+    const n = Number(settingsCache && settingsCache[key]);
+    if (Number.isFinite(n) && n > 0) return n;
+    const d = Number(TIMEOUT_DEFAULT_MS[key]);
+    return Number.isFinite(d) && d > 0 ? d : 0;
+  }
+
+  // 一次「同步等模型 / agent 出结果」的请求该给多久。units = 这次请求要串行处理几项（默认 1）。
+  function longTaskTimeoutMs(units) {
+    const n = Math.max(1, Math.min(LONG_TASK_UNITS_MAX, Math.round(Number(units) || 1)));
+    const perUnit = settingTimeoutMs('agentTimeoutMs') + settingTimeoutMs('llmTimeoutMs');
+    return perUnit * n + LONG_TASK_MARGIN_MS;
+  }
+
   const PROVIDER_BASE = { glm: 'https://open.bigmodel.cn/api/paas/v4', deepseek: 'https://api.deepseek.com', custom: '' };
   const PROVIDER_MODEL = { glm: 'glm-4.6', deepseek: 'deepseek-chat', custom: '' };
   const DEFAULT_BRIDGE = 'http://127.0.0.1:8790';
@@ -8709,7 +8768,8 @@
     if (!msg) { msg = document.createElement('div'); msg.id = 'criticRwMsg'; msg.className = 'hint'; el.appendChild(msg); }
     msg.textContent = '正在按审稿意见重写…';
     try {
-      const r = await api('/api/explain/rewrite', { key: state.key, hunkId: id });
+      // v2.34.1：judgeType=agent 时后端会同步让本地 agent 深读仓库后重写，属长任务。
+      const r = await api('/api/explain/rewrite', { key: state.key, hunkId: id }, longTaskTimeoutMs(1));
       msg.remove();
       const who = document.createElement('div');
       who.className = 'hint';
@@ -9220,7 +9280,12 @@
     const btn = $('fdVerify');
     btn.disabled = true; $('fdMsg').textContent = '复核中：请复核方去仓库取证（可能要几十秒）…';
     try {
-      const r = await api('/api/findings/verify', { key: state.key, findingIds: [f._hid + '#' + f._li], scope: 'all' });
+      // v2.34.1：这条必须显式放宽超时。后端 /api/findings/verify 是**同步等结果**的
+      // （内部调本地 agent 去仓库 Grep/Read 取证，再让仲裁模型判一次），天然会超过默认 120 秒；
+      // 上限按设置里的「Agent 执行超时 + 模型请求超时」算，条数按本次提交的条数放大。
+      const verifyIds = [f._hid + '#' + f._li];
+      const r = await api('/api/findings/verify', { key: state.key, findingIds: verifyIds, scope: 'all' },
+        longTaskTimeoutMs(verifyIds.length));
       const it = (r && r.items && r.items[0]) || null;
       if (r && r.warnings && r.warnings.length) $('fdMsg').textContent = r.warnings.join('；');
       await refreshStore();          // 拉回带 verification 的产物
