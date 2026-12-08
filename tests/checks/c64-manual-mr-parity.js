@@ -337,6 +337,89 @@ function mrState(over) {
 }
 const INSTANCES_BY_ID = { [INST_A.id]: INST_A, [INST_B.id]: INST_B };
 
+// ---------------- 前端真源码求值：组合预选（resolveMrPresetDefault） ----------------
+// 背景：A 组原来只扫 genPresetSelect 附近的 ±4000 字窗口；那段窗口里恰好有大段说明注释，
+// 注释里写满了 autoReview.preset / meta.runs / webhook / instanceId，因此把真函数体整段
+// 替换成 `return null;` 后 A1/A2/A5/A9/E1/E2/E8 照样命中 —— 注释不是实现，这是假绿。
+// 这里按 makeIntentResolver 的做法，把 app.js 里的真函数抠出来就地求值，测的是
+//「打开成本确认窗到底预选了哪个组合」。with(proxy) 注入闭包依赖，少注入一个就会明确抛错，
+// 不会静默测了个残片。
+const PRESET_IDS = new Set([
+  INST_A.autoReview.preset, INST_B.autoReview.preset, UI_DEFAULT_PRESET
+]);
+for (const st of [STORE_A, STORE_B, STORE_DELETED, STORE_NO_WEBHOOK]) {
+  const rc = st.meta.runConfig && st.meta.runConfig.preset;
+  if (rc && rc.id) PRESET_IDS.add(rc.id);
+  for (const r of st.meta.runs || []) {
+    const p = r.runConfig && r.runConfig.preset;
+    if (p && p.id) PRESET_IDS.add(p.id);
+  }
+}
+// 故意不带 issues 字段：真源码会走 (presetIssues(p) || []) 这条分支，
+// 从而验证这个闭包依赖确实被注入、也确实被调用到（漏注入会直接 TypeError）。
+const PRESET_LIST = Array.from(PRESET_IDS).map(id => ({ id, name: '组合 ' + id, scope: 'team' }));
+
+/** 把产物夹具铺成前端 state 的真实形状（真函数读的是 state.store.meta.runs）。 */
+function presetStateFor(store, over) {
+  return Object.assign({
+    mr: store.mr,
+    meta: store.meta,
+    store: { meta: store.meta },
+    presets: PRESET_LIST,
+    glInstances: [INST_A, INST_B]
+  }, over || {});
+}
+
+/** 用真源码构造 `() => resolveMrPresetDefault()`；闭包依赖按真实名字注入。
+ *  opts.instances 可覆盖实例表：传空表即模拟「这套 GitLab 实例已被删除」，
+ *  用来在 STORE_A / STORE_B 上单独验「各自 runs[] 的历史回落」。
+ */
+function makePresetResolver(src, state, opts) {
+  const o = opts || {};
+  const byId = o.instances || INSTANCES_BY_ID;
+  const fnSrc = extractFnSource(src, 'resolveMrPresetDefault');
+  if (!fnSrc) {
+    throw new Error('app/public/app.js 里找不到 resolveMrPresetDefault()（组合预选必须有单一真源）');
+  }
+  const fakeEl = { value: '', style: {}, classList: { add() {}, remove() {} }, addEventListener() {} };
+  const base = {
+    state,
+    glInstanceById: (id) => byId[String(id || '')] || null,
+    presetIssues: (p) => (p && Array.isArray(p.issues)) ? p.issues : [],
+    presetById: (id) => PRESET_LIST.find(p => p.id === String(id || '')) ||
+      { id: String(id || ''), name: '组合 ' + String(id || '') },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    $: () => fakeEl,
+    document: { getElementById: () => null, querySelector: () => null },
+    window: {}, console,
+    JSON, Math, Date, String, Number, Boolean, Array, Object, RegExp
+  };
+  const env = new Proxy(base, {
+    has: () => true,
+    get: (t, k) => (k in t ? t[k] : (k in globalThis ? globalThis[k] : undefined))
+  });
+  // eslint-disable-next-line no-new-func
+  const factory = new Function('env', 'with (env) { ' + fnSrc + '\nreturn resolveMrPresetDefault(); }');
+  return () => factory(env);
+}
+
+/** 兼容 string / {id} / null 三种返回形状，只取「用户看到的组合 id」。 */
+function presetIdOf(r) {
+  if (r == null) return '';
+  if (typeof r === 'string') return r;
+  if (typeof r === 'object' && typeof r.id === 'string') return r.id;
+  return '';
+}
+
+/** 反向验证用：把真函数体换成一行 return，得到「组合预选彻底失效」的源码副本。 */
+function sabotagePresetFn(src, body) {
+  const fnSrc = extractFnSource(src, 'resolveMrPresetDefault');
+  assert.ok(fnSrc, '前置：要能从源码里抠出 resolveMrPresetDefault()');
+  const open = fnSrc.indexOf('{');
+  const broken = fnSrc.slice(0, open + 1) + '\n    ' + body + '\n  }';
+  return src.replace(fnSrc, () => broken);
+}
+
 // 同步断言用 ok；凡是要 await 的一律用 okAsync（项目约定：await ok(fn) 会把失败记成通过）。
 ok('契约前提：前端/触发/说明三份源码都读得到（用例没有对着空源码断言）', () => {
   assert.ok(APP_JS.length > 0 && TRIGGER_JS.length > 0 && EXPLAINER_JS.length > 0 &&
@@ -592,6 +675,107 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     assert.ok(hasMrGate(APP_JS), 'MR 特例被 state.mr 门槛包住');
     assert.strictEqual(MRBG.assembleBackground('', USER_EXTRA), USER_EXTRA);
     assert.strictEqual(stripRaw(USER_EXTRA, ''), USER_EXTRA);
+  });
+
+  // ================= 五补零、组合预选「真源码求值」（P1~P6，补 A 组假绿） =================
+  // 这一组不扫注释、不扫字符串窗口：直接把 app.js 里的 resolveMrPresetDefault() 抠出来求值，
+  // 断言的是「打开成本确认窗到底预选了哪个组合」。把函数体改成 return null; 后这一组必须全红。
+  await okAsync('P1 真源码求值：实例当前组合有效 → 按 instanceId 预选，两套实例不串台', async () => {
+    const a = makePresetResolver(APP_JS, presetStateFor(STORE_A))();
+    const b = makePresetResolver(APP_JS, presetStateFor(STORE_B))();
+    assert.strictEqual(presetIdOf(a), INST_A.autoReview.preset,
+      'A 的 MR 应预选 A 实例当前配的团队组合');
+    assert.strictEqual(presetIdOf(b), INST_B.autoReview.preset,
+      'B 的 MR 应预选 B 实例当前配的团队组合');
+    assert.notStrictEqual(presetIdOf(a), presetIdOf(b), '两套实例预选结果不能串台');
+    assert.strictEqual(a.source, 'instance', '来源是实例当前配置，不是产物里的历史快照');
+    assert.strictEqual(b.source, 'instance');
+  });
+
+  await okAsync('P2 真源码求值：实例已删除 → 预选产物最早的 webhook 运行记录，不误用最后一次 run', async () => {
+    const r = makePresetResolver(APP_JS, presetStateFor(STORE_DELETED))();
+    assert.strictEqual(presetIdOf(r), expectedFallbackPreset(STORE_DELETED),
+      '用户期望：从 meta.runs[] 按 at 取最早一条 webhook 的组合');
+    assert.strictEqual(presetIdOf(r), 'ps_create_webhook', '历史故意乱序，必须按时间排而不是取数组第一项');
+    assert.notStrictEqual(presetIdOf(r), 'ps_later_webhook', '后来那次 webhook 不能顶掉创建那次');
+    assert.notStrictEqual(presetIdOf(r), STORE_DELETED.meta.runConfig.preset.id,
+      'meta.runConfig 是最后一次 run，不能冒充创建那次自动评审的组合');
+    assert.strictEqual(r.source, 'runs', '来源应标明来自运行历史');
+  });
+
+  await okAsync('P3 真源码求值：两份产物各自取自己 runs[] 里最早 webhook 的组合，不误用最后一次 run', async () => {
+    // 注入空实例表 = 模拟「这两套 GitLab 实例已被删除」，让 A/B 产物都走历史回落；
+    // 目的是验「各自只用自己的 runs[]」，以及不误用后来那次手动 run。
+    const cases = [
+      ['A', STORE_A, 'ps_create_webhook_a', 'ps_last_manual_a'],
+      ['B', STORE_B, 'ps_create_webhook_b', 'ps_last_manual_b']
+    ];
+    for (const [tag, store, want, lastRun] of cases) {
+      const r = makePresetResolver(APP_JS, presetStateFor(store), { instances: {} })();
+      assert.strictEqual(presetIdOf(r), want,
+        tag + '：实例已删时应取本产物 runs[] 里最早的 webhook 组合');
+      assert.notStrictEqual(presetIdOf(r), lastRun,
+        tag + '：不能误用最后一次手动 run 的组合');
+      assert.strictEqual(presetIdOf(r), expectedFallbackPreset(store),
+        tag + '：与用户期望的回落口径一致');
+    }
+  });
+
+  await okAsync('P4 真源码求值：runs[] 无 webhook 条目 → 回落现有 UI 默认，不空选、不报错', async () => {
+    const r = makePresetResolver(APP_JS, presetStateFor(STORE_NO_WEBHOOK))();
+    assert.ok(r, '不能返回 null 把人挡在外面');
+    assert.strictEqual(presetIdOf(r), '', '没有可用的历史 webhook 组合时不硬选一个');
+    assert.strictEqual(r.source, 'fallback', '交回现有 pickPresetFallback() 的口径');
+    assert.strictEqual(expectedFallbackPreset(STORE_NO_WEBHOOK), UI_DEFAULT_PRESET,
+      '用户期望：无 webhook 条目就走 UI 默认');
+  });
+
+  await okAsync('P5 真源码求值：poolEmpty（无配置快照 / 无提炼背景、描述原文在）→ 仍预选实例当前配置', async () => {
+    assert.strictEqual(POOL_EMPTY_STATE.mr.background, '', '夹具确实没有提炼结果，不许伪装成有');
+    assert.ok(POOL_EMPTY_STATE.mr.description, '夹具确实有 MR 描述原文');
+    assert.ok(!POOL_EMPTY_STATE.meta.runConfig, '夹具确实没有配置快照');
+    const r = makePresetResolver(APP_JS, presetStateFor(POOL_EMPTY_STATE))();
+    assert.strictEqual(presetIdOf(r), INST_A.autoReview.preset,
+      '没有配置快照也要按实例当前配置预选，不能因为缺字段就空选');
+    assert.strictEqual(r.source, 'instance');
+  });
+
+  await okAsync('P6 真源码求值：非 MR 态（state.mr 为空）→ 不介入，行为不变', async () => {
+    for (const mr of [null, undefined, {}]) {
+      const r = makePresetResolver(APP_JS, presetStateFor(STORE_A, { mr }))();
+      assert.ok(r === null || r === undefined || presetIdOf(r) === '',
+        '本地仓库/手动比对不该冒出一个 MR 组合出来');
+    }
+  });
+
+  await okAsync('P7 反向：resolveMrPresetDefault 函数体改成 return null → P1/P2/P3/P5 判据必须变红', async () => {
+    const broken = sabotagePresetFn(APP_JS, 'return null;');
+    const cases = [
+      ['P1', STORE_A, {}, INST_A.autoReview.preset],
+      ['P2', STORE_DELETED, {}, 'ps_create_webhook'],
+      ['P3', STORE_A, { instances: {} }, 'ps_create_webhook_a'],
+      ['P5', POOL_EMPTY_STATE, {}, INST_A.autoReview.preset]
+    ];
+    for (const [tag, store, opts, want] of cases) {
+      assert.strictEqual(presetIdOf(makePresetResolver(APP_JS, presetStateFor(store), opts)()), want,
+        tag + ' 前置：修复版判据必须为真');
+      assert.notStrictEqual(presetIdOf(makePresetResolver(broken, presetStateFor(store), opts)()), want,
+        tag + '：函数体失效后判据必须变假（否则就是注释撑出来的假绿）');
+    }
+  });
+
+  await okAsync('P8 反向：函数体改成 return { id: "", source: "fallback" } → P1/P2/P5 判据同样变红', async () => {
+    const broken = sabotagePresetFn(APP_JS, "return { id: '', source: 'fallback' };");
+    for (const [tag, store, want] of [
+      ['P1', STORE_A, INST_A.autoReview.preset],
+      ['P2', STORE_DELETED, 'ps_create_webhook'],
+      ['P5', POOL_EMPTY_STATE, INST_A.autoReview.preset]
+    ]) {
+      assert.strictEqual(presetIdOf(makePresetResolver(APP_JS, presetStateFor(store))()), want,
+        tag + ' 前置：修复版判据必须为真');
+      assert.notStrictEqual(presetIdOf(makePresetResolver(broken, presetStateFor(store))()), want,
+        tag + '：只回落到 UI 默认也拿不到该 MR 的组合，判据必须变假');
+    }
   });
 
   // ================= 五补、背景框默认值优先级链 + poolEmpty 兜底（B8~B14） =================
