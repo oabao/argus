@@ -76,10 +76,17 @@ function hasInstancePreset(src) {
   return /genPresetSelect/.test(w) && /instanceId/.test(w) &&
     /autoReview[\s\S]{0,40}preset/.test(w);
 }
-// 接线判据：实例已删 / 无 preset → 回落产物里记下的那次运行配置
-// （runConfig.preset.id / runConfig?.preset?.id 都算）
-function hasRunConfigFallback(src) {
-  return /runConfig[\s\S]{0,40}preset[\s\S]{0,40}id/.test(windowOf(src, 'genPresetSelect'));
+// 接线判据（研究复核后的口径）：实例已删 / 无 preset → 从 meta.runs[] 里挑
+// `via === 'webhook'` 且时间最早一条的 runConfig.preset.id；runs[] 无 webhook 条目 → 现有 UI 默认。
+// 注意 meta.runConfig 每次入队都会被覆盖，是「最后一次 run」，**不是**创建那次自动评审。
+function hasRunsHistoryWiring(src) {
+  const w = windowOf(src, 'genPresetSelect');
+  return /\bruns\b/.test(w) && /webhook/.test(w) && /preset/.test(w);
+}
+// 旧行为：直接读最后一次 run 的 meta.runConfig，不查 runs[] 历史
+function usesLastRunAsFallback(src) {
+  const w = windowOf(src, 'genPresetSelect');
+  return /meta\.runConfig|runConfig\.preset\.id/.test(w) && !/\bruns\b/.test(w);
 }
 // 接线判据：提交时读下拉当前值（用户改过就以其为准），不是读打开窗时冻结的默认值
 function hasUserOverride(src) {
@@ -113,6 +120,73 @@ function hasStripWiring(src) {
 }
 function hasAssembleWiring(src) {
   return /assembleBackground/.test(src);
+}
+
+// ---------------- 前端真源码求值（优先级链 / 默认值解析） ----------------
+// 参照 c63 的做法：把 app.js 里的函数按花括号配对抠出来就地求值，测的是真源码，
+// 不是复刻一份逻辑（复刻会跟源码漂移，那种用例等于没测）。
+// with(proxy) 让未提供的浏览器全局变成 undefined 而不是 ReferenceError：
+// 实现里多引用一个常量时用例会明确报错，不会静默测了个残片。
+function extractFnSource(src, name) {
+  const decl = src.indexOf('function ' + name + '(');
+  let start = decl;
+  if (start < 0) {
+    const m = new RegExp('(?:const|let|var)\\s+' + name + '\\s*=').exec(src);
+    start = m ? m.index : -1;
+  }
+  if (start < 0) return null;
+  const open = src.indexOf('{', start);
+  if (open < 0) return null;
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') {
+      depth--;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+/** 用真源码构造一个 `() => resolveDefaultIntent()`，喂进给定的 state / localStorage 草稿。 */
+function makeIntentResolver(src, state, opts) {
+  const o = opts || {};
+  const fnSrc = extractFnSource(src, 'resolveDefaultIntent');
+  if (!fnSrc) {
+    throw new Error('app/public/app.js 里找不到 resolveDefaultIntent()（背景框默认值必须有单一真源）');
+  }
+  const mem = {};
+  const localStorage = {
+    // 无论实现用哪个键记忆草稿，只要它去问 localStorage，就给它这份草稿。
+    getItem: () => (o.draft === undefined || o.draft === null ? null : String(o.draft)),
+    setItem: (k, v) => { mem[k] = String(v); },
+    removeItem: (k) => { delete mem[k]; }
+  };
+  const fakeEl = { value: '', style: {}, classList: { add() {}, remove() {} }, addEventListener() {} };
+  const base = {
+    state, localStorage,
+    $: () => fakeEl,
+    document: { getElementById: () => null, querySelector: () => null },
+    window: {}, console,
+    JSON, Math, Date, String, Number, Boolean, Array, Object, RegExp
+  };
+  const env = new Proxy(base, {
+    has: () => true,
+    get: (t, k) => (k in t ? t[k] : (k in globalThis ? globalThis[k] : undefined))
+  });
+  // eslint-disable-next-line no-new-func
+  const factory = new Function('env', 'with (env) { ' + fnSrc + '\nreturn resolveDefaultIntent(); }');
+  return () => factory(env);
+}
+/** 兼容返回 string / {value|intent|text} 两种形状，只取「用户看到的文本」。 */
+function resolvedText(r) {
+  if (typeof r === 'string') return r;
+  if (r && typeof r === 'object') {
+    if (typeof r.value === 'string') return r.value;
+    if (typeof r.intent === 'string') return r.intent;
+    if (typeof r.text === 'string') return r.text;
+  }
+  return r == null ? '' : String(r);
 }
 
 // ---------------- 真模块（纯函数 + 背景提炼器） ----------------
@@ -165,6 +239,62 @@ const STORE_B = {
   mr: { instanceId: INST_B.id, background: BG_B, description: '报表服务按周归档' },
   meta: { runConfig: { preset: { id: 'ps_history_b' } } }
 };
+
+// ---- 研究复核后的回退口径夹具 ----
+// trigger.js 每次入队都覆盖 store.meta.runConfig（最后一次 run），meta.runs[] 才保留历史。
+// 故「实例已删」要取 runs[] 里 via==='webhook' 且时间最早的一条；runs[] 无 webhook → 现有 UI 默认。
+const UI_DEFAULT_PRESET = 'ps_ui_default';
+const DESC_A = '给订单表加按租户 TTL 清理：到期自动清理，不影响在线查询。';
+const DRAFT = '草稿：这次只看分页越界';
+const STORE_DELETED = {
+  mr: { instanceId: 'gli_gone', background: BG_A, description: DESC_A },
+  meta: {
+    runConfig: { preset: { id: 'ps_last_run_manual' } },   // 最后一次 run（手动轮），绝不能拿来当默认值
+    runs: [
+      { via: 'webhook', at: '2026-01-05T08:00:00.000Z', runConfig: { preset: { id: 'ps_later_webhook' } } },
+      { via: 'webhook', at: '2026-01-01T08:00:00.000Z', runConfig: { preset: { id: 'ps_create_webhook' } } },
+      { via: 'api', at: '2026-01-06T08:00:00.000Z', runConfig: { preset: { id: 'ps_manual_run' } } }
+    ]
+  }
+};
+const STORE_NO_WEBHOOK = {
+  mr: { instanceId: 'gli_gone', background: '', description: DESC_A },
+  meta: {
+    runConfig: { preset: { id: 'ps_last_run' } },
+    runs: [{ via: 'api', at: '2026-01-06T08:00:00.000Z', runConfig: { preset: { id: 'ps_api' } } }]
+  }
+};
+// poolEmpty 产物：MR 描述原文**有**，缺的只是提炼结果 store.mr.background 与配置快照 meta.runConfig
+const POOL_EMPTY_STATE = {
+  mr: { instanceId: INST_A.id, background: '', description: DESC_A },
+  meta: {}
+};
+
+/** 用户期望：实例已删时按「最早一次 webhook 自动评审」的组合回落，没有 webhook 记录才用 UI 默认。 */
+function expectedFallbackPreset(store) {
+  const runs = (store && store.meta && Array.isArray(store.meta.runs)) ? store.meta.runs.slice() : [];
+  const hooks = runs.filter(r => r && r.via === 'webhook')
+    .sort((a, b) => String(a.at || a.time || '').localeCompare(String(b.at || b.time || '')));
+  if (!hooks.length) return UI_DEFAULT_PRESET;
+  const rc = hooks[0].runConfig || {};
+  return (rc.preset && rc.preset.id) || UI_DEFAULT_PRESET;
+}
+/** 用户期望：实例还在就用实例当前 autoReview.preset；实例已删才走 runs[] 回落。 */
+function expectedPreset(state, instances) {
+  const inst = instances[state && state.mr && state.mr.instanceId];
+  if (inst && inst.autoReview && inst.autoReview.preset) return inst.autoReview.preset;
+  return expectedFallbackPreset(state);
+}
+/** 造一份前端 state，四个优先级来源可分别开/关。 */
+function mrState(over) {
+  const s = Object.assign({
+    mr: { instanceId: INST_A.id, background: '', description: '' },
+    meta: { intent: '' },
+    store: { meta: { intent: '' } }
+  }, over || {});
+  return s;
+}
+const INSTANCES_BY_ID = { [INST_A.id]: INST_A, [INST_B.id]: INST_B };
 
 // 同步断言用 ok；凡是要 await 的一律用 okAsync（项目约定：await ok(fn) 会把失败记成通过）。
 ok('契约前提：前端/触发/说明三份源码都读得到（用例没有对着空源码断言）', () => {
@@ -327,14 +457,14 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
 
   await okAsync('A2 读的是实例当前配置，不冻结 MR 创建那一刻的历史快照', async () => {
     // 用户期望：改了实例上的组合，之后手动打开确认窗默认就是新值（webhook 下次触发也读新值，两边同源）。
-    // 判据：默认值的第一来源是实例 autoReview.preset；runConfig.preset.id 只作为「实例没了」时的回落。
+    // 判据：默认值的第一来源是实例 autoReview.preset；runs[] 最早一次 webhook 运行只作为「实例没了」时的回落。
     const w = windowOf(APP_JS, 'genPresetSelect');
     const atInstance = w.search(/autoReview[\s\S]{0,40}preset/);
-    const atFallback = w.search(/runConfig[\s\S]{0,40}preset[\s\S]{0,40}id/);
+    const atFallback = w.search(/\bruns\b/);
     assert.ok(atInstance >= 0, '实例当前配置必须出现在默认值解析里');
-    assert.ok(hasRunConfigFallback(APP_JS), '产物运行配置必须作为回落出现');
+    assert.ok(hasRunsHistoryWiring(APP_JS), '产物运行历史 runs[] 必须作为回落出现');
     if (atFallback >= 0) {
-      assert.ok(atInstance <= atFallback, '实例当前配置应优先于产物里记下的旧组合');
+      assert.ok(atInstance <= atFallback, '实例当前配置应优先于产物里的历史运行组合');
     }
     // 同一份实例配置在两个形态下都该被读到：夹具证明「按 id 索引」不会串台
     const byId = {};
@@ -363,22 +493,32 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     assert.ok(hasMrGate(APP_JS), 'MR 特例要被 state.mr 门槛包住，单实例/本地仓库都不被误伤');
   });
 
-  await okAsync('A5 实例已删除 / 没配 preset → 回落产物 meta.runConfig.preset.id', async () => {
-    assert.ok(hasRunConfigFallback(APP_JS),
-      '实例已删（实例查不到）时要能回落到产物自己记下的那次运行配置');
-    assert.strictEqual(STORE_A.meta.runConfig.preset.id, 'ps_history_a');
-    assert.strictEqual(STORE_B.meta.runConfig.preset.id, 'ps_history_b');
+  await okAsync('A5 实例已删除 / 没配 preset → 取 meta.runs[] 中最早一次 webhook 运行的组合', async () => {
+    assert.ok(hasRunsHistoryWiring(APP_JS),
+      '实例已删时要查运行历史 runs[]，不是读被每次入队覆盖的 meta.runConfig');
+    assert.strictEqual(expectedFallbackPreset(STORE_DELETED), 'ps_create_webhook',
+      '要按「via=webhook 且时间最早」挑，而不是 runs[0] 或最后一次 run');
+    assert.notStrictEqual(expectedFallbackPreset(STORE_DELETED), 'ps_later_webhook',
+      '后来那次 webhook 也不能顶掉创建那次');
   });
 
-  await okAsync('A6 连运行配置里的组合也没有 → 回到原有默认，不空选、不报错', async () => {
-    // 用户期望：回落链最后一档仍在（|| / ?? / 默认分支），不会走到「选不中」或抛异常。
+  await okAsync('A6 runs[] 没有 webhook 条目 → 回退现有 UI 默认，不空选、不报错', async () => {
+    assert.strictEqual(expectedFallbackPreset(STORE_NO_WEBHOOK), UI_DEFAULT_PRESET);
+    assert.strictEqual(expectedFallbackPreset({ meta: {} }), UI_DEFAULT_PRESET,
+      '连 runs[] 都没有时也走 UI 默认');
     assert.ok(/\|\||\?\?|默认|default/i.test(PRESET_WIN),
       '默认值解析里必须还有「原有默认」这一级回落');
-    const bare = { meta: { runConfig: {} }, mr: { instanceId: '' } };
-    assert.ok(!bare.mr.instanceId && !bare.meta.runConfig.preset,
-      '夹具确实处于「实例找不到 + 运行配置也没有」的形态');
-    assert.notStrictEqual(STORE_A.mr.instanceId, STORE_B.mr.instanceId,
-      '回落不能悄悄指向另一个实例（多实例下尤其危险）');
+  });
+
+  await okAsync('A9 【反向断言】实例已删除时不误用最后一次 run 的组合', async () => {
+    // trigger.js 每次入队都会覆盖 meta.runConfig，那是「最后一次 run」；创建那次只在 meta.runs[] 里。
+    const lastRun = STORE_DELETED.meta.runConfig.preset.id;
+    const expected = expectedFallbackPreset(STORE_DELETED);
+    assert.strictEqual(lastRun, 'ps_last_run_manual');
+    assert.notStrictEqual(lastRun, expected,
+      '最后一次 run 的组合必须与用户期望不同，这条反向断言才有牙');
+    assert.ok(hasRunsHistoryWiring(APP_JS), '实现要按 runs[] 历史找，不能图省事读 meta.runConfig');
+    assert.ok(!usesLastRunAsFallback(APP_JS), '不能退化成「只看 meta.runConfig、不查 runs[]」');
   });
 
   await okAsync('A7 用户手动改组合下拉 → 以用户当前选中的为准（默认值不覆盖）', async () => {
@@ -390,6 +530,97 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     assert.ok(hasMrGate(APP_JS), 'MR 特例被 state.mr 门槛包住');
     assert.strictEqual(MRBG.assembleBackground('', USER_EXTRA), USER_EXTRA);
     assert.strictEqual(stripRaw(USER_EXTRA, ''), USER_EXTRA);
+  });
+
+  // ================= 五补、背景框默认值优先级链 + poolEmpty 兜底（B8~B14） =================
+  // 这些都从 app.js 里抠出真函数就地求值（不是复刻一份逻辑）：按优先级只取一份，
+  // 且 webhook 轮把提炼背景写进 meta.intent 后，① 与 ③ 同源也不能出现两份。
+  await okAsync('B8 优先级①：有提炼后的项目背景时，背景框默认就展示它（不用再抄描述）', async () => {
+    const s = mrState({
+      mr: { instanceId: INST_A.id, background: BG_A, description: DESC_A },
+      meta: { intent: '' }
+    });
+    assert.strictEqual(resolvedText(makeIntentResolver(APP_JS, s)()), BG_A);
+  });
+
+  await okAsync('B9 优先级②（poolEmpty）：只有 MR 描述原文时，背景框默认展示描述原文', async () => {
+    const s = mrState({
+      mr: { instanceId: INST_A.id, background: '', description: DESC_A },
+      meta: { intent: '' }
+    });
+    assert.strictEqual(resolvedText(makeIntentResolver(APP_JS, s, { draft: DRAFT })()), DESC_A);
+  });
+
+  await okAsync('B10 优先级③：只有产物里记下的背景时，背景框默认展示它', async () => {
+    const s = mrState({
+      mr: { instanceId: INST_A.id, background: '', description: '' },
+      meta: { intent: '产物里记下的背景' }
+    });
+    assert.strictEqual(resolvedText(makeIntentResolver(APP_JS, s, { draft: DRAFT })()), '产物里记下的背景');
+  });
+
+  await okAsync('B11 优先级④：前三者都没有时，背景框默认展示本地草稿', async () => {
+    const s = mrState({
+      mr: { instanceId: INST_A.id, background: '', description: '' },
+      meta: { intent: '' }
+    });
+    assert.strictEqual(resolvedText(makeIntentResolver(APP_JS, s, { draft: DRAFT })()), DRAFT);
+  });
+
+  await okAsync('B12 ① 与 ③ 同源时只取一次：提炼背景同时写进 meta.intent，背景框仍只展示一份', async () => {
+    const s = mrState({
+      mr: { instanceId: INST_A.id, background: BG_A, description: DESC_A },
+      meta: { intent: BG_A }
+    });
+    const out = resolvedText(makeIntentResolver(APP_JS, s)());
+    assert.strictEqual(out, BG_A, '同源时不能把两个来源拼成两段');
+    assert.strictEqual(count(out, BG_A), 1, '同一段背景只出现一次');
+  });
+
+  await okAsync('B13 poolEmpty 兜底：无 runConfig、无提炼背景，仍能预填 MR 描述 + 预选实例组合', async () => {
+    assert.strictEqual(POOL_EMPTY_STATE.mr.background, '', '形态前提：没有提炼结果');
+    assert.strictEqual(POOL_EMPTY_STATE.meta.runConfig, undefined, '形态前提：没有配置快照');
+    assert.ok(String(POOL_EMPTY_STATE.mr.description || '').length > 0, '形态前提：MR 描述原文是有的');
+    const s = mrState({
+      mr: { instanceId: INST_A.id, background: '', description: DESC_A },
+      meta: {}
+    });
+    assert.strictEqual(resolvedText(makeIntentResolver(APP_JS, s)()), DESC_A,
+      '背景框仍应预填 MR 描述原文');
+    assert.strictEqual(expectedPreset(POOL_EMPTY_STATE, INSTANCES_BY_ID), 'ps_team_strict',
+      '组合仍应预选该实例当前配置，不因 poolEmpty 而空选');
+  });
+
+  await okAsync('B14 无提炼背景时不伪装成有：界面/数据不得凭空造出提炼结果', async () => {
+    const s = mrState({
+      mr: { instanceId: INST_A.id, background: '', description: DESC_A },
+      meta: {}
+    });
+    const out = resolvedText(makeIntentResolver(APP_JS, s)());
+    assert.strictEqual(s.mr.background, '', '没有提炼结果就是没有，不许补写字段');
+    assert.strictEqual(out, DESC_A, '展示的是 MR 描述原文，不是一段看起来像提炼过的项目背景');
+    assert.ok(!out.includes(BG_A), '不能凭空造出那份提炼背景');
+  });
+
+  // ================= 五补二、重复注入反向验证（三种用户输入，C6~C8） =================
+  // 断言全部写用户期望：不提实现函数名、不把「intent === mrBg / startsWith」那道守卫写成判据。
+  await okAsync('C6 用户未改背景框直接确认：最终给 AI 的背景不会被说两遍', async () => {
+    const out = finalIntent(BG_A, MERGED_A);
+    assert.strictEqual(count(out, BG_A), 1, '同一段项目背景只能带一份');
+    assert.ok(out.includes(USER_EXTRA), '预填时用户原本写的内容也不能丢');
+  });
+
+  await okAsync('C7 用户在预填背景后面追加一句：追加内容在，项目背景仍只说一遍', async () => {
+    const extra = '再补一句：请顺带看日志埋点。';
+    const out = finalIntent(BG_A, MERGED_A + '\n' + extra);
+    assert.ok(out.includes(extra), '用户追加的那句必须保留');
+    assert.strictEqual(count(out, BG_A), 1);
+  });
+
+  await okAsync('C8 用户完全改写背景框：新写的意图一字不少，项目背景仍只带一份', async () => {
+    const out = finalIntent(BG_A, REWRITE);
+    assert.ok(out.includes(REWRITE), '用户新写的意图要完整保留');
+    assert.strictEqual(count(out, BG_A), 1);
   });
 
   // ================= 六、接线：不对齐字段不被顺手改掉（D1~D7 的回归面） =================
@@ -408,10 +639,10 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     assert.ok(!hasInstancePreset(reverted), '还原成旧行为后判据必须为假');
   });
 
-  await okAsync('E2 反向：去掉 runConfig.preset.id 回落 → A5 的判据不成立（A5 会红）', async () => {
-    const reverted = APP_JS.replace(/runConfig/g, 'legacyFallback');
-    assert.ok(hasRunConfigFallback(APP_JS), '前置：修复版判据为真');
-    assert.ok(!hasRunConfigFallback(reverted), '实例已删时不回落 = 旧行为');
+  await okAsync('E2 反向：去掉 runs[] 历史回落 → A5 的判据不成立（A5 会红）', async () => {
+    const reverted = APP_JS.replace(/\bruns\b/g, 'legacyNoHistory');
+    assert.ok(hasRunsHistoryWiring(APP_JS), '前置：修复版判据为真');
+    assert.ok(!hasRunsHistoryWiring(reverted), '实例已删时不查运行历史 = 旧行为');
   });
 
   await okAsync('E6 反向：提交时改读「打开窗时冻结的默认值」→ A7 的判据不成立（A7 会红）', async () => {
@@ -438,6 +669,32 @@ ok('契约前提：前端/触发/说明三份源码都读得到（用例没有�
     const reverted = EXPLAINER_JS.replace(/stripLeadingBackground/g, 'legacyNoStrip');
     assert.ok(hasStripWiring(EXPLAINER_JS), '前置：修复版判据为真');
     assert.ok(!hasStripWiring(reverted), '不剥前缀就会重复注入');
+  });
+
+  await okAsync('E7 反向：去掉去重守卫（预填原样再合并）→ 用户未改/追加两种输入下背景出现 2 次（C6/C7 会红）', async () => {
+    const append = MERGED_A + '\n' + '再补一句：请顺带看日志埋点。';
+    assert.strictEqual(count(MRBG.assembleBackground(BG_A, MERGED_A), BG_A), 2,
+      '旧行为必须真的重复注入，否则「不重复」判据抓不住问题');
+    assert.strictEqual(count(MRBG.assembleBackground(BG_A, append), BG_A), 2);
+    assert.strictEqual(count(finalIntent(BG_A, MERGED_A), BG_A), 1);
+    assert.strictEqual(count(finalIntent(BG_A, append), BG_A), 1);
+  });
+
+  await okAsync('E7b 反向：去重写成「见到背景就整段删」→ 完全改写时用户新写的意图会丢（C8 会红）', async () => {
+    // 过度粗暴的旧实现：只要文本里没有背景就把整段丢掉 / 或反过来把非背景内容当噪声删掉。
+    const brutal = (raw) => (String(raw).includes(BG_A) ? String(raw).slice(String(raw).indexOf(BG_A)) : '');
+    assert.ok(!brutal(REWRITE).includes(REWRITE), '粗暴去重会连用户完全改写的内容一起丢掉');
+    assert.ok(finalIntent(BG_A, REWRITE).includes(REWRITE), '修复版要一字不少地保留用户新写的意图');
+  });
+
+  await okAsync('E8 反向：实例已删除时改读 meta.runConfig（最后一次 run）→ A5 / A9 判据不成立（会红）', async () => {
+    const oldBehavior = STORE_DELETED.meta.runConfig.preset.id;
+    const expected = expectedFallbackPreset(STORE_DELETED);
+    assert.strictEqual(oldBehavior, 'ps_last_run_manual');
+    assert.notStrictEqual(oldBehavior, expected,
+      '旧行为给出的组合必须和用户期望不同，A5/A9 才能在旧实现下变红');
+    assert.ok(hasRunsHistoryWiring(APP_JS), '前置：修复版接线判据为真');
+    assert.ok(!usesLastRunAsFallback(APP_JS), '修复版不能是「只看 meta.runConfig、不查 runs[]」');
   });
 })().then(() => {
   process.stdout.write('\n结果：' + pass + ' 通过，' + fail + ' 失败\n');
