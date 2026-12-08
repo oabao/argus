@@ -165,27 +165,112 @@ async function httpJson(port, method, pathname, body) {
     page.on('pageerror', e => errs.push('pageerror: ' + e.message));
     page.on('console', m => { if (m.type() === 'error' && !/status of 404/.test(m.text())) errs.push('console: ' + m.text()); });
 
-    const loadRepo = async (repo, fileCount) => {
+    // v2.33.1：页面自己的「上次现场」不参与本用例。
+    // 应用启动时会按 localStorage dw_state 自动恢复上一次的仓库与比对（restoreState → loadDiff），
+    // 而本用例每次都是**显式指定**仓库：这个自动恢复只会来抢，并且它恢复出来的旧仓库树
+    // 也能满足「文件个数相等」（末尾两个仓库都是 2 个文件）→ 断言可能读到上一个仓库的状态。
+    // 配置区折叠态 / 仓库来源同理（折叠的记忆会让 #repoPath 一开始就不可见）。
+    // 在页面脚本跑之前清掉这几项，「当前是哪个仓库」就只由测试决定。
+    // 注意：不清 `crv_jr_*`（那是旅程位置记忆，第 6 节要主动构造它）。
+    await page.addInitScript(() => {
+      try {
+        ['dw_state', 'dw_cfg_fold', 'dw_cfg_fold_manual', 'dw_src'].forEach(k => localStorage.removeItem(k));
+      } catch (e) { /* 隐私模式忽略 */ }
+    });
+
+    // v2.33.1：抽屉「真的打开了」= 状态与 DOM 同时成立（只查 .hidden 会漏掉 #jrRail 还没 open
+    // 的中间态，而 #jrTab 正是靠 .jr-rail.open 才被 CSS 藏起来的）。
+    const drawerOpen = () => page.evaluate(() => {
+      const d = document.getElementById('jrDrawer');
+      const r = document.getElementById('jrRail');
+      return !!(d && r && !d.classList.contains('hidden') && r.classList.contains('open'));
+    });
+
+    // v2.33.1（改动 C）：`loadRepo` 原来只等「`#fileTree .titem.file` 的个数 === n」。
+    // 末尾两个仓库都是 2 个文件 → 上一次（页面自动恢复出来的）旧仓库树也能满足条件 →
+    // 提前放行，后续断言读到的是旧仓库的状态。现在改成校验**仓库身份**，两个信号都来自服务端：
+    //   ① `#rbRepoCtx` 的 title 由 refreshRepoCtx() 写入「当前评审对象：<state.repo>」，
+    //      state.repo 来自 /api/repo 的响应 —— 不是测试自己填进 #repoPath 的那个值，糊不过去；
+    //   ② 文件树的 data-path 集合与期望完全一致（不只是数量）。
+    const loadRepo = async (repo, expectFiles) => {
+      const want = (expectFiles || FILES).slice().sort();
       await page.goto(BASE, { waitUntil: 'domcontentloaded' });
-      await page.waitForTimeout(400);
-      if (await page.evaluate(() => document.getElementById('cfgSection').classList.contains('folded'))) {
-        await page.click('#btnCfgFold');
-        await page.waitForTimeout(250);
-      }
       await page.fill('#repoPath', repo);
       await page.click('#btnLoadRepo');
       await page.waitForFunction(() => !document.getElementById('baseBranch').disabled, null, { timeout: 20000 });
-      await page.waitForTimeout(700);
       await page.fill('#baseBranch', 'main');
       await page.fill('#targetBranch', 'feature');
       await page.click('#btnDiff');
-      await page.waitForFunction(n => document.querySelectorAll('#fileTree .titem.file').length === n,
-        fileCount || FILES.length, { timeout: 30000 });
-      await page.waitForTimeout(300);
+      try {
+        await page.waitForFunction(([r, paths]) => {
+          const ctx = document.getElementById('rbRepoCtx');
+          if (!ctx || String(ctx.title || '').indexOf('当前评审对象：' + r + '\n') < 0) return false;
+          const got = Array.from(document.querySelectorAll('#fileTree .titem.file'))
+            .map(el => el.dataset.path).sort();
+          return got.length === paths.length && got.join('|') === paths.join('|');
+        }, [repo, want], { timeout: 30000 });
+      } catch (e) {
+        const seen = await page.evaluate(() => ({
+          repoCtx: (document.getElementById('rbRepoCtx') || {}).title || '',
+          repoPathInput: (document.getElementById('repoPath') || {}).value || '',
+          tree: Array.from(document.querySelectorAll('#fileTree .titem.file')).map(el => el.dataset.path)
+        }));
+        throw new Error('仓库没换过来（期望 ' + repo + ' 的 ' + want.length + ' 个文件：' + want.join(',')
+          + '）；当前现场 ' + JSON.stringify(seen));
+      }
     };
+
+    // v2.33.1（改动 B）：打开抽屉不再「先查 hidden 再点 #jrTab」。判据是**最终状态**：
+    // 抽屉打开就算成功 —— 不管是谁打开的（自动恢复 jrMaybeAutoOpen、上一次操作留下的、还是这次点的）。
+    // 等不到才走入口按钮，且点击前先等按钮 visible && enabled；失败时把现场说清楚，
+    // 不再用一个固定的 waitForTimeout 去赌。不再点一个 display:none 的元素。
+    const openDrawer = async (where) => {
+      const who = where || '打开抽屉';
+      if (await drawerOpen()) return true;
+      // 自动恢复是 jrLoad 完成后异步做的：先给它一个窗口把抽屉打开（一打开就立即返回，不是死等）
+      const auto = await page.waitForFunction(() => {
+        const d = document.getElementById('jrDrawer');
+        const r = document.getElementById('jrRail');
+        return !!(d && r && !d.classList.contains('hidden') && r.classList.contains('open'));
+      }, null, { timeout: 800 }).catch(() => null);
+      if (auto) return true;
+      // 抽屉还没开 → 走入口按钮。先等它 visible && enabled：
+      // 抽屉打开时它是 display:none，差异没加载时它是 disabled —— 两种都会让点击「点了没反应」。
+      const ready = await page.waitForFunction(() => {
+        const t = document.getElementById('jrTab');
+        if (!t) return false;
+        return !t.disabled && getComputedStyle(t).display !== 'none' && t.getClientRects().length > 0;
+      }, null, { timeout: 15000 }).catch(() => null);
+      if (!ready) {
+        const seen = await page.evaluate(() => {
+          const t = document.getElementById('jrTab');
+          const d = document.getElementById('jrDrawer');
+          const r = document.getElementById('jrRail');
+          return {
+            tab: t ? { disabled: t.disabled, display: getComputedStyle(t).display, title: t.title } : null,
+            drawerHidden: d ? d.classList.contains('hidden') : null,
+            railOpen: r ? r.classList.contains('open') : null,
+            hasKey: !!(document.getElementById('fileTree') || {}).children.length
+          };
+        });
+        throw new Error(who + '：抽屉没打开，且入口 #jrTab 等不到 visible && enabled（点它只会「点了没反应」）。'
+          + '现场 ' + JSON.stringify(seen));
+      }
+      await page.click('#jrTab', { timeout: 10000 });
+      try {
+        await page.waitForFunction(() => {
+          const d = document.getElementById('jrDrawer');
+          const r = document.getElementById('jrRail');
+          return !!(d && r && !d.classList.contains('hidden') && r.classList.contains('open'));
+        }, null, { timeout: 8000 });
+      } catch (e) {
+        throw new Error(who + '：点了入口 #jrTab，但抽屉 8s 内没有打开（点击没有生效）');
+      }
+      return true;
+    };
+
     const genJourney = async () => {
-      const open = await page.evaluate(() => !document.getElementById('jrDrawer').classList.contains('hidden'));
-      if (!open) { await page.click('#jrTab'); await page.waitForTimeout(400); }
+      await openDrawer('生成旅程前打开抽屉');
       await page.click('#jrRegen');
       const mask = await page.waitForFunction(() => {
         const el = document.getElementById('jrCostMask');
@@ -209,27 +294,33 @@ async function httpJson(port, method, pathname, body) {
       await page.waitForTimeout(500);
       return seen;
     };
-    const openDrawer = async () => {
-      const hidden = await page.evaluate(() => document.getElementById('jrDrawer').classList.contains('hidden'));
-      if (hidden) { await page.click('#jrTab'); await page.waitForTimeout(450); }
-    };
     // 前端呈现桩：直接把契约里的 journey JSON 喂给前端（GET /api/journey?key=），
     // 用于 knowledgeWhyEmpty / knowledgePatched 这两条「后端字段」用例（不依赖后端上线时序）。
+    // v2.33.1：顺手记下前端**实际用过**的 key —— 第 6 节要把「抽屉上次是打开的」写进
+    // `crv_jr_<key>`（位置记忆的键），用别的 key 写就等于没写。这个值来自应用自己的请求，
+    // 比从 /api/history 猜第一个更准。
     let stubHandler = null;
+    const stubKeys = [];
     const setJourneyStub = async journey => {
       if (stubHandler) {
         try { await page.unroute(/\/api\/journey\?key=/, stubHandler); } catch (e) { /* 忽略 */ }
         stubHandler = null;
       }
-      stubHandler = route => route.fulfill({
-        status: 200, contentType: 'application/json',
-        body: JSON.stringify({ journey, progress: { visited: [], confirmed: [] } })
-      });
+      stubHandler = route => {
+        try {
+          const m = /[?&]key=([^&]+)/.exec(route.request().url());
+          if (m) stubKeys.unshift(decodeURIComponent(m[1]));
+        } catch (e) { /* 忽略 */ }
+        return route.fulfill({
+          status: 200, contentType: 'application/json',
+          body: JSON.stringify({ journey, progress: { visited: [], confirmed: [] } })
+        });
+      };
       await page.route(/\/api\/journey\?key=/, stubHandler);
     };
 
     // ---------- 真实路径：假模型生成一份完整旅程 ----------
-    await loadRepo(REPO);
+    await loadRepo(REPO, FILES);
     const nodes = await genJourney();
     check('旅程已生成（4 个节点 = 4 处改动）', nodes === 4, String(nodes));
     let jrApi = null;
@@ -353,7 +444,7 @@ async function httpJson(port, method, pathname, body) {
       }, stats || {})
     });
     await setJourneyStub(mkStub({ knowledgeWhyEmpty: 'model-none' }));
-    await loadRepo(REPO);
+    await loadRepo(REPO, FILES);
     await openDrawer();
     const emptyTxt = await page.evaluate(() => (document.getElementById('jrKnows').textContent || '').replace(/\s+/g, ' ').trim());
     check('知识点空态按原因说：model-none 时含「模型这次没有给出」',
@@ -363,7 +454,7 @@ async function httpJson(port, method, pathname, body) {
 
     // 老数据（字段缺失）也不能再说「没有必须补」
     await setJourneyStub(mkStub({}));
-    await loadRepo(REPO);
+    await loadRepo(REPO, FILES);
     await openDrawer();
     const oldTxt = await page.evaluate(() => (document.getElementById('jrKnows').textContent || '').replace(/\s+/g, ' ').trim());
     check('字段缺失（老数据）时说「旧数据未记录原因」，同样不含「没有必须补」',
@@ -372,14 +463,14 @@ async function httpJson(port, method, pathname, body) {
     // 'degraded' 这个取值覆盖多种降级：其中 nodes-missing（骨架成功、逐处导语全缺）顺序并没有降级，
     // 说「顺序降级生成」会误导 —— 要按 stats.degraded 再细分一层（不用改后端契约，信息已有）
     await setJourneyStub(mkStub({ knowledgeWhyEmpty: 'degraded', degraded: 'nodes-missing' }));
-    await loadRepo(REPO);
+    await loadRepo(REPO, FILES);
     await openDrawer();
     const nmTxt = await page.evaluate(() => (document.getElementById('jrKnows').textContent || '').replace(/\s+/g, ' ').trim());
     check('knowledgeWhyEmpty=degraded 且 degraded=nodes-missing 时，不说「顺序降级」（顺序其实是模型给的）',
       /逐处导语全部缺失/.test(nmTxt) && !/走读顺序降级生成/.test(nmTxt), nmTxt.slice(0, 140));
 
     await setJourneyStub(mkStub({ knowledgeWhyEmpty: 'degraded', degraded: 'order-by-path' }));
-    await loadRepo(REPO);
+    await loadRepo(REPO, FILES);
     await openDrawer();
     const obpTxt = await page.evaluate(() => (document.getElementById('jrKnows').textContent || '').replace(/\s+/g, ' ').trim());
     check('knowledgeWhyEmpty=degraded 且 degraded=order-by-path 时，说「走读顺序降级生成」',
@@ -392,17 +483,132 @@ async function httpJson(port, method, pathname, body) {
         { lv: '组件', t: '组件乙', short: '乙', full: [['定义', '乙']], why: '乙', where: 'a2.js:1' }
       ]
     }));
-    await loadRepo(REPO);
+    await loadRepo(REPO, FILES);
     await openDrawer();
     const knowCount = await page.evaluate(() => (document.getElementById('jrKnowCount').textContent || '').replace(/\s+/g, ' ').trim());
     check('knowledgePatched>0 时知识点计数旁标出「（其中 1 条为补生成）」',
       /2 条/.test(knowCount) && /其中 1 条为补生成/.test(knowCount), knowCount);
 
+    // ---------- 6. 竞态：抽屉已经打开时，「想打开旅程」必须安全成功（v2.33.1） ----------
+    // 用户现场（本次要修的真实问题）：上次看走读旅程时抽屉是开着的 → 关掉浏览器 → 下次打开页面、
+    // 加载完 diff → 平台自己把抽屉展开（jrMaybeAutoOpen），同时 styles.css 的
+    // `.jr-rail.open .jr-tab { display: none }` 把入口按钮藏了起来 → 用户在这个瞬间去点入口，
+    // 点了没反应（点的是一个已经 display:none 的元素）。
+    // 这一节不看「点的哪个元素」，只看「想打开旅程」这个意图最终有没有达成。
+    await loadRepo(REPO, FILES);
+    const raceKey = stubKeys[0] || '';
+    check('拿到前端实际使用的评审 key（用于写「抽屉上次是打开的」）', !!raceKey, String(raceKey));
+    // 位置记忆的键就是 `crv_jr_<state.key>`（app.js 的 jrStoreKey / jrReadPos）
+    await page.evaluate(k => {
+      localStorage.setItem('crv_jr_' + k, JSON.stringify({
+        open: true, cur: '', tier: 0, kind: 'all', scrollTop: 0,
+        sections: { des: false, know: false, mod: false, flow: false }
+      }));
+    }, raceKey);
+    // 重新打开页面 = 用户「下次打开页面」。差异加载完成后应当自动展开抽屉。
+    await loadRepo(REPO, FILES);
+    const autoOpened = await page.waitForFunction(() => {
+      const d = document.getElementById('jrDrawer');
+      const r = document.getElementById('jrRail');
+      return !!(d && r && !d.classList.contains('hidden') && r.classList.contains('open'));
+    }, null, { timeout: 15000 }).then(() => true).catch(() => false);
+    check('回放用户现场：上次抽屉是开着的 → 加载完 diff 后自动展开（jrMaybeAutoOpen 没被改坏）',
+      autoOpened);
+
+    // 此刻入口按钮确实被 CSS 藏起来了 —— 这正是「点了没反应」的成因，先把它固定下来
+    const tabState = await page.evaluate(() => {
+      const t = document.getElementById('jrTab');
+      const cs = t ? getComputedStyle(t) : null;
+      return {
+        exists: !!t,
+        display: cs ? cs.display : '',
+        rects: t ? t.getClientRects().length : -1,
+        disabled: t ? t.disabled : null,
+        title: t ? t.title : ''
+      };
+    });
+    check('复现：抽屉打开后入口 #jrTab 被 CSS 隐藏（display:none，命中区为 0）',
+      tabState.exists && tabState.display === 'none' && tabState.rects === 0,
+      JSON.stringify(tabState));
+
+    // 点这个「已经消失的入口」必然失败：这就是用户看到的现象，不是用户操作有误
+    let blindClickErr = '';
+    try {
+      await page.click('#jrTab', { timeout: 1500 });
+    } catch (e) {
+      blindClickErr = String(e.message || e).split('\n')[0];
+    }
+    check('复现：抽屉打开时去点被隐藏的入口，点击一定失败（= 用户看到「点了没反应」）',
+      /[Tt]imeout|not visible|not stable/i.test(blindClickErr), blindClickErr);
+
+    // 修复后：有一个不依赖可见元素的稳定入口，且已打开时是幂等的（不重画、不动滚动 = 不闪）
+    const apiRes = await page.evaluate(() => {
+      const api = window.ArgusJourney;
+      if (!api || typeof api.open !== 'function' || typeof api.isOpen !== 'function') return { hasApi: false };
+      const body = document.getElementById('jrBody');
+      const htmlBefore = body.innerHTML;
+      const scrollBefore = body.scrollTop;
+      const r1 = api.open();                    // 已打开 → 幂等成功
+      const r2 = api.open({ by: 'user' });      // 再来一次（用户连点）也一样
+      return {
+        hasApi: true, r1, r2,
+        stillOpen: api.isOpen(),
+        hidden: document.getElementById('jrDrawer').classList.contains('hidden'),
+        sameHtml: body.innerHTML === htmlBefore,
+        sameScroll: body.scrollTop === scrollBefore
+      };
+    });
+    check('抽屉已打开时，稳定入口 window.ArgusJourney.open() 幂等成功：不抛异常、不重复打开、不重画（不闪）',
+      !!(apiRes.hasApi && apiRes.r1 && apiRes.r1.ok && apiRes.r1.already === true
+        && apiRes.r2 && apiRes.r2.ok && apiRes.stillOpen && !apiRes.hidden
+        && apiRes.sameHtml && apiRes.sameScroll),
+      JSON.stringify(apiRes));
+
+    // 状态与界面不一致时的自愈（历史上真实发生过，见 tests/ui/u5-controls.js 的注释：
+    // 状态说开着、界面被藏起来，于是点入口只重画一次内容、抽屉仍然藏着 = 点了没反应）
+    const healed = await page.evaluate(() => {
+      const d = document.getElementById('jrDrawer');
+      d.classList.add('hidden');            // 只藏 DOM，不动应用状态（模拟两者不一致）
+      const r = window.ArgusJourney.open();
+      return {
+        r,
+        hidden: d.classList.contains('hidden'),
+        railOpen: document.getElementById('jrRail').classList.contains('open'),
+        tabVisible: document.getElementById('jrTab').getClientRects().length > 0
+      };
+    });
+    check('状态说已打开、界面却被藏起来时，入口会自愈成「打开且可见」（不再点了没反应）',
+      !!(healed.r && healed.r.ok && healed.r.already === false && !healed.hidden && healed.railOpen),
+      JSON.stringify(healed));
+
+    // 入口按钮彻底不在 DOM 里，也照样能打开旅程 —— 证明「打开旅程」不再依赖那个会消失的元素
+    const noTab = await page.evaluate(() => {
+      const api = window.ArgusJourney;
+      api.close('test');
+      const t = document.getElementById('jrTab');
+      const parent = t && t.parentNode;
+      if (t) t.remove();
+      const r = api.open();
+      const out = {
+        r,
+        open: api.isOpen(),
+        hidden: document.getElementById('jrDrawer').classList.contains('hidden')
+      };
+      if (t && parent) parent.appendChild(t);      // 还原（后面的用例还要用它）
+      return out;
+    });
+    check('入口按钮不在 DOM 里时也能打开旅程（打开动作不再依赖那个会消失的元素）',
+      !!(noTab.r && noTab.r.ok && noTab.open && !noTab.hidden), JSON.stringify(noTab));
+    // 把抽屉关回去，让后面的真实路径用例从「收起态」开始
+    await page.evaluate(() => window.ArgusJourney.close('test'));
+    await page.waitForFunction(() => document.getElementById('jrDrawer').classList.contains('hidden'),
+      null, { timeout: 5000 }).catch(() => null);
+
     // ---------- 真实路径：knowledgeWhyEmpty / knowledgePatched 由后端算出来 ----------
     // 上面 4/5 是桩（只考前端怎么呈现），这里再跑两条真实路径，确保字段名与取值没漂。
     await page.unroute(/\/api\/journey\?key=/, stubHandler).catch(() => {});
     stubHandler = null;
-    await loadRepo(REPO_NOKNOW, 2);
+    await loadRepo(REPO_NOKNOW, ['k1.js', 'k2.js']);
     await genJourney();
     // v2.29.1：原来是 20×200ms≈4s 轮询取产物。旅程刚生成完到落盘 readable 之间
     // 在负载下可能超过 4s，于是 apiNo 为 null、断言假红。改为最多等 60s。
@@ -429,7 +635,7 @@ async function httpJson(port, method, pathname, body) {
     check('真实路径：知识点空态说「模型这次没有给出基础知识」，不再武断说「没有必须补」',
       /模型这次没有给出/.test(noKnowTxt) && !/没有必须补/.test(noKnowTxt), noKnowTxt.slice(0, 120));
 
-    await loadRepo(REPO_PATCH, 2);
+    await loadRepo(REPO_PATCH, ['p1.js', 'p2.js']);
     await genJourney();
     const apiPatch = await fetchJourney(60000);
     const jPatch = apiPatch && apiPatch.json && apiPatch.json.journey;

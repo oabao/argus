@@ -13051,6 +13051,46 @@
   }
 
   // ---------- 打开 / 收起 ----------
+  // v2.33.1：抽屉是否「真的」在用户眼前 —— 应用状态与 DOM 必须同时成立。
+  // 这两者是可以不一致的（别的层把 #jrDrawer 藏起来却没走 jrClose），只信 `jr.open` 会让
+  // 「打开旅程」变成点了没反应：状态说已打开 → 跳过打开分支 → 抽屉还藏着。
+  // tests/ui/u5-controls.js 里记过这个坑（那里的注释写的是「走的是关闭分支」，现象一致）。
+  function jrIsOpen() {
+    const rail = $('jrRail');
+    const drawer = $('jrDrawer');
+    return !!(jr.open && rail && drawer
+      && rail.classList.contains('open')
+      && !drawer.classList.contains('hidden'));
+  }
+
+  // v2.33.1：**唯一**的「打开旅程」入口动作（幂等、不抛异常、以最终状态为判据）。
+  //
+  // 为什么要单独立一个函数：抽屉打开后 `styles.css` 里 `.jr-rail.open .jr-tab { display: none }`
+  // 会把入口按钮自己藏起来 —— 这时去点它拿不到任何反馈，用户看到的就是「点了没反应」。
+  // 而自动恢复上次的「抽屉打开」状态（jrMaybeAutoOpen，由 jrLoad 完成后异步触发）恰好会把
+  // 按钮从用户鼠标底下抽走：用户要点的动作和按钮的可见性在争同一个时间窗。
+  // 所以「打开旅程」不能是一个需要可见元素的动作，必须是这个函数：
+  //   · 已经打开   → 静默成功（不重画、不闪、不动滚动位置），返回 { ok, already: true }
+  //   · 状态说开着但界面藏着 → 自愈成「打开且可见」
+  //   · 没打开     → 正常打开（含位置恢复）
+  // 任何新的入口（快捷键、其他页面跳转、UI 测试）都走这里，不要直接点 #jrTab。
+  function jrRequestOpen(opts) {
+    const o = opts || {};
+    if (o.by === 'user') jrUserOpened();   // 用户的明确意图：之后说明卡出现/消失都不再收掉抽屉
+    if (jrIsOpen()) {
+      // 幂等：不重复打开、不重画（重画会重建正文，属于「会闪」的动作，还会顶掉滚动位置）
+      if (o.refresh === true) jrRenderAll();
+      return { ok: true, open: true, already: true, changed: false, reason: '' };
+    }
+    jr.open = false;                       // 状态归位：下面按「从关到开」走完整流程，界面对不上也一起修好
+    jrOpen(o.silent === true ? { silent: true } : {});
+    const visible = jrIsOpen();
+    return {
+      ok: visible, open: visible, already: false, changed: visible,
+      reason: visible ? '' : 'drawer-unavailable'
+    };
+  }
+
   function jrOpen(opts) {
     const o = opts || {};
     if (!$('jrRail') || !$('jrDrawer')) return;
@@ -13507,7 +13547,9 @@
     // 入口标签 / 收起 / 上一步下一步 / 缩放
     // v2.21.1：用户点开旅程是**明确的用户意图** —— 进入 journey-open，
     // 之后卡的出现/消失都不再影响它（旧逻辑会 350ms 后把它收掉）。
-    $('jrTab').addEventListener('click', () => { jrUserOpened(); jrOpen(); });
+    // v2.33.1：入口统一走 jrRequestOpen（幂等 + 自愈）。用户点了就是明确的用户意图，
+    // 所以带 by:'user'；已打开时它会静默成功，不会把抽屉重新打开一遍（不闪）。
+    $('jrTab').addEventListener('click', () => { jrRequestOpen({ by: 'user' }); });
     // v2.21.2：打开独立总览页（设计 §7.5.1 —— 大画布承载完整讲解，抽屉只做导航）
     const fullBtn = $('jrOpenFull');
     if (fullBtn) fullBtn.addEventListener('click', () => {
@@ -13734,6 +13776,26 @@
     }
     jrLoad({ quiet: true });
   }
+
+  // v2.33.1：稳定的程序化入口 —— 不依赖任何「可见」元素。
+  // `#jrTab` 在抽屉打开时是 display:none（styles.css:1677），所以「打开旅程」不能靠点它。
+  // 页面内其他入口、快捷键与 UI 测试统一用这个 API，就不会再出现
+  // 「先查 hidden 再点按钮」这种会撞上自动恢复（jrMaybeAutoOpen）的写法。
+  function jrExposeEntry() {
+    const api = {
+      // 幂等：已打开 → 静默成功；状态/界面不一致 → 自愈；未打开 → 打开
+      open(opts) { return jrRequestOpen(opts); },
+      close(reason) { jrClose(reason || 'api'); return { ok: !jrIsOpen(), open: false }; },
+      toggle(opts) {
+        if (jrIsOpen()) { jrClose('api'); return { ok: true, open: false, already: false, changed: true, reason: '' }; }
+        return jrRequestOpen(opts);
+      },
+      // 判断以「界面真的打开」为准，不看应用内部状态
+      isOpen() { return jrIsOpen(); }
+    };
+    try { window.ArgusJourney = api; } catch (e) { /* 极端环境忽略 */ }
+  }
+  jrExposeEntry();
 
   jrBind();
   // 首屏先恢复一次位置记忆（刷新后抽屉如果上次是展开的，会在数据到位后自动展开）
