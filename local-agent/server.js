@@ -906,19 +906,29 @@ ${diff}`;
   // 见 hunkCoverage）。带了才换提示词；没带就还是下面原来那套「至少做三件事」——
   // 不能因为同文件别的 hunk 有背景，就让这一处少探索（codex 缺陷 1 的硬要求）。
   const fcBlock = isSel ? '' : renderFileContext(p.fileContext);
-  // v2.33（用户口径「不要限制轮次，准确最重要」）：原来这里写着两个硬限制 —— 一个工具调用次数上限
-  // 加一个总时长上限。它们**从来没有被强制执行过**（实测同一批数据是 16~28 个 step、31~92 秒），
-  // 却和用户口径直接矛盾：留着只会让模型困惑「我该信哪个」，还会让它在证据没齐时被一个假上限劝退。
-  // 改成**证据导向**的收束语：停不停由「结论有没有证据」决定，不由次数或时钟决定。
-  // 「至少做三件事」保留 —— 那是取证方向（读函数体 / 搜调用方 / 看 git log），不是轮次限制。
-  const STOP_RULE = `2. 查够了就停 —— 判断标准是**你要写进说明的每一条结论都有证据**，而不是用了多少次工具。
-   证据齐了就别再查，缺什么补什么（不设轮次上限，也不需要用满）。`;
+  // v2.33.2（真实事故复盘）：v2.33 我把这里从「N 次工具调用 / 60 秒内」的硬限制改成了「不设轮次上限，
+  // 也不需要用满」，本意是「别用假上限劝退模型」，实际效果是**主动解除了收敛**：
+  // 模型据此把「至少做三件事」执行成穷尽式调用链考古，单次调用动辄 29~48 个工具调用，
+  // 直接把单次调用的 token 成本推到 --max-budget-usd 之上 → CLI 回
+  // `is_error:true / subtype:error_max_budget_usd / 无 result` → 平台只看到「agent 返回错误」。
+  // 现在改成**以「够用」为判据**：既不给数字上限（用户口径：不要限制轮次），
+  // 也不再暗示「可以无限挖」——明确列出「够用」的三个标志，并明确说「不需要穷尽」。
+  const STOP_RULE = `2. 证据够了就收尾 —— 判断标准是**你要写进说明的每一条结论都有证据**，
+   不是用了多少次工具，也不是读得多全。
+   够用就可以停的标志（满足这三条就别再查了）：
+   · 已经看清改动落在哪个函数/类里，知道它原来做什么、现在改成什么；
+   · 已经知道主要调用方是谁（够说明影响面就行，不必列全）；
+   · 已经知道最近一次相关提交为什么改。
+   **不需要**穷尽所有调用链、**不需要**读完整个文件、**不需要**追溯全部历史提交 ——
+   为了「更全面」继续翻只会让结论更散。缺什么补什么，补齐就收尾。`;
   const howto = isSel
     ? `工作方式（重要）：
-1. 先用只读工具自己查仓库。至少做三件事：
-   - 打开该文件，定位到这些行，看清它处在哪个函数/类/流程里；
-   - 用 rg 搜这段代码里的关键符号（函数名、变量名、常量、表名），找出谁调用它、它又调用了谁；
-   - 需要时用 git log -5 -- 该文件 看最近的提交，判断这段代码为什么是现在这样。
+1. 先用只读工具自己查仓库。至少做三件事（**每件事都只要做到「够用」**，不必穷尽）：
+   - 打开该文件，定位到这些行，看清它处在哪个函数/类/流程里（不必读完整个文件）；
+   - 用 rg 搜这段代码里的关键符号（函数名、变量名、常量、表名），找出**主要**调用方是谁
+     （够说明影响面即可，不必列全所有调用点）；
+   - 需要时用 git log -5 -- 该文件 看最近的提交，判断这段代码为什么是现在这样
+     （看最近一次相关提交即可，不必追溯全部历史）。
 ${STOP_RULE}
 3. 讲清楚：这段代码在业务上解决什么问题、输入是什么、产出什么、在整条链路里的位置、边界条件与失败表现。
 4. 禁止逐行翻译语法（不要「定义了一个变量」「做了个 if 判断」这类话，除非它直接解释业务后果）。
@@ -930,15 +940,18 @@ ${STOP_RULE}
    - 引用了片段之外的代码，必须给 文件:行号；
    - 线索里的行号与调用关系，**你应当抽查核实**，尤其是你要在正文里引用的那些；
    - 线索不足、或与你的观察矛盾时，继续自己查（**次数不限**）。
-2. 你只需要为**这一处**改动补充确认：它具体落在哪个函数/类的哪一段、改了哪个行为、边界条件与失败表现是什么。
+2. 你只需要为**这一处**改动补充确认：它具体落在哪个函数/类的哪一段、改了哪个行为、边界条件与失败表现是什么 ——
+   确认到能写清这三件事就够，不必再往下挖。
 3. 结论必须落在业务语义上：这个改动让**谁的什么业务动作**变了、数据流向哪里、哪些边界条件被守住、失败会怎样。
 4. 禁止逐行复述 diff 语法（不要出现「把 A 改成 B」「新增了 if 判断」这类话，除非它直接解释业务后果）。
 5. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`
       : `工作方式（重要）：
-1. 先用只读工具自己查仓库。至少做三件事：
-   - 打开该文件，看清改动所处的完整函数/类与上下文；
-   - 用 rg 搜这个函数/类/配置项的调用方与被调用方，理清链路；
-   - 用 git log -5 -- 该文件 看最近的提交信息，判断这次改动的需求背景。
+1. 先用只读工具自己查仓库。至少做三件事（**每件事都只要做到「够用」**，不必穷尽）：
+   - 打开该文件，看清改动所在的函数/类与上下文（不必读完整个文件）；
+   - 用 rg 搜这个函数/类/配置项的调用方与被调用方，理清**主要**链路
+     （够说明影响面即可，不必列全所有调用点）；
+   - 用 git log -5 -- 该文件 看最近的提交信息，判断这次改动的需求背景
+     （看最近一次相关提交即可，不必追溯全部历史）。
 ${STOP_RULE}
 3. 结论必须落在业务语义上：这个改动让**谁的什么业务动作**变了、数据流向哪里、哪些边界条件被守住、失败会怎样。
 4. 禁止逐行复述 diff 语法（不要出现「把 A 改成 B」「新增了 if 判断」这类话，除非它直接解释业务后果）。
@@ -1035,7 +1048,46 @@ function humanizeAgentError(msg) {
   if (/rate limit|429|quota/i.test(m)) {
     return m + ' —— 触发限流或额度用尽：稍后重试或换模型';
   }
+  // v0.6.0（实测根因）：claude CLI 的 --max-budget-usd 打满时，result 事件是
+  // is_error=true、subtype=error_max_budget_usd、errors=["Reached maximum budget ($0.35)"]，
+  // **没有 result 字段** —— 于是平台侧只看到「agent 返回错误」。这句话必须翻成能照着做的动作，
+  // 否则用户永远只会看到「agent 返回错误」并把原因归到「平台坏了 / 这次改动引入的 bug」。
+  if (/max(imum)? budget|budget_exhausted|error_max_budget/i.test(m)) {
+    return m + ' —— 单次调用把预算用完了（--max-budget-usd）：这不是登录/网络问题。'
+      + '把 ~/.gde-agent/config.json 的 maxBudgetUsd 调大，或缩小单次改动范围（少勾几处/换更便宜的模型）后重试';
+  }
   return m;
+}
+
+// v0.6.0：`result` 事件的 is_error 分支**必须把除正文外的关键字段带出来**。
+//
+// 真实事故（v2.33.1，starrocks 说明任务）：同一个文件 15 次 agent 调用全部失败，
+// 界面上只有一句「agent 返回错误」，日志里一行都没有，根因至今只能靠猜。原因就是这里：
+// 原来写的是 `ctx.fail(o.result || 'agent 返回错误')`，而 CLI 报错时 `o.result` 常常是空串，
+// 于是整条错误退化成四个字。而这条 result 事件里真正能定位问题的字段 ——
+//   subtype（success / error_max_turns / error_during_execution …）
+//   api_error_status（上游 HTTP 状态：429 / 400 / 500 …）
+//   num_turns（走完了多少轮，判断是不是撞轮次上限）
+//   stop_reason、permission_denials（被工具权限拦下）
+// —— 全被丢掉了。现在把它们拼进错误消息，平台侧就能一并记进 runlog。
+function describeResultError(o) {
+  const bits = [];
+  if (o.subtype) bits.push('subtype=' + o.subtype);
+  if (o.api_error_status) bits.push('api_error_status=' + o.api_error_status);
+  if (o.num_turns != null) bits.push('turns=' + o.num_turns);
+  if (o.stop_reason) bits.push('stop=' + o.stop_reason);
+  if (o.terminal_reason && o.terminal_reason !== 'end_turn') bits.push('reason=' + o.terminal_reason);
+  if (Array.isArray(o.permission_denials) && o.permission_denials.length) {
+    bits.push('denials=' + o.permission_denials.length);
+  }
+  // errors[] 才是**人能看懂的那句**（实测：预算耗尽时 errors=["Reached maximum budget ($0.35)"]，
+  // 而 result 字段整个不存在）。它比 subtype 更直接，必须带出来。
+  if (Array.isArray(o.errors) && o.errors.length && o.errors[0]) {
+    bits.push(String(o.errors[0]).slice(0, 200));
+  }
+  // 正文有就带上（截断到 400：错误正文可能很长，但通常前几句就点明了原因）
+  const head = o.result ? String(o.result).slice(0, 400) : 'agent 返回错误';
+  return head + (bits.length ? '（' + bits.join('、') + '）' : '');
 }
 
 function parseLine(line, ctx) {
@@ -1084,7 +1136,9 @@ function parseLine(line, ctx) {
     return;
   }
   if (o.type === 'result') {
-    if (o.is_error) ctx.fail(o.result || 'agent 返回错误');
+    // v0.6.0：is_error 时把关键字段一起带出来（见 describeResultError 的事故说明），
+    // 不再只留一句「agent 返回错误」。
+    if (o.is_error) ctx.fail(humanizeAgentError(describeResultError(o)));
     else if (o.result && !ctx.streamed) ctx.delta(o.result);
     return;
   }
@@ -1243,7 +1297,10 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
     if (finished) return;
     finished = true;
     clearTimeout(timer);
-    onDone({ error: err || null, textLen, timedOut, attempt, sessionId });
+    // v0.6.0：stderrTail 一起回传 —— 平台侧会把它记进 runlog（**不显示给最终用户**）。
+    // CLI 的 stderr 往往才是真正的原因（参数不兼容、凭证失效、上游 4xx 原文），
+    // 只回一句「agent 返回错误」等于把唯一的证据丢掉。
+    onDone({ error: err || null, textLen, timedOut, attempt, sessionId, stderrTail });
   };
 
   const timer = setTimeout(() => {
@@ -1375,6 +1432,9 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
 // 依次尝试：auto 模式下按顺序找能跑通的 agent
 function runWithFallback({ cfg, prompt, repo, onEvent, onDone }) {
   const tried = [];
+  // v0.6.0：保留**最后一次尝试**的 stderr 尾部。多级 fallback 时中间那些的 stderr 意义不大，
+  // 但最后一跳（真正导致整体失败的那一次）的 stderr 是关键证据。
+  let lastStderr = '';
   const order = cfg.requestedAgent === 'auto'
     ? [...AGENT_ORDER.filter((n) => agentAvailable(n, cfg)), 'custom'].filter((n) => AGENTS[n] && agentAvailable(n, cfg))
     : [cfg.agent];
@@ -1384,7 +1444,8 @@ function runWithFallback({ cfg, prompt, repo, onEvent, onDone }) {
       const hint = order.length
         ? `试过 ${[...new Set(tried)].join(' / ')}，都失败了：${lastErr || '未知原因'}`
         : `没有可用的 agent。请安装 claude / csc / opencode / codex / dsh，或在 config.json 里配置 customCmd`;
-      return onDone({ error: hint });
+      // stderrTail 只进日志、不进 UI（可能含路径/仓库内容），由平台侧脱敏后落 runlog
+      return onDone({ error: hint, stderrTail: lastStderr });
     }
     const name = order[i];
     tried.push(name);
@@ -1397,6 +1458,7 @@ function runWithFallback({ cfg, prompt, repo, onEvent, onDone }) {
       cfg: c,
       onEvent: (e) => { if (e.kind === 'step') e.text = `[${AGENTS[name].label}] ${e.text}`; onEvent(e); },
       onDone: (r) => {
+        if (r.stderrTail) lastStderr = r.stderrTail;
         if (r.error === '__next__') return step(i + 1, null);
         if (r.error) return step(i + 1, r.error);
         onDone({ ...r, agent: name });
@@ -1545,10 +1607,12 @@ const server = http.createServer(async (req, res) => {
         // v0.4.0：会话 ID —— 调用方存档后可在下次请求里用 sessionId 复用上下文
         else if (e.kind === 'session') send('session', { sessionId: e.id });
       },
-      onDone: ({ error, textLen, agent, sessionId }) => {
+      onDone: ({ error, textLen, agent, sessionId, stderrTail }) => {
         clearInterval(heartbeat);
         if (closed) return;
-        if (error) send('error', { message: error });
+        // v0.6.0：error 事件一并带上 stderr 尾部（最后 1000 字）。平台侧只把它记进 runlog，
+        // 不写进进度文案 —— 里面可能有本机路径/仓库片段，直接给用户看既看不懂也不安全。
+        if (error) send('error', { message: error, stderrTail: String(stderrTail || '').slice(-1000) });
         else send('done', { ms: Date.now() - started, chars: textLen, agent: agent || eff.agent, sessionId: sessionId || '' });
         try { res.end(); } catch (_) {}
       }

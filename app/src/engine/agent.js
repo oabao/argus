@@ -317,10 +317,58 @@ function createAgent(deps) {
     return agentGate ? agentGate.run(run) : run();
   }
 
+  // v2.33.2（失败可追溯）：写 agent 日志的**唯一出口**。
+  // 任何异常都不许冒泡 —— 日志是辅助信息，绝不能因为它把解读主流程搞挂。
+  function safeAgentLog(entry) {
+    if (!runlog || typeof runlog.agent !== 'function') return;
+    try { runlog.agent(entry); } catch (e) { /* silent-ok: 日志写入失败按预算丢弃，不影响解读主流程 */ }
+  }
+
+  // 失败可追溯（v2.33.2）：把「失败在哪个阶段 + 完整错因 + 桥接 stderr 尾部」写进 runlog。
+  //
+  // 背景（真实事故）：一次说明任务里同一个文件的 15 次 agent 调用全部失败，产物 14 处全部
+  // 「单侧失败」、流程图 0/1，而 runlog 里**一行都没有** —— 因为日志只写在成功路径的末尾
+  // （下面 agentExplainRunCore 的返回前），抛异常时已经跳出函数了。结果就是：界面上只有一句
+  // 没有信息量的「agent 返回错误」，事后既不能定位阶段，也看不到 CLI 到底说了什么。
+  //
+  // 现在 agentExplainRun 只做两件事：给 agentExplainRunCore 提供「失败现场」容器，
+  // 并在它抛异常时统一落一条 ok:false。stage 是最关键的定位信息：同样是「agent 返回错误」，
+  // 来自桥接 HTTP、SSE failure 事件、超时、空正文、未登录提示，处置方式完全不同。
   async function agentExplainRun(cfg, payload) {
-    const boot = await ensureBridge(cfg);
-    if (!boot.ok) throw new Error(boot.error);
     const started = Date.now();
+    const callKind = (payload && payload.kind) || 'explain';
+    // 成功路径也从 st 取值（含成功日志），避免「成功一套口径、失败另一套」两处漂移。
+    const st = {
+      // bridge-boot | payload-check | bridge-http | timeout | sse-read | sse-failure | empty-text | auth-hint | unknown
+      stage: 'bridge-boot',
+      agent: '', model: '', repo: '', steps: 0, resChars: 0,
+      stderrTail: '', sessionId: '', reuseId: null,
+      promptChars: String((payload && (payload.diffText || payload.question)) || '').length
+    };
+    try {
+      return await agentExplainRunCore(cfg, payload, started, st);
+    } catch (e) {
+      // fetch / 读流被 AbortController 打断 = 超时（这是唯一能可靠识别超时的地方：
+      // 桥接侧的超时会以 SSE error 落地，平台侧的超时只会表现为 AbortError）。
+      if (e && e.name === 'AbortError') st.stage = 'timeout';
+      safeAgentLog({
+        ok: false, level: 'warn', callKind,
+        agent: st.agent, model: st.model, repo: st.repo,
+        promptChars: st.promptChars, resChars: st.resChars, steps: st.steps,
+        ms: Date.now() - started, stage: st.stage, reuse: !!st.reuseId,
+        // error 传**完整**消息：日志层自己会按 settings.logFieldMax 截断与打码。
+        // 不再预先砍到 80 字 —— 「桥接拒绝请求 HTTP 400：…」这种最有用的尾巴正是被砍掉的那段。
+        error: (e && e.message) || String(e),
+        ...(st.stderrTail ? { stderrTail: st.stderrTail } : {})
+      });
+      throw e;
+    }
+  }
+
+  // 真正的调用实现（从原来的 agentExplainRun 平移，行为逐字未变；只多了 st.* 的现场同步）
+  async function agentExplainRunCore(cfg, payload, started, st) {
+    const boot = await ensureBridge(cfg);
+    if (!boot.ok) throw new Error(boot.error);   // stage 仍是 bridge-boot：桥接不可达/起不来
     // v2.12.0：会话复用（默认关；payload.sessionKey 由引擎给：repo|base...target）
     // v2.19（T02）：复用开关由 payload 决定（组合级），见 sessionReuseOf
     const reuseOn = sessionReuseOf(payload);
@@ -334,6 +382,8 @@ function createAgent(deps) {
       reuseId ? { sessionId: reuseId } : {},
       payload && payload.noTools ? { noTools: true } : {});
     let res;
+    // 预检阶段（不是桥接的问题，是配置问题）：失败要能和「桥接挂了」区分开
+    st.stage = 'payload-check';
     try {
       // v2.22.2：预设生效但没带 API Key 时，桥接发出的请求没有 Authorization ——
       // CLI 会回一句「Not logged in · Please run /login」，那句话会被当成「模型回答」写进说明。
@@ -345,6 +395,7 @@ function createAgent(deps) {
         throw new Error('本地 agent 的模型端点没配密钥：请到「设置 → 本地 agent」填 API Key，' +
           '或把该 Agent 的预设改成「不使用预设」（改用本机 CLI 已登录的账号）');
       }
+      st.stage = 'bridge-http';   // 请求已发出 → 之后的错都属于「桥接/传输」段
       res = await bridgeFetch(cfg, '/explain', Object.assign({}, payload, {
         // v2.22.2：必须传**本地绝对路径**。payload.repo 在 MR 模式是本地 clone 路径
         // （trigger 的 resolveMrRepo 填的），在本地仓库模式就是用户选的那个目录 —— 两种都是绝对路径。
@@ -423,9 +474,18 @@ function createAgent(deps) {
         }
         else if (ev === 'session') { if (data.sessionId) sessionId = data.sessionId; }
         else if (ev === 'done') { if (data && data.sessionId) sessionId = data.sessionId; }
-        else if (ev === 'error') failure = data.message || 'agent 失败';
+        else if (ev === 'error') {
+          failure = data.message || 'agent 失败';
+          // 桥接回传的 stderr 尾部（可能含路径/片段）**只进日志**，不进 UI —— 见 local-agent/server.js
+          if (data && data.stderrTail) st.stderrTail = String(data.stderrTail);
+        }
+        // 失败现场同步：st 只在「抛异常时」被读，所以在 handle 末尾统一刷一次最省心，
+        // 也保证「哪一步、走了多少步、回来多少字」这些现场都是失败那一刻的值。
+        st.agent = agent; st.model = model; st.repo = repo;
+        st.steps = steps; st.resChars = text.length; st.sessionId = sessionId;
       };
 
+      st.stage = 'sse-read';
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
@@ -446,8 +506,13 @@ function createAgent(deps) {
         }
       }
 
-      if (failure) throw new Error(failure);
-      if (!text.trim()) throw new Error('本地 agent 没有返回内容');
+      // 失败阶段：这两种 throw 是「agent 真的回了东西但不能用」，与桥接/传输错误区分开
+      if (failure) { st.stage = 'sse-failure'; throw new Error(failure); }
+      if (!text.trim()) {
+        // 走到这里 = 桥接没报错、但一个字都没回（CLI 静默失败最常见：被安全策略拦下/额度耗尽）
+        st.stage = 'empty-text';
+        throw new Error('本地 agent 没有返回内容');
+      }
       // v2.28：**必须检查返回内容，不能只看配置**。
       // 实测事故：claude CLI 没登录时，749ms 就回一句「Not logged in · Please run /login」，
       // 上面的配置检查（preset 没配密钥）不看这种情形（当时 preset=none），于是这句话被
@@ -456,20 +521,23 @@ function createAgent(deps) {
       // 契约要求：能力问题必须报可行动的错，不能把 CLI 的报错文本当回答入库。
       const cliAuthHint = /^(?:\s*)(?:Not logged in|Please run \/login|Invalid API key|unauthorized|401 unauthorized)/i;
       if (cliAuthHint.test(text.trim()) || /Please run \/login/i.test(text)) {
+        st.stage = 'auth-hint';
         throw new Error('本地 agent 未登录或凭证失效（CLI 原话：' + text.trim().slice(0, 80) + '）。' +
           '请在终端执行 `claude` 后运行 `/login` 完成登录，或在「设置 → 本地 agent」里为它配置 API Key / 预设');
       }
+      // 已知失败点全部通过：之后若还抛（极少），stage=unknown 才说明是我们没预想到的路径
+      st.stage = 'unknown';
       // 会话存档：下次同 key 的调用可复用它（新会话或复用的会话都记）
       if (skey && sessionId) recordSession(skey, sessionId);
       // v2.15.28：agent 调用进运行日志（含原始回答，截断由日志层统一处理）。
       // 这里记的 raw 就是「模型/agent 到底回了什么」，是排查解析类问题最直接的证据。
-      if (runlog) {
-        runlog.agent({
-          ok: true, callKind: (payload && payload.kind) || 'explain', agent, model, repo,
-          promptChars: String(payload && (payload.diffText || payload.question) || '').length,
-          resChars: text.length, steps, ms: Date.now() - started, reuse: !!reuseId, raw: text
-        });
-      }
+      // v2.33.2：改走 safeAgentLog / st 取值 —— 成功与失败共用一套字段口径（callKind/stage/promptChars…），
+      // 排查时不必再分辨「这条日志是老格式还是新格式」。
+      safeAgentLog({
+        ok: true, callKind: (payload && payload.kind) || 'explain', agent, model, repo,
+        promptChars: st.promptChars, resChars: text.length, steps,
+        ms: Date.now() - started, reuse: !!reuseId, stage: 'done', raw: text
+      });
       return { answer: text.trim(), agent, model, repo, steps, trace, toolTrace, ms: Date.now() - started, sessionId, sessionReused: !!reuseId };
     } finally {
       if (skey) sessionLocks.delete(skey);
@@ -550,7 +618,8 @@ function createAgent(deps) {
       } catch (e) {
         // v2.15.28：失败也要落日志 —— 用户界面上只有一句「已退回模型直连」，原因（桥接没起 / 超时 / 解析）
         // 必须能在后台日志里查到，否则又是一次「只能截图猜」。
-        if (runlog) runlog.agent({ ok: false, level: 'warn', callKind: 'explain', err: (e && e.message) || String(e) });
+        // v2.33.2：走 safeAgentLog（日志自身出错不影响退回模型）；err 保留给既有读取方，新增 error 字段与线上口径一致。
+        safeAgentLog({ ok: false, level: 'warn', callKind: 'explain', stage: 'fallback-to-model', err: (e && e.message) || String(e), error: (e && e.message) || String(e) });
         const answer = await llm.llmChat(messages);
         return { answer, via: 'model', warning: '本地 agent 失败，已退回模型直连：' + e.message };
       }

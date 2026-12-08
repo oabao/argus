@@ -177,6 +177,26 @@ function parseHunkSections(content) {
 // v2.6.32：hunk 超过 120 行时 diffText 是残片（core/diffparse 会打 truncated = 总行数）。
 // 必须显式告诉模型/agent「你看到的不是全文」—— 否则它会拿残片当完整改动下结论，
 // 也会让 agent 误以为仓库里就这么多代码。完整内容从仓库/临时检出里读。
+// v2.33.3（用户可见的真实 bug）：进度播报里出现过
+//   `组合「[object Object]」展开为 2 个生成器（main-model、main-agent）`
+// 根因：`payload.preset` 在「组合（preset）」路径下是**对象** `{id, name, scope}`，
+// 老代码直接 `${payload.preset}` 插值 → 用户看到 [object Object]。
+// 这段文案是**给用户看的进度**（不是内部日志），必须永远可读、且绝不把对象/JSON 吐出去。
+// 取名优先级：name → label → id；一个都没有就返回空串，由调用方兜成「所选组合」。
+function presetLabelOf(preset) {
+  if (preset == null) return '';
+  if (typeof preset === 'string') return preset.trim();
+  if (typeof preset === 'number') return String(preset);
+  if (typeof preset === 'object') {
+    for (const v of [preset.name, preset.label, preset.id]) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number') return String(v);
+    }
+    return '';
+  }
+  return '';   // boolean 等：不猜，交给调用方兜底文案
+}
+
 const hunkBlock = (hs) => hs.map(h => {
   const block = `\n[HUNK_ID] ${h.id}\n[HUNK_HEADER] ${normalizeHeader(h.header)}\n\`\`\`diff\n${h.diffText}\n\`\`\``;
   const total = Number(h.truncated) || 0;
@@ -896,36 +916,71 @@ function createExplainer(deps) {
         ? await env.surveyOf(gen, f)
         : null;
       const batches = splitHunkBatches(f.hunks, 1);
-      for (const batch of batches) {
+      // v2.33.2（真实事故）：**逐处 try/catch，一处失败不能连坐整个文件**。
+      //
+      // 事故现场（starrocks 说明任务，be/src/exprs/agg/percentile_cont.h 14 处）：
+      // 勘察失败后已正确降级为「逐处独立探索」，但逐处的 agent 调用同样失败 —— 原来这里
+      // 没有任何 try/catch，第一处抛出就跳出了整个循环，于是：
+      //   · 这一处之前的成功结果（bodies 里已有的）随抛出一起作废；
+      //   · 后面 13 处根本没被调用。
+      // 上层只看到「生成器 main-agent 失败」，择优时 14 处全部只剩模型侧候选 →
+      // 进度显示「14 处单侧失败」。一次调用失败被放大成 14 处失败，且把 13 处本可能成功的
+      // 说明一起丢了。现在：失败的处单独记账并继续，只有**一处都没成功**时才向上抛
+      // （那种才是「这个生成器整体不可用」，上层照旧播报「生成器 X 失败」）。
+      const report = (msg) => {
+        if (env.ctx && typeof env.ctx.report === 'function') env.ctx.report(msg);
+      };
+      let hunkFails = 0;
+      let firstErr = null;
+      for (let bi = 0; bi < batches.length; bi++) {
+        const batch = batches[bi];
         // 逐处判定：这一处有相关背景才带线索，没覆盖到的照样用「至少做三件事」的提示词
         const fcHere = batch.length === 1 ? contextForHunk(survey, batch[0].id) : null;
-        const r = await agent.agentExplainWith(gen.cfg, {
-          kind: 'hunk', repoPath: env.agentRepo, filePath: f.path, header: '',
-          diffText: hunkBlock(batch), multi: true,
-          mrTitle: [env.base, env.target].filter(Boolean).join(' → '),
-          sessionKey: env.sessionKey,
-          // v2.19（T02）：会话复用是组合级属性（env.sessionReuse 由 handler 从 payload 取）
-          sessionReuse: env.sessionReuse === true,
-          // 桥接把 explanation 当作「已有背景」，正好用来放作者填的改动意图
-          ...(env.agentExtra ? { explanation: env.agentExtra } : {}),
-          // v2.33：文件级「检索线索」（与 explanation 语义不同，桥接单独成节渲染，见 renderFileContext）
-          ...(fcHere ? { fileContext: fcHere } : {})
-        });
-        const got = parseHunkSectionsFull(r.answer);
-        for (const [id, sec] of Object.entries(got)) {
-          if (!wantIds.has(id)) continue;
-          bodies[id] = sec.body;
-          ev[id] = sec;
+        try {
+          const r = await agent.agentExplainWith(gen.cfg, {
+            kind: 'hunk', repoPath: env.agentRepo, filePath: f.path, header: '',
+            diffText: hunkBlock(batch), multi: true,
+            mrTitle: [env.base, env.target].filter(Boolean).join(' → '),
+            sessionKey: env.sessionKey,
+            // v2.19（T02）：会话复用是组合级属性（env.sessionReuse 由 handler 从 payload 取）
+            sessionReuse: env.sessionReuse === true,
+            // 桥接把 explanation 当作「已有背景」，正好用来放作者填的改动意图
+            ...(env.agentExtra ? { explanation: env.agentExtra } : {}),
+            // v2.33：文件级「检索线索」（与 explanation 语义不同，桥接单独成节渲染，见 renderFileContext）
+            ...(fcHere ? { fileContext: fcHere } : {})
+          });
+          const got = parseHunkSectionsFull(r.answer);
+          for (const [id, sec] of Object.entries(got)) {
+            if (!wantIds.has(id)) continue;
+            bodies[id] = sec.body;
+            ev[id] = sec;
+          }
+          if (!bodies[batch[0].id] && batch.length === 1) {
+            const sec = fallbackSection(r.answer);
+            if (sec) { bodies[batch[0].id] = sec.body; ev[batch[0].id] = sec; }
+          }
+        } catch (e) {
+          // 如实播报「哪一处失败了、为什么」，而不是让整侧静默消失
+          hunkFails++;
+          const msg = String((e && e.message) || e).slice(0, 200);
+          if (!firstErr) firstErr = msg;
+          report(`  ⚠ ${f.path} 第 ${bi + 1}/${batches.length} 处调用失败（${msg}），` +
+            '该处改用其他生成器');
         }
-        if (!bodies[batch[0].id] && batch.length === 1) {
-          const sec = fallbackSection(r.answer);
-          if (sec) { bodies[batch[0].id] = sec.body; ev[batch[0].id] = sec; }
-        }
+      }
+      // 一处都没成 → 这个生成器对本文件确实不可用，向上抛（上层会播报「生成器 X 失败」并改用剩下的）
+      if (!Object.keys(bodies).length && hunkFails) {
+        throw new Error(firstErr + (hunkFails > 1 ? `（本文件 ${hunkFails} 处调用均失败）` : ''));
+      }
+      if (hunkFails) {
+        report(`  ⚠ ${f.path} 有 ${hunkFails}/${f.hunks.length} 处 agent 调用失败，` +
+          `已改用其他生成器补上这 ${hunkFails} 处（不影响其余 ${f.hunks.length - hunkFails} 处）`);
       }
       // v2.22.8：如实记下「这个文件的说明确实由本地 agent 产出」。
       // 收尾的 allAgent/mixed 原来只看「整窗 viaAgent」，择优路径下 viaAgent 恒为 false，
       // 于是一份 agent 深读出来的说明被标成「模型直连」—— 来源标注失真（INV-7）。
-      env.onAgentOk && env.onAgentOk();
+      // v2.33.2：只有**真的产出了正文**才算（部分失败时失败的那几处不是 agent 写的）。
+      if (Object.keys(bodies).length && env.onAgentOk) env.onAgentOk();
       return { bodies, ev };
     }
     // 模型生成器
@@ -1334,8 +1389,10 @@ function createExplainer(deps) {
       // v2.22.6（用户反馈）：用户选的是「评审组合」，日志却说「已勾选 N 个生成器」，
       // 容易让人以为平台自作主张加了主模型。如实说明来源：组合展开 / 手动勾选。
       const fromPreset = !!(payload && payload.preset);
+      // v2.33.3：preset 可能是对象 {id,name,scope} —— 必须取名，不能直接插值（见 presetLabelOf）
+      const presetName = presetLabelOf(payload && payload.preset) || '所选组合';
       ctx.report((fromPreset
-        ? `组合「${payload.preset}」展开为 ${gens.length} 个生成器（${gens.map(g => g.id).join('、')}）`
+        ? `组合「${presetName}」展开为 ${gens.length} 个生成器（${gens.map(g => g.id).join('、')}）`
         : `已勾选 ${gens.length} 个生成器（${gens.map(g => g.id).join('、')}）`)
         + '：逐处各写一份，按事实核查择优');
     }
@@ -1929,5 +1986,7 @@ function createExplainer(deps) {
 
 module.exports = {
   createExplainer, mergeSave, parseHunkSections, parseHunkSectionsFull, hunkBlock, SYSTEM_PROMPT,
-  splitHunkBatches, cleanAgentTrace, fallbackBody, fallbackSection, noteOf, evOf, attachCheck
+  splitHunkBatches, cleanAgentTrace, fallbackBody, fallbackSection, noteOf, evOf, attachCheck,
+  // v2.33.3：进度文案取名（组合名）单点实现，用例直接断言它，不必绕一大圈造 handler
+  presetLabelOf
 };

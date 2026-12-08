@@ -1,4 +1,4 @@
-// tests/checks/c54-explain-survey.js —— 说明侧「文件级链路勘察 + 逐处覆盖判定」（S1~S44）
+// tests/checks/c54-explain-survey.js —— 说明侧「文件级链路勘察 + 逐处覆盖判定 + 组合名播报」（S1~S47）
 //
 // 要解决的问题（真实日志，starrocks MR，32 文件 / 65 处改动）：
 //   说明侧单次本地 agent 调用 16~28 个 step、31~92 秒；同一批数据模型直连只要 5.4 秒。
@@ -36,7 +36,7 @@ const H = require('../lib/harness');
 const { ROOT, createRunner, makeRepo } = H;
 const APP = path.join(ROOT, 'app');
 
-const R = createRunner('说明侧勘察复用（S1~S44）');
+const R = createRunner('说明侧勘察复用（S1~S47）');
 
 function tmpDir(tag) { return fs.mkdtempSync(path.join(os.tmpdir(), 'argus-c54-' + tag + '-')); }
 
@@ -445,6 +445,35 @@ let REPO = null;
       const spOld = B.buildSurveyPrompt({ repoPath: '/r', filePath: 'big.js', diffText: 'x'.repeat(30000) });
       await R.checkAsync('S44 老调用方（无结构化清单）截断时必须明说截断与原文长度',
         /已截断/.test(spOld) && /后面的改动没有给你/.test(spOld) && /30000 字/.test(spOld));
+    }
+
+    // ================= 八、进度播报不许出现 [object Object]（v2.33.3 用户可见 bug） =================
+    // 真实现场（用户截图）：进度区出现「组合「[object Object]」展开为 2 个生成器（main-model、main-agent）」。
+    // 根因：payload.preset 在「组合」路径下是对象 {id, name, scope}，老代码 `${payload.preset}` 直接插值。
+    // 这段是**给用户看的进度**，必须永远可读：名字取不到就兜「所选组合」，绝不吐对象/JSON。
+    // 这条断言的作用是防止后人把取名逻辑改回直接插值（一改就红）。
+    {
+      const { presetLabelOf } = require(path.join(APP, 'src/engine/explainer.js'));
+      const comboLine = (r) => r.progress.find(l => /展开为 \d+ 个生成器/.test(l)) || '';
+      const mk = (preset) => ({ payload: { preset, tools: { explain: ['main-model', 'main-agent'] } } });
+
+      const r1 = await runOne(mk({ id: 'p1', name: '默认组合', scope: 'team' }));
+      await R.checkAsync('S45 组合对象带 name → 播报用 name（不含 [object Object]）',
+        /组合「默认组合」展开为 2 个生成器/.test(comboLine(r1)) && !/\[object Object\]/.test(comboLine(r1)),
+        comboLine(r1));
+
+      const r2 = await runOne(mk('p1'));
+      await R.checkAsync('S46 组合是字符串 → 播报用它本身',
+        /组合「p1」展开为 2 个生成器/.test(comboLine(r2)) && !/\[object Object\]/.test(comboLine(r2)),
+        comboLine(r2));
+
+      const r3 = await runOne(mk({ id: 'p1' }));
+      await R.checkAsync('S47 组合对象没有 name → 退到 id；连 id 都没有才兜「所选组合」（永不吐对象/JSON）',
+        /组合「p1」展开为 2 个生成器/.test(comboLine(r3)) && !/\[object Object\]/.test(comboLine(r3)) &&
+        presetLabelOf({}) === '' && presetLabelOf({ scope: 'team' }) === '' &&
+        presetLabelOf(true) === '',
+        comboLine(r3) + ' | label({})=' + JSON.stringify(presetLabelOf({})) +
+        ' label(true)=' + JSON.stringify(presetLabelOf(true)));
     }
   } catch (e) {
     await R.checkAsync('用例未抛异常', false, (e && e.stack) || String(e));
