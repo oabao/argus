@@ -2357,7 +2357,10 @@ function createApi(deps) {
       let remote = null;
       let probeErr = '';
       try { remote = await adClient.getMR(projectId, iid); }
-      catch (e) { probeErr = (e && e.message) || '查询 MR 失败'; }
+      catch (e) {
+        /* silent-ok: 错误已存入 probeErr，紧接着下面按 HTTP 404 / 502 分别返回可行动的错误码与文案，没有吞掉失败 */
+        probeErr = (e && e.message) || '查询 MR 失败';
+      }
       if (!remote) {
         // 404 = 这个 MR 在该实例上不存在（用户选错了实例）→ 400；其余 = 实例不可达/令牌失效 → 502
         if (/HTTP 404\b/.test(probeErr)) {
