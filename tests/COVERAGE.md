@@ -8,11 +8,11 @@
 
 ## 总览
 
-- 条目总数：**396**
-- 已覆盖 ✅ 396（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
-- P0 条目 193 条：可跑 193 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
+- 条目总数：**397**
+- 已覆盖 ✅ 397（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
+- P0 条目 194 条：可跑 194 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
   注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。
-- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 396 条，不可跑 0 条（其中部分覆盖 0 条）——
+- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 397 条，不可跑 0 条（其中部分覆盖 0 条）——
   所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
 
 | 状态 | 含义 | 判定口径 |
@@ -26,14 +26,14 @@
 
 | 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 功能 | 212 | 212 | 0 | 0 | 0 | 0 |
+| 功能 | 213 | 213 | 0 | 0 | 0 | 0 |
 | UI布局 | 30 | 30 | 0 | 0 | 0 | 0 |
 | 准确性 | 65 | 65 | 0 | 0 | 0 | 0 |
 | 健壮性 | 35 | 35 | 0 | 0 | 0 | 0 |
 | 安全 | 27 | 27 | 0 | 0 | 0 | 0 |
 | 兼容 | 3 | 3 | 0 | 0 | 0 | 0 |
 | 发布 | 7 | 7 | 0 | 0 | 0 | 0 |
-| **合计** | 396 | 396 | 0 | 0 | 0 | 0 |
+| **合计** | 397 | 397 | 0 | 0 | 0 | 0 |
 
 ## 按区域
 
@@ -76,7 +76,7 @@
 | 并发与任务控制 | 1 | 1 | 0 | 0 | 0 | 0 |
 | 任务状态管理 | 5 | 5 | 0 | 0 | 0 | 0 |
 | 任务状态 | 2 | 2 | 0 | 0 | 0 | 0 |
-| 复核与举证 | 3 | 3 | 0 | 0 | 0 | 0 |
+| 复核与举证 | 4 | 4 | 0 | 0 | 0 | 0 |
 | 说明卡 | 1 | 1 | 0 | 0 | 0 | 0 |
 | 增量影响判定 | 5 | 5 | 0 | 0 | 0 | 0 |
 | 增量判定 | 1 | 1 | 0 | 0 | 0 | 0 |
@@ -644,13 +644,14 @@
 | TS-06 | 临时检出的释放不能拖住任务终态（释放加超时，超时放行） | 可靠性 | P0 | ✅ 已覆盖 | `app/test/ws_release_timeout_test.js` | 实测事故：说明已跑完（进度已打「完成：共 N 处说明，已保存」），但 handler finally 里 releaseAgentWorkspace 卡住（git 在临时检出上挂起）→ 任务永久 running、队列槽被占、MR 评论停在「进行中」两小时，且同一份评审再也起不了新任务。修：释放包 Promise.race + 15s 超时（unref）+ 失败捕获；actx.cleanup 同样包 try/catch。 |
 | TS-07 | 僵尸任务租约：卡死的 running 不再永久阻挡新任务 | 准确性 | P0 | ✅ 已覆盖 | `app/test/job_lease_test.js` | 规范 §5.4 要求「running 可能因进程崩溃成为僵尸，队列需提供心跳与租约」。实测：inqueue.js 注释里写着 heartbeat/claim/complete 契约，但**实现和调用都不存在**，updatedAt 只在任务开始时写一次 → 进程死掉后任务永远停在 running。事故：任务 4e878cbbe14a 卡死，/api/journey/generate 一直回 activeJob 把新请求挡回去（用户点按钮「没反应」），而 /api/jobs 因口径不同显示空闲 —— 两接口自相矛盾。修：新增 _isStale（running 且 updatedAt/startedAt 超过租约 30 分钟即失效，可用 CRV_JOB_LEASE_MS 覆盖），listByKey(activeOnly) 过滤掉失效任务；pending 与已完成态不误判，时间戳缺失时保守不判死。 |
 
-## 复核与举证（3 条：✅3 ⚠️0 ❌0 🔧0）
+## 复核与举证（4 条：✅4 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
 | VF-01 | 复核结果不可伪装：空结果六态 + 命令来源 + 审查时间线 | 准确性 | P0 | ✅ 已覆盖 | `app/test/verify_state_test.js`<br>`app/test/finding_panel_render_test.js` | 用户报：详情面板 ③反例搜索/④复现证据 只写「(无)」，不知道是报错还是没查。更严重的是 agent 失败会静默降级为模型直连，模型自述的 cmd/output 被前端标成「实际执行的命令」——而平台从不执行命令（verify.js 无 execFile/spawn），这是伪证据。修：① 六态(searched_none/not_attempted/not_applicable/blocked/tool_error/found)，空搜索不算搜索、不说明理由不许用 not_applicable/blocked；② realToolExecution=false 时模型命令一律不收；verifierType 记实际执行者；③ 新增⑧审查时间线（只追加、按时间、报错原文可见）；④ severityDecision 记录定级依据（不做评分矩阵，避免伪精确）。 |
 | VF-02 | 复核能力预检：点复核前就能知道这次能不能取证 | 准确性 | P0 | ✅ 已覆盖 | `app/test/verify_capability_test.js` | 问题：平台有两条复核路径（本地 agent 可读仓库取证 / 模型直连只能逻辑推断），此前界面几乎不可区分。agent 桥接挂掉会静默降级，模型照样说「我检查了相关文件」，用户以为有取证、据此驳回正确发现。降级信息只在审查时间线里，要点开详情展开才看得到。修：新增 GET /api/findings/verify/capability，把「配置意图 + agent 实际可用性」合成四档（evidence/degraded/logic_only/unknown）；详情面板打开即自动探测、显示徽标，degraded 档在可见区域明说「会降级」，并给「测试能力」手动重测入口。只在配置要 agent 时才真探测。 |
 | VF-03 | 真实工具轨迹可落库可复核（agent 执行了什么、返回了什么） | 准确性 | P0 | ✅ 已覆盖 | `app/test/tool_trace_shape_test.js`<br>`app/test/agent_bridge_test.js` | 这轮端到端实跑挖出 8 层断链，任何一层断都让用户看不到过程：①agent.ask 方法不存在（复核从未走过 agent）②桥接跑旧代码 0.4.2③MR 传逻辑标识被桥接 400④不检查返回内容（Not logged in 伪装成 JSON 解析失败）⑤verifier/realToolExecution 在调用前求值（时序 bug）⑥contract.js 落库白名单把 timeline/toolTrace/六态/定级理由全丢⑦tool_result 事件硬编码 name 致参数与返回分家⑧claude 的 tool_result 包在 type:user 消息的 content 字段里（原实现只认顶层 type:tool_result，永不命中）。全链路实测通过：verifier=agent/claude，时间线 3 步，工具调用 4 次且返回有内容（Bash 90 字、Grep 969 字）。 |
+| VRF-01 | 复核方必须用「组合里勾选的那个 agent」：配置指定 > 池中第一条可用 > 全局主 agent，取不到时明确告知 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c66-verifier-agent-selection.js`<br>`tests/acceptance/verifier-agent-selection.md` | 真实缺陷（2026-12-09 定位）：说明侧与检查侧按组合勾选的 agent 走（explainer.js:490 / detector.js:662 用 agentToolEntries + pickByIds，产物进度可见「生成器 a_489df21f: 1/1 处」），但复核走 agent.aiAnswer()，内部固定调 agentConfig()，而它只读 settings.defaultAgentId，该字段又被 api.js 的硬约束钳死为只能是 main-agent（其它值直接 400）。于是 settings.verify.verifier.agent 被读入后只当显示名（name 字段），实际执行者永远是主 agent。最坏情况：defaultAgentId 为空 → agentConfig() 返回 enabled:false → aiAnswer 直接跳过 agent 分支走模型，既不报错也不写 warning，用户只看到「verifier-model · 模型直连，不可读仓库」，无从得知是「配了但没生效」。用户原话：「明明配置了 agent，但为什么 review agent 没配置上去」。修法：aiAnswer / agentExplain 增加可选 cfgOverride 参数（不传时行为与改前逐字一致）；复核新增 resolveVerifierCfg() 按「① verify.verifier.agent 命中池条目（支持 id 与显示名）→ ② 池里第一条可用 → ③ null」解析，并把结果传给 aiAnswer 与 agentStatus；realToolExecution 改为「配置要 agent 且真的解析到可用 agent」；verifier.name 记实际 runner 的 label。形态矩阵 S1~S10（显式 id / 显式名称 / 未指定 / 指定的已删 / 池里全无 / type=model / 无 verify 段 / agent 中途失败 / 旧调用方不传 override / 探测与实际一致），验收点 A1~A11。c66 21 断言全绿；四轮反向验证精确变红（去掉 vRunner.cfg → A1b；resolveVerifierCfg 恒 null → A1a/A2/A3；cfg 优先级写反 → A9b/A9c；realToolExecution 改回只看 type → A9d），恢复后 shasum 逐字节一致。 |
 
 ## 说明卡（1 条：✅1 ⚠️0 ❌0 🔧0）
 

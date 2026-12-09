@@ -4228,20 +4228,40 @@ function createApi(deps) {
         const vv = (st && st.verify && st.verify.verifier) || {};
         const configuredType = String(vv.type || 'model') === 'agent' ? 'agent' : 'model';
         let probe = null;
+        let runner = null;
         // 只有配置要 agent 时才真去探 —— 模型直连不需要探（探了也没意义，还拖慢页面）
         if (configuredType === 'agent') {
+          // v2.34.4：探测必须打**复核真正会用的那条 agent**，否则探的是主 agent、
+          // 复核跑的是另一条，结论不可信。解析口径与 /api/findings/verify 完全一致：
+          //   ① verify.verifier.agent 命中的池条目 → ② 池里第一条可用 → ③ 主 agent
+          let tools = [];
+          try { tools = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : []; }
+          catch (e) { /* silent-ok: 读不到工具池时按「无可用 agent」处理，调用方随后会返回可行动的提示（探测：probe.error；复核：warnings），不会假装有 agent */ tools = []; }
+          const want = String(vv.agent || '').trim();
+          const hit = want
+            ? tools.find(t => t && t.kind === 'agent' && (String(t.id || '') === want || String(t.label || '') === want))
+            : null;
+          const first = tools.find(t => t && t.kind === 'agent' && t.cfg && t.cfg.enabled !== false);
+          runner = (hit && hit.cfg) ? { cfg: hit.cfg, label: hit.label || hit.id, matched: 'verifier' }
+            : (first ? { cfg: first.cfg, label: first.label || first.id, matched: 'first' } : null);
           const repo = String(q.get('repo') || '');
-          try {
-            const r = await agent.agentStatus(repo, null);
-            probe = { ok: !!(r && r.ok), error: (r && r.error) || '', agent: (r && r.agent) || '', model: (r && r.model) || '' };
-          } catch (e) {
-            probe = { ok: false, error: String((e && e.message) || e).slice(0, 200) };
+          if (!runner) {
+            // 一条可用 agent 都没有：如实回「没配」，不要让 describeCapability 误判成可取证
+            probe = { ok: false, error: '设置里没有启用的本地 agent 条目', agent: '', model: '' };
+          } else {
+            try {
+              const r = await agent.agentStatus(repo, runner.cfg);
+              probe = { ok: !!(r && r.ok), error: (r && r.error) || '', agent: (r && r.agent) || '', model: (r && r.model) || '' };
+            } catch (e) {
+              probe = { ok: false, error: String((e && e.message) || e).slice(0, 200) };
+            }
           }
         }
         const desc = pre.describeCapability({ configuredType, probe });
         return json(res, 200, Object.assign({
           configuredType,
-          probe: probe ? { ok: probe.ok, agent: probe.agent || '', model: probe.model || '' } : null,
+          verifier: runner ? { label: runner.label, matched: runner.matched } : null,
+          probe: probe ? { ok: probe.ok, agent: probe.agent || '', model: probe.model || '', error: probe.error || '' } : null,
           checkedAt: new Date().toISOString()
         }, desc));
       } catch (e) {
@@ -4290,11 +4310,49 @@ function createApi(deps) {
       const warnings = [];
       let usedAgent = false;        // 本次复核是否真的由 agent 执行（决定 realToolExecution）
       let degradedInfo = null;      // { from, to, why }：真实降级时才有
+      // v2.34.4：复核方到底用哪条 agent 配置。
+      //
+      // 修的是什么（真实缺陷，非猜测）：改前复核只调 agent.aiAnswer()，内部固定走
+      // agentConfig() → 只认 settings.defaultAgentId，而该字段被钳死为 'main-agent'。
+      // 于是 vCfg.agent 被读进来了却**只当显示名**（见下方 name 字段），
+      // 组合里勾选的其它 agent（如 csc / a_489df21f）对复核完全无效。
+      // 更糟的是 defaultAgentId 为空时 agentConfig() 返回 enabled:false，
+      // aiAnswer 直接跳过 agent 分支、**不报错也不写 warning**，用户只看到
+      // 「verifier-model · 模型直连，不可读仓库」，无从得知是配置没生效。
+      //
+      // 现在的解析顺序（显式指定优先，取不到才回落，行为可预期）：
+      //   ① settings.verify.verifier.agent 命中池里某条（按 id 或名称）
+      //   ② 组合里勾选的第一条 agent（vCfg.agent 未指定时也用它 —— 与说明/检查同源）
+      //   ③ 全局主 agent（agentConfig()，完全等于改前行为）
+      // 全部取不到 → 返回 null，由调用方按「没配 agent」明确告知，不再静默降级。
+      function resolveVerifierCfg() {
+        let tools = [];
+        try { tools = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : []; }
+        catch (e) { /* silent-ok: 读不到工具池时按「无可用 agent」处理，调用方随后会返回可行动的提示（探测：probe.error；复核：warnings），不会假装有 agent */ tools = []; }
+        const want = String(vCfg.agent || '').trim();
+        if (want) {
+          const hit = tools.find(t => t && t.kind === 'agent' &&
+            (String(t.id || '') === want || String(t.label || '') === want));
+          if (hit && hit.cfg) return { cfg: hit.cfg, label: hit.label || hit.id, matched: 'verifier' };
+        }
+        // 未指定（或指定的那条已被删除 / 停用）：退回第一条可用的 agent，与说明侧同源
+        const first = tools.find(t => t && t.kind === 'agent' && t.cfg && t.cfg.enabled !== false);
+        if (first) return { cfg: first.cfg, label: first.label || first.id, matched: 'first' };
+        return null;
+      }
+      const vRunner = (vCfg.type === 'agent') ? resolveVerifierCfg() : null;
+      if (vCfg.type === 'agent' && !vRunner) {
+        // 配置要 agent 但一条可用的都没有：说清楚原因，别让用户对着「模型直连」猜
+        warnings.push('复核方没有可用的本地 agent（设置里没有启用的 agent 条目），本次按模型直连做逻辑审阅，未做仓库取证');
+      }
       // v2.28：finder 是闭包，但复核是逐条循环的 —— 需要把「当前这条」的文件与改动带进去，
       // 桥接的 /explain 要求必填 diffText（它是 agent 的起点，没有它 agent 不知道要看什么）。
       let curCtx = null;
       const finder = async (prompt) => {
-        if (vCfg.type === 'agent') {
+        // v2.34.4：必须同时「配置要 agent」且「真的解析到了可用 agent」才走 agent。
+        // 只判 vCfg.type 会让「配了 agent 但池里一条都没有」的情况走进 agent 分支再静默降级，
+        // 用户看到的仍是「verifier-model」而不知道原因。
+        if (vCfg.type === 'agent' && vRunner) {
           try {
             // v2.28 重要修复：这里原来调 `agent.ask(...)`，但 createAgent() 的导出对象
             // **根本没有 ask 方法**（只有 aiAnswer / agentExplain / agentStatus …）。
@@ -4330,7 +4388,9 @@ function createApi(deps) {
                 sessionReuse: false   // 复核要独立上下文，不复用会话（避免被上一轮结论带跑）
               },
               messages: [{ role: 'user', content: prompt }]
-            });
+              // v2.34.4：显式指定用哪条 agent —— 否则 aiAnswer 内部会走 agentConfig()
+              // （只认 defaultAgentId），组合里勾选的其它 agent 永远用不上。
+            }, vRunner.cfg);
             const r = agentRepoPath
               ? await runAiAnswer(agentRepoPath)
               // 本地仓库：withAgentRepo 会把工作区对齐到目标提交（不一致时建临时检出）
@@ -4397,12 +4457,19 @@ function createApi(deps) {
           // v2.28：这里只是**保守初值**（配置不是 agent 就一定没有工具能力）。
           // 真正的判定在 finder 里 —— 它返回的对象带 `via: 'agent' | 'model'`，
           // verify.js 会以 via 为准（只有 finder 知道那一刻实际跑的是哪条路）。
-          { realToolExecution: vCfg.type === 'agent' }
+          // v2.34.4：必须是「配置要 agent」**且**「真的解析到可用 agent」，
+          // 否则会把「没有 agent 可用」误报成 realToolExecution=true。
+          { realToolExecution: vCfg.type === 'agent' && !!vRunner }
         );
         // 回填**实际执行者**（v2.27 的意图：记实际，不是记"想要"）
+        // v2.34.4：name 记「真的跑起来的那条 agent」（vRunner.label），
+        // 不再记 vCfg.agent —— 它可能是用户手填的别名/已删条目，与实际执行者不符。
         v.verifier = {
           type: (vCfg.type === 'agent' && usedAgent) ? 'agent' : 'model',
-          name: (vCfg.type === 'agent' && usedAgent) ? (vCfg.agent || '') : (vCfg.model || '')
+          name: (vCfg.type === 'agent' && usedAgent)
+            ? ((vRunner && vRunner.label) || vCfg.agent || '')
+            : (vCfg.model || ''),
+          matched: (vCfg.type === 'agent' && vRunner) ? vRunner.matched : ''
         };
         v.degraded = degradedInfo;
         // 落盘：只改 verification，不动 status（人守门的采纳/驳回不受影响）

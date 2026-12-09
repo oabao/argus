@@ -544,8 +544,19 @@ function createAgent(deps) {
     }
   }
 
-  async function agentExplain(payload) {
-    return agentExplainWith(agentConfig(), payload);
+  // v2.34.4：允许调用方显式指定用哪一条 agent 配置（cfgOverride）。
+  //
+  // 修的是什么：复核 / 流程图 / 旅程这几条链路此前只调 agentConfig()，而它只认
+  // settings.defaultAgentId（且该字段被服务端硬约束为只能是 'main-agent'）。
+  // 于是「组合里勾了另一个 agent」对它们完全无效 —— 复核尤其离谱：它已经把
+  // vCfg.agent 读进来了，却只拿它当显示名（api.js 的 name 字段），实际执行者
+  // 永远是 defaultAgentId 那条。表现是：用户勾了 csc 做复核，时间线仍显示
+  // 「verifier-model / 模型直连，不可读仓库」，且**不报任何错**（defaultAgentId
+  // 为空时 agentConfig() 返回 enabled:false，aiAnswer 直接跳过 agent 分支）。
+  //
+  // 不传 cfgOverride 时行为与改前逐字一致（走 agentConfig()），所以既有调用点不受影响。
+  async function agentExplain(payload, cfgOverride) {
+    return agentExplainWith(cfgOverride || agentConfig(), payload);
   }
 
   // v2.2：多本地 agent 并行评审 —— 把 settings.reviewAgents 的一项解析为可执行配置
@@ -609,11 +620,14 @@ function createAgent(deps) {
   }
 
   // 开了 agent 就走 agent，失败自动退回模型直连（INV-7：来源标记必须真实）
-  async function aiAnswer({ agentPayload, messages }) {
-    const cfg = agentConfig();
+  // v2.34.4：第二参数 cfgOverride 可指定用哪条 agent 配置；不传则用全局主 agent。
+  async function aiAnswer({ agentPayload, messages }, cfgOverride) {
+    // v2.34.4：cfgOverride 允许调用方指定具体哪条 agent 配置（复核按组合勾选的那条）。
+    // 不传时仍走 agentConfig()，行为与改前一致。
+    const cfg = cfgOverride || agentConfig();
     if (cfg.enabled) {
       try {
-        const r = await agentExplain(agentPayload);
+        const r = await agentExplain(agentPayload, cfg);
         return { answer: r.answer, via: 'agent', agent: r.agent, model: r.model, repo: r.repo, steps: r.steps, trace: r.trace, toolTrace: r.toolTrace, ms: r.ms, sessionId: r.sessionId };
       } catch (e) {
         // v2.15.28：失败也要落日志 —— 用户界面上只有一句「已退回模型直连」，原因（桥接没起 / 超时 / 解析）
