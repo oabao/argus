@@ -62,11 +62,30 @@ const APP_VERSION = (() => {
 })();
 const STARTED_AT = new Date().toISOString();
 
-function json(res, code, obj, headers) {
+// v2.34.3：安全地写一条 JSON 响应 —— 顶层无闭包依赖，供 createApi 与用例直接求值。
+// 起因（一次真实事故）：某个请求先发出了 200 响应头，随后读盘抛错冒泡到 server.js 的顶层 catch，
+// catch 里无条件再 writeHead 写 500 → 抛 ERR_HTTP_HEADERS_SENT；而这个异常发生在 async handler
+// 的 catch 块内部，没有任何收敛点，Node 22 以「未处理拒绝」直接退出进程 —— 一个请求失败拖垮整个平台。
+// 现在：头已发 / 响应已结束 / 连接已销毁时，绝不二次写头、绝不二次 end，只记一条服务端日志后返回。
+/**
+ * 安全地写出 JSON 响应。响应已发出的四种形态一律跳过，不再尝试写响应。
+ * @param {object} res HTTP ServerResponse（或具备同名字段/方法的假 res）
+ * @param {number} code HTTP 状态码
+ * @param {*} obj 响应体（会被 JSON.stringify）
+ * @param {object} [headers] 附加响应头
+ * @returns {void}
+ */
+function safeJson(res, code, obj, headers) {
+  if (res.headersSent || res.writableEnded || res.destroyed || (res.socket && res.socket.destroyed)) {
+    console.error('[api] 响应已发出，跳过重复写响应：status=' + code +
+      ' headersSent=' + !!res.headersSent + ' writableEnded=' + !!res.writableEnded +
+      ' destroyed=' + !!res.destroyed + ' socketDestroyed=' + !!(res.socket && res.socket.destroyed));
+    return;
+  }
   const body = JSON.stringify(obj);
   // v2.15.28：把响应挂到 res 上，交给 server.js 在请求结束时统一写运行日志。
   // 不在这里直接写日志，是为了让「一条请求 = 一条日志」包含状态码与耗时（由 server.js 计时）。
-  try { res._runlogRes = { status: code, body: obj }; } catch (e) { /* 忽略 */ }
+  try { res._runlogRes = { status: code, body: obj }; } catch (e) { /* silent-ok: 运行日志挂载失败不影响响应写出 */ }
   res.writeHead(code, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, headers || {}));
   res.end(body);
 }
@@ -443,6 +462,9 @@ async function reuseOfReview(store, presets) {
 }
 
 function createApi(deps) {
+  // v2.34.3：全部 353 处 json(res, …) 与 return { …, json, … } 统一委托到顶层的 safeJson
+  // （响应已发出时不二次写响应）。只加这一行接线，调用点一个都不用改。
+  const json = safeJson;
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
   // v2.23：GitLab 实例存储（server.js 注入）。缺省 null = 未装配（单测直调 createApi 时）——
   // 此时所有「实例」相关接口明确报错，而不是静默返回空表或落到某个实例上。
@@ -4721,17 +4743,21 @@ function createApi(deps) {
       const format = (q.get('format') || 'html').toLowerCase();
       const repoBase = path.basename(store.repo || 'repo');
       if (format === 'md' || format === 'markdown') {
+        // v2.34.3：先求值、再发头 —— 构造报告抛错时头还没发出，顶层兜底能干净地写 500
+        const md = buildReportMd(store);
         res.writeHead(200, {
           'Content-Type': 'text/markdown; charset=utf-8',
           'Content-Disposition': `attachment; filename="REVIEW_REPORT_${repoBase}.md"`
         });
-        return res.end(buildReportMd(store));
+        return res.end(md);
       }
+      // v2.34.3：同上，html 分支也先求值再发头
+      const html = buildReportHtml(store, { appTitle });
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Disposition': `attachment; filename="REVIEW_REPORT_${repoBase}.html"`
       });
-      return res.end(buildReportHtml(store, { appTitle }));
+      return res.end(html);
     }
     if (req.method === 'POST' && pathname === '/api/report/archive') {
       const store = await loadStore(body.key);
@@ -5320,5 +5346,5 @@ function createApi(deps) {
   return { handleApi, readBody, json, webhookReviewDone };
 }
 
-module.exports = { createApi, isFuncLine, diffFilesCached, _diffCache: diffCache, _repoFileIdxCache: repoFileIdxCache };
-// 注：diffFilesCached / _diffCache / _repoFileIdxCache 仅供测试断言缓存行为，业务代码请走 createApi。
+module.exports = { createApi, safeJson, isFuncLine, diffFilesCached, _diffCache: diffCache, _repoFileIdxCache: repoFileIdxCache };
+// 注：safeJson 供回归用例直接 require 求值；diffFilesCached / _diffCache / _repoFileIdxCache 仅供测试断言缓存行为，业务代码请走 createApi。

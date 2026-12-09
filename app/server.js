@@ -299,12 +299,16 @@ function serveStatic(res, urlPath) {
   if (!file.startsWith(PUBLIC_DIR) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     res.writeHead(404); res.end('Not Found'); return;
   }
+  // v2.34.3：先读盘、再发头。读盘失败时响应头还没发出，顶层兜底才能干净地写 500；
+  // 若先 writeHead(200) 再读盘，读盘抛错 → catch 里二次 writeHead → ERR_HTTP_HEADERS_SENT
+  // → async handler 的未处理拒绝 → 整个进程退出（一个请求失败拖垮平台）。
+  const buf = fs.readFileSync(file);
   // 静态资源不缓存：前端迭代后用户刷新即生效，不必手动清缓存（改过 app.js/styles.css 时尤其关键）
   res.writeHead(200, {
     'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
     'Cache-Control': 'no-cache, must-revalidate'
   });
-  res.end(fs.readFileSync(file));
+  return res.end(buf);
 }
 
 // ---------- 鉴权（M1 / v2.3）：无需登录的 API 白名单 ----------
@@ -379,7 +383,12 @@ function mcpGate(req) {
 }
 
 // ---------- HTTP 服务 ----------
-const server = http.createServer(async (req, res) => {
+// v2.34.3：请求处理体抽成具名 async 函数，createServer 里用 .catch 显式收敛拒绝。
+// 旧写法是 http.createServer(async (req,res)=>{...})，catch 块内再抛的异常会变成
+// unhandled rejection，Node 22 直接退出进程。这里只收敛「本请求」的拒绝，作用域最小，
+// 不注册全局 process.on('unhandledRejection'/'uncaughtException') —— 全局监听会掩盖问题、
+// 且与项目「禁止静默失败」守卫冲突。
+async function handle(req, res) {
   const u = new URL(req.url, 'http://localhost');
   // v2.15.28：一条 API 请求 = 一条运行日志（方法 / 路径 / 状态 / 耗时 / 请求体 / 响应体摘要）。
   // 只记 /api/*，且不记日志接口自身（否则打开日志页就把自己刷满）。
@@ -420,6 +429,13 @@ const server = http.createServer(async (req, res) => {
     }
     return serveStatic(res, u.pathname);
   } catch (e) {
+    // v2.34.3：响应头已发出（或响应已结束 / 连接已销毁）时，绝不再写第二次响应。
+    // 二次 writeHead 会抛 ERR_HTTP_HEADERS_SENT，而它发生在 catch 块内部 —— 正是
+    // 「一个请求失败 → 整个平台退出」那次事故的直接原因。此时只记日志并放弃兜底写响应。
+    if (res.headersSent || res.writableEnded || res.destroyed || (res.socket && res.socket.destroyed)) {
+      console.error('[api] 未处理异常（响应已发出，放弃兜底写响应）：' + ((e && e.message) || String(e)));
+      return;
+    }
     // v2.6.33（加固 8）：客户端输入类错误（readBody 抛出）按其携带的状态码返回
     // （坏 JSON → 400「请求体不是合法 JSON」、超限 → 413「请求体过大」）；
     // 其余未处理异常统一 500 且不回显原始错误（可能含内部路径），只打服务端日志。
@@ -432,6 +448,21 @@ const server = http.createServer(async (req, res) => {
     console.error('[api] 未处理异常：' + ((e && e.message) || String(e)));
     return api.json(res, 500, { error: '服务器内部错误' });
   }
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch(e => {
+    // 最后一道、作用域最小的兜底：只处理「本请求」的 handle 拒绝，不注册任何全局监听。
+    // 必须留日志（绝不静默），且响应头已发出时不再二次写响应。
+    const msg = (e && e.message) || String(e);
+    if (res.headersSent || res.writableEnded || res.destroyed || (res.socket && res.socket.destroyed)) {
+      console.error('[api] 请求处理拒绝（响应已发出，放弃兜底写响应）：' + msg);
+      return;
+    }
+    console.error('[api] 请求处理拒绝（catch 之外）：' + msg);
+    try { api.json(res, 500, { error: '服务器内部错误' }); }
+    catch (e2) { console.error('[api] 兜底写 500 也失败：' + ((e2 && e2.message) || String(e2))); }
+  });
 });
 
 // 监听失败时给可操作提示，而不是抛一整段堆栈（start.sh 会提前探测，这里兜住直接 node 启动的情况）

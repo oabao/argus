@@ -8,11 +8,11 @@
 
 ## 总览
 
-- 条目总数：**392**
-- 已覆盖 ✅ 392（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
-- P0 条目 189 条：可跑 189 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
+- 条目总数：**396**
+- 已覆盖 ✅ 396（100%） · 部分 ⚠️ 0 · 缺口 ❌ 0 · 人工 🔧 0
+- P0 条目 193 条：可跑 193 条（其中 ⚠️ 部分覆盖 **0** 条）、**P0 缺口 0 条**（阻断发版，见文末）
   注意：「P0 缺口 0」不等于「P0 全绿」——`run-all.js` 的 `p0Gaps` 只数「没有可用 cases」的条目，partial 不算缺口，但也没全验。
-- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 392 条，不可跑 0 条（其中部分覆盖 0 条）——
+- 按 `run-all.js` 的口径（cases 非空、文件存在、**且至少一条属于「发版时真会跑」的集合**）：可跑 396 条，不可跑 0 条（其中部分覆盖 0 条）——
   所以终端里看到的「缺口」会比上表多，差额就是那几条 `manual`（它们没有可执行文件，属正常）。
 
 | 状态 | 含义 | 判定口径 |
@@ -26,14 +26,14 @@
 
 | 类型 | 条目 | ✅ | ⚠️ | ❌ | 🔧 | P0 缺口 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 功能 | 210 | 210 | 0 | 0 | 0 | 0 |
+| 功能 | 212 | 212 | 0 | 0 | 0 | 0 |
 | UI布局 | 30 | 30 | 0 | 0 | 0 | 0 |
 | 准确性 | 65 | 65 | 0 | 0 | 0 | 0 |
-| 健壮性 | 33 | 33 | 0 | 0 | 0 | 0 |
+| 健壮性 | 35 | 35 | 0 | 0 | 0 | 0 |
 | 安全 | 27 | 27 | 0 | 0 | 0 | 0 |
 | 兼容 | 3 | 3 | 0 | 0 | 0 | 0 |
 | 发布 | 7 | 7 | 0 | 0 | 0 | 0 |
-| **合计** | 392 | 392 | 0 | 0 | 0 | 0 |
+| **合计** | 396 | 396 | 0 | 0 | 0 | 0 |
 
 ## 按区域
 
@@ -41,7 +41,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 仓库接入 | 14 | 14 | 0 | 0 | 0 | 0 |
 | 走读视图 | 15 | 15 | 0 | 0 | 0 | 0 |
-| AI 说明 | 38 | 38 | 0 | 0 | 0 | 0 |
+| AI 说明 | 40 | 40 | 0 | 0 | 0 | 0 |
 | 改动流程图 | 11 | 11 | 0 | 0 | 0 | 0 |
 | AI 评审发现 | 23 | 23 | 0 | 0 | 0 | 0 |
 | 走读旅程 | 34 | 34 | 0 | 0 | 0 | 0 |
@@ -56,7 +56,7 @@
 | 评测台 | 5 | 5 | 0 | 0 | 0 | 0 |
 | UI 布局 | 31 | 31 | 0 | 0 | 0 | 0 |
 | 准确性 | 19 | 19 | 0 | 0 | 0 | 0 |
-| 健壮性 | 9 | 9 | 0 | 0 | 0 | 0 |
+| 健壮性 | 11 | 11 | 0 | 0 | 0 | 0 |
 | 安全 | 7 | 7 | 0 | 0 | 0 | 0 |
 | 发布 | 6 | 6 | 0 | 0 | 0 | 0 |
 | 守卫 | 3 | 3 | 0 | 0 | 0 | 0 |
@@ -121,7 +121,7 @@
 | VIEW-14 | 说明卡：悬停预览 / 点击钉住 / 再点取消 / 拖选文本不误触发 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u9-view-gaps.js` | u9 对 #card 断言说明卡显隐状态机：悬停预览出现、点击钉住后移开鼠标不消失、再点取消钉住后移出即收；卡内 mouse down-move-up 拖选文本不会误收起卡片 |
 | VIEW-16 | 上下文行可继续展开（diff 折叠行加载更多） | 功能 | P2 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 文档承诺「上下文行可继续展开」，无用例（含折叠行展开后行号是否连续） |
 
-## AI 说明（38 条：✅38 ⚠️0 ❌0 🔧0）
+## AI 说明（40 条：✅40 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -145,6 +145,8 @@
 | EXP-25 | 检查侧结论来源四态：本轮重新检查 / 内容未变复用 / 未发现依赖变化暂复用 / 尚未重新验证 | 准确性 | P0 | ✅ 已覆盖 | `app/test/finding_states_test.js` | v2.27 规范 §3.5 + 第四章（出处：《增量重生成与并行度设计》§1.4）。要防的错误只有一个：把「复用了上次的结论」显示成「本轮检查过，没问题」。四态各自独立成值（不许退化成「检查过/没检查过」的布尔）：检查真的跑完才写 fresh（文件级失败时 fileFindings 为 null，不摘 stale、不写 fresh）；复用旧结论时分「内容未变复用」与「判不出依赖变化（inconclusive）暂复用」两种，不能合并；受影响但还没跑完的写 pending（尚未重新验证，旧结论不算数）。守卫用例按源码结构锁住四态文案、悬停说明与写入条件 |
 | EXP-26 | 流程图的前置条件是「组合里有本地 agent」，不再被 viaAgent 卡住；来源标注按真实产出 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c47-flowchart-preset-agent.js` | 用户报障（2026-12-04 真实 MR）：webhook URL 写了 flowchart=1 却一张流程图都没有。根因是三处判据各说各话：前端/webhook 入口判「组合有 agent 且 viaAgent」，引擎判「payload.viaAgent」——而组合勾了 ≥2 个生成器时说明走「逐处择优」，viaAgent 已不代表「有没有 agent 参与」，于是静默不画；同一字段还让收尾的来源标注把 agent 深读的说明标成「模型直连」（INV-7 失真）。修法：三处统一为「勾选里有本地 agent 即可」，来源标注改看真实产出（agentFiles）。c47 真跑说明任务（临时 git 仓库 + 假 agent/假模型 + 真落盘）断言产物里到底有没有流程图，F1~F7：择优路径生成 / 整窗深读生成 / 没勾就不生成 / 没 agent 不冒充 / 三处判据同源 / 来源标注真实 / 测试与文档排除口径不变。 |
 | EXP-28 | 择优路径逐处隔离：一处 agent 调用失败只降级该处，不许连坐整个文件 | 准确性 | P0 | ✅ 已覆盖 | `tests/checks/c55-explain-hunk-isolation.js` | 真实事故（v2.33.1，starrocks 说明任务，be/src/exprs/agg/percentile_cont.h 14 处）：产物 14 处全部 via=model，进度写「14 处单侧失败」。实际不是 14 次失败，而是**一次失败被放大成 14 处**：generateWith 的 agent 分支逐处循环没有 try/catch，第一处抛错就跳出整个函数 —— ① 该处之前已成功的 bodies 随抛出一起作废；② 后面 13 处根本没被调用；上层只看到「生成器 main-agent 失败」，择优时每处都只剩模型侧候选，out.partial 涨到 14（meta.explainSingleSide）。修法：逐处 try/catch —— 失败的处单独记账 + 逐处播报（`第 i/N 处调用失败（原因），该处改用其他生成器`）并继续跑剩余的，全部跑完再汇总一句（`有 k/N 处 agent 调用失败…不影响其余 N-k 处`）；只有**一处都没成功**时才向上抛 （那才是「这个生成器对本文件整体不可用」，上层照旧播「生成器 X 失败」并附「本文件 N 处调用均失败」以区分偶发与整体故障）。同时 env.onAgentOk() 改成「真的产出了正文」才调，来源标注不虚报。c55 用真 handler + 假 agent（固定第 3 处抛错/全抛错）+ 假模型 + 真落盘断言：调用次数不再中断、其余处仍 via=agent、失败处由模型补上、explainSingleSide=1（修前 7）、进度两句播报、全失败场景仍如实向上抛。 |
+| EXP-30 | 手动「生成 AI 说明」与 MR 触发一致：默认组合来自该 MR 所属 GitLab 实例的当前配置 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c64-manual-mr-parity.js`<br>`tests/acceptance/manual-mr-parity.md` | 用户原话：「通过MR创建的任务用户点击生成AI说明时默认使用MR创建的那个任务的配置……确保用户手动点生成AI说明和MR触发的效果一致」。配置同源口径（研究复核后收敛）：MR 态打开成本确认窗时 #genPresetSelect 默认选中「该 MR 所属 GitLab 实例的 autoReview.preset」（读实例**当前**配置，不冻结 MR 创建时的历史快照——webhook 下次触发同样读当前配置，两边才同源）；实例已删 / 无 preset → 回落产物最早的 webhook 运行记录：取 meta.runs[] 里 runConfig.via==='webhook' 且 at 时间最早一条（创建该 MR 那次自动评审）的 runConfig.preset.id，取出的组合同样校验 team/存在/无 issues；runs[] 无 webhook 条目 → 回退现有 pickPresetFallback()（现有 UI 默认）。真实结构：每条历史是 { jobId, at, kind, runConfig }，via 在 runConfig.via（trigger.js:466），runConfig.preset={ id,name,scope }（:496-502）；meta.runs[] cap 20（:515-517）。**作废口径**：不得读 state.store.meta.runConfig.preset，它每次入队都被覆盖、是最后一次 run（:514），不是创建那次自动评审。用户手动改下拉以用户为准。形态矩阵：常态 / 多实例（3 套 GitLab、两套不同 preset 不串台）/ 单实例（含老地址升级）/ 无提炼背景（poolEmpty 有描述原文、缺 background 与 runConfig）/ 实例已删除 + 多次 run / 用户改组合 / 背景框追加·清空·完全改写 / 非 MR 态 / 预填优先级链四分支。明确只对齐 preset 与最终 intent；via、headSha/runId、paths/hunkIds、confirmCost、autoCritic/flowchart/journey/skipDirs/skipNonCode、explain/onActions、mode 逐条写明不对齐理由。c64 的 A1~A9b（A9/A9b 为「实例已删不误用最后一次 run」反向断言，夹具按 trigger.js 真实形状造：meta.runConfig 是最后一次手动 run、runs[0] 是最早 webhook、via 在 runConfig.via）、E1/E2/E6/E8 覆盖配置来源与反向验证；E2 额外守住「只出现 runConfig.preset.id 而无 runs/meta.runs 不算回落接线」。 |
+| EXP-31 | 手动「生成 AI 说明」与 MR 触发一致：MR 描述/提炼背景默认填进本次改动背景且最终 intent 不重复注入 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c64-manual-mr-parity.js`<br>`tests/acceptance/manual-mr-parity.md` | 背景同源口径：MR 态 #genIntent 按 resolveDefaultIntent() 优先级链只取一份——① state.mr.background（webhook 提炼后落盘）→ ② state.mr.description（MR 描述原文，poolEmpty 产物也有）→ ③ meta.intent → ④ localStorage 草稿；webhook 轮把提炼背景写进 meta.intent，故 ①③ 同源时只取一次。界面注明「这段来自 MR 描述，自动评审也会带上」。poolEmpty 兜底：产物缺的只是配置快照 meta.runConfig（最后一次 run 的快照，不是创建那次的配置）与提炼背景 background，MR 描述原文仍在；此时仍能预填描述原文 + 预选实例 autoReview.preset，且不得凭空造出提炼结果。不重复注入：手动轮原样预填再合并会重复，最终 payload.intent 里背景只能出现一次；用户未改 / 后面追加 / 完全改写三种输入各有断言，断言均写用户期望（不把去重守卫的内部条件当判据）。MR 态手动轮复用 store.mr.background 不重新调 LLM，webhook 轮仍按最新 MR 描述重新提炼。c64 的 C4-1~C4-5（剥前缀五分支）、C6/C7/C8 + C1-1~C1-4（重复注入反向验证：三种输入背景只出现一次）、B8~B12（优先级链四分支 + 同源只取一次，从 app.js 抠出真函数就地求值）、B13/B14（poolEmpty 兜底 / 不伪装成有）、C5-1~C5-3（多实例背景不串台）、C2-1/C2-2、C3-1/C3-2、B1~B3/A8/B7/D-1 回归，以及 E3/E4/E5/E7/E7b 反向验证（去掉去重守卫背景确实出现 2 次 / 去重写粗暴会删掉用户完全改写的内容 / 旧行为确实会调模型 / 去掉剥前缀接线判据变假）逐条覆盖。 |
 | INTENT-SCOPE | 「本次改动背景」草稿按 (仓库+基准分支+目标分支) 隔离：切分支不串、切回来还在 | 修复 | P0 | ✅ 已覆盖 | `tests/ui/u17-intent-scope.js` | 用户实测（截图）：切了分支，成本确认窗里的「本次改动背景」还是上一个分支填的内容 → 把错误背景送进模型上下文，拿 A 分支的目标去评 B 分支的改动，必然出「偏离需求」类误报。根因：浏览器端草稿记忆只按仓库存（localStorage 键 crv_intent:<repo>），切分支照样命中。修法：键扩成 crv_intent:<repo>::<base>::<target>，读写 5 处调用点全部带分支（生成窗 / 检查窗 / currentIntent 兜底 / 两处写入）；旧键不再读取并顺手清掉（分不清所属分支，宁可空着让用户重填）。服务端 meta.intent 本来按 key(repo,base,target) 隔离，不受影响。u17 按 tests/acceptance/intent-scope.md 写（10 通过 1 跳过）：A1 切分支为空、C1 不填直接生成时发给服务端的 intent 为空（并旁证系统确实提醒过「没填背景」）、A2 切回恢复、D1 同分支不清空、B1/B2 检查侧与生成侧一致且共用一份。修复前 A1/C1/B1 三条红，即为反向验证。A3（只换 base）因测试仓库只有一个 base 无法构造，已在用例里显式 skip 并注明由键含 base 字段保证。 |
 | CRIT-08 | 折叠态的「按意见重写」只在展开面板里；5 分零意见不提供重写 | 功能 | P1 | ✅ 已覆盖 | `tests/ui/u21-critic-collapse.js` | v2.22.3 用户反馈：审稿意见常驻展开遮住说明 |
 | CTX-01 | 追问/划词的上下文完整性：划词追问带该处改动上下文、截断如实标注、选区超限有提示 | 修复 | P1 | ✅ 已覆盖 | `tests/checks/c17-agent-context.js` | 用户实测疑问：划词追问传给后端的只有选中几行，上下文可能不全。核实：sel 产物原来只存 {file,lines,hunkHeader,code}，hunkContext 首次分析后即丢；客户端 hunkContextOf 固定取 hunk 头 120 行再截 1600 字符，提示词却写「完整改动」；说明卡追问的大 hunk（>120 行）不标注截断；选区超 80 行/6000 字符静默无反应。修法：sel 存 hunkContext；sel-ask 的模型消息带【该处改动的上下文】；上下文围绕选区取（200 行/6000 字符）并回报 total/shown，prompt 写「共 N 行、仅前 M 行」；/api/ask 同样标注 ctx.truncated；超限改为 toast 提示。c17 用假模型端点抓请求体断言。 |
@@ -430,7 +432,7 @@
 | ACCU-19 | 说明阶段写「影响面」必须去看真实调用方，不许凭 diff 猜 | 准确性 | P1 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | explainer 的 SYSTEM_PROMPT 明确允许读全仓；c9 的 PROMPT-03 一起覆盖 |
 | ACCU-11 | 耗时口径：单文件「✓ N/M 处说明（x s）」；历史未记录显示「—」而非 0 | 准确性 | P2 | ✅ 已覆盖 | `tests/checks/c9-gaps.js` | 进度行「✓ N/M 处说明（x s）」实测匹配，不是只说「已完成」 |
 
-## 健壮性（9 条：✅9 ⚠️0 ❌0 🔧0）
+## 健壮性（11 条：✅11 ⚠️0 ❌0 🔧0）
 
 | 编号 | 功能 / 场景 | 类型 | 优先级 | 状态 | 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -438,6 +440,8 @@
 | ROB-02 | 关浏览器任务继续；重启断点续跑 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/job_background_test.js` |  |
 | ROB-05 | 并发：两仓库同时生成互不影响；同仓库两分支不丢更新 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/concurrency_test.js` |  |
 | ROB-08 | 解析出的 path 必须能在真实仓库回取，否则占位块永远「加载中」（假路径） | 健壮性 | P0 | ✅ 已覆盖 | `tests/matrix/m2-diffpath-fuzz.js`<br>`tests/matrix/m1-shape-matrix.js` | m2 随机 60 组 + 重命名/删除/空格/中文定向（属性 P1/P2）；m1 3.2/3.3 在真实 HTTP 链路上验同形态 |
+| ROB-10 | 一个请求失败不会让整个平台退出：静态资源读盘失败后服务继续可用，响应头已发出时不重复写响应 | 健壮性 | P0 | ✅ 已覆盖 | `tests/checks/c65-http-error-guard.js`<br>`tests/acceptance/http-error-guard.md` | 用户原话：「一个请求失败不能让整个平台退出」。事故链路（两路独立只读研究交叉证实，错误文本 execution attempt 不存在或已关闭 由宿主沙箱 brokered-fs 产生、不是本仓库产生）：app/server.js 的 serveStatic 先 res.writeHead(200,…) 再 res.end(fs.readFileSync(file))，头已发读盘才抛错 → 冒到顶层 catch → app/src/http/api.js 的 json() 只有 writeHead+end 无状态判断 → 二次 writeHead 抛 ERR_HTTP_HEADERS_SENT，且异常在 async handler 的 catch 块内部抛出 → 全仓无 uncaughtException/unhandledRejection 监听 → 未处理拒绝 → Node 22 退出进程（最小复现实证 exit 1）。另一路研究反向排除「客户端提前断连」：socket destroy 后再 writeHead 不抛。三层修复，只改两个源码文件：① 抽出顶层无闭包依赖的 safeJson(res,code,obj,headers)，写头前判 headersSent/writableEnded/destroyed/(socket&&socket.destroyed)，命中则 console.error('[api] 响应已发出，跳过重复写响应：status=…') 后 return，正常路径 JSON.stringify→挂 res._runlogRes→writeHead→end 逐字不变（那段 try/catch 补 silent-ok 标注避免 g3 基线漂移）；createApi() 内 const json = safeJson 委托，353 处调用点与 return {…, json, …} 不改，module.exports 增导出 safeJson 供真源码求值；② serveStatic 先算 const buf = fs.readFileSync(file) 再 writeHead(200) 再 res.end(buf)，/api/report 的 md/html 分支同样先把 buildReportMd(store)/buildReportHtml(store,{appTitle}) 求值到变量再发头；③ 顶层 catch 在 e.status 与 500 分支之前先判响应状态，已发出则只 console.error 并 return，http.createServer(async…) 抽成具名 async function handle + 外层 handle(req,res).catch(…)，.catch 内未发出则写 500、已发出只记日志，绝不注册全局异常监听。形态矩阵 S1~S10 逐项：正常成功（静态/API/报告 md/html 内容状态码 Content-Type 逐字不变）、读盘抛错且头未发、读盘抛错且头已发、报告 md 构造失败、报告 html 构造失败、客户端提前断连、重复写响应四形态、带 status 的客户端错误（坏 JSON 400 / 超限 413）、并发下单个请求失败其余存活、async handler 在 catch 之外抛异常（畸形 URL）。c65 用例逐条：A1/A1b 正常 JSON 响应与附加头原样、A2a~A2d headersSent 四判据、A3/A4/A5 writableEnded/destroyed/socket.destroyed、A6 无全局监听且 .catch 收敛、A7 catch 内与收敛内写 500 前先判状态；B1 serveStatic 源码顺序（去注释后按函数区间求值，不用 ±N 字窗口粗判）、B5 报告 md/html 分支源码执行顺序（去注释后按分支区间位置求值）、B2/B3 报告 md/html 构造抛错时 200 头未发（createApi+handleApi 真源码求值，毒化 store 让 buildReportMd/Html 抛错）、B4 正常报告 md/html 200 且正文完整；C1 读盘失败后下一个请求仍 200（平台没退出，集成级真实实例、chmod 000 造存在但读会失败的文件，环境不支持则 skipCase 不硬绿）、C2 失败请求本身收到明确 500、C3/C3b 日志无 ERR_HTTP_HEADERS_SENT/Cannot write headers after they are sent 且不落到放弃兜底、C4 并发 8 请求其一失败其余全 200、C5a/C5b 400/413 后平台存活、C6 提前断连后仍 200、C7 畸形 URL catch 之外抛异常平台仍存活；D1~D3 /api/version、/、/index.html、/styles.css、/app.js 状态码与 Content-Type 回归、D4 管理端与本地 agent 独立 json 未被卷入。反向验证（提交之后单独做，恢复只 cp /tmp/bak，绝对禁止 git checkout --）：删掉 safeJson 四状态守卫 → A2a/A2b/A2c/A2d/A3/A4/A5 必须红；serveStatic 改回先发头再读盘 → B1 与 C1/C2/C3b 必须红；报告分支改回先发头 → B2/B3 红；去掉 catch 状态判断或 .catch 收敛 → A6/A7/C7 红；恢复后 git diff --quiet HEAD -- <file> 与 shasum 逐字节一致并再跑一次全绿。明确不覆盖：不修宿主沙箱 brokered-fs、不改 manager/manager.js 与 local-agent/server.js 的独立 json()、不改变任何正常响应内容与状态码、不引入全局 uncaughtException/unhandledRejection 监听、不新增 clientError 兜底、不改 readBody 的 400/413 口径与 MIME/Cache-Control 取值、不碰 dist/ 已发出的 2.34.2 包、不重写历史产物、不做读盘失败自动重试或缓存兜底。 |
+| ROB-11 | 报告导出与异常兜底的响应生命周期：构造失败先求值后发头、异步请求处理拒绝被收敛且失败有日志痕迹 | 健壮性 | P0 | ✅ 已覆盖 | `tests/checks/c65-http-error-guard.js`<br>`tests/acceptance/http-error-guard.md` | 与 ROB-10 同一事故的第二条战线，覆盖「响应头已发出之后再求值」这类同结构风险与「catch 之外再抛异常」的进程级后果。事故复盘：app/src/http/api.js 的 /api/report?format=md 分支原为 res.writeHead(200,…) 后 return res.end(buildReportMd(store))，html 分支同理为 buildReportHtml(store,{appTitle})；这两处与 serveStatic 是同一结构——头先发、表达式后求值，构造报告抛错时头已发出，兜底再写会二次写头。其余 writeHead 站点都是先算好再发头，安全，本轮一律不动。修复：md/html 分支先把报告正文求值到局部变量再 writeHead 再 res.end(变量)，正常路径的 Content-Type（text/markdown; charset=utf-8 与 text/html; charset=utf-8）、Content-Disposition 下载文件名 REVIEW_REPORT_<repoBase>.md/html 与正文逐字不变。进程级兜底：http.createServer(async (req,res)=>{…}) 的 async 回调在 catch 块内再次抛异常会变成 unhandledRejection，Node 22 默认退出；改用具名 async function handle(req,res) + http.createServer((req,res)=>{ handle(req,res).catch(e=>{…}) })，.catch 内若响应尚未发出则尝试写 500、已发出只记日志，两个分支都必须 console.error（禁止静默），作用域最小只收敛本请求；顶层 catch 在 e.status（坏 JSON 400 / 超限 413）与兜底 500 之前先判 res.headersSent/writableEnded/destroyed/(socket&&socket.destroyed)，命中只记日志并 return，不二次写响应、不抛。明确禁止新增全局 process.on('unhandledRejection'/'uncaughtException') 与 clientError 兜底——会掩盖缺陷且与项目「禁止静默失败」守卫冲突。形态矩阵 S1（正常静态/API/报告 md/html）、S3（头已发后业务抛错）、S4（报告 md 构造失败）、S5（报告 html 构造失败）、S7（重复写响应四形态）、S8（400/413 带 status 的客户端错误）、S9（并发下单个失败其余存活）、S10（async handler catch 之外抛异常）逐项覆盖。c65 用例：B2/B3（毒化 store 的 meta getter 抛错，真 createApi().handleApi 求值证明构造失败时 writeHead 0 次、headersSent=false、错误可上抛给顶层兜底）、B5（去注释后按 /api/report 分支区间位置求值，md/html 都是先构造正文再发 200 头）、B4（良性 store 下 md 正文以 # 评审报告 开头、html 正文 >100 字、两者都是 200 且 Content-Type 正确）、A6/A7（无全局监听、catch 与 .catch 内写 500 前先判状态）、C5a/C5b（400/413 明确提示后平台存活，413 的既有 req.destroy 断连行为不变，用例用 eventuallyAlive 吸收瞬时连接重置）、C7（畸形 URL //[bad 让 new URL 在 try 之外抛错，平台仍返回 500 且后续 /api/version 仍 200）、C3/C3b（日志无二次写头错误且不落到放弃兜底）、C4 并发、C6 提前断连。反向验证：报告 md/html 分支改回「先 writeHead 再构造」→ B5/B2/B3 必须红；去掉 .catch 收敛改回 async 回调 → A6/C7 必须红；去掉顶层 catch 状态判断 → A7 与 C1/C3 必须红；恢复只用 cp /tmp/bak 并以 git diff --quiet HEAD -- <file> 与 shasum 校验逐字节一致。明确不覆盖：不修宿主沙箱 brokered-fs、不改 manager/local-agent 的独立 json()、不改 presetExpansion、不改任何正常响应内容与状态码、不引入全局异常监听、不新增 clientError 兜底、不改 readBody 400/413 口径、不碰 dist/ 2.34.2 包。 |
 | ROB-03 | 请求超时原地重试；模型端点返回 HTML 有明确报错 | 健壮性 | P1 | ✅ 已覆盖 | `app/test/timeout_test.js`<br>`app/test/api_timeout_test.js` |  |
 | ROB-04 | 二进制 / 纯模式变更（chmod、0 字节）的处理 | 健壮性 | P1 | ✅ 已覆盖 | `app/test/diffparse_test.js`<br>`tests/matrix/m1-shape-matrix.js` | m1 3.6 二进制 png → skipped=binary；3.7 0 字节 + 纯 chmod → skipped=mode-only。原条目里的「空 diff」不在本条，见 ROB-09 |
 | ROB-07 | 服务进程不在时提示「无法连接本地服务（127.0.0.1:端口）」而非永久转圈 | 健壮性 | P1 | ✅ 已覆盖 | `tests/ui/u7-gaps.js` | 前端断线文案无断言 |
