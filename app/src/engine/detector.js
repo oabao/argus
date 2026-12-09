@@ -1152,9 +1152,29 @@ function createDetector(deps) {
   async function autoVerifyFindings({ store, key, repo, limit, ctx }) {
     const verifyMod = require('./verify');
     const settings = llm.loadSettings ? llm.loadSettings() : {};
-    const agentOn = !!(agent && settings.agentEnabled);
+    // v2.34.4：复核方改为按「与 /api/findings/verify 完全一致」的口径选人。
+    //
+    // 改前有两个问题，叠加起来就是「勾了 csc 但自动复核完全没用上」：
+    //   ① 门槛只看 settings.agentEnabled（v2.19 起该字段已不是 agent 的唯一开关，
+    //      真正生效的是 defaultAgentId），配置形态一变就整轮跳过；
+    //   ② finder 调 aiAnswer 不传 cfg，内部走 agentConfig() → 只认 defaultAgentId，
+    //      组合里勾选的其它 agent（如 csc）永远用不上。
+    // 现在：先按 verify.verifier.agent 解析（id 或显示名都认），取不到回落到池里第一条可用，
+    // 全都没有才跳过 —— 与手动复核同一条链，两处结论不会互相矛盾。
+    let tools = [];
+    try { tools = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : []; }
+    catch (e) { /* silent-ok: 读不到工具池时按「无可用 agent」处理，下面会明确告知并跳过，不会假装在取证 */ tools = []; }
+    const vv = (settings && settings.verify && settings.verify.verifier) || {};
+    const want = String(vv.agent || '').trim();
+    const hit = want
+      ? tools.find(t => t && t.kind === 'agent' && (String(t.id || '') === want || String(t.label || '') === want))
+      : null;
+    const firstRunner = tools.find(t => t && t.kind === 'agent' && t.cfg && t.cfg.enabled !== false);
+    const vRunner = (hit && hit.cfg) ? { cfg: hit.cfg, label: hit.label || hit.id }
+      : (firstRunner ? { cfg: firstRunner.cfg, label: firstRunner.label || firstRunner.id } : null);
+    const agentOn = !!(agent && vRunner);
     if (!agentOn) {
-      return { note: '未启用本地 agent，已跳过自动复核（不用模型自证；要这项就在设置里开启「用本地 code agent 解读」）', touched: 0 };
+      return { note: '没有可用的本地 agent，已跳过自动复核（不用模型自证；要这项就在设置里启用一个 agent）', touched: 0 };
     }
     // 候选：仍未处置、还没复核过、且证据不足
     const cands = [];
@@ -1176,7 +1196,9 @@ function createDetector(deps) {
       const r = await agent.aiAnswer({
         agentPayload: { kind: 'verify', repoPath: agentRepo || repo, question: prompt, sessionReuse: false },
         messages: [{ role: 'user', content: prompt }]
-      });
+        // v2.34.4：显式指定用哪条 agent —— 否则内部走 agentConfig()（只认 defaultAgentId），
+        // 组合里勾选的 csc 等条目永远用不上，与手动复核口径不一致。
+      }, vRunner.cfg);
       if (r && r.answer) {
         // via='model' 表示 aiAnswer 内部已降级；把工具轨迹一并带回，
         // 但只有 via='agent' 才承认是真实取证（否则 verify.js 会按 realToolExecution 处理）
@@ -1190,14 +1212,14 @@ function createDetector(deps) {
     };
     let confirmed = 0, refuted = 0, needConfirm = 0, failed = 0;
     const changed = new Map();     // hid -> findings 数组（整列替换，保持 mergeSave 的语义）
-    ctx.report(`自动复核 ${targets.length}/${cands.length} 条「证据不足」的发现（复核方：本地 agent，会去仓库搜证据）`);
+    ctx.report(`自动复核 ${targets.length}/${cands.length} 条「证据不足」的发现（复核方：${vRunner.label || '本地 agent'}，会去仓库搜证据）`);
     for (const t of targets) {
       if (ctx.isCanceled && ctx.isCanceled()) break;
       const c = (store.contexts || {})[t.hid] || {};
       let v;
       try {
         v = await verifyMod.verifyOne(
-          { finder, judge: null, verifierType: 'agent', verifierName: '本地 agent', judgeType: 'rule', judgeName: 'rule' },
+          { finder, judge: null, verifierType: 'agent', verifierName: (vRunner && vRunner.label) || '本地 agent', judgeType: 'rule', judgeName: 'rule' },
           t.f, { file: c.file || t.f.file || '', diffText: c.diffText || '', repo }, {}
         );
       } catch (e) {

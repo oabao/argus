@@ -206,6 +206,52 @@ function sliceBlock(src, marker) {
     })(),
     '降级不说原因，用户又只能截图猜');
 
+  // ================= L4 自动复核（检查完补证）也用同一条链路 =================
+  // 「复核证据不足」复选框触发的 autoVerifyFindings 是第二个复核入口，
+  // 用户在这里同样期望「用我勾的那个 agent」，不能两处口径分裂。
+  const detectorSrc = readSrc(path.join(APP, 'src', 'engine', 'detector.js'));
+  const detectorCode = stripJsComments(detectorSrc);
+  const autoFn = (() => {
+    const at = detectorCode.indexOf('async function autoVerifyFindings(');
+    return at < 0 ? '' : sliceBlock(detectorCode.slice(at), 'async function autoVerifyFindings(');
+  })();
+
+  R.check('A12 自动复核按 verify.verifier.agent 解析 agent，而不是只看 agentEnabled',
+    (() => {
+      if (!autoFn) return false;
+      // 三件事缺一不可：
+      //   ① 真的按 verify.verifier.agent 去匹配池条目
+      //   ② 门槛判定用的是「解析到了 vRunner」，不是 settings.agentEnabled
+      //   ③ 不能让 settings.agentEnabled 单独决定跳不跳过（改回旧行为必须被抓住）
+      const byVerifier = /vv\.agent/.test(autoFn) && /agentToolEntries/.test(autoFn);
+      const gateByRunner = /const agentOn = !!\(agent && vRunner\)/.test(autoFn);
+      const notByLegacyFlag = !/const agentOn = !!\(agent && settings\.agentEnabled\)/.test(autoFn);
+      return byVerifier && gateByRunner && notByLegacyFlag;
+    })(),
+    (() => {
+      if (!autoFn) return '没找到 autoVerifyFindings';
+      if (!/vv\.agent/.test(autoFn)) return '没按 verify.verifier.agent 匹配';
+      if (!/const agentOn = !!\(agent && vRunner\)/.test(autoFn)) return '门槛不是「解析到 vRunner」';
+      if (/const agentOn = !!\(agent && settings\.agentEnabled\)/.test(autoFn)) return '仍在用 agentEnabled 当唯一门槛';
+      return '';
+    })());
+
+  R.check('A13 自动复核取不到指定条目时回落到池里第一条可用 agent',
+    !!autoFn && /firstRunner/.test(autoFn) && /enabled !== false/.test(autoFn),
+    '应回落到第一条可用 agent');
+
+  R.check('A14 自动复核把解析到的 cfg 传给 aiAnswer（与手动复核对齐）',
+    !!autoFn && /vRunner\.cfg/.test(autoFn),
+    'aiAnswer 没收到 vRunner.cfg 就等于自动复核仍只认 defaultAgentId');
+
+  R.check('A15 自动复核对用户播报实际用的是哪个 agent（不写死「本地 agent」）',
+    !!autoFn && /复核方：\$\{vRunner\.label/.test(autoFn) || /vRunner\.label/.test(autoFn),
+    '写死本地 agent 会让用户不知道到底是谁在补证');
+
+  R.check('A16 一个可用 agent 都没有时，自动复核明确说明原因并跳过',
+    !!autoFn && /没有可用的本地 agent，已跳过自动复核/.test(autoFn),
+    '缺这条会静默什么都不做，用户以为复核过了');
+
   // ================= L5 真实隔离实例：接口能起来且探测可用 =================
   let inst = null;
   try {

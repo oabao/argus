@@ -106,8 +106,21 @@ const HTML_SRC = fs.readFileSync(path.join(APP, 'public/index.html'), 'utf8');
 
 ok('C9 有预检接口，且只在配置要 agent 时才真去探测', () => {
   assert.ok(/\/api\/findings\/verify\/capability/.test(API_SRC), '缺少预检接口');
-  assert.ok(/if \(configuredType === 'agent'\)[\s\S]{0,200}agentStatus/.test(API_SRC),
-    '应只在需要 agent 时才探测（模型直连探了没意义还拖慢页面）');
+  // v2.34.4：原来用「if (configuredType === 'agent') ＋ 200 字内出现 agentStatus」的
+  // 字窗口粗判。现在两者之间插入了「按 verify.verifier.agent 解析出真实 runner」的逻辑
+  // （resolveVerifierCfg），200 字装不下 —— 是实现变复杂了，不是语义退步。
+  // 改成按结构判定：① 探测确实被 configuredType === 'agent' 这个条件包住；
+  //                 ② agentStatus 只在那个分支里被调用（模型直连路径没有它）。
+  const capAt = API_SRC.indexOf("pathname === '/api/findings/verify/capability'");
+  assert.ok(capAt >= 0, '缺少预检接口');
+  // 取该接口的整个分支（到下一个 if (req.method 为止）
+  const nextIf = API_SRC.indexOf('if (req.method', capAt + 10);
+  const seg = API_SRC.slice(capAt, nextIf > 0 ? nextIf : capAt + 6000);
+  assert.ok(/if \(configuredType === 'agent'\)/.test(seg), '应只在配置要 agent 时才进入探测分支');
+  assert.ok(/agentStatus\(/.test(seg), '探测分支里应真的调用 agentStatus');
+  // agentStatus 必须出现在 configuredType 判断之后（不能提到外面无条件执行）
+  assert.ok(seg.indexOf("configuredType === 'agent'") < seg.indexOf('agentStatus('),
+    'agentStatus 不能在「是否要 agent」判断之前被无条件调用');
 });
 
 ok('C10 详情面板有「测试能力」按钮与能力徽标', () => {
