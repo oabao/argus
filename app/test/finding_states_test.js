@@ -96,17 +96,17 @@ ok('S7 状态是四值字符串，不是布尔/二值（防止退化成「检查
 ok('S8 四态文案与设计文档一一对应（文档与代码不许悄悄漂移）', () => {
   // 四态的出处是《增量重生成与并行度设计》§1.4（规范 §3.5 引用它作为验收口径）；
   // 规范本身只定义复核三态（refuted / need_confirm / confirmed），两者语义不得混用。
-  const design = fs.readFileSync(path.join(ROOT, 'docs/增量重生成与并行度设计.md'), 'utf8');
+  const design = fs.readFileSync(path.join(ROOT, 'docs/design/增量重生成与并行度设计.md'), 'utf8');
   for (const t of ['本轮重新检查', '内容未变复用', '未发现依赖变化暂复用', '尚未重新验证']) {
     assert.ok(design.includes(t), '设计文档里缺来源四态文案：' + t);
   }
-  const spec = fs.readFileSync(path.join(ROOT, 'docs/说明与检查角色分工规范.md'), 'utf8');
+  const spec = fs.readFileSync(path.join(ROOT, 'docs/design/说明与检查角色分工规范.md'), 'utf8');
   // 规范 §3.5 的复核三态与说明侧 certainty 三值必须同时存在且不共用字段名（契约 §4.4）
   for (const t of ['refuted', 'need_confirm', 'confirmed']) {
     assert.ok(spec.includes(t), '规范 §3.5 复核三态缺 ' + t);
   }
   assert.ok(/certainty/.test(spec) && /findingStatus|confirmed \| needs_confirmation/.test(fs.readFileSync(
-    path.join(ROOT, 'docs/AI协作契约.md'), 'utf8')), '说明的 certainty 与检查的 findingStatus 不得复用同名字段');
+    path.join(ROOT, 'docs/design/AI协作契约.md'), 'utf8')), '说明的 certainty 与检查的 findingStatus 不得复用同名字段');
 });
 
 console.log(`\n结果：${passed} 通过，${failed} 失败`);

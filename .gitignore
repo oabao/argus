@@ -32,3 +32,12 @@ data/rsi/datasets/manifest.json
 # 无斜杠 = 匹配任意层级，因为数据目录可以被 site.json 指到任意位置
 gitlab-secrets.key
 *.key.tmp
+
+# 私人材料：专利申请交底书、创新点描述、内部清单 —— 不进公开仓库
+# 2026-12-09 已移到仓库外的 patent-material-argus/，这里只做兜底
+专利*
+*交底书*
+*创新点*
+锚点增量重建-实测数据*
+docs/archive/专利*
+
