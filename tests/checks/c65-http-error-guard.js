@@ -16,16 +16,17 @@
 //   ① cp app/src/http/api.js /tmp/c65-api.bak && cp app/server.js /tmp/c65-server.bak
 //   ② 把 safeJson 开头那段四状态守卫整段删掉，跑：
 //        node tests/checks/c65-http-error-guard.js > /tmp/c65-rev1.log 2>&1
-//      预期红项：A2a A2b A2c A2d A3 A4 A5（L1 真源码求值直接抓到二次写头/二次 end/抛异常/无告警）
+//      预期红项：A2a A2c A2d A3 A4 A5 共 6 红（A2b 仍绿：旧实现在 writeHead 抛错时走不到 end，不是漏判）
 //   ③ 恢复：cp /tmp/c65-api.bak app/src/http/api.js   （绝对禁止 git checkout --）
-//   ③b 把 /api/report 的 md / html 分支改回「先 writeHead 再构造」→ B5（源码顺序）、B2 B3 必须红；
-//       同样用 cp /tmp/c65-api.bak 恢复。
+//   ③b 把 /api/report 的 md / html 分支改回「先 writeHead 再构造」→ B5 B2 B3 共 3 红；同样用备份恢复。
 //   ④ 把 serveStatic 改回「先 res.writeHead(200, …) 再 res.end(fs.readFileSync(file))」，跑：
 //        node tests/checks/c65-http-error-guard.js > /tmp/c65-rev2.log 2>&1
-//      预期红项：B1（源码顺序）与 L2 的 C1 C2 C3b（读盘失败的请求拿不到明确结果、平台不再稳定服务）
+//      预期红项：B1 C2 C3b 共 3 红（C1 仍绿：只撤这一层，另外两层防护仍能保住进程）。
+//   ④b 四层防护一起撤（再加顶层 catch 不判状态 + createServer 改回 async 回调无 .catch）
+//      → 完整复现事故，C1/C3/C4~C7 共 18 红，日志重现 ERR_HTTP_HEADERS_SENT 且进程退出。
 //   ⑤ 恢复：cp /tmp/c65-server.bak app/server.js；用 git diff --quiet HEAD -- <file> 与 shasum 确认逐字节一致，
 //      再跑一次本用例必须全绿。
-//   完整的「旧行为 → 必须变红编号」对照表见 tests/acceptance/http-error-guard.md 第 3 节。
+//   完整的「旧行为 → 必须变红编号」对照表与防护分层说明见 tests/acceptance/http-error-guard.md 第 3 节。
 //   长输出整份重定向到日志再 grep，不要接 `| head`（SIGPIPE 会杀掉前半段进程，看起来「没变红」）。
 'use strict';
 const fs = require('fs');
@@ -56,7 +57,13 @@ function makeFakeRes(flags) {
   res.socket = { destroyed: !!f.socketDestroyed };
   res.writeHeadCalls = [];
   res.endCalls = [];
+  // 「尝试次数」在方法入口就 +1，即使在 headersSent 为真时抛 ERR_HTTP_HEADERS_SENT 也记下来：
+  // 真实 Node 的 writeHead 就是这样先抛错、并不会留下一次成功的写头记录。只数成功调用会让
+  // 「守卫被删掉」时 A2a/A2b 假绿（抛了异常反而没记录），反向验证就没牙了。
+  res.writeHeadAttempts = 0;
+  res.endAttempts = 0;
   res.writeHead = function (code, headers) {
+    this.writeHeadAttempts++;
     if (this.headersSent) {
       const e = new Error('Cannot write headers after they are sent to the client');
       e.code = 'ERR_HTTP_HEADERS_SENT';
@@ -68,6 +75,7 @@ function makeFakeRes(flags) {
     return this;
   };
   res.end = function (body) {
+    this.endAttempts++;
     if (this.writableEnded) {
       const e = new Error('write after end');
       e.code = 'ERR_STREAM_WRITE_AFTER_END';
@@ -254,13 +262,16 @@ async function layer1() {
   for (const st of states) {
     const res = makeFakeRes(st.flags);
     const cap = captureCall(() => safeJson(res, 500, { error: 'x' }));
-    const noDoubleWrite = res.writeHeadCalls.length === 0 && res.endCalls.length === 0;
+    const noDoubleWrite = res.writeHeadCalls.length === 0 && res.endCalls.length === 0 &&
+      res.writeHeadAttempts === 0 && res.endAttempts === 0;
     const warned = cap.msgs.some(m => /\[api\]/.test(m) && /status=500/.test(m));
     if (st.id === 'A2') {
-      R.check('A2a 响应头已发出后再兜底，不会二次写响应头', noDoubleWrite && res.writeHeadCalls.length === 0,
-        'writeHead=' + res.writeHeadCalls.length);
-      R.check('A2b 响应头已发出后再兜底，不会二次结束响应', res.endCalls.length === 0,
-        'end=' + res.endCalls.length);
+      R.check('A2a 响应头已发出后再兜底，一次都不尝试再写响应头',
+        res.writeHeadAttempts === 0 && res.writeHeadCalls.length === 0,
+        'writeHeadAttempts=' + res.writeHeadAttempts + ' writeHead=' + res.writeHeadCalls.length);
+      R.check('A2b 响应头已发出后再兜底，一次都不尝试再结束响应',
+        res.endAttempts === 0 && res.endCalls.length === 0,
+        'endAttempts=' + res.endAttempts + ' end=' + res.endCalls.length);
       R.check('A2c 响应头已发出后再兜底，不会再抛异常把服务带崩', cap.threw === null,
         cap.threw && cap.threw.code);
       R.check('A2d 这一步被跳过时服务端日志有明确告警，不是静默吞掉', warned,
@@ -269,6 +280,7 @@ async function layer1() {
       R.check(st.id + ' ' + st.label + '时再兜底：不二次写头、不二次 end、不抛异常、有告警',
         cap.threw === null && noDoubleWrite && warned,
         'writeHead=' + res.writeHeadCalls.length + ' end=' + res.endCalls.length +
+        ' attempts=' + res.writeHeadAttempts + '/' + res.endAttempts +
         ' threw=' + (cap.threw && cap.threw.code) + ' msgs=' + JSON.stringify(cap.msgs));
     }
   }
