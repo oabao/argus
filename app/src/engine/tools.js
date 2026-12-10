@@ -244,6 +244,23 @@ function pickByIds(entries, ids) {
   return { picked, missing };
 }
 
+// 按任务保存的 IDs 解析，只允许选中的条目参与。顺序直接来自请求或产物。
+function selectedTools(ids, llm, agent) {
+  if (!Array.isArray(ids) || !ids.length) return null;
+  const models = llm && llm.modelToolEntries ? llm.modelToolEntries() : [];
+  const agents = agent && agent.agentToolEntries ? agent.agentToolEntries() : [];
+  const { picked, missing } = pickByIds(models.concat(agents), ids);
+  if (missing.length) throw Object.assign(new Error('工具不可用：' + missing.join('、')), { status: 400 });
+  return picked;
+}
+
+// 未指定复核方时按可用目录顺序选择。显式 ID 失效时交由调用方报告。
+function verifierRunner(agent, id) {
+  const entries = agent && agent.agentToolEntries ? agent.agentToolEntries() : [];
+  const runner = entries.find(e => e.kind === 'agent' && e.cfg && e.cfg.enabled !== false && (!id || e.id === id));
+  return runner ? Object.assign({}, runner, { matched: id ? 'verifier' : 'first' }) : null;
+}
+
 // 拼「工具不可用」错误体（契约：400 {error:'工具不可用：<id>'}）
 function unavailable(id) { return { error: '工具不可用：' + id, field: 'tools', missing: [id] }; }
 
@@ -252,5 +269,5 @@ module.exports = {
   setPresets, normalizeBaseUrl, resolveModelDescriptor,
   modelFingerprint, modelIdOf, agentFingerprint, agentIdOf,
   modelLabelOf, agentLabelOf, ensureModelId, ensureAgentId,
-  findDuplicateTools, normalizeToolIds, pickByIds, unavailable
+  findDuplicateTools, normalizeToolIds, pickByIds, selectedTools, verifierRunner, unavailable
 };

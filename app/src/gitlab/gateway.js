@@ -25,8 +25,8 @@ const MSG = {
   noInstance: () => '还没有接入任何 GitLab 实例：请登录后在「GitLab 集成」面板新增一个。',
   instanceRequired: (names) => `当前有多套 GitLab 接入（${names || '多套'}），这条老地址不带实例标识，无法判断事件属于哪一套。请到「GitLab 集成」面板复制对应实例的地址（形如 …?gl=gli_xxxxxxxx）。`,
   requiredForApi: () => '当前有多套 GitLab 接入，请先选择要操作哪一个实例。',
-  secretEmpty: () => '该实例的平台 secret 为空：请到面板点「重新生成」后再把新地址贴到 GitLab。',
-  badSecret: (name) => `webhook 令牌不匹配（该地址属于实例「${name || '未命名'}」）。`
+  secretEmpty: () => '该实例的平台 secret 为空：请到面板点「重新生成」后显示 secret 并更新该实例所有项目的 Secret Token。',
+  badSecret: (name) => `webhook 令牌不匹配（该地址属于实例「${name || '未命名'}」）。请显示本实例 secret，更新 GitLab 项目的 Secret Token。`
 };
 
 /**
@@ -109,6 +109,7 @@ function createGateway(deps) {
       if (!rec) {
         return { ok: false, status: 404, code: 'INSTANCE_NOT_FOUND', body: { ok: false, code: 'INSTANCE_NOT_FOUND', error: '找不到这个 GitLab 实例：它可能已被删除，请刷新面板。' } };
       }
+      if (!rec.enabled) return { ok: false, status: 409, code: 'INSTANCE_DISABLED', body: { ok: false, code: 'INSTANCE_DISABLED', error: '该 GitLab 实例已停用，请重新选择' } };
       return { ok: true, client: clientOf(rec), instance: rec };
     }
     const list = await enabledList();
@@ -219,7 +220,7 @@ function createGateway(deps) {
       // W8：文案带实例名，用户一眼看出「地址和 secret 配错实例了」
       return {
         ok: false, status: 401, code: 'WEBHOOK_BAD_SECRET',
-        body: { ok: false, code: 'WEBHOOK_BAD_SECRET', error: MSG.badSecret(rec.name) }
+        body: { ok: false, code: 'WEBHOOK_BAD_SECRET', error: (v.missingToken ? '缺少 GitLab Secret Token。' : '') + MSG.badSecret(rec.name) }
       };
     }
 

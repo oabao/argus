@@ -49,31 +49,28 @@ const SECRET = 'sk-qa-secret-1234567890';
     // 触发一次「带密钥的 POST」：密钥必须打码进日志
     await httpJsonAs(inst.port, 'POST', '/api/settings', { apiKey: SECRET, model: 'qa-model' }, owner);
     // 再触发一次普通 GET，验证响应体也进日志
-    await httpJsonAs(inst.port, 'GET', '/api/version', null, owner);
+    await httpJsonAs(inst.port, 'GET', '/api/gitlab/instances', null, owner);
     const wrapped = await httpJsonAs(inst.port, 'GET', '/api/logs/tail?limit=100', null, owner);
     const entries = (wrapped.json && wrapped.json.entries) || [];
     const settingsEntry = entries.slice().reverse().find(e => e.kind === 'api' && e.path === '/api/settings' && e.method === 'POST');
-    const versionEntry = entries.slice().reverse().find(e => e.kind === 'api' && e.path === '/api/version');
+    const listEntry = entries.slice().reverse().find(e => e.kind === 'api' && e.path === '/api/gitlab/instances');
     await R.checkAsync('LOG-01 API 请求进日志（POST /api/settings 有条目、含状态码与耗时）',
       !!settingsEntry && settingsEntry.status === 200 && typeof settingsEntry.ms === 'number',
       JSON.stringify(entries.map(e => e.kind + ' ' + (e.path || '')).slice(-8)));
-    await R.checkAsync('LOG-01 请求体进日志且密钥已打码（不含明文 ' + SECRET.slice(0, 8) + '…）',
-      !!settingsEntry && !!settingsEntry.req && String(JSON.stringify(settingsEntry.req)).indexOf(SECRET) < 0 &&
-      /qa-model/.test(String(JSON.stringify(settingsEntry.req))),
-      JSON.stringify(settingsEntry && settingsEntry.req).slice(0, 240));
-    await R.checkAsync('LOG-01 响应体进日志（/api/version 的返回里能看到 app 名）',
-      !!versionEntry && /argus/.test(String(JSON.stringify(versionEntry.res))),
-      JSON.stringify(versionEntry && versionEntry.res).slice(0, 200));
+    await R.checkAsync('LOG-01 凭据设置只记动作和结果，不采集请求或响应正文',
+      !!settingsEntry && settingsEntry.result === 'ok' && !('req' in settingsEntry) && !('res' in settingsEntry));
+    await R.checkAsync('LOG-01 普通响应体进日志（实例列表含 instances 数组）',
+      Array.isArray(listEntry?.res?.instances), JSON.stringify(listEntry?.res || {}).slice(0, 200));
     await R.checkAsync('LOG-01 打码覆盖整个文件（把全部条目串起来也不出现明文密钥）',
       String(JSON.stringify(entries)).indexOf(SECRET) < 0);
 
     // ---------- 3. 超长截断 ----------
-    await httpJsonAs(inst.port, 'POST', '/api/settings', { baseUrl: 'x'.repeat(9000) }, owner);
+    await httpJsonAs(inst.port, 'POST', '/api/gitlab/open', { key: 'aaaaaaaaaaaaaaaa', sample: 'x'.repeat(9000) }, owner);
     const tail2 = await httpJsonAs(inst.port, 'GET', '/api/logs/tail?limit=100', null, owner);
     const big = ((tail2.json || {}).entries || []).slice().reverse()
-      .find(e => e.kind === 'api' && e.path === '/api/settings' && e.method === 'POST' && JSON.stringify(e.req || {}).indexOf('xxx') >= 0);
+      .find(e => e.kind === 'api' && e.path === '/api/gitlab/open' && e.method === 'POST' && JSON.stringify(e.req || {}).indexOf('xxx') >= 0);
     await R.checkAsync('LOG-01 超长字段被截断并标注原长（不会把日志撑爆）',
-      !!big && /已截断/.test(String(JSON.stringify(big.req))), JSON.stringify(big && big.req).slice(0, 200));
+      !!big && /已截断/.test(String(JSON.stringify(big.req))), JSON.stringify(big?.req || {}).slice(0, 200));
 
     // ---------- 4. 增量游标 ----------
     const base = (wrapped.json && wrapped.json.seq) || 0;

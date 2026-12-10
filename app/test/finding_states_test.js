@@ -5,8 +5,7 @@
 //   本轮重新检查（fresh） / 内容未变复用（reused-unchanged） /
 //   未发现依赖变化暂复用（reused-no-dependency） / 尚未重新验证（pending）
 //
-// 为什么用源码守卫而不是跑一次完整评审：这条约束是「不许退化成布尔」，属于结构性约束；
-// 跑端到端只能证明某一种数据形态下对，证明不了「没有第五种/没有被合并」。
+// failed 和 degraded 记录实际的检查结果。失败后的旧发现仍可查看，补缺失时两种状态都要重试。
 'use strict';
 const assert = require('assert');
 const fs = require('fs');
@@ -27,12 +26,12 @@ const API = read('src/http/api.js');
 const DET = read('src/engine/detector.js');
 const EXPL = read('src/engine/explainer.js');
 
-// 四态的机器值（前端文案表按这个键取，改名会静默显示空白）
-const STATES = ['fresh', 'reused-unchanged', 'reused-no-dependency', 'pending'];
+// 四种来源和两种扩展结果共用前端文案表。
+const STATES = ['fresh', 'reused-unchanged', 'reused-no-dependency', 'pending', 'failed', 'degraded'];
 
 console.log('== 检查侧结论来源四态（不许合并成一个布尔）==');
 
-ok('S1 前端四态文案表齐全，且中文口径与规范一致', () => {
+ok('S1 前端分别显示四种来源和失败、降级结果', () => {
   const m = /const FSTATE_LABEL = \{([\s\S]*?)\}/.exec(UI);
   assert.ok(m, 'app.js 里应有 FSTATE_LABEL 文案表');
   const table = m[1];
@@ -40,7 +39,9 @@ ok('S1 前端四态文案表齐全，且中文口径与规范一致', () => {
     fresh: '本次重新检查',
     'reused-unchanged': '内容未变复用',
     'reused-no-dependency': '未发现依赖变化暂复用',
-    pending: '尚未重新验证'
+    pending: '尚未重新验证',
+    failed: '检查失败',
+    degraded: '已降级为模型直连'
   };
   for (const [k, label] of Object.entries(want)) {
     const re = new RegExp(`'?${k}'?\\s*:\\s*'([^']+)'`);
@@ -50,7 +51,7 @@ ok('S1 前端四态文案表齐全，且中文口径与规范一致', () => {
   }
 });
 
-ok('S2 四态各有解释（鼠标悬停要能说清「为什么复用」）', () => {
+ok('S2 每种状态都有悬停说明', () => {
   const m = /const FSTATE_TIP = \{([\s\S]*?)\}/.exec(UI);
   assert.ok(m, 'app.js 里应有 FSTATE_TIP 提示表');
   for (const k of STATES) {
@@ -59,11 +60,9 @@ ok('S2 四态各有解释（鼠标悬停要能说清「为什么复用」）', (
 });
 
 ok('S3 检查成功跑完的锚点才写 fresh（失败不许冒充本轮结论）', () => {
-  // detector：只有 fileFindings 非空（真跑出结果）时才 clearStale + findingStates=fresh
-  assert.ok(/findingStates:\s*Object\.fromEntries\([^)]*'fresh'/.test(DET),
-    'detector 要在检查成功后写 fresh');
-  assert.ok(/\.\.\.\(fileFindings\s*\?/.test(DET),
-    '写 fresh 必须挂在「本文件真的有结果」的条件上（失败时 fileFindings 为 null）');
+  assert.ok(/for \(const id of checkedIds\) findingStates\[id\].*'fresh'/.test(DET),
+    '只有返回有效结论的批次才能写 fresh');
+  assert.ok(/clearStale: checkedIds/.test(DET), '失败批次保留过时标记');
   assert.ok(/fileFindings\s*\?\s*null|fileFindings = null|let fileFindings = null/.test(DET),
     '文件级失败必须能把结果置空 —— 否则失败也会被标成本轮检查过');
 });
@@ -85,11 +84,11 @@ ok('S6 四态落在 store.findingStates 上并被接口带出（前端才拿得�
   assert.ok(hits >= 1, '接口要如实把 findingStates 带给前端（否则前端只能猜）');
 });
 
-ok('S7 状态是四值字符串，不是布尔/二值（防止退化成「检查过 / 没检查过」）', () => {
-  for (const s of STATES) {
-    assert.ok(s === 'fresh' || s.includes('-') || s === 'pending');
-  }
-  // 前端渲染必须按四态取文案，不能写成 f.fresh ? '新' : '旧'
+ok('S7 补缺失只重试 pending、failed、degraded 和没有检查记录的锚点', () => {
+  const { retryHunkIds } = require('../public/retry-scope');
+  const files = [{ path: 'a.js', hunks: [...STATES, 'unknown'].map(id => ({ id })) }];
+  const store = { findingStates: Object.fromEntries(STATES.map(s => [s, s])) };
+  assert.deepStrictEqual(retryHunkIds(files, store, 'findings'), ['pending', 'failed', 'degraded', 'unknown']);
   assert.ok(/FSTATE_LABEL\[/.test(UI), '前端要按状态取值取文案：FSTATE_LABEL[...]');
 });
 

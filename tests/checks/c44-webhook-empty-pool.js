@@ -57,7 +57,7 @@ function startFakeGitlab() {
       if (/\/merge_requests\/\d+\/changes$/.test(u)) return res.end(JSON.stringify(MR));
       if (/\/merge_requests\/\d+$/.test(u)) return res.end(JSON.stringify(MR));
       if (/\/api\/v4\/projects\/\d+$/.test(u)) return res.end(JSON.stringify({ id: 4242, path_with_namespace: 'demo/empty-pool', http_url_to_repo: 'http://fake/demo/empty-pool.git', ssh_url_to_repo: 'git@fake:demo/empty-pool.git' }));
-      if (/\/notes/.test(u)) return res.end('{}');
+      if (/\/notes/.test(u)) return res.end('{}'); // 刻意省略评论 ID，覆盖待发布时的事件重投
       res.statusCode = 404;
       res.end('{}');
     });
@@ -97,20 +97,24 @@ function startFakeGitlab() {
     // P6：同一事件重复投递仍然幂等（第二次不许再跑一遍）
     const r2 = await post('?token=' + SEC, mrEvent('c44a1b2c3d'));
     const body2 = JSON.stringify((r2 && r2.json) || {});
+    const jobs = await H.httpJson(inst.port, 'GET', '/api/jobs?key=' + encodeURIComponent(r1.json?.key || ''));
+    const reviews = (jobs.json?.jobs || []).filter(job => job.type === 'findings');
     await R.checkAsync('P6 同一事件重复投递仍然幂等（第二次不会重复评审）',
-      /deduplicated|ok/.test(body2) && r2.status < 500, '实测 HTTP ' + r2.status + '：' + body2.slice(0, 200));
+      r2.status === 200 && r2.json?.ok === true && r2.json.deduplicated === true &&
+        reviews.length === 1 && reviews[0].id === r1.json?.jobId,
+      '实测 HTTP ' + r2.status + '：' + body2.slice(0, 200) + '；检查任务 ' + reviews.map(job => job.id).join(','));
 
     // ---------- 静态守卫：anyActive 必须在两个分支之外声明 ----------
     // 这条不是为了「测实现」，是因为这个 bug 的形态就是「变量作用域」，运行时只在
     // 特定配置下才触发（用户那台就是），静态守卫能让它在任何配置下都不可能再出现。
     const src = fs.readFileSync(path.join(ROOT, 'app/src/http/api.js'), 'utf8');
-    const iDecl = src.indexOf('let anyActive = false;');
+    const iDecl = src.indexOf('const failures = [];');
     const iPool = src.indexOf('const poolEmpty = ');
-    const iUse = src.indexOf('!anyActive');
-    await R.checkAsync('WH-06 anyActive 声明在两个入队分支之前（poolEmpty 之前），不是藏在 else 里',
+    const iUse = src.indexOf('if (failures.length && !jobs.length)');
+    await R.checkAsync('WH-06 入队失败清单声明在两个入队分支之前（poolEmpty 之前），不是藏在 else 里',
       iDecl > 0 && iPool > 0 && iDecl < iPool,
       '声明位置 ' + iDecl + ' / poolEmpty 位置 ' + iPool);
-    await R.checkAsync('WH-06 anyActive 的使用点晚于声明（顺序正确）',
+    await R.checkAsync('WH-06 两个分支共用入队失败判定，零任务拒绝入队',
       iUse > iDecl, '使用位置 ' + iUse + ' / 声明位置 ' + iDecl);
 
     // ---------- P7~P9：配了工具池但 clone 必失败（用户真实命中路径） ----------

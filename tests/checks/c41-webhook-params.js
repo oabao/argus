@@ -158,8 +158,8 @@ const EV = (action) => ({
 
     const page = fs.readFileSync(path.join(APP, 'public/index.html'), 'utf8') +
       fs.readFileSync(path.join(APP, 'public/app.js'), 'utf8');
-    await R.checkAsync('W12b 面板里有「Webhook 地址生成器」，且提示「配好把 token 从地址删掉」',
-      /Webhook 地址生成器/.test(page) && /把 token 从地址里删掉/.test(page), '生成器文案缺失');
+    await R.checkAsync('W12b 面板里有「Webhook 地址生成器」，且指向 Secret Token 和 Recent events',
+      /Webhook 地址生成器/.test(page) && /Secret Token/.test(page) && /Recent events/.test(page) && !page.includes('id="whToken"'), '生成器文案缺失');
 
     // ---------- 接线：参数确实被透传到 trigger（静态审计，防「解析了但没用」） ----------
     // 窗口口径（v2.26）：原来写死 14000 字符，注释一长就把后面的「common.xxx =」挤出窗口，

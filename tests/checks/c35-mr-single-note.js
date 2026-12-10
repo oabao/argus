@@ -31,6 +31,8 @@ function fake(gitlabOpts) {
   let seq = 100;
   return {
     calls,
+    async getMR() { return { description: this.description || '' }; },
+    async updateMRDescription(p, i, description) { this.description = description; return { description }; },
     async postMRNote(p, i, body) {
       calls.push({ api: 'post', p, i, body });
       if (o.postFail) throw new Error('GitLab 502');
@@ -244,7 +246,7 @@ function fake(gitlabOpts) {
         gl.calls.every(c => c.api === 'edit') && gl.calls.length > 0, JSON.stringify(gl.calls.map(c => c.api)));
     }
 
-    // ===== P1/P7：置顶 = 删旧建新（GitLab 没有 sticky） =====
+    // ===== P1/P7：编辑原评论，保留直链 =====
     {
       const meta = memMeta();
       const calls = [];
@@ -259,8 +261,8 @@ function fake(gitlabOpts) {
       await st.upsert('7', '3', '第二次');
       await st.upsert('7', '3', '第三次');
       const seq2 = calls.map(c => c.api);
-      await R.checkAsync('P1 每次同步都「删旧建新」（时间戳最新 → 永远排在最上面）',
-        JSON.stringify(seq2) === JSON.stringify(['post', 'delete', 'post', 'delete', 'post']),
+      await R.checkAsync('P1 再次同步沿用原 noteId',
+        JSON.stringify(seq2) === JSON.stringify(['post', 'edit', 'edit']) && calls[1].id === calls[2].id,
         JSON.stringify(seq2));
 
       // P7：删完再建，任何时刻只有一条
@@ -342,9 +344,9 @@ function fake(gitlabOpts) {
       const direct = (src.match(/\.postMRNote\s*\(/g) || []).length;
       await R.checkAsync('N8 接线：api.js 不再直接调用 postMRNote（否则又会刷出多条）',
         direct === 0, '发现 ' + direct + ' 处直接 postMRNote');
-      const viaStore = (src.match(/mrNoteStore\.upsert\s*\(/g) || []).length;
+      const viaStore = (src.match(/publication\.publish\s*\(/g) || []).length;
       await R.checkAsync('N8b 接线：webhook 建评论 / 手动回写 / 同步收尾都走 mrNoteStore.upsert',
-        viaStore >= 3, '只找到 ' + viaStore + ' 处 upsert（至少应有 webhook、回写、同步三处）');
+        src.includes('writeNote: mrNoteStore.upsert') && viaStore >= 3, '只找到 ' + viaStore + ' 处 upsert（至少应有 webhook、回写、同步三处）');
     }
 
   } finally {

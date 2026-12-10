@@ -47,7 +47,7 @@ function findChrome() {
   return undefined;
 }
 
-// 假 GitLab：/user + /version 够「测试连接」用
+// 假 GitLab 提供连接检测、项目列表与 MR 接口。
 function startFakeGitlab() {
   return new Promise(resolve => {
     const srv = http.createServer((req, res) => {
@@ -55,6 +55,7 @@ function startFakeGitlab() {
       res.setHeader('Content-Type', 'application/json');
       if (/\/api\/v4\/user$/.test(u)) return res.end(JSON.stringify({ username: 'bot-ui', name: 'Bot UI' }));
       if (/\/api\/v4\/version$/.test(u)) return res.end(JSON.stringify({ version: '16.5.0' }));
+      if (req.method === 'GET' && u.split('?')[0] === '/api/v4/projects') return res.end('[]');
       if (/\/notes$/.test(u)) return res.end(JSON.stringify({ id: 1 }));
       if (/\/merge_requests\/\d+\/changes$/.test(u)) return res.end(JSON.stringify({ changes: [] }));
       res.statusCode = 404; res.end('{}');
@@ -144,7 +145,7 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
     await page.click('#btnGitlab');
     await page.waitForSelector('#glInstPanel', { timeout: 8000 });
     await page.waitForSelector('#glInstList .gl-inst', { timeout: 8000 }).catch(() => {});
-    await sleep(400);
+    await page.locator('#glProjects').getByText('没有找到项目', { exact: true }).waitFor();
 
     // ---------- 面板骨架 + 播种出来的实例 ----------
     const panel = await page.evaluate(() => {
@@ -194,6 +195,10 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
 
     // 改个名字 + 令牌留空 → tokenUpdatedAt 不变
     const before = ((await api('GET', '/api/gitlab/instances')).json.instances || [])[0] || {};
+    const card = page.locator(`[data-gl-inst-card="${before.id}"]`);
+    const verify = card.getByRole('checkbox', { name: '复核证据不足（自动补证）' });
+    await R.checkAsync('播种实例默认勾选自动补证，owner 可改', await verify.isChecked() && await verify.isEnabled());
+    await verify.uncheck();
     await page.fill('#glInstList [data-gl-f="name"]', '公司 GitLab');
     await page.click('#glInstList [data-gl-inst-save]');
     await sleep(700);
@@ -201,6 +206,19 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
     await R.checkAsync('P0-2 令牌留空保存：名字改了、tokenUpdatedAt 没变（反向验证①）',
       after.name === '公司 GitLab' && after.tokenUpdatedAt === before.tokenUpdatedAt && after.tokenConfigured === true,
       `name=${after.name} before=${before.tokenUpdatedAt} after=${after.tokenUpdatedAt}`);
+    await card.locator('[data-gl-inst-expand]').click();
+    await R.checkAsync('关闭补证后接口和重开的表单都回显关闭',
+      after.autoReview?.autoVerify === false && !(await verify.isChecked()));
+    await verify.check();
+    await card.locator('[data-gl-inst-cancel]').click();
+    await card.locator('[data-gl-inst-expand]').click();
+    await R.checkAsync('取消编辑后仍为上次保存的关闭状态', !(await verify.isChecked()));
+    await verify.check();
+    await card.locator('[data-gl-inst-save]').click();
+    await verify.waitFor({ state: 'detached' });
+    await card.locator('[data-gl-inst-expand]').click();
+    await R.checkAsync('重新开启并保存后重开回显勾选', await verify.isChecked());
+    await card.locator('[data-gl-inst-cancel]').click();
 
     // ---------- P0-11：明文令牌不进 DOM ----------
     const htmlNow = await page.content();
@@ -237,6 +255,9 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
     });
     await R.checkAsync('P0-1 点「＋ 新增 GitLab」出现可填写的新实例表单',
       draft.hasForm && /留空表示不修改/.test(draft.ph), JSON.stringify(draft));
+    const draftVerify = page.locator('[data-gl-inst-card="__draft__"] [data-gl-f="autoVerify"]');
+    await R.checkAsync('新增实例草稿默认开启自动补证', await draftVerify.isChecked());
+    await draftVerify.uncheck();
     await page.fill('#glInstList [data-gl-f="name"]', '客户现场');
     await page.fill('#glInstList [data-gl-f="baseUrl"]', 'http://127.0.0.1:' + fake.port);
     await page.fill('#glInstList [data-gl-f="token"]', 'fake-token-new-instance-9999');
@@ -245,6 +266,11 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
     const list2 = await page.evaluate(() => [...document.querySelectorAll('#glInstList .gl-inst .gl-inst-name')].map(x => x.textContent));
     await R.checkAsync('P0-1 新增后列表多一张卡片（2 个实例）',
       list2.includes('客户现场') && list2.length === 2, JSON.stringify(list2));
+    const created = page.locator('[data-gl-inst-card]').filter({ has: page.getByText('客户现场', { exact: true }) });
+    await created.locator('[data-gl-inst-expand]').click();
+    await R.checkAsync('新增时关闭自动补证，编辑新实例时回显关闭',
+      !(await created.locator('[data-gl-f="autoVerify"]').isChecked()));
+    await created.locator('[data-gl-inst-cancel]').click();
 
     // ---------- Webhook 地址只有一个出口（v2.23 实测重复：卡片上有「复制地址」，下方生成器又能生成）----------
     {
@@ -289,6 +315,7 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
       await page.click('#btnGlInstAdd');
       await sleep(500);
       await page.fill('#glInstList [data-gl-inst-card="__draft__"] [data-gl-f="name"]', '填了一半的实例');
+      await draftVerify.uncheck();
       // 地址故意留空 → 服务端 400
       await page.click('#glInstList [data-gl-inst-card="__draft__"] [data-gl-inst-save]');
       await sleep(900);
@@ -306,17 +333,35 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
       });
       await R.checkAsync('保存失败时草稿卡片仍在（不能把用户填的内容直接销毁）',
         kept.draftKept === true, JSON.stringify(kept));
+      await R.checkAsync('保存失败时保留草稿中关闭的自动补证', !(await draftVerify.isChecked()));
       await R.checkAsync('保存失败时已填的名称仍在（用户改完地址就能直接重试）',
         kept.name === '填了一半的实例', JSON.stringify({ name: kept.name }));
       await R.checkAsync('保存失败时卡片上能看到具体原因（地址要以 http 或 https 开头）',
         /http/.test(kept.msg) && kept.msgBad === true, JSON.stringify({ msg: kept.msg, bad: kept.msgBad }));
+      const draft = '#glInstList [data-gl-inst-card="__draft__"]';
+      await page.fill(draft + ' [data-gl-f="baseUrl"]', 'https://fixture.invalid');
+      await page.fill(draft + ' [data-gl-f="token"]', 'fixture-token');
+      await page.fill(draft + ' [data-gl-f="publicBaseUrl"]', 'bad-backlink');
+      await page.click(draft + ' [data-gl-inst-savetest]');
+      await page.waitForSelector(draft + ' [data-gl-f="publicBaseUrl"].bad');
+      const invalid = await page.$eval(draft, el => ({
+        gitBad: el.querySelector('[data-gl-f="baseUrl"]').classList.contains('bad'),
+        kept: el.querySelector('[data-gl-f="token"]').value === 'fixture-token',
+        testButton: !!el.querySelector('[data-gl-inst-test]')
+      }));
+      await R.checkAsync('回链地址错误只标记回链，草稿保留令牌且无独立测试按钮',
+        !invalid.gitBad && invalid.kept && !invalid.testButton, JSON.stringify(invalid));
       // 收尾：取消草稿，避免影响后面的用例
       await page.evaluate(() => {
         const c = document.querySelector('#glInstList [data-gl-inst-card="__draft__"]');
         const b = c && c.querySelector('[data-gl-inst-cancel]');
         if (b) b.click();
       });
-      await sleep(500);
+      await page.waitForSelector(draft, { state: 'detached' });
+      await R.checkAsync('取消后临时实例从列表移除', await page.locator(draft).count() === 0, '');
+      await page.click('#btnGlInstAdd');
+      await R.checkAsync('取消草稿后再次新增，自动补证恢复默认勾选', await draftVerify.isChecked());
+      await page.click(draft + ' [data-gl-inst-cancel]');
     }
 
     // ---------- P0-6/P0-5 的空态解释：下拉为空时要说清「你的组合是个人组合」----------
@@ -379,9 +424,14 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
     // ---------- P0-10：viewer 只读（另起一个 viewer 账号）----------
     await api('POST', '/api/users/create', { username: 'viewer_qa', password: 'viewer-pass-123456', displayName: '只读QA', role: 'viewer' });
     // 先建回一个实例（否则空态里没卡片可验只读）
-    await api('POST', '/api/gitlab/instances/save', { name: '只读用实例', baseUrl: 'http://127.0.0.1:' + fake.port, token: 'tk-viewer' });
+    const viewerInstance = await api('POST', '/api/gitlab/instances/save', { name: '只读用实例',
+      baseUrl: 'http://127.0.0.1:' + fake.port, token: 'tk-viewer', autoReview: { autoVerify: false } });
     const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const vck = await login(P, 'viewer_qa', 'viewer-pass-123456');
+    const denied = await httpJsonAs(P, 'POST', '/api/gitlab/instances/save', {
+      id: viewerInstance.json.instance.id, autoReview: { autoVerify: true }
+    }, vck);
+    await R.checkAsync('viewer 直接保存实例自动补证返回 403', denied.status === 403);
     const cv = String(vck || '').split(';')[0];
     if (cv) {
       const [n2, ...r2] = cv.split('=');
@@ -415,8 +465,12 @@ const FAKE_TOKEN_MASK = FAKE_TOKEN_SEED.slice(0, 4) + '***';   // 与 secrets.ma
     });
     await R.checkAsync('P0-10 viewer 只读：面板所有输入/按钮都 disabled，且写明原因',
       ro.cards >= 1 && ro.total > 0 && ro.disabled && ro.noteShown &&
-      /需要开发者及以上权限才能修改/.test(ro.note) && ro.addDisabled === true,
+      /只有所有者（owner）可以修改/.test(ro.note) && ro.addDisabled === true,
       JSON.stringify(ro));
+    const readonlyVerify = page2.getByRole('checkbox', { name: '复核证据不足（自动补证）' });
+    await R.checkAsync('viewer 看到已保存的关闭状态，补证控件禁用并写明权限原因',
+      !(await readonlyVerify.isChecked()) && await readonlyVerify.isDisabled() &&
+      /只有所有者/.test(await readonlyVerify.getAttribute('title')));
 
     await R.checkAsync('全程无 JS 运行时错误（pageerror / console.error）',
       errors.length === 0, errors.slice(0, 3).join(' | '));

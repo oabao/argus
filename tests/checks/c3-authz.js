@@ -249,7 +249,8 @@ const PWD = 'qa-pass-123456';
     for (const route of matrixRoutes) {
       const k = route.method + ' ' + route.path;
       const r = await probe(port, route.method, route.path, '');
-      await R.checkAsync('匿名 ' + k + ' → 401', r.status === 401, '实测 ' + r.status + ' ' + String(r.text).slice(0, 120));
+      const denied = k === 'POST /api/gitlab/instances/adopt' ? 403 : 401;
+      await R.checkAsync('匿名 ' + k + ' → ' + denied, r.status === denied, '实测 ' + r.status + ' ' + String(r.text).slice(0, 120));
     }
     closeSection('3 匿名 401');
 

@@ -23,11 +23,11 @@ const ok = (n, fn) => {
 
 console.log('== 四种档位必须互不混淆 ==');
 
-ok('C1 agent 可用 → 可取证，明说「证据是真实取证结果」', () => {
+ok('C1 桥接连通，CLI 与仓库分别说明，取证由执行确认', () => {
   const r = P.describeCapability({ configuredType: 'agent', probe: { ok: true, agent: 'claude' } });
-  assert.strictEqual(r.capability, 'evidence');
-  assert.strictEqual(r.canCollectEvidence, true);
-  assert.ok(/可取证/.test(r.title), r.title);
+  assert.strictEqual(r.capability, 'connected');
+  assert.strictEqual(r.canCollectEvidence, false);
+  assert.ok(/桥接已连通/.test(r.title) && /CLI 状态未知/.test(r.detail) && /仓库路径未确认/.test(r.detail), r.title);
   assert.ok(/claude/.test(r.detail), '应说明是哪个 agent');
 });
 
@@ -56,7 +56,7 @@ ok('C4 配置就是模型 → 「仅逻辑审阅」，明确说读不到仓库',
   assert.ok(/读不到|读取不到|只看得到/.test(r.detail), '要说清能力边界，不能含糊');
 });
 
-ok('C5 只有 evidence 档才允许 canCollectEvidence=true', () => {
+ok('C5 探测只报告连通状态，无法承诺取证', () => {
   const cases = [
     { configuredType: 'agent', probe: { ok: true } },
     { configuredType: 'agent', probe: { ok: false, error: 'x' } },
@@ -66,9 +66,17 @@ ok('C5 只有 evidence 档才允许 canCollectEvidence=true', () => {
   ];
   for (const c of cases) {
     const r = P.describeCapability(c);
-    const expect = r.capability === 'evidence';
-    assert.strictEqual(r.canCollectEvidence, expect, JSON.stringify(c) + ' → ' + r.capability);
+    assert.strictEqual(r.canCollectEvidence, false, JSON.stringify(c) + ' → ' + r.capability);
   }
+});
+
+ok('C5b 桥接连通仍要区分未安装 CLI 和已找到 CLI', () => {
+  const probe = { ok: true, agent: 'claude', repoResolved: true, cliAvailable: false };
+  const missing = P.describeCapability({ configuredType: 'agent', probe });
+  assert.strictEqual(missing.capability, 'degraded');
+  assert.ok(missing.detail.includes('未找到 claude'));
+  const ready = P.describeCapability({ configuredType: 'agent', probe: { ...probe, cliAvailable: true } });
+  assert.ok(ready.detail.includes('已找到 CLI') && ready.detail.includes('仓库路径已解析') && !ready.canCollectEvidence);
 });
 
 ok('C6 空输入不炸，按模型直连处理（安全默认：不承诺取证）', () => {

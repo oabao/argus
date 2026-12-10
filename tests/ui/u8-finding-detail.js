@@ -179,6 +179,20 @@ const PWD = 'qa-pass-123456';
     R.checkAsync('u8 没复核过的发现明确标「未复核」（不假装已验证）', /未复核/.test(meta2), meta2.slice(0, 100));
     const noPremise = await page.evaluate(() => (document.getElementById('fd-premise') || {}).textContent || '');
     R.checkAsync('u8 未复核时前提区说明「未复核，没有前提清单」', /未复核/.test(noPremise), noPremise.slice(0, 100));
+    // 用真实点击，在同一次事件里读取反馈，即使本机立即返回配置错误也不会错过禁用态。
+    await page.evaluate(() => {
+      const btn = document.getElementById('fdVerify');
+      btn.addEventListener('click', () => {
+        window.__fdVerifyFeedback = { disabled: btn.disabled, label: btn.textContent, msg: document.getElementById('fdMsg').innerText };
+      }, { once: true });
+    });
+    await page.click('#fdVerify');
+    const busy = await page.evaluate(() => window.__fdVerifyFeedback);
+    await R.checkAsync('u8 复核按钮收到点击后同步禁用，并显示进行中的文案',
+      busy?.disabled && /复核中/.test(busy.label) && !!busy.msg.trim(), JSON.stringify(busy));
+    await page.waitForSelector('#fdVerify:enabled', { timeout: 5000 });
+    const verifyMessage = await page.innerText('#fdMsg');
+    await R.checkAsync('u8 无复核方时按钮恢复可用，仍显示模型配置指引', /设置.*模型/.test(verifyMessage), verifyMessage);
     await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
 

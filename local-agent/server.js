@@ -880,6 +880,13 @@ ${bodyText}
 function buildPrompt(p) {
   // v2.33：kind=survey 走独立的勘察提示词（输出 JSON，不是说明正文）
   if (p && p.kind === 'survey') return buildSurveyPrompt(p);
+  // 这些任务自带结构化输出契约；普通追问的「2-5 句」会与 JSON 契约冲突。
+  if (['verify', 'flowchart', 'journey'].includes(p.kind) && p.question) {
+    return [
+      '工作目录：' + p.repoPath, p.filePath && '文件：' + p.filePath, p.header && '位置：' + p.header,
+      '只读工作区。按以下任务要求返回 JSON。', p.question, p.diffText
+    ].filter(Boolean).join('\n\n');
+  }
   const diff = String(p.diffText || '').slice(0, p.multi ? 24000 : 6000);
   const picked = String(p.selectionText || '').slice(0, 1500);
   const isSel = p.kind === 'selection';
@@ -1033,12 +1040,17 @@ function describeTool(b) {
 // v0.4.1：把 CLI 的原始报错翻成「能照着做」的话。
 // 背景：cs 未登录时只回 {"type":"error","error":{"data":{"message":"CoStrict credentials not found",
 // "statusCode":401}}}，以前被吞成「agent 退出码 1：agent 返回错误」，用户完全无从下手。
+function cliAuthError(event) {
+  const err = event.error || {};
+  const data = err.data || {};
+  return [event, err, data].some(e =>
+    [e.status, e.statusCode, e.api_error_status].some(status => Number(status) === 401) ||
+    [e.code, e.type, e.error, e.name].some(code =>
+      ['authentication_failed', 'authentication_error', 'invalid_api_key', 'missing_credential', 'unauthorized'].includes(String(code || '').toLowerCase())));
+}
+
 function humanizeAgentError(msg) {
   const m = String(msg == null ? '' : msg).trim() || 'agent 报错';
-  if (/credential|unauthor|401|not logged|login required|api key|missing_credential/i.test(m)) {
-    return m + ' —— 本地 agent 未登录或凭证失效：claude/cs 执行 `cs providers login` 重新登录，'
-      + 'dsh 需要 DEEPSEEK_API_KEY（在设置的环境变量里填，或先用 dsh web 登录一次），然后重试';
-  }
   if (/timed? ?out|ETIMEDOUT|timeout/i.test(m)) {
     return m + ' —— 可能模型或网络超时：可在设置里调大 agent 超时，或先用较小的文件范围重试';
   }
@@ -1110,6 +1122,7 @@ function parseLine(line, ctx) {
   // 1) claude / costrict（Claude Code 系）：stream_event + content_block_delta
   if (o.type === 'stream_event' && o.event) {
     const ev = o.event;
+    if (ev.type === 'error') { ctx.fail((ev.error && (ev.error.message || ev.error.type)) || 'CLI 报错', ev); return; }
     if (ev.type === 'content_block_delta' && ev.delta) {
       if (ev.delta.type === 'text_delta' && ev.delta.text) { ctx.streamed = true; ctx.delta(ev.delta.text); }
       else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking && ctx.thinking) ctx.thinking(ev.delta.thinking);
@@ -1126,6 +1139,10 @@ function parseLine(line, ctx) {
     }
     return;
   }
+  if (o.type === 'assistant' && cliAuthError(o)) {
+    ctx.fail('CLI 认证失败', o);
+    return;
+  }
   if (o.type === 'assistant' && o.message) {
     (o.message.content || []).forEach((b) => {
       if (b.type === 'tool_use') {
@@ -1138,7 +1155,7 @@ function parseLine(line, ctx) {
   if (o.type === 'result') {
     // v0.6.0：is_error 时把关键字段一起带出来（见 describeResultError 的事故说明），
     // 不再只留一句「agent 返回错误」。
-    if (o.is_error) ctx.fail(humanizeAgentError(describeResultError(o)));
+    if (o.is_error) ctx.fail(describeResultError(o), o);
     else if (o.result && !ctx.streamed) ctx.delta(o.result);
     return;
   }
@@ -1155,7 +1172,7 @@ function parseLine(line, ctx) {
     else if (ph === 'turn_end' && o.reason && o.reason.kind === 'error') {
       // dsh 失败也 exit 0：错因只在这里（和 final.reason 同源，取到一次即可）
       const err = o.reason.error || {};
-      ctx.fail(humanizeAgentError(`${err.message || 'dsh 运行失败'}${err.code ? `（${err.code}）` : ''}`));
+      ctx.fail(err.message || err.code || 'dsh 运行失败', err);
     }
     return;
   }
@@ -1202,7 +1219,7 @@ function parseLine(line, ctx) {
   if (o.type === 'final') {
     if (o.reason && o.reason.kind === 'error') {
       const err = o.reason.error || {};
-      ctx.fail(humanizeAgentError(`${err.message || 'dsh 运行失败'}${err.code ? `（${err.code}）` : ''}`));
+      ctx.fail(err.message || err.code || 'dsh 运行失败', err);
       return;
     }
     // final.text 就是最后一条 assistant 文本，正常已随 text 事件流过 —— 只在没流式过时兜底
@@ -1218,24 +1235,18 @@ function parseLine(line, ctx) {
       return;
     }
     if (it.type === 'reasoning' && o.type === 'item.completed') return;
-    if (it.type === 'error' && it.message) { ctx.fail(it.message); return; }
+    if (it.type === 'error' && it.message) { ctx.fail(it.message, it); return; }
     if (it.type === 'agent_message' && o.type === 'item.completed') {
       const t = it.text || (Array.isArray(it.content) ? it.content.map((c) => c.text || '').join('') : '');
       if (t) ctx.delta(t);
     }
     return;
   }
-  if (o.type === 'error' && o.message) { ctx.fail(humanizeAgentError(o.message)); return; }
-
-  // 2.5) cs（opencode 内核）：{type:'error', error:{name, data:{message, statusCode}}}
-  //      这里原先只认顶层 message，而 cs 的错误是嵌在 error.data.message 里的 ——
-  //      于是 401「CoStrict credentials not found」被丢掉，调用方只看到
-  //      「agent 退出码 1：agent 返回错误」，用户无法判断是没登录还是别的。
-  if (o.type === 'error' && o.error && typeof o.error === 'object') {
-    const d = o.error.data || {};
-    const msg = d.message || o.error.message || o.error.name || 'agent 报错';
-    const code = d.statusCode ? `（HTTP ${d.statusCode}）` : '';
-    ctx.fail(humanizeAgentError(String(msg) + code));
+  // cs 把 HTTP 状态放在 error.data，codex 的 turn.failed 与其他 CLI 的 error 都表示整次失败。
+  if (o.type === 'turn.failed' || o.type === 'error') {
+    const err = o.error || {};
+    const d = err.data || {};
+    ctx.fail(d.message || err.message || o.message || o.part?.message || o.part?.text || (typeof err === 'string' && err) || err.name || 'CLI 报错', o.part || o);
     return;
   }
 
@@ -1251,7 +1262,7 @@ function parseLine(line, ctx) {
       return;
     }
     if (o.type === 'step_start') { ctx.step('思考中…'); return; }
-    if (o.type === 'error' || p.type === 'error') { ctx.fail(p.message || p.text || 'agent 报错'); return; }
+    if (o.type === 'error' || p.type === 'error') { ctx.fail(p.message || p.text || 'agent 报错', p); return; }
   }
 
   // 4) gemini / costrict-cli 系：{type:'message', role:'assistant', content, delta?}
@@ -1278,7 +1289,7 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
   let stderrTail = '';
   let fatal = '';   // 收到 CLI 的 error 事件（如 cs 未登录 401）→ 明确失败，别当成功
   let textLen = 0;
-  let accText = '';
+  let errorCode = '';
   let attempt = 0;
   let preflightFixed = false;
   const ladder = (def.buildLadder || ((p) => [def.build(p, repo, cfg)])).call(def, prompt, repo, cfg);
@@ -1300,7 +1311,7 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
     // v0.6.0：stderrTail 一起回传 —— 平台侧会把它记进 runlog（**不显示给最终用户**）。
     // CLI 的 stderr 往往才是真正的原因（参数不兼容、凭证失效、上游 4xx 原文），
     // 只回一句「agent 返回错误」等于把唯一的证据丢掉。
-    onDone({ error: err || null, textLen, timedOut, attempt, sessionId, stderrTail });
+    onDone({ error: err || null, code: errorCode, textLen, timedOut, attempt, sessionId, stderrTail });
   };
 
   const timer = setTimeout(() => {
@@ -1332,7 +1343,7 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
 
     const ctx = {
       streamed: false,
-      delta: (t) => { textLen += t.length; accText = (accText + t).slice(-4000); onEvent({ kind: 'delta', text: t }); },
+      delta: (t) => { textLen += t.length; onEvent({ kind: 'delta', text: t }); },
       step: (t) => onEvent({ kind: 'step', text: t }),
       // v0.5.0：**工具级轨迹**（完整入参 + 返回）。
       // 此前所有工具事件都被 describeTool 压成一行摘要（「Grep：checkRole」），
@@ -1353,7 +1364,11 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
       thinking: () => {},
       // 收到 error 事件就记成致命错误：cs 这类 CLI 即使 401 也用 **exit 0** 退出，
       // 只看退出码会把「未登录」当成「没产出」，最终变成 chars:0 的假成功。
-      fail: (m) => { const t = String(m || 'agent 报错'); if (!fatal) fatal = t; stderrTail += t + '\n'; },
+      fail: (message, event) => {
+        if (event && cliAuthError(event)) errorCode = 'authentication_error';
+        if (!fatal) fatal = humanizeAgentError(message);
+        stderrTail = (stderrTail + message + '\n').slice(-3000);
+      },
       // 会话 ID 一抓到就向上报（调用方据此存档，下次复用）
       onSession: (id) => { sessionId = id; onEvent({ kind: 'session', id }); }
     };
@@ -1377,8 +1392,8 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
     child.on('close', (code) => {
       if (buf.trim()) parseLine(buf.trim(), ctx);
       if (timedOut) return finish('agent 超时（' + Math.round((cfg.timeoutMs || 180000) / 1000) + 's）');
-      // CLI 吐了 error 事件且没有任何正文 → 直接失败（不进入参数兼容重试：换参数也救不了未登录）
-      if (fatal && textLen === 0) return finish(fatal);
+      // 结构化错误使整次调用失败，即使已经流出了部分正文。
+      if (fatal) return finish(fatal);
 
       // flag 不兼容（不同版本/分支）→ 换更保守的参数重试一次
       // 注意要覆盖「参数个数」类报错：某些 CLI 的 --format 是布尔开关，
@@ -1410,7 +1425,7 @@ function runAgent({ agentName, prompt, repo, cfg, onEvent, onDone }) {
           onEvent({ kind: 'step', text: `${fx.file} 已有 skipWebFetchPreflight=true${fx.error ? '（写入失败：' + fx.error + '）' : ''}，仍失败 → 检查模型端点连通性/代理` });
         }
       }
-      if (code !== 0 && textLen === 0) {
+      if (code !== 0) {
         let msg = 'agent 退出码 ' + code + (stderrTail ? '：' + stderrTail.trim().slice(-500) : '');
         // 梯子爬到头仍是参数不识别 → 该 CLI 版本与桥接预期差距太大，提示升级
         if (flagIssue) msg += `（已尝试 ${ladder.length} 级参数兼容仍不被识别，请升级 ${bin || agentName} 到最新版本后再试）`;
@@ -1435,6 +1450,7 @@ function runWithFallback({ cfg, prompt, repo, onEvent, onDone }) {
   // v0.6.0：保留**最后一次尝试**的 stderr 尾部。多级 fallback 时中间那些的 stderr 意义不大，
   // 但最后一跳（真正导致整体失败的那一次）的 stderr 是关键证据。
   let lastStderr = '';
+  let lastCode = '';
   const order = cfg.requestedAgent === 'auto'
     ? [...AGENT_ORDER.filter((n) => agentAvailable(n, cfg)), 'custom'].filter((n) => AGENTS[n] && agentAvailable(n, cfg))
     : [cfg.agent];
@@ -1445,7 +1461,7 @@ function runWithFallback({ cfg, prompt, repo, onEvent, onDone }) {
         ? `试过 ${[...new Set(tried)].join(' / ')}，都失败了：${lastErr || '未知原因'}`
         : `没有可用的 agent。请安装 claude / csc / opencode / codex / dsh，或在 config.json 里配置 customCmd`;
       // stderrTail 只进日志、不进 UI（可能含路径/仓库内容），由平台侧脱敏后落 runlog
-      return onDone({ error: hint, stderrTail: lastStderr });
+      return onDone({ error: hint, code: lastCode, stderrTail: lastStderr });
     }
     const name = order[i];
     tried.push(name);
@@ -1458,7 +1474,10 @@ function runWithFallback({ cfg, prompt, repo, onEvent, onDone }) {
       cfg: c,
       onEvent: (e) => { if (e.kind === 'step') e.text = `[${AGENTS[name].label}] ${e.text}`; onEvent(e); },
       onDone: (r) => {
+        lastCode = r.code || '';
         if (r.stderrTail) lastStderr = r.stderrTail;
+        // 已向请求方发过正文时不能再换客户端，否则失败尝试的文字会拼入下一份答案。
+        if (r.error && r.textLen) return onDone(r);
         if (r.error === '__next__') return step(i + 1, null);
         if (r.error) return step(i + 1, r.error);
         onDone({ ...r, agent: name });
@@ -1556,6 +1575,9 @@ const server = http.createServer(async (req, res) => {
     const eff = effectiveConfig(cfg, body.agentOptions);
     // 每次都重新加载配置，界面改了立刻生效（不用重启桥接）
     const { repo, how } = resolveRepo(body.projectPath, cfg);
+    if (body.kind === 'verify' && how !== '绝对路径' && how !== 'projects 精确映射') {
+      return json(res, 400, { ok: false, error: '复核需要目标检出目录，请确认桥接可以读取传入的仓库路径' });
+    }
     if (!repo) {
       return json(res, 400, {
         ok: false,
@@ -1592,7 +1614,7 @@ const server = http.createServer(async (req, res) => {
 
     const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch (_) {} }, 15000);
     let closed = false;
-    req.on('close', () => { closed = true; });
+    res.on('close', () => { closed = true; });
 
     runWithFallback({
       cfg: eff,
@@ -1607,13 +1629,15 @@ const server = http.createServer(async (req, res) => {
         // v0.4.0：会话 ID —— 调用方存档后可在下次请求里用 sessionId 复用上下文
         else if (e.kind === 'session') send('session', { sessionId: e.id });
       },
-      onDone: ({ error, textLen, agent, sessionId, stderrTail }) => {
+      onDone: ({ error, code, textLen, agent, sessionId, stderrTail }) => {
         clearInterval(heartbeat);
         if (closed) return;
         // v0.6.0：error 事件一并带上 stderr 尾部（最后 1000 字）。平台侧只把它记进 runlog，
         // 不写进进度文案 —— 里面可能有本机路径/仓库片段，直接给用户看既看不懂也不安全。
-        if (error) send('error', { message: error, stderrTail: String(stderrTail || '').slice(-1000) });
-        else send('done', { ms: Date.now() - started, chars: textLen, agent: agent || eff.agent, sessionId: sessionId || '' });
+        if (error) {
+          const message = code === 'authentication_error' ? error + '。请检查 CLI 登录状态或端点 API Key' : error;
+          send('error', { message, ...(code ? { code } : {}), stderrTail: String(stderrTail || '').slice(-1000) });
+        } else send('done', { ms: Date.now() - started, chars: textLen, agent: agent || eff.agent, sessionId: sessionId || '' });
         try { res.end(); } catch (_) {}
       }
     });
@@ -1623,7 +1647,9 @@ const server = http.createServer(async (req, res) => {
   json(res, 404, { ok: false, error: 'not found' });
 });
 
-server.listen(PORT, HOST, () => {
+module.exports = server;
+
+if (require.main === module) server.listen(PORT, HOST, () => {
   const cfg = loadConfig();
   const eff = effectiveConfig(cfg, null);
   const avail = Object.keys(AGENTS)

@@ -376,12 +376,12 @@ function startHangServer() {
     const { store } = newStore(memMeta());
     const r = await store.save({ name: 'n', baseUrl: 'http://gitlab.corp:8929', token: 'glpat-1' }, OWNER);
     await assert.rejects(
-      () => store.save({ id: r.instance.id, baseUrl: 'http://evil.example.com:8929' }, OWNER),
+      () => store.save({ id: r.instance.id, baseUrl: 'http://evil.example.com:8929', addressChange: { kind: 'same-service', previousBaseUrl: 'http://gitlab.corp:8929' } }, OWNER),
       (e) => e.code === 'INSTANCE_CREDENTIAL_REBIND_REQUIRED' && e.status === 400 &&
         /更换 GitLab 地址后必须重新提供凭据/.test(e.message)
     );
-    // 同一次请求里重填令牌 → 允许（这是用户显式换服务器）
-    const r2 = await store.save({ id: r.instance.id, baseUrl: 'http://gitlab2.corp:8929', token: 'glpat-2' }, OWNER);
+    // 明确确认同一服务迁址并重填令牌 → 允许
+    const r2 = await store.save({ id: r.instance.id, baseUrl: 'http://gitlab2.corp:8929', token: 'glpat-2', addressChange: { kind: 'same-service', previousBaseUrl: 'http://gitlab.corp:8929' } }, OWNER);
     assert.strictEqual(r2.instance.baseUrl, 'http://gitlab2.corp:8929');
     // 有密码时，还要把密码也重填或显式清除
     const r3 = await store.save({
@@ -390,7 +390,7 @@ function startHangServer() {
     }, OWNER);
     assert.strictEqual(r3.instance.gitAuth.secretConfigured, true);
     await assert.rejects(
-      () => store.save({ id: r.instance.id, baseUrl: 'http://evil2.example.com:8929', token: 'glpat-4' }, OWNER),
+      () => store.save({ id: r.instance.id, baseUrl: 'http://evil2.example.com:8929', token: 'glpat-4', addressChange: { kind: 'same-service', previousBaseUrl: 'http://gitlab2.corp:8929' } }, OWNER),
       (e) => e.code === 'INSTANCE_CREDENTIAL_REBIND_REQUIRED'
     );
   });

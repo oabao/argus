@@ -2086,7 +2086,7 @@ tr.err-row button.expander { color: var(--sev-major); }
 .fd-acts .msg{flex:1;font-size:12px;color:var(--muted)}
 /* v2.28：复核能力徽标 —— 四种档位一眼可辨，尤其要让「将降级」看起来像警告而不是装饰 */
 .fd-cap{font-size:12px;padding:2px 8px;border-radius:10px;border:1px solid var(--border);white-space:nowrap;cursor:help}
-.fd-cap[data-cap="evidence"]{color:var(--sev-info,#2F6FEB);border-color:var(--sev-info,#2F6FEB);background:rgba(47,111,235,.08)}
+.fd-cap[data-cap="connected"]{color:var(--sev-info,#2F6FEB);border-color:var(--sev-info,#2F6FEB);background:rgba(47,111,235,.08)}
 .fd-cap[data-cap="degraded"]{color:var(--sev-blocker,#d1242f);border-color:var(--sev-blocker,#d1242f);background:rgba(209,36,47,.08);font-weight:600}
 .fd-cap[data-cap="logic_only"]{color:var(--muted);background:var(--panel-2,#fafbfc)}
 .fd-cap[data-cap="unknown"]{color:var(--sev-minor,#b26a00);border-color:var(--sev-minor,#b26a00)}
@@ -2576,6 +2576,10 @@ details.fnd-suppressed > summary:hover { color: var(--text); }
   border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
   padding: 8px 10px; margin-bottom: 8px;
 }
+.task-item[role="button"] { cursor: pointer; }
+.task-item:focus-visible { outline: 2px solid var(--primary); }
+.hist-jobs .progress { margin-top: 8px; }
+.task-state.partial, .task-state.stale { color: var(--warn); }
 .task-item.running { border-left: 3px solid var(--primary); }
 .task-item.queued { border-left: 3px solid var(--border-2); background: var(--panel-2); }
 .task-top { display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }

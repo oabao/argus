@@ -22,7 +22,7 @@ const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape, validateFindings, findingsSummary } = require('../core/contract');
 const { filterFiles, skipNote } = require('../core/pathfilter');
 const { materializeAgentCtx } = require('./agentctx');
-const { hunkBlock, mergeSave } = require('./explainer');
+const { hunkBlock, mergeSave, verificationSnapshot } = require('./explainer');
 const { poolMap } = require('../core/pool');   // v2.26（T4）：有界并发池（唯一实现）
 const worktree = require('../core/worktree');
 const engineTools = require('./tools');
@@ -391,7 +391,12 @@ function createDetector(deps) {
   }
   async function detectBatched(f, runOnce) {
     const parts = splitFileHunks(f);
-    if (parts.length === 1) return runOnce(parts[0]); // 单批：异常向上抛，由 runHandler 按文件失败计
+    if (parts.length === 1) {
+      const result = await runOnce(f);
+      const checkedIds = result.ok ? f.hunks.map(h => h.id) : [];
+      return { ...result, checkedIds, agentCheckedIds: result.via === 'agent' ? checkedIds : [] };
+    } // 单批：异常向上抛，由 runHandler 按文件失败计
+    const checkedIds = [], agentCheckedIds = [];
     const findings = []; let dropped = 0, ok = false, batchFails = 0;
     // v2.17（QA TOOL-C11）：多批文件里每一批的异常此前只 `batchFails++` 就丢了 ——
     // 于是「全部批次失败」的文件在界面上只能说「该文件 2 批全部失败」，
@@ -401,6 +406,14 @@ function createDetector(deps) {
     for (const p of parts) {
       try {
         const r = await runOnce(p);
+        if (r.ok) {
+          const ids = p.hunks.map(h => h.id);
+          checkedIds.push(...ids);
+          if (r.via === 'agent') agentCheckedIds.push(...ids);
+        } else {
+          batchFails++;
+          if (batchErrors.length < 3) batchErrors.push('评审器未返回有效检查结论');
+        }
         findings.push(...r.findings); dropped += r.dropped; ok = ok || r.ok;
       } catch (e) {
         batchFails++; /* 单批失败不阻断其它批 —— 但原因要留下（见 batchErrors） */
@@ -409,7 +422,14 @@ function createDetector(deps) {
       }
     }
     // batchFails/batches（P1-5）：全部批次都失败且零产出 ≠ 「没问题」，是文件级失败信号
-    return { ok, findings, dropped, batchFails, batches: parts.length, batchErrors };
+    return { ok, findings, checkedIds, agentCheckedIds, dropped, batchFails, batches: parts.length, batchErrors };
+  }
+
+  function checkedResult(parsed, ids) {
+    if (Array.isArray(parsed?.findings) && parsed.findings.length === 0) {
+      return { ok: true, findings: [], dropped: [] };
+    }
+    return validateFindings(parsed?.findings, ids);
   }
 
   // 评审器①：模型直连
@@ -424,12 +444,12 @@ function createDetector(deps) {
       return modelCfg ? llm.llmChatWith(modelCfg, messages) : llm.llmChat(messages);
     };
     let parsed = extractJson(await ask());
-    let result = parsed ? validateFindings(parsed.findings, validIds) : { ok: false, findings: [], dropped: [] };
+    let result = checkedResult(parsed, validIds);
     if (!parsed || !result.ok || result.dropped.length) {
       try {
         parsed = extractJson(await ask(RETRY_NOTE));
-        const r2 = parsed ? validateFindings(parsed.findings, validIds) : { ok: false, findings: [], dropped: [] };
-        if (r2.findings.length >= result.findings.length) result = r2;
+        const r2 = checkedResult(parsed, validIds);
+        if (r2.ok && r2.findings.length >= result.findings.length) result = r2;
       } catch (e) { /* 重试失败保留首轮结果 */ }
     }
     for (const x of result.findings) x.detectedBy = modelCfg ? modelCfg.name : 'model';
@@ -465,19 +485,17 @@ function createDetector(deps) {
         // v2.19（T02）：会话复用跟「这份组合」走（不是全局开关）
         sessionReuse: f.sessionReuse === true
       });
-      return r.answer;
+      return { ...checkedResult(extractJson(r.answer), validIds), via: r.via === 'model' ? 'model' : 'agent' };
     };
-    let parsed = extractJson(await ask());
-    let result = parsed ? validateFindings(parsed.findings, validIds) : { ok: false, findings: [], dropped: [] };
-    if (!parsed || !result.ok || result.dropped.length) {
+    let result = await ask();
+    if (!result.ok || result.dropped.length) {
       try {
-        parsed = extractJson(await ask(RETRY_NOTE));
-        const r2 = parsed ? validateFindings(parsed.findings, validIds) : { ok: false, findings: [], dropped: [] };
-        if (r2.findings.length >= result.findings.length) result = r2;
-      } catch (e) { /* 重试失败保留首轮结果 */ }
+        const retry = await ask(RETRY_NOTE);
+        if (retry.ok && retry.findings.length >= result.findings.length) result = retry;
+      } catch (e) { /* silent-ok: 保留首次返回的有效发现和实际来源。 */ }
     }
-    for (const x of result.findings) x.detectedBy = runner.label;
-    return { ok: result.ok, findings: result.findings, dropped: result.dropped.length };
+    for (const x of result.findings) x.detectedBy = result.via === 'agent' ? runner.label : 'model';
+    return { ok: result.ok, via: result.via, findings: result.findings, dropped: result.dropped.length };
   }
 
   const detectWithModel = (f, repo, useKb, cfg) => detectBatched(f, p => detectModelOnce(p, repo, useKb, cfg));
@@ -511,12 +529,16 @@ function createDetector(deps) {
     const results = await Promise.allSettled(runners.map(rn =>
       rn.kind === 'agent' ? detectWithAgent(f, repo, useKb, rn, agentRepo) : detectWithModel(f, repo, useKb, rn.cfg)));
     const lists = [];
+    const checkedIds = new Set();
+    const agentCheckedIds = new Set();
     const failedRunners = [];   // labels 数组（老契约，保持不动）
     const failures = [];        // v2.16.0：{label, error} —— 失败原因（已脱敏），供进度与汇总使用
     let dropped = 0, anyOk = false, batchDead = 0;
     results.forEach((r, i) => {
       const label = runners[i].kind === 'agent' ? runners[i].label : (runners[i].cfg ? runners[i].cfg.name : 'model');
       if (r.status === 'fulfilled' && r.value.ok) {
+        for (const id of r.value.checkedIds) checkedIds.add(id);
+        for (const id of r.value.agentCheckedIds) agentCheckedIds.add(id);
         anyOk = true; lists.push(r.value.findings);
         dropped += r.value.dropped;
       } else if (r.status === 'rejected') {
@@ -525,7 +547,7 @@ function createDetector(deps) {
         failures.push({ label, error: redactErr(r.reason) });
         batchDead++;
       } else {
-        lists.push(r.value.findings); // ok=false（空结果合法：没问题就空）
+        lists.push(r.value.findings); // 所有批次都没有返回有效结论
         dropped += r.value.dropped;
         // 逐批评审时「全部批次都抛异常」= 该评审器对文件的检查整体失败
         if (r.value.batchFails > 0 && r.value.batchFails >= (r.value.batches || 1)) {
@@ -538,7 +560,8 @@ function createDetector(deps) {
     });
     const merged = mergeFindings(lists);
     return {
-      ok: anyOk || merged.length > 0 || lists.length > 0, findings: merged, dropped, runnerCount: runners.length, failedRunners,
+      checkedIds: [...checkedIds], agentCheckedIds: [...agentCheckedIds],
+      ok: anyOk, findings: merged, dropped, runnerCount: runners.length, failedRunners,
       failures,
       allRunnersFailed: failedRunners.length === runners.length, // P1-5：全体评审器都抛异常 = 文件级失败
       // 每个评审器都整份失败（抛异常，或全部批次都抛异常）—— 文件级失败信号
@@ -589,7 +612,7 @@ function createDetector(deps) {
         content = await llm.llmChat([{ role: 'system', content: sys }, { role: 'user', content: usr }]);
       }
       const parsed = extractJson(content);
-      const checked = parsed ? validateFindings(parsed.findings, validIds) : { ok: false, findings: [], dropped: [] };
+      const checked = checkedResult(parsed, validIds);
       if (checked.ok && checked.findings.length && checked.findings.length <= merged.length) {
         for (const x of checked.findings) x.arbitrated = true;
         return { findings: checked.findings, used: true };
@@ -639,7 +662,8 @@ function createDetector(deps) {
     // v2.6.30（P1-1/P1-2）：不再整份读-改-写 store。本地视图只保留「本轮产出」+
     // 旧发现的副本（用于收尾清理与汇总）；落盘一律走 explainer.mergeSave（读最新 store 合并），
     // 逐文件保存 + 结尾保存都不会回滚生成期间用户/其他任务写入的 threads/comments/findings 处置。
-    const findings = { ...(ensureStoreShape((await artifacts.loadReview(key)) || {}).findings || {}) };
+    const initialStore = ensureStoreShape((await artifacts.loadReview(key)) || {});
+    const findings = { ...initialStore.findings };
     const newFindings = {}; // 本轮产出（只含处理过的 hunkId）
     const contexts = {};    // 本轮刷新的 contexts（追问/说明兜底可用）
 
@@ -702,8 +726,12 @@ function createDetector(deps) {
     }
     // v2.6.29：本轮只要有本地 agent 参与，就先把它要读的目录对齐到目标提交
     // （取 diff 用 target ref，agent 却读工作区 —— 两者不一致时评审结论会跑偏）
+    const expectedAgent = payload.expectedAgent || agentOnly || agentRunners.length > 0;
+    const selectedIds = checkIds.length ? checkIds.filter(id => !missingTools.includes(id)) : null;
     let agentRepo = repo;
-    if (agentRunners.length && repo && !/^gitlab-mr:/.test(repo)) {
+    const verify = (payload.autoVerify && llm.loadSettings && llm.loadSettings().verify) || {};
+    const verifyCfg = verify.verifier;
+    if ((agentRunners.length || (verifyCfg && verifyCfg.type === 'agent')) && repo && !/^gitlab-mr:/.test(repo)) {
       const ws = await worktree.prepareAgentWorkspace({ repo, ref: target || base || 'HEAD', key });
       state.ws = ws;
       agentRepo = ws.dir;
@@ -761,7 +789,11 @@ function createDetector(deps) {
         ctx.report(String(payload.incremental.summary || summarize(payload.incremental)));
       } catch (e) { /* silent-ok: 文案拼不出来不影响检查 */ }
     }
-    const files = deriveFiles(payload, ctx);
+    let files = deriveFiles(payload, ctx);
+    if (payload.missingOnly && files.length) {
+      const { filterRetryFiles } = require('../../public/retry-scope');
+      files = filterRetryFiles(files, initialStore, 'findings', false, payload.jobFailure);
+    }
     if (!files.length) {
       // v2.6.32：全是二进制/纯模式变更时，「已经不存在了」会误导用户
       ctx.report(files.skippedCount
@@ -800,6 +832,7 @@ function createDetector(deps) {
 
     let totalNew = 0, totalDropped = 0, arbitratedFiles = 0, failCount = 0;
     // v2.16.0：本轮失败汇总（用户反馈：32/32 全失败，界面只说「可重试」，不说为什么、该怎么办）
+    const failureScope = payload.hunkIds?.length ? { hunkIds: files.flatMap(f => f.hunks.map(h => h.id)) } : {};
     const failedPaths = [];        // 真正没检查成功的文件（去重保序）
     const reasonMap = new Map();   // code+text -> { code, text, count }
     const fileFailures = [];       // [{ path, reasons: [text] }] —— 落 meta.findingsFailures
@@ -864,7 +897,7 @@ function createDetector(deps) {
         // unchecked = 本次压根没跑到的文件数（i = 已处理完的文件数）—— 当场路径也能说准「还有几个没检查到」，
         // 不必等刷新后才从 meta 拿到精确值。放在 failureSummary 里是因为 /api/job 对它整包透出（无需改白名单）。
         job.failureSummary = {
-          total: files.length, failed: failCount, unchecked: files.length - donePaths.size, reasons: reasonsNow()
+          ...failureScope, total: files.length, failed: failCount, unchecked: files.length - donePaths.size, reasons: reasonsNow()
         };
         // 同步落盘：前端会用 meta.findingsFailures 水合「刷新后的失败面板」，
         // 取消时不写就会留下上一轮的旧记录（甚至是被这次取消推翻的「全成功」）。
@@ -876,7 +909,7 @@ function createDetector(deps) {
               at: new Date().toISOString(),
               total: files.length,
               failed: failCount,
-              canceled: true,
+              ...failureScope, canceled: true,
               unchecked: files.length - donePaths.size,
               reasons: reasonsNow(),
               files: fileFailures.slice(0, 300)
@@ -889,6 +922,8 @@ function createDetector(deps) {
         return;
       }
       ctx.report(`(${i + 1}/${files.length}) 检查 ${f.path} …`);
+      let checkedIds = [];
+      const findingStates = Object.fromEntries(f.hunks.map(h => [h.id, 'failed']));
       let fileFindings = null; // 该文件本轮最终发现；null = 检查没成功（旧发现不动）
       try {
         const r = await detectFile(f, repo, useKb, runners, agentRepo);
@@ -896,7 +931,9 @@ function createDetector(deps) {
         const failures = Array.isArray(r.failures) ? r.failures : [];
         const runnerTotal = r.runnerCount || runners.length || 1;
         // 文件级失败 = 全部评审器抛异常，或全部批次都失败（此时「零发现」不等于「没问题」）
-        const fileFailed = !!r.allRunnersFailed || !!r.allBatchesFailed ||
+        checkedIds = r.checkedIds;
+        const agentIds = new Set(r.agentCheckedIds);
+        const fileFailed = !checkedIds.length || !!r.allRunnersFailed || !!r.allBatchesFailed ||
           (r.batchFails > 0 && r.batchFails >= (r.batches || 1));
         // v2.17：e.text 是已经拼好的可读原因（多批全失败时带首条真实原因 + 条数）；
         // 没有 text 的老路径仍走 describeFailure（归类文案 / 脱敏原文）。
@@ -935,14 +972,17 @@ function createDetector(deps) {
         } else {
           // 该文件本轮结果整体替换（重查该文件 = 覆盖旧发现；未处理的文件保持原状）
           // v2.16.0：文件级失败时不再删除该文件旧发现 —— 进度里承诺「旧发现未被改动」必须属实
-          for (const h of f.hunks) delete findings[h.id];
+          for (const id of checkedIds) delete findings[id];
           fileFindings = {};
           for (const x of final) {
+            x.findingsGenerators = selectedIds;
+            x.sourcePresetId = payload.sourcePresetId || '';
             findings[x.hunkId] = [...(findings[x.hunkId] || []), x];
             newFindings[x.hunkId] = [...(newFindings[x.hunkId] || []), x];
             fileFindings[x.hunkId] = [...(fileFindings[x.hunkId] || []), x];
             totalNew++;
           }
+          for (const id of checkedIds) findingStates[id] = expectedAgent && !agentIds.has(id) ? 'degraded' : 'fresh';
         }
       } catch (e) {
         // v2.27：**取消之后到达的失败不能算「这个文件检查失败」**。
@@ -951,7 +991,9 @@ function createDetector(deps) {
         // 「1 份真失败 + 1 份没跑到」就变成「2 份都失败」，重试范围被放大到全部文件
         // （用户看到「重试这 2 个文件」，其实只有一个真的坏）。
         // 判定口径：已取消 → 该文件属于「没检查到」，交给 failureSummary.unchecked 表达，不计失败。
+        fileFindings = null;
         if (canceled || ctx.isCanceled()) {
+          for (const h of f.hunks) findingStates[h.id] = 'pending';
           ctx.report(`  · ${f.path} 已随任务停止（未计入失败）`);
         } else {
           failCount++; // P1-5：真实失败计入统计（此前只写进度，全失败仍报「完成」）
@@ -975,10 +1017,9 @@ function createDetector(deps) {
           repo: repo ? path.resolve(repo) : '', base, target,
           storeRepo: payload.storeRepo, mr: payload.mr,   // MR 产物身份（新建时也要挂对，见 explainer._mergeSave）
           contexts,
-          ...(fileFindings ? { removeFindingIds: f.hunks.map(h => h.id), findings: fileFindings } : {}),
-          // v2.26（§1.4）：检查成功跑完的锚点才能摘掉「过时」标记、标成本轮重新检查。
-          // 文件级失败时 fileFindings 为 null → 不摘标记（旧结论仍然不作数，界面继续显示「尚未重新验证」）。
-          ...(fileFindings ? { clearStale: f.hunks.map(h => h.id), findingStates: Object.fromEntries(f.hunks.map(h => [h.id, 'fresh'])) } : {})
+          findingStates,
+          // 只在接纳本轮结果时替换旧发现并摘掉过时标记。有效的零发现也走这条路径。
+          ...(fileFindings ? { removeFindingIds: checkedIds, findings: fileFindings, clearStale: checkedIds } : {})
         }, snapPatch));
       } catch (e) {
         // v2.6.32：落盘失败不能只在界面进度里留一行（进程无人看时等于不可观测）
@@ -1000,7 +1041,7 @@ function createDetector(deps) {
       // v2.26（T2 必读）：算「还活着」的锚点必须用**全量 diff**，绝不能带上本轮的 hunkIds ——
       // 带上就等于「本轮没检查的那些改动都算死了」，下面一句会把它们的发现全删掉
       // （用户数据丢失，且只丢在增量路径上，最难发现）。这里显式清掉 hunkIds。
-      const fullView = Object.assign({}, payload, { remaining: null, paths: payload.paths, hunkIds: null });
+      const fullView = Object.assign({}, payload, { remaining: null, paths: null, hunkIds: null, skipDirs: [], skipNonCode: false });
       alive = new Set(deriveFiles(fullView).flatMap(f => f.hunks.map(h => h.id)));
     } catch (e) {
       // 取不到 diff 时不能把已有发现误判为「锚点已消失」
@@ -1029,7 +1070,7 @@ function createDetector(deps) {
     // 「被用户停止」也会退化成「检查未成功」——用户会以为是模型坏了。
     const wasCanceled = canceled === true || ctx.isCanceled() === true;
     const notRun = wasCanceled ? Math.max(0, files.length - donePaths.size) : 0;
-    job.failureSummary = { total: files.length, failed: failCount, unchecked: notRun, canceled: wasCanceled, reasons };
+    job.failureSummary = { ...failureScope, total: files.length, failed: failCount, unchecked: notRun, canceled: wasCanceled, reasons };
 
     // v2.6.30（P1-2）：结尾落盘走 mergeSave —— findings 只覆盖本轮处理过的 hunkId，
     // 未处理文件/其他任务的发现与处置原样保留；meta 浅合并（不冲掉说明任务的元信息）
@@ -1061,12 +1102,13 @@ function createDetector(deps) {
         failed: failCount,
         // 同 job.failureSummary：取消语义必须**如实落盘**，否则刷新后分不出
         // 「被用户停止（还有文件没检查）」与「跑完了但全失败」。
-        canceled: wasCanceled,
+        ...failureScope, canceled: wasCanceled,
         unchecked: notRun,
         reasons,
         files: fileFailures.slice(0, 300)
       },
       // v2.8.1：供评测台对比报告展示（并行按评审器数量折算估算成本）
+      findingsGenerators: selectedIds,
       findingsDurationMs: Date.now() - t0,
       estFindingsCost: (() => {
         try {
@@ -1097,7 +1139,8 @@ function createDetector(deps) {
     // v2.15.47：检查完自动复核「证据不足」的发现（只在勾了 autoVerify 且启用本地 agent 时生效）
     if (payload.autoVerify && !job.error) {
       try {
-        const ar = await autoVerifyFindings({ store: finalStore, key, repo, limit: 10, ctx });
+        const ar = await autoVerifyFindings({ store: finalStore, key, agentRepo, ws: state.ws, verify, snapPatch, ctx,
+          hunkIds: payload.missingOnly ? Object.keys(newFindings) : null });
         if (ar && ar.note) ctx.report(ar.note);
       } catch (e) {
         ctx.report('⚠ 自动复核中断（不影响本次检查结果）：' + String((e && e.message) || e).slice(0, 120));
@@ -1149,120 +1192,97 @@ function createDetector(deps) {
     return !CITE_RE.test(ev);
   }
 
-  async function autoVerifyFindings({ store, key, repo, limit, ctx }) {
+  async function autoVerifyFindings({ store, key, agentRepo, ws, verify, snapPatch, ctx, hunkIds }) {
     const verifyMod = require('./verify');
-    const settings = llm.loadSettings ? llm.loadSettings() : {};
-    // v2.34.4：复核方改为按「与 /api/findings/verify 完全一致」的口径选人。
-    //
-    // 改前有两个问题，叠加起来就是「勾了 csc 但自动复核完全没用上」：
-    //   ① 门槛只看 settings.agentEnabled（v2.19 起该字段已不是 agent 的唯一开关，
-    //      真正生效的是 defaultAgentId），配置形态一变就整轮跳过；
-    //   ② finder 调 aiAnswer 不传 cfg，内部走 agentConfig() → 只认 defaultAgentId，
-    //      组合里勾选的其它 agent（如 csc）永远用不上。
-    // 现在：先按 verify.verifier.agent 解析（id 或显示名都认），取不到回落到池里第一条可用，
-    // 全都没有才跳过 —— 与手动复核同一条链，两处结论不会互相矛盾。
-    let tools = [];
-    try { tools = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : []; }
-    catch (e) { /* silent-ok: 读不到工具池时按「无可用 agent」处理，下面会明确告知并跳过，不会假装在取证 */ tools = []; }
-    const vv = (settings && settings.verify && settings.verify.verifier) || {};
-    const want = String(vv.agent || '').trim();
-    const hit = want
-      ? tools.find(t => t && t.kind === 'agent' && (String(t.id || '') === want || String(t.label || '') === want))
-      : null;
-    const firstRunner = tools.find(t => t && t.kind === 'agent' && t.cfg && t.cfg.enabled !== false);
-    const vRunner = (hit && hit.cfg) ? { cfg: hit.cfg, label: hit.label || hit.id }
-      : (firstRunner ? { cfg: firstRunner.cfg, label: firstRunner.label || firstRunner.id } : null);
-    const agentOn = !!(agent && vRunner);
-    if (!agentOn) {
-      return { note: '没有可用的本地 agent，已跳过自动复核（不用模型自证；要这项就在设置里启用一个 agent）', touched: 0 };
+    const vv = verify.verifier || {};
+    // 自动过滤必须有独立 Agent 取证，模型直连留给手动逻辑审阅。
+    if (vv.type !== 'agent') return { note: '复核方为模型直连，已跳过自动补证，保留原发现', touched: 0 };
+    const vRunner = engineTools.verifierRunner(agent, vv.agent);
+    if (!vRunner) return { note: '没有可用的本地 agent，已跳过自动复核' + (vv.agent ? '：' + vv.agent : ''), touched: 0 };
+    if (!ws || (ws.mode !== 'worktree' && ws.reason !== 'already-exact')) {
+      return { note: '无法准备目标检出，已跳过自动补证，保留原发现', touched: 0 };
     }
     // 候选：仍未处置、还没复核过、且证据不足
     const cands = [];
+    const scope = hunkIds && new Set(hunkIds);
     for (const [hid, list] of Object.entries(store.findings || {})) {
+      if (scope && !scope.has(hid)) continue;
       (list || []).forEach((f, i) => {
         if (!f || f.status !== 'draft' || f.suppressed) return;
         if (f.verification && f.verification.status && f.verification.status !== 'unverified') return;
         if (!lacksEvidence(f)) return;
-        cands.push({ hid, i, f });
+        cands.push({ hid, i, f, before: verificationSnapshot(f) });
       });
     }
     if (!cands.length) return { note: '自动复核：没有「证据不足」的发现需要复核', touched: 0 };
-    const targets = cands.slice(0, Math.max(1, Math.min(20, Number(limit) || 10)));
-    const finder = async (prompt) => {
-      // v2.28 重要修复：原来调 `agent.ask(...)`，但 createAgent() 的导出对象**没有 ask 方法**，
-      // 所以这里每一条都会抛 "agent.ask is not a function"、被外层 catch 计为复核失败
-      // —— 自动复核（detector 的「证据不足」补证）**从来没真正跑通过**。
-      // 正确入口是 aiAnswer({ agentPayload, messages })，返回 { via, answer, trace, toolTrace }。
-      const r = await agent.aiAnswer({
-        agentPayload: { kind: 'verify', repoPath: agentRepo || repo, question: prompt, sessionReuse: false },
-        messages: [{ role: 'user', content: prompt }]
-        // v2.34.4：显式指定用哪条 agent —— 否则内部走 agentConfig()（只认 defaultAgentId），
-        // 组合里勾选的 csc 等条目永远用不上，与手动复核口径不一致。
-      }, vRunner.cfg);
-      if (r && r.answer) {
-        // via='model' 表示 aiAnswer 内部已降级；把工具轨迹一并带回，
-        // 但只有 via='agent' 才承认是真实取证（否则 verify.js 会按 realToolExecution 处理）
-        return {
-          answer: r.answer,
-          trace: r.via === 'agent' && Array.isArray(r.trace) ? r.trace : null,
-          toolTrace: r.via === 'agent' && Array.isArray(r.toolTrace) ? r.toolTrace : null
-        };
-      }
-      throw new Error('本地 agent 没有返回内容');
-    };
+    const targets = cands.slice(0, Math.max(1, Math.min(20, Number(verify.maxPerRun) || 10)));
     let confirmed = 0, refuted = 0, needConfirm = 0, failed = 0;
-    const changed = new Map();     // hid -> findings 数组（整列替换，保持 mergeSave 的语义）
+    const changes = [];
     ctx.report(`自动复核 ${targets.length}/${cands.length} 条「证据不足」的发现（复核方：${vRunner.label || '本地 agent'}，会去仓库搜证据）`);
     for (const t of targets) {
       if (ctx.isCanceled && ctx.isCanceled()) break;
       const c = (store.contexts || {})[t.hid] || {};
+      if (!String(c.diffText || '').trim()) {
+        failed++;
+        ctx.report(`  ⚠ ${t.f.title}：缺少上下文，未复核`);
+        continue;
+      }
+      const finder = async (prompt) => {
+        const r = await agent.aiAnswer({
+          agentPayload: { kind: 'verify', repoPath: agentRepo, filePath: c.file, header: c.header,
+            diffText: c.diffText, question: prompt, sessionReuse: false },
+          messages: [{ role: 'user', content: prompt }], agentOnly: true
+        }, vRunner.cfg);
+        if (!r || r.via !== 'agent' || !String(r.answer || '').trim()) {
+          throw new Error((r && r.warning) || '没有收到 Agent 取证结果');
+        }
+        return r;
+      };
       let v;
       try {
         v = await verifyMod.verifyOne(
-          { finder, judge: null, verifierType: 'agent', verifierName: (vRunner && vRunner.label) || '本地 agent', judgeType: 'rule', judgeName: 'rule' },
-          t.f, { file: c.file || t.f.file || '', diffText: c.diffText || '', repo }, {}
+          { finder, judge: null, verifierName: vRunner.label, judgeType: 'rule', judgeName: 'rule' },
+          t.f, { file: c.file || t.f.file || '', diffText: c.diffText, repo: agentRepo }, { realToolExecution: true }
         );
       } catch (e) {
         failed++;
         ctx.report(`  ⚠ 复核失败（不影响这条发现，按未核实处理）：${String(e.message).slice(0, 100)}`);
         continue;
       }
-      const nf = Object.assign({}, t.f, { verification: v });
+      if (v.verifier.type === 'agent') v.verifier.id = vRunner.id;
+      const fields = { verification: v };
       const st = String(v && v.status || '');
       if (st === 'refuted') {
-        nf.suppressed = { by: 'auto-verify', reason: 'refuted', rule: v.rule || '', note: String(v.note || '').slice(0, 200), at: new Date().toISOString() };
-        refuted++;
-        ctx.report(`  ✗ 过滤「${String(t.f.title || '').slice(0, 24)}」：搜索到反证（${v.rule || 'R1'}）`);
+        fields.suppressed = { by: 'auto-verify', reason: 'refuted', rule: v.rule || '', note: String(v.note || '').slice(0, 200), at: new Date().toISOString() };
       } else if (st === 'need_confirm') {
         // 搜不到证据支撑 = 上下文缺失 → 按用户口径**不作为问题呈现**，但保留可查
-        nf.suppressed = { by: 'auto-verify', reason: 'unverified', rule: v.rule || '', note: String(v.note || '').slice(0, 200), at: new Date().toISOString() };
-        needConfirm++;
-        ctx.report(`  ✗ 过滤「${String(t.f.title || '').slice(0, 24)}」：搜不到证据支撑（${v.rule || 'R2'}），不当作问题呈现`);
-      } else if (st === 'confirmed') {
-        confirmed++;
-      } else {
+        fields.suppressed = { by: 'auto-verify', reason: 'unverified', rule: v.rule || '', note: String(v.note || '').slice(0, 200), at: new Date().toISOString() };
+      } else if (st !== 'confirmed') {
         // unverified（解析失败等）：技术故障，不算「查无实据」——保留原样，别丢
         failed++;
-        ctx.report(`  ⚠ 复核未得出结论（按未核实保留）：${String(t.f.title || '').slice(0, 24)}`);
+        ctx.report(`  ⚠ 复核未得出结论（按未核实保留）：${t.f.title} · ${v.error || '无结论'}`);
         continue;
       }
-      // 就地改 store：后面 findingsSummary(finalStore) 要统计到「已过滤」，
-      // 只改副本再落盘会让内存里的数字和界面对不上。
-      const arr = store.findings[t.hid] || (store.findings[t.hid] = []);
-      arr[t.i] = nf;
-      changed.set(t.hid, arr);
+      changes.push({ hid: t.hid, index: t.i, before: t.before, fields });
     }
-    // 落盘：只覆盖被动过的 hunk 的发现列
-    if (changed.size) {
-      const findingsPatch = {};
-      for (const [hid, list] of changed) findingsPatch[hid] = list;
-      await mergeSave(artifacts, key, { findings: findingsPatch });
+    if (changes.length) {
+      const latest = await mergeSave(artifacts, key, Object.assign({ verifications: changes }, snapPatch));
+      store.findings = latest.findings;
+      for (const change of changes) {
+        const v = change.fields.verification;
+        const saved = latest.findings[change.hid]?.[change.index]?.verification;
+        if (saved !== v) {
+          failed++;
+          ctx.report('  ↷ 发现已更新，本次自动复核结果未写入');
+        } else if (v.status === 'refuted') refuted++;
+        else if (v.status === 'need_confirm') needConfirm++;
+        else confirmed++;
+      }
     }
     const filtered = refuted + needConfirm;
     const note = `自动复核完成：确认 ${confirmed} 条、过滤 ${filtered} 条` +
       (refuted ? `（其中反证 ${refuted}` + (needConfirm ? `、证据不足 ${needConfirm}` : '') + '）' : '') +
       (failed ? `、${failed} 条未能判定（按未核实保留）` : '') + '；被过滤的可在「已过滤」里查';
-    ctx.report(note);
     return { note, touched: targets.length, confirmed, refuted, needConfirm, failed };
   }
 

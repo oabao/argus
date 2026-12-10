@@ -5,13 +5,14 @@
 //  ② 走读旅程看起来就是 diff 顺序，想知道「有旅程之后 diff 是不是按旅程重排了」。
 //
 // ① 的根因：模型/agent 返回 {"order":[]} 时旧逻辑仍走「成功」分支 → 全部节点靠服务端补齐、
-//    mode 还标「本地 agent 深读」。现在改为 degraded='skeleton-invalid'（mode=rule），
+//    mode 还标「本地 agent 深读」。现在标为 degraded='skeleton-invalid'，mode 保留实际参与生成的模型或 agent，
 //    并且悬停会明确说明「这一处没有导语 + 为什么」。
 // ② 结论：**diff 永不重排**（重排等于改代码评审的坐标系，没人能对着 review）。本用例用
 //    「模型返回倒序」来证明：旅程顺序倒过来，diff 的 DOM 顺序仍是 git 顺序。
 //
 // 用法：NODE_PATH=<node_modules> node test/ui_journey_degrade.js
 'use strict';
+const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -186,81 +187,95 @@ async function httpJson(port, method, pathname, body) {
     };
     server = await bootServer();
     await httpJson(port, 'POST', '/api/site/init', { dataDir: DATA });
-    const BASE = 'http://127.0.0.1:' + port + '/';
     console.log('  · 实例端口：' + port);
 
     browser = await chromium.launch({ headless: true, executablePath: EXE });
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    let page, review, lastJourneyAt;
     const errs = [];
-    page.on('pageerror', e => errs.push('pageerror: ' + e.message));
-    page.on('console', m => { if (m.type() === 'error' && !/status of 404/.test(m.text())) errs.push('console: ' + m.text()); });
-
-    const loadRepo = async (repo, baseOverride) => {
-      await page.goto(baseOverride || BASE, { waitUntil: 'domcontentloaded' });
-      await page.waitForTimeout(400);
-      if (await page.evaluate(() => document.getElementById('cfgSection').classList.contains('folded'))) {
-        await page.click('#btnCfgFold');
-        await page.waitForTimeout(250);
-      }
-      await page.fill('#repoPath', repo);
-      await page.click('#btnLoadRepo');
-      await page.waitForFunction(() => !document.getElementById('baseBranch').disabled, null, { timeout: 20000 });
-      await page.waitForTimeout(700);
-      await page.fill('#baseBranch', 'main');
-      await page.fill('#targetBranch', 'feature');
-      await page.click('#btnDiff');
-      await page.waitForFunction(() => document.querySelectorAll('#fileTree .titem.file').length === 2, null, { timeout: 30000 });
-      await page.waitForTimeout(300);
-    };
-    // 用「重新生成」入口（内部走 /api/journey/generate），确认窗是 #jrCostMask
-    const genJourney = async () => {
-      const open = await page.evaluate(() => !document.getElementById('jrDrawer').classList.contains('hidden'));
-      if (!open) { await page.click('#jrTab'); await page.waitForTimeout(400); }
-      await page.click('#jrRegen');
-      const mask = await page.waitForFunction(() => {
-        const el = document.getElementById('jrCostMask');
-        return el && !el.classList.contains('hidden');
-      }, null, { timeout: 8000 }).catch(() => null);
-      if (mask) await page.click('#jrCostYes');
-      // v2.24：原来固定轮询 160×250ms≈40s，机器负载高时静默返回 0 → 下游断言全红，
-      // 看起来像「旅程没生成」的代码 bug，其实是等待方式太脆。改成按条件等 + 日志可见的超时。
-      // 分层等待：先生成器进程里跑 3 次模型调用（骨架分批），所以给足 90s。
-      const ok8 = await page.waitForFunction(
-        () => document.querySelectorAll('#jrFlow .jr-node').length > 0,
-        // v2.29.1：90s -> 180s。全量回归时真实模型调用在负载下会超过 90s，
-        // 于是这一条假红（单跑 68s 全过）。放宽到 180s，不让它误报。
-        null, { timeout: 180000, polling: 250 }
-      ).then(() => true).catch(() => false);
-      if (!ok8) {
-        const hint = await page.evaluate(() => {
-          const t = document.getElementById('jrFlow') || document.getElementById('jrMsg');
-          return (t && t.innerText || '').slice(0, 200);
-        }).catch(() => '');
-        throw new Error('旅程 90s 内没有渲染出任何节点（#jrFlow 空）。横幅/提示：' + (hint || '(无)'));
-      }
-      await page.waitForTimeout(500);
-      return await page.evaluate(() => document.querySelectorAll('#jrFlow .jr-node').length);
+    const nodes = '#jrFlow .jr-node';
+    const waitForOrder = (order, timeout) => page.waitForFunction(({ selector, order }) => {
+      const ids = Array.from(document.querySelectorAll(selector), el => el.dataset.jrId);
+      return ids.length > 0 && ids.length === order.length && ids.every((id, i) => id === order[i]);
+    }, { selector: nodes, order }, { timeout });
+    const openDrawer = async () => {
+      const opened = await page.evaluate(() => window.ArgusJourney.open());
+      assert.ok(opened.ok, opened.reason);
     };
 
-    // 前端呈现的桩：把契约里的 journey JSON 直接喂给前端（GET /api/journey?key=）。
-    // 为什么用桩：order-by-path（配了模型但模型调用失败）与 partial-order（骨架分批部分失败）
-    // 的落盘由后端 src/engine/journey.js 负责，这两条用例只考「前端怎么呈现 stats.degraded/note」，
-    // 用桩就不会被后端上线时序带红/带绿，也不会因为后端措辞微调而假红。
-    let stubHandler = null;
-    const clearJourneyStub = async () => {
-      if (!stubHandler) return;
-      try { await page.unroute(/\/api\/journey\?key=/, stubHandler); } catch (e) { /* 忽略 */ }
-      stubHandler = null;
-    };
-    const setJourneyStub = async journey => {
-      await clearJourneyStub();
-      stubHandler = route => route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ journey, progress: { visited: [], confirmed: [] } })
+    // 每个场景只恢复指定的仓库和分支。等页面自己读到比对与旅程，再核对两者属于同一个 key。
+    const loadRepo = async (repo, stub) => {
+      if (page) await page.close();
+      const origin = 'http://127.0.0.1:' + port;
+      const saved = { repo, base: 'main', target: 'feature', src: 'local' };
+      page = await browser.newPage({
+        viewport: { width: 1440, height: 900 },
+        storageState: { cookies: [], origins: [{ origin, localStorage: [{ name: 'dw_state', value: JSON.stringify(saved) }] }] }
       });
-      await page.route(/\/api\/journey\?key=/, stubHandler);
+      page.on('pageerror', e => errs.push('pageerror: ' + e.message));
+      page.on('console', m => { if (m.type() === 'error' && !/status of 404/.test(m.text())) errs.push('console: ' + m.text()); });
+      if (stub) {
+        await page.route(origin + '/api/journey?key=' + stub.key, route => route.fulfill({
+          json: { journey: stub.journey, progress: { visited: [], confirmed: [] } }
+        }));
+      }
+      const [diff, read] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + '/api/diff' && r.request().method() === 'POST'),
+        page.waitForResponse(r => new URL(r.url()).pathname === '/api/journey' && r.request().method() === 'GET'),
+        page.goto(origin, { waitUntil: 'domcontentloaded' })
+      ]);
+      review = await diff.json();
+      assert.equal(review.repo, repo);
+      assert.equal(review.base, 'main');
+      assert.equal(review.target, 'feature');
+      assert.equal(read.url(), origin + '/api/journey?key=' + review.key);
+      assert.ok(read.ok(), '读取旅程失败：HTTP ' + read.status());
+      const { journey } = await read.json();
+      lastJourneyAt = journey?.at;
+      if (stub) {
+        assert.equal(review.key, stub.key);
+        assert.deepEqual(journey, stub.journey, '页面应读到当前场景的桩');
+        await waitForOrder(stub.journey.order, 90000);
+      }
+      await page.waitForFunction(() => document.querySelectorAll('#fileTree .titem.file').length === 2, null, { timeout: 30000 });
     };
+
+    const submitJourney = async button => {
+      const [response] = await Promise.all([
+        page.waitForResponse(r => new URL(r.url()).pathname === '/api/journey/generate' && r.request().method() === 'POST'),
+        page.click(button)
+      ]);
+      const result = await response.json();
+      assert.ok(response.ok(), result.error);
+      return result;
+    };
+    const genJourney = async () => {
+      await openDrawer();
+      const deadline = Date.now() + 90000;
+      const url = 'http://127.0.0.1:' + port + '/api/journey?key=' + review.key;
+      try {
+        const [read] = await Promise.all([
+          page.waitForResponse(async r => {
+            if (r.url() !== url || !r.ok()) return false;
+            const { journey } = await r.json();
+            return !!journey?.at && journey.at !== lastJourneyAt;
+          }, { timeout: 90000 }),
+          (async () => {
+            let result = await submitJourney('#jrRegen');
+            if (result.needConfirm) result = await submitJourney('#jrCostYes');
+            assert.ok(result.jobId, '旅程未入队：' + JSON.stringify(result));
+            assert.equal(result.key, review.key);
+          })()
+        ]);
+        const { journey } = await read.json();
+        await waitForOrder(journey.order, Math.max(1, deadline - Date.now()));
+        lastJourneyAt = journey.at;
+        return { journey, count: await page.locator(nodes).count() };
+      } catch (e) {
+        const hint = await page.locator('#jrSub, #jrEmpty, .ph-what').allTextContents();
+        throw new Error('当前旅程 ' + review.key + ' 未完成生成或渲染：' + e.message + '。页面提示：' + hint.join(' '));
+      }
+    };
+
     // nodes 故意不带 why —— 用户截图里就是「悬停任何节点都没有说明」
     const mkStubJourney = (ids, stats) => ({
       v: 'stub', at: new Date().toISOString(), mode: 'model', model: 'deepseek-chat',
@@ -280,7 +295,10 @@ async function httpJson(port, method, pathname, body) {
       nodes: document.querySelectorAll('#jrFlow .jr-node').length
     }));
     const hoverTip = async () => {
-      await page.hover('#jrFlow .jr-node');
+      // 先移出节点并隐藏旧浮层，确保读到本次 mouseover 触发的文案。
+      await page.mouse.move(0, 0);
+      await page.evaluate(() => document.getElementById('jrTip')?.classList.add('hidden'));
+      await page.locator('#jrFlow .jr-node[data-jr-id]').first().hover();
       let t = '';
       for (let i = 0; i < 20; i++) {
         t = await page.evaluate(() => {
@@ -295,38 +313,24 @@ async function httpJson(port, method, pathname, body) {
 
     // ---------- 场景①：模型给空 order ----------
     await loadRepo(REPO_BAD);
-    // 记下这份差异的 hunkId（后面用 page.route 直接喂契约 JSON 测前端呈现时要拿它拼 journey）
-    const badIds = await page.evaluate(() => {
-      const out = [];
-      const seen = new Set();
-      document.querySelectorAll('#diffView tr.hunk-row[data-hunk-id]').forEach(tr => {
-        const id = tr.dataset.hunkId;
-        if (id && !seen.has(id)) { seen.add(id); out.push(id); }
-      });
-      return out;
-    });
-    const nodes1 = await genJourney();
+    const badKey = review.key;
+    const badIds = review.files.flatMap(file => file.hunks.map(hunk => hunk.id));
+    assert.equal(badIds.length, 2);
+    assert.equal(new Set(badIds).size, 2, '桩应使用本次比对的两个不同 hunk ID');
+    const { journey: jr1, count: nodes1 } = await genJourney();
     check('场景①：旅程仍然全量渲染（顺序完整，节点数 = 2）', nodes1 === 2, String(nodes1));
-    // 从接口确认账目（比翻 DOM 可靠）：取历史记录里最新一条对应的 key
-    let jrApi = null;
-    for (let i = 0; i < 20; i++) {
-      const list = await httpJson(port, 'GET', '/api/history');
-      const first = (list.json && list.json.items && list.json.items[0]) || null;
-      if (first && first.key) { jrApi = await httpJson(port, 'GET', '/api/journey?key=' + first.key); break; }
-      await sleep(200);
-    }
     // v2.16.0 契约变更：配了模型但模型调用失败时，mode **不再**是 'rule'（那是「压根没有模型」的口径），
     // 而是 'model' —— 因为有模型参与了这次生成，只是产出不可用。来源如实说的判据因此变成
     // 「mode 与 degraded 一起看」：mode=model + degraded=skeleton-invalid + note 有原因。
     check('场景①：接口如实反映「配了模型但模型产出不可用」（mode=model + degraded=skeleton-invalid + note 有人话原因），不再谎称「本地 agent 深读」',
-      !!(jrApi && jrApi.json && jrApi.json.journey && jrApi.json.journey.mode === 'model'
-        && jrApi.json.journey.stats && jrApi.json.journey.stats.degraded === 'skeleton-invalid'
-        && String(jrApi.json.journey.stats.note || '').length > 0),
-      JSON.stringify(jrApi && jrApi.json && jrApi.json.journey && { mode: jrApi.json.journey.mode, st: jrApi.json.journey.stats }));
+      !!(jr1 && jr1.mode === 'model'
+        && jr1.stats && jr1.stats.degraded === 'skeleton-invalid'
+        && String(jr1.stats.note || '').length > 0),
+      JSON.stringify(jr1 && { mode: jr1.mode, st: jr1.stats }));
     check('场景①：降级路径不把节点记成「补齐」（服务端生成的，patched=0）',
-      !!(jrApi && jrApi.json && jrApi.json.journey && jrApi.json.journey.stats
-        && jrApi.json.journey.stats.patched === 0),
-      JSON.stringify(jrApi && jrApi.json && jrApi.json.journey && jrApi.json.journey.stats));
+      !!(jr1 && jr1.stats
+        && jr1.stats.patched === 0),
+      JSON.stringify(jr1 && jr1.stats));
 
     const ui1 = await page.evaluate(() => ({
       deg: (document.getElementById('jrDegraded') || {}).textContent || '',
@@ -353,7 +357,7 @@ async function httpJson(port, method, pathname, body) {
     check('场景①-真实：配了模型但失败时，副标题不含「无模型」（改为「模型直连（降级…）」）',
       !/无模型/.test(ui1h.sub) && /模型直连（降级/.test(ui1h.sub), ui1h.sub);
     check('场景①-真实：降级条带「原因：」且来自后端 stats.note（不是只说一句「失败」）',
-      /原因：/.test(ui1h.deg) && ui1h.deg.indexOf(String((jrApi.json.journey.stats || {}).note || 'xx')) >= 0,
+      /原因：/.test(ui1h.deg) && ui1h.deg.indexOf(String((jr1.stats || {}).note || 'xx')) >= 0,
       ui1h.deg);
 
     // 悬停第一个节点 → 浮层必须出现并说明原因（以前是静默不弹）
@@ -373,8 +377,9 @@ async function httpJson(port, method, pathname, body) {
     // ---------- 场景①b：同一份评审连续两次生成都降级 ----------
     // 用户反馈「点重新生成重试都没用」：连续降级说明再点一次大概率还是失败，
     // 降级条必须从「再试一次」升级成「先查配置」——否则用户只会无限重试。
-    const nodes1b = await genJourney();
+    const { count: nodes1b } = await genJourney();
     check('场景①b：第二次生成仍然全量渲染（2 个节点，降级不影响完整性）', nodes1b === 2, String(nodes1b));
+    await page.locator('#jrDegraded').getByText(/已经连续 2 次降级/).waitFor({ state: 'attached' });
     const degStreak = await page.evaluate(() => (document.getElementById('jrDegraded') || {}).textContent || '');
     check('场景①b：连续两次降级后，降级条追加「已经连续 2 次降级」并指向设置里的「测试模型」/本地 agent',
       /已经连续 2 次降级/.test(degStreak) && /测试模型/.test(degStreak) && /本地 agent/.test(degStreak),
@@ -382,16 +387,8 @@ async function httpJson(port, method, pathname, body) {
 
     // ---------- 场景③：顺序给了、节点文案全缺（用户截图那种「已补齐 165 处」） ----------
     await loadRepo(REPO_NODES);
-    const nodes3 = await genJourney();
+    const { journey: jr3, count: nodes3 } = await genJourney();
     check('场景③：旅程渲染 2 个节点', nodes3 === 2, String(nodes3));
-    let jrApi3 = null;
-    for (let i = 0; i < 20; i++) {
-      const list = await httpJson(port, 'GET', '/api/history');
-      const first = (list.json && list.json.items && list.json.items[0]) || null;
-      if (first && first.key) { jrApi3 = await httpJson(port, 'GET', '/api/journey?key=' + first.key); break; }
-      await sleep(200);
-    }
-    const jr3 = jrApi3 && jrApi3.json && jrApi3.json.journey;
     check('场景③：如实标 degraded=nodes-missing（顺序是模型的，导语全缺）',
       !!(jr3 && jr3.stats && jr3.stats.degraded === 'nodes-missing'), JSON.stringify(jr3 && jr3.stats));
     check('场景③：patched === 节点数（全部靠补齐）',
@@ -422,23 +419,19 @@ async function httpJson(port, method, pathname, body) {
 
     // ---------- 场景②：模型给倒序 → diff 不能被重排 ----------
     await loadRepo(REPO_REV);
-    const nodes2 = await genJourney();
+    const { journey: jr2, count: nodes2 } = await genJourney();
     check('场景②：旅程渲染 2 个节点', nodes2 === 2, String(nodes2));
-    let jrApi2 = null;
-    for (let i = 0; i < 20; i++) {
-      const list = await httpJson(port, 'GET', '/api/history');
-      const first = (list.json && list.json.items && list.json.items[0]) || null;
-      if (first && first.key) { jrApi2 = await httpJson(port, 'GET', '/api/journey?key=' + first.key); break; }
-      await sleep(200);
-    }
-    const jr2 = jrApi2 && jrApi2.json && jrApi2.json.journey;
     check('场景②：模型顺序生效（mode=model 且没有降级）',
       !!(jr2 && jr2.mode === 'model' && !(jr2.stats && jr2.stats.degraded)),
       JSON.stringify(jr2 && { mode: jr2.mode, st: jr2.stats }));
     check('场景②：节点带上了导语（悬停有内容）',
       !!(jr2 && jr2.nodes && jr2.order.every(id => (jr2.nodes[id] || {}).why)), JSON.stringify(jr2 && jr2.order.map(id => (jr2.nodes[id] || {}).why)));
 
-    // diff DOM 顺序 vs 旅程顺序
+    // 这个断言要读真实的 diff DOM，等两个懒加载的文件都出现改动行。
+    await page.waitForFunction(() => {
+      const rows = document.querySelectorAll('#diffView tr.hunk-row[data-hunk-id]');
+      return new Set(Array.from(rows, row => row.dataset.hunkId)).size === 2;
+    }, null, { timeout: 30000 });
     const orderInfo = await page.evaluate(() => {
       const domIds = [];
       const seen = new Set();
@@ -446,8 +439,8 @@ async function httpJson(port, method, pathname, body) {
         const id = tr.dataset.hunkId;
         if (!seen.has(id)) { seen.add(id); domIds.push(id); }
       });
-      const domFirstFile = (document.querySelector('#diffView tr.hunk-row[data-hunk-id]') || {})
-        .closest('.file-block') ? document.querySelector('#diffView .file-block').dataset.path : '';
+      const firstRow = document.querySelector('#diffView tr.hunk-row[data-hunk-id]');
+      const domFirstFile = firstRow?.closest('.file-block')?.dataset.path;
       return { domIds, domFirstFile };
     });
     check('场景②：diff 的 DOM 顺序仍是 git 顺序（第一个 hunk 属于 z1.js）',
@@ -472,16 +465,8 @@ async function httpJson(port, method, pathname, body) {
     // ============================================================
     console.log('· 场景⑦：真实路径（模型输出不是合法 JSON → order-by-path）…');
     await loadRepo(REPO_JSON);
-    const nodes7 = await genJourney();
+    const { journey: jr7, count: nodes7 } = await genJourney();
     check('场景⑦：旅程仍全量渲染（2 个节点，降级不影响完整性）', nodes7 === 2, String(nodes7));
-    let jrApi7 = null;
-    for (let i = 0; i < 20; i++) {
-      const list = await httpJson(port, 'GET', '/api/history');
-      const first = (list.json && list.json.items && list.json.items[0]) || null;
-      if (first && first.key) { jrApi7 = await httpJson(port, 'GET', '/api/journey?key=' + first.key); break; }
-      await sleep(200);
-    }
-    const jr7 = jrApi7 && jrApi7.json && jrApi7.json.journey;
     check('场景⑦：后端如实标 mode=model + degraded=order-by-path（不是 rule/无模型）',
       !!(jr7 && jr7.mode === 'model' && jr7.stats && jr7.stats.degraded === 'order-by-path'),
       JSON.stringify(jr7 && { mode: jr7.mode, st: jr7.stats }));
@@ -507,36 +492,32 @@ async function httpJson(port, method, pathname, body) {
     // ============================================================
     console.log('· 场景④⑤：用契约 JSON 桩验证「来源 / 原因 / 悬停归因」三处呈现 …');
     const NOTE_ORDER = '模型输出不是合法 JSON（开头：{"order":…）';
-    await setJourneyStub(mkStubJourney(badIds, { degraded: 'order-by-path', note: NOTE_ORDER }));
-    await loadRepo(REPO_BAD);
-    const openDrawer = async () => {
-      const hidden = await page.evaluate(() => document.getElementById('jrDrawer').classList.contains('hidden'));
-      if (hidden) { await page.click('#jrTab'); await page.waitForTimeout(450); }
+    const showStub = async stats => {
+      await loadRepo(REPO_BAD, { key: badKey, journey: mkStubJourney(badIds, stats) });
+      await openDrawer();
     };
-    await openDrawer();
+    await showStub({ degraded: 'order-by-path', note: NOTE_ORDER });
     const uiOrder = await uiHead();
     check('场景④：桩生效（前端确实用了这份 journey：2 个节点、降级条可见）',
       uiOrder.nodes === 2 && !uiOrder.degHidden, JSON.stringify(uiOrder));
     check('场景④：配了模型但调用失败时，副标题不再谎称「本地规则（无模型）」，而是「模型直连（降级…）」',
       /模型直连（降级/.test(uiOrder.sub) && !/无模型/.test(uiOrder.sub), uiOrder.sub);
     check('场景④：降级条给出「原因：」且内容来自后端 stats.note（不是前端编的）',
-      /原因：/.test(uiOrder.deg) && uiOrder.deg.indexOf('模型输出不是合法 JSON') >= 0, uiOrder.deg);
+      /原因：/.test(uiOrder.deg) && uiOrder.deg.includes(NOTE_ORDER), uiOrder.deg);
     const tipOrder = await hoverTip();
     check('场景④：悬停浮层不再错归因（不含「模型漏给了它」），而是说「按代码顺序降级生成」',
       !/模型漏给了它/.test(tipOrder) && /按代码顺序降级/.test(tipOrder), tipOrder);
     check('场景④：悬停浮层带上后端原因 + 可行动建议（截断→换输出更长的模型 / 开本地 agent）',
-      tipOrder.indexOf('模型输出不是合法 JSON') >= 0 && /截断/.test(tipOrder) && /本地 agent/.test(tipOrder),
+      tipOrder.includes(NOTE_ORDER) && /截断/.test(tipOrder) && /本地 agent/.test(tipOrder),
       tipOrder);
 
     // ---------- 场景⑤：partial-order（骨架分批，部分批失败） ----------
     // 与 order-by-path 必须说不同的话：整份「按代码顺序」会把「其余仍是逻辑顺序」这件事抹掉
-    await setJourneyStub(mkStubJourney(badIds, {
+    await showStub({
       degraded: 'partial-order',
       note: '骨架分批：4 批里 2 批失败，这些批按代码顺序',
       batches: { total: 4, ok: 2, failed: 2 }
-    }));
-    await loadRepo(REPO_BAD);
-    await openDrawer();
+    });
     const uiPart = await uiHead();
     check('场景⑤：降级条提到「部分」（部分批次排列失败，其余仍是逻辑顺序）',
       /部分/.test(uiPart.deg) && uiPart.deg !== uiOrder.deg, uiPart.deg);
@@ -549,9 +530,7 @@ async function httpJson(port, method, pathname, body) {
       !/模型漏给了它/.test(tipPart) && /部分批次排列失败|按代码顺序降级/.test(tipPart), tipPart);
 
     // ---------- 场景⑥：无降级但某节点确实没导语 → 保持「服务端补齐」口径（不要误改） ----------
-    await setJourneyStub(mkStubJourney(badIds, { degraded: null, note: '' }));
-    await loadRepo(REPO_BAD);
-    await openDrawer();
+    await showStub({ degraded: null, note: '' });
     const uiClean = await uiHead();
     check('场景⑥：没有降级时降级条隐藏（不影响正常路径）', uiClean.degHidden === true, JSON.stringify(uiClean));
     check('场景⑥：没有降级时副标题仍是「模型直连（模型名）」，不出现「降级」字样',
@@ -567,7 +546,6 @@ async function httpJson(port, method, pathname, body) {
     // 2 处改动就分成 2 批，其中带 PARTFAIL_MARK 的那批回非 JSON → 部分批按代码顺序。
     // ============================================================
     console.log('· 场景⑧：真实路径（骨架分批，一批失败 → partial-order）…');
-    await clearJourneyStub();                          // 前面几屏是桩，这里必须回到真实后端
     await page.goto('about:blank');                    // 先离开页面，避免重启实例时页面轮询刷出网络错误
     try { if (server && !server.killed) server.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
     // v2.28：等端口**真的**释放（最多 8s），不再固定 900ms ——
@@ -585,18 +563,9 @@ async function httpJson(port, method, pathname, body) {
     }
     server = await bootServer({ CRG_SKELETON_BATCH: '1' });
     await httpJson(port, 'POST', '/api/site/init', { dataDir: DATA });
-    const BASE8 = 'http://127.0.0.1:' + port + '/';
-    await loadRepo(REPO_PART, BASE8);
-    const nodes8 = await genJourney();
+    await loadRepo(REPO_PART);
+    const { journey: jr8, count: nodes8 } = await genJourney();
     check('场景⑧：旅程仍全量渲染（2 个节点）', nodes8 === 2, String(nodes8));
-    let jrApi8 = null;
-    for (let i = 0; i < 20; i++) {
-      const list = await httpJson(port, 'GET', '/api/history');
-      const first = (list.json && list.json.items && list.json.items[0]) || null;
-      if (first && first.key) { jrApi8 = await httpJson(port, 'GET', '/api/journey?key=' + first.key); break; }
-      await sleep(200);
-    }
-    const jr8 = jrApi8 && jrApi8.json && jrApi8.json.journey;
     check('场景⑧：后端如实标 degraded=partial-order（不是整份 order-by-path）',
       !!(jr8 && jr8.stats && jr8.stats.degraded === 'partial-order'), JSON.stringify(jr8 && jr8.stats));
     check('场景⑧：stats.note 以「骨架分批：」开头并说清几批里几批失败',

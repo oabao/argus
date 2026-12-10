@@ -173,13 +173,14 @@ async function httpJson(port, method, pathname, body) {
     const origin = path.join(WORK, 'origin');
     buildOriginRepo(origin);
     fakeGitlab = await startFakeGitlab(origin);
-    console.log('  · 假 GitLab 服务：127.0.0.1:' + fakeGitlab.port);
+    const gitlabBaseUrl = 'http://127.0.0.1:' + fakeGitlab.port;
+    console.log('  · 假 GitLab 服务：' + gitlabBaseUrl);
 
     // 隔离副本 + 免登录 + 模型指向假服务 + GitLab 指向假服务
     fs.mkdirSync(APP, { recursive: true });
     execFileSync('rsync', ['-a', '--exclude', 'data', APP_SRC + '/', APP + '/'], { stdio: 'pipe' });
     fs.writeFileSync(path.join(APP, 'config.yaml'),
-      'title: CONC\nauth:\n  enabled: false\ngitlab:\n  baseUrl: http://127.0.0.1:' + fakeGitlab.port + '\n  token: t\n', 'utf8');
+      'title: CONC\nauth:\n  enabled: false\ngitlab:\n  baseUrl: ' + gitlabBaseUrl + '\n  token: t\n', 'utf8');
     fs.mkdirSync(DATA, { recursive: true });
     fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({
       provider: 'custom',
@@ -334,19 +335,17 @@ async function httpJson(port, method, pathname, body) {
     // 两个 MR（iid 不同、source 分支不同）同属一个项目 → 同一 targetDir。若不加目录级锁，
     // 并发冷启动时双方都读到 dirState=='missing' 都去 clone 同一目录，后到者 502。
     console.log('· 场景三：同一项目两个 MR 并发首次 clone 同一目录（目录级锁）…');
+    const glList = (await httpJson(port, 'GET', '/api/gitlab/instances')).json;
+    const seedInstanceId = glList?.instances?.find(one => one.baseUrl === gitlabBaseUrl)?.id;
+    check('场景三：拿到播种实例的 id（用于 MR 请求和缓存目录断言）',
+      /^gli_[0-9a-f]{8}$/.test(seedInstanceId), gitlabBaseUrl);
     const [mr1, mr2] = await Promise.all([
-      httpJson(port, 'POST', '/api/generate', { mr: { projectId: 1, iid: 1 }, confirmCost: true, intent: 'mr1' }),
-      httpJson(port, 'POST', '/api/generate', { mr: { projectId: 1, iid: 2 }, confirmCost: true, intent: 'mr2' })
+      httpJson(port, 'POST', '/api/generate', { mr: { instanceId: seedInstanceId, projectId: 1, iid: 1 }, confirmCost: true, intent: 'mr1' }),
+      httpJson(port, 'POST', '/api/generate', { mr: { instanceId: seedInstanceId, projectId: 1, iid: 2 }, confirmCost: true, intent: 'mr2' })
     ]);
     check('场景三：两个 MR 都入队成功（无 502）',
       !!(mr1.json && mr1.json.jobId && mr2.json && mr2.json.jobId),
       JSON.stringify({ a: mr1.status, b: mr2.status, ra: mr1.json, rb: mr2.json }));
-    // v2.34：缓存目录改成 `<instanceId>-<projectId>`（防不同实例同名仓库串台），
-    // 所以期望路径必须从**实例 id** 现算 —— 原来写死的 repos/root/concurrent-mr 已经不成立了。
-    const glList = (await httpJson(port, 'GET', '/api/gitlab/instances')).json || {};
-    const seedInstanceId = ((glList.instances || [])[0] || {}).id || '';
-    check('场景三：拿到播种实例的 id（否则期望路径无从算起）',
-      /^gli_[0-9a-f]{8}$/.test(String(seedInstanceId)), JSON.stringify(glList.instances || []).slice(0, 200));
     const expectedName = triggerLib.mrCacheDirName(seedInstanceId, 1);   // 假 GitLab 返回的项目 id = 1
     const targetDir = path.join(DATA, 'repos', expectedName);
     let valid = false;

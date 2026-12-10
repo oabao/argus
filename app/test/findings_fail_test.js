@@ -110,6 +110,42 @@ async function run(handler, job) {
 (async () => {
   console.log('AI 检查失败展示测试（v2.16.0）');
 
+  await ok('同一文件按批记录实际成功的评审器；仅重试降级批，正常批调用零次', async () => {
+    const diff = DIFF1 + '\n@@ -20 +20 @@\n-old2\n+changed2\n@@ -40 +40 @@\n-old3\n+changed3\n';
+    const { decorateHunks, parseUnifiedDiff } = require('../src/core/diffparse');
+    const { retryHunkIds } = require('../public/retry-scope');
+    const files = decorateHunks(parseUnifiedDiff(diff));
+    const ids = files[0].hunks.map(h => h.id);
+    assert.equal(ids.length, 3);
+    const prompts = [];
+    let failLast = true;
+    const { handler, art } = mkDetector({
+      chat: async (_cfg, messages) => { prompts.push(messages.at(-1).content); return '{"findings":[]}'; },
+      agentChat: async p => {
+        prompts.push(p.diffText);
+        if (failLast && p.diffText.includes('changed3')) throw Error('agent unavailable');
+        return '{"findings":[]}';
+      }
+    });
+    await run(handler, mkJob(diff));
+    assert.deepStrictEqual(art.current().findingStates, {
+      [ids[0]]: 'fresh', [ids[1]]: 'fresh', [ids[2]]: 'degraded'
+    });
+    const job = mkJob(diff);
+    job.payload.hunkIds = retryHunkIds(files, art.current(), 'findings');
+    assert.deepStrictEqual(job.payload.hunkIds, [ids[2]]);
+    job.payload.missingOnly = true;
+    prompts.length = 0;
+    failLast = false;
+    await run(handler, job);
+    assert.equal(prompts.length, 2);
+    assert.ok(prompts.every(p => p.includes('changed3') && !p.includes('changed2')));
+    assert.deepStrictEqual(retryHunkIds(files, art.current(), 'findings'), []);
+    prompts.length = 0;
+    await run(handler, { payload: { ...mkJob(diff).payload, hunkIds: ids, missingOnly: true } });
+    assert.equal(prompts.length, 0, '排队期间已检查成功的改动不再调用评审器');
+  });
+
   // ---------- 1. 两个评审器都抛异常：不许显示成「未发现问题」 ----------
   await ok('两个评审器都抛异常：显示「✗ 未检查成功（2/2 评审器失败）」+ 归类原因，不显示「✓ 未发现问题」', async () => {
     const { handler, art } = mkDetector({

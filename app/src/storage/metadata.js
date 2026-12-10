@@ -29,21 +29,28 @@ class JsonFileRepo {
     fs.renameSync(tmp, p);
     return obj;
   }
-  get(collection, id) {
+  get(collection, id, { strict = false } = {}) {
     try { return JSON.parse(fs.readFileSync(this.fileOf(collection, id), 'utf8')); }
-    catch (e) { return null; }
+    catch (e) {
+      if (strict && e.code !== 'ENOENT') throw new Error('元数据读取失败，请检查存储后重试');
+      /* silent-ok: 记录不存在，或调用者要求兼容旧版的容错读取。 */
+      return null;
+    }
   }
   delete(collection, id) {
     const p = this.fileOf(collection, id);
     if (fs.existsSync(p)) fs.unlinkSync(p);
   }
-  list(collection) {
+  list(collection, { strict = false } = {}) {
     const prefix = String(collection).replace(/[^a-zA-Z0-9_-]/g, '_') + '.';
     const out = [];
-    if (!fs.existsSync(this.root)) return out;
+    if (!strict && !fs.existsSync(this.root)) return out;
     for (const f of fs.readdirSync(this.root)) {
       if (!f.startsWith(prefix) || !f.endsWith('.json')) continue;
-      try { out.push(JSON.parse(fs.readFileSync(path.join(this.root, f), 'utf8'))); } catch (e) { /* 跳过坏文件 */ }
+      try { out.push(JSON.parse(fs.readFileSync(path.join(this.root, f), 'utf8'))); } catch (e) {
+        if (strict) throw new Error('元数据列表读取失败，请检查存储后重试');
+        /* silent-ok: 容错列表允许跳过无法读取的记录。 */
+      }
     }
     return out;
   }

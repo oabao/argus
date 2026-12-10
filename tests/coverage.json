@@ -192,13 +192,16 @@
     {
       "id": "EXP-03",
       "area": "AI 说明",
-      "title": "生成范围：只补缺失 / 全部重算 / 仅此文件",
+      "title": "生成范围：仅生成缺失部分 / 全部重算 / 仅此文件",
       "type": "功能",
       "priority": "P0",
       "status": "covered",
       "cases": [
-        "app/test/run_tests.js"
-      ]
+        "app/test/run_tests.js",
+        "app/test/preset_trigger_test.js",
+        "tests/ui/u2-accuracy.js"
+      ],
+      "note": "按 hunk 断言空正文、失败与来源降级。估算、请求和队列范围一致。"
     },
     {
       "id": "EXP-04",
@@ -382,13 +385,17 @@
     {
       "id": "FND-07",
       "area": "AI 评审发现",
-      "title": "失败摘要 + 只重试失败文件",
+      "title": "失败文件重试与仅检查缺失部分",
       "type": "功能",
       "priority": "P0",
       "status": "covered",
       "cases": [
-        "app/test/ui_findings_fail.js"
-      ]
+        "app/test/ui_findings_fail.js",
+        "app/test/findings_fail_test.js",
+        "app/test/preset_trigger_test.js",
+        "tests/ui/u2-accuracy.js"
+      ],
+      "note": "正常零发现在缺失范围之外。按批记录成功、失败与仅模型完成的 Agent 降级。"
     },
     {
       "id": "FND-08",
@@ -923,7 +930,7 @@
         "app/test/diffparse_test.js",
         "tests/ui/u2-accuracy.js"
       ],
-      "note": "diffparse 测 token/价格/skipped 不计费；u2 测「全部重算 4/6」与「仅补缺失 3/5」两个 scope 的文件数/改动处（file 粒度口径）"
+      "note": "u2 核对全部 4 个文件 / 6 处及缺失 3 个文件 / 4 处，diffparse 覆盖 token、价格及过滤。"
     },
     {
       "id": "ACCU-05",
@@ -960,7 +967,8 @@
       "status": "covered",
       "cases": [
         "app/test/ui_busy_guard.js"
-      ]
+      ],
+      "note": "成本确认后等待旧说明进入终态，再以新任务号接手剩余改动。对照活动任务、页面进度框及切回评审后的 stale.running。"
     },
     {
       "id": "ROB-02",
@@ -2250,14 +2258,14 @@
     {
       "id": "ACCU-16",
       "area": "准确性",
-      "title": "成本弹窗「仅补缺失」的文件数/改动处 = 仍有未覆盖改动的文件与该文件改动处之和",
+      "title": "成本弹窗按实际缺失 hunk 统计文件数与改动处数",
       "type": "准确性",
       "priority": "P1",
       "status": "covered",
       "cases": [
         "tests/ui/u2-accuracy.js"
       ],
-      "note": "u2 现覆盖：全部重算 4/6、仅补缺失 3/5（file 粒度）。此前记录的「界面 4/6 vs 期望 3/5」是用例自身 bug（同一弹窗连量两次读到残留文案），已修，产品口径正确"
+      "note": "u2 核对同文件的正常部分未进入缺失估算与生成请求。"
     },
     {
       "id": "REL-06",
@@ -4179,17 +4187,34 @@
       ]
     },
     {
+      "id": "ACC-GM-23",
+      "area": "多 GitLab 实例",
+      "title": "实例独立配置 Webhook 检查的自动补证",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_instance_store_test.js",
+        "tests/checks/c67-mr-task-history.js",
+        "tests/checks/c48-instance-panel-ui.js",
+        "tests/checks/c66-verifier-agent-selection.js"
+      ],
+      "note": "覆盖默认开启、YAML 播种与旧记录、局部保存及读回、同号 MR 在普通入队及空池入队时的 findings 参数、共用团队组合的相反开关、草稿与编辑的保存和取消、viewer 只读，以及无可用复核方时的跳过原因。本轮未执行。"
+    },
+    {
       "id": "JR-26",
       "area": "走读旅程",
-      "title": "失败恢复：阶段状态模型 + 六类细分降级 + 六个分类重试入口（设计 §5.1/§5.2/§5.3）",
+      "title": "旅程失败恢复、分类重试和仅生成缺失部分",
       "type": "功能",
       "priority": "P0",
       "status": "covered",
       "cases": [
         "app/test/journey_recovery_test.js",
-        "tests/checks/c51-journey-recovery.js"
+        "tests/checks/c51-journey-recovery.js",
+        "app/test/journey_test.js",
+        "tests/ui/u2-accuracy.js"
       ],
-      "note": "设计文档第 5 章此前整章未实现：journeyPipeline 的 createPipeline/qualityStats 是孤岛（没有任何调用方），用户只会看到一句「部分降级」，且点重新生成等于整份重来。修法：把阶段状态接进 runHandler（旁路记录，不改生成逻辑），产物落 journey.stages 与 stats.degradedKinds；stats.degraded（旧字段，整份兜底）与 degradedKinds（哪些阶段退化）严格分开，互不回写 —— 回写会让「模型完全可用、只是没给知识点」被误判成整份降级（实测踩过，journey_test 4 条红）。六类降级各有独立判据：少量节点补齐不算降级（模型漏 1~2 个是常态），大面积补齐才算 coverage-fallback（阈值：≥3 个且占一半以上）。六个重试入口用 stage 参数：file-order / module / batch / node-text / full / text-only，未知值 400；局部重试一律不重排全局顺序、不覆盖人工顺序。"
+      "note": "一次补齐所需阶段，保留人工顺序、正常导语和已成功批次。完整旅程不入队。"
     },
     {
       "id": "JR-27",
@@ -4274,7 +4299,7 @@
       "type": "准确性",
       "priority": "P0",
       "status": "covered",
-      "note": "v2.26 用户口径（拍板）：明确变化的 diff 全量重新生成说明和检查；未变动的 diff 过一遍本次改动对其有没有影响，有影响就重跑，采用保守逻辑；不要异步，先把影响集标为过时再全部重跑（宁愿看不到，也不要看到错的）。实现：① 位置无关指纹迁移（contentFingerprint + relocateOrphans）消灭假变化，覆盖行号移动/合并/拆分/重命名，改写则保留数据不删；② 零 LLM 静态分析（engine/impact）：从 diff 提取符号（函数/类/字段/配置键/环境变量/API 路径/表名/事件名/模块）→ 扫仓库找引用 → 命中进影响集；③ 说明重跑集 = 真实变化，检查重跑集 = 真实变化 + 依赖受影响 + 同文件其他（两侧边界不同，绝不合成一个）；④ 影响集写 store.stale 标过时、findingStates 记四态，检查成功才摘标记。判不出来（提不到符号 / 全局型符号搜不到引用 / 仓库扫不完 / 仓库不可读）一律保守扩大并写原因。验收点见 tests/acceptance/incremental-regen.md",
+      "note": "v2.26 用户口径（拍板）：明确变化的 diff 全量重新生成说明和检查；未变动的 diff 过一遍本次改动对其有没有影响，有影响就重跑，采用保守逻辑；不要异步，先把影响集标为过时再全部重跑（宁愿看不到，也不要看到错的）。实现：① 位置无关指纹迁移（contentFingerprint + relocateOrphans）消灭假变化，覆盖行号移动/合并/拆分/重命名，改写则保留数据不删；② 零 LLM 静态分析（engine/impact）：从 diff 提取符号（函数/类/字段/配置键/环境变量/API 路径/表名/事件名/模块）→ 扫仓库找引用 → 命中进影响集；③ 说明重跑集 = 真实变化，检查重跑集 = 真实变化 + 依赖受影响 + 同文件其他（两侧边界不同，绝不合成一个）；④ 影响集写 store.stale 标过时、findingStates 区分来源四态与 failed、degraded，得到有效结果才摘标记。判不出来（提不到符号 / 全局型符号搜不到引用 / 仓库扫不完 / 仓库不可读）一律保守扩大并写原因。验收点见 tests/acceptance/incremental-regen.md",
       "cases": [
         "app/test/incremental_regen_test.js",
         "tests/checks/c34-mr-incremental.js"
@@ -4338,7 +4363,7 @@
       "type": "准确性",
       "priority": "P0",
       "status": "covered",
-      "note": "v2.27 规范 §3.5 + 第四章（出处：《增量重生成与并行度设计》§1.4）。要防的错误只有一个：把「复用了上次的结论」显示成「本轮检查过，没问题」。四态各自独立成值（不许退化成「检查过/没检查过」的布尔）：检查真的跑完才写 fresh（文件级失败时 fileFindings 为 null，不摘 stale、不写 fresh）；复用旧结论时分「内容未变复用」与「判不出依赖变化（inconclusive）暂复用」两种，不能合并；受影响但还没跑完的写 pending（尚未重新验证，旧结论不算数）。守卫用例按源码结构锁住四态文案、悬停说明与写入条件",
+      "note": "四种来源状态分别标明本轮检查、两种复用及待验证。失败写 failed 并保留过时标记、旧发现和处置记录。Agent 降级写 degraded 并采用本轮模型结果。补检查同时覆盖失败与降级。",
       "cases": [
         "app/test/finding_states_test.js"
       ]
@@ -4384,11 +4409,11 @@
     {
       "id": "VF-02",
       "area": "复核与举证",
-      "title": "复核能力预检：点复核前就能知道这次能不能取证",
+      "title": "复核能力预检显示桥接、客户端与仓库路径的探测结果",
       "type": "准确性",
       "priority": "P0",
       "status": "covered",
-      "note": "问题：平台有两条复核路径（本地 agent 可读仓库取证 / 模型直连只能逻辑推断），此前界面几乎不可区分。agent 桥接挂掉会静默降级，模型照样说「我检查了相关文件」，用户以为有取证、据此驳回正确发现。降级信息只在审查时间线里，要点开详情展开才看得到。修：新增 GET /api/findings/verify/capability，把「配置意图 + agent 实际可用性」合成四档（evidence/degraded/logic_only/unknown）；详情面板打开即自动探测、显示徽标，degraded 档在可见区域明说「会降级」，并给「测试能力」手动重测入口。只在配置要 agent 时才真探测。",
+      "note": "详情徽标分别显示桥接连通、降级、仅逻辑审阅或未探测。模型直连跳过桥接，连通和找到 CLI 均不代表已经登录或完成取证。",
       "cases": [
         "app/test/verify_capability_test.js"
       ]
@@ -4718,7 +4743,7 @@
       "type": "准确性",
       "priority": "P0",
       "status": "covered",
-      "note": "真实事故（v2.33.1，starrocks 说明任务，be/src/exprs/agg/percentile_cont.h 14 处）：产物 14 处全部 via=model，进度写「14 处单侧失败」。实际不是 14 次失败，而是**一次失败被放大成 14 处**：generateWith 的 agent 分支逐处循环没有 try/catch，第一处抛错就跳出整个函数 —— ① 该处之前已成功的 bodies 随抛出一起作废；② 后面 13 处根本没被调用；上层只看到「生成器 main-agent 失败」，择优时每处都只剩模型侧候选，out.partial 涨到 14（meta.explainSingleSide）。修法：逐处 try/catch —— 失败的处单独记账 + 逐处播报（`第 i/N 处调用失败（原因），该处改用其他生成器`）并继续跑剩余的，全部跑完再汇总一句（`有 k/N 处 agent 调用失败…不影响其余 N-k 处`）；只有**一处都没成功**时才向上抛 （那才是「这个生成器对本文件整体不可用」，上层照旧播「生成器 X 失败」并附「本文件 N 处调用均失败」以区分偶发与整体故障）。同时 env.onAgentOk() 改成「真的产出了正文」才调，来源标注不虚报。c55 用真 handler + 假 agent（固定第 3 处抛错/全抛错）+ 假模型 + 真落盘断言：调用次数不再中断、其余处仍 via=agent、失败处由模型补上、explainSingleSide=1（修前 7）、进度两句播报、全失败场景仍如实向上抛。",
+      "note": "真实事故（v2.33.1，starrocks 说明任务，be/src/exprs/agg/percentile_cont.h 14 处）：产物 14 处全部 via=model，进度写「14 处单侧失败」。实际不是 14 次失败，而是**一次失败被放大成 14 处**：generateWith 的 agent 分支逐处循环没有 try/catch，第一处抛错就跳出整个函数 —— ① 该处之前已成功的 bodies 随抛出一起作废；② 后面 13 处根本没被调用；上层只看到「生成器 main-agent 失败」，择优时每处都只剩模型侧候选，out.partial 涨到 14（meta.explainSingleSide）。修法：逐处 try/catch —— 失败的处单独记账 + 逐处播报（`第 i/N 处调用失败（原因），该处改用其他生成器`）并继续跑剩余的，全部跑完再汇总一句（`有 k/N 处 agent 调用失败…不影响其余 N-k 处`）；只有**一处都没成功**时才向上抛 （那才是「这个生成器对本文件整体不可用」，上层照旧播「生成器 X 失败」并附「本文件 N 处调用均失败」以区分偶发与整体故障）。来源标注按实际产出的逐处 via 汇总。c55 用真 handler + 假 agent（固定第 3 处抛错/全抛错）+ 假模型 + 真落盘断言：调用次数不再中断、其余处仍 via=agent、失败处由模型补上、explainSingleSide=1（修前 7）、进度两句播报、全失败场景仍如实向上抛。",
       "cases": [
         "tests/checks/c55-explain-hunk-isolation.js"
       ]
@@ -4762,6 +4787,21 @@
       ]
     },
     {
+      "id": "EXP-32",
+      "area": "AI 说明",
+      "title": "所选生成器决定说明、流程图、追问与派生旅程的执行者",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "两个不同 runner 验证单 Agent、流程图重试、派生旅程及追问。webhook 与触发接口断言显式选择和旧默认路径。",
+      "cases": [
+        "tests/checks/c47-flowchart-preset-agent.js",
+        "tests/checks/c33-mr-deeplink.js",
+        "app/test/preset_trigger_test.js",
+        "tests/checks/c54-explain-survey.js"
+      ]
+    },
+    {
       "id": "ROB-10",
       "area": "健壮性",
       "title": "一个请求失败不会让整个平台退出：静态资源读盘失败后服务继续可用，响应头已发出时不重复写响应",
@@ -4790,15 +4830,229 @@
     {
       "id": "VRF-01",
       "area": "复核与举证",
-      "title": "复核方必须用「组合里勾选的那个 agent」：手动复核、自动补证、能力探测三条链路同一口径",
+      "title": "按固定复核方解析手动复核、自动补证与能力探测",
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "note": "真实缺陷（2026-12-09 定位）：说明侧与检查侧按组合勾选的 agent 走（explainer.js:490 / detector.js:662 用 agentToolEntries + pickByIds，产物进度可见「生成器 a_489df21f: 1/1 处」），但复核走 agent.aiAnswer()，内部固定调 agentConfig()，而它只读 settings.defaultAgentId，该字段又被 api.js 的硬约束钳死为只能是 main-agent（其它值直接 400）。于是 settings.verify.verifier.agent 被读入后只当显示名（name 字段），实际执行者永远是主 agent。最坏情况：defaultAgentId 为空 → agentConfig() 返回 enabled:false → aiAnswer 直接跳过 agent 分支走模型，既不报错也不写 warning，用户只看到「verifier-model · 模型直连，不可读仓库」，无从得知是「配了但没生效」。用户原话：「明明配置了 agent，但为什么 review agent 没配置上去」。同一缺陷在 detector.js 的 autoVerifyFindings（「复核证据不足」复选框触发的自动补证）里也存在：门槛只看 settings.agentEnabled（v2.19 起该字段已非 agent 唯一开关），finder 调 aiAnswer 不传 cfg。修法：aiAnswer / agentExplain 增加可选 cfgOverride 参数（不传时行为与改前逐字一致）；复核新增 resolveVerifierCfg() 按「① verify.verifier.agent 命中池条目（支持 id 与显示名）→ ② 池里第一条可用 → ③ null」解析，并把结果传给 aiAnswer 与 agentStatus；自动补证改为按同一条链解析、门槛改为「解析到 vRunner」、播报与 verifierName 写实际 agent 名；realToolExecution 改为「配置要 agent 且真的解析到可用 agent」；verifier.name 记实际 runner 的 label。形态矩阵 S1~S10（显式 id / 显式名称 / 未指定 / 指定的已删 / 池里全无 / type=model / 无 verify 段 / agent 中途失败 / 旧调用方不传 override / 探测与实际一致），验收点 A1~A16。c66 26 断言全绿；四轮反向验证精确变红（去掉 vRunner.cfg → A1b；resolveVerifierCfg 恒 null → A1a/A2/A3；cfg 优先级写反 → A9b/A9c；realToolExecution 改回只看 type → A9d），恢复后 shasum 逐字节一致。",
+      "note": "通过真实设置与复核 handler 校验 ID、字段合并与关闭默认的场景。桥接连通不能证明取证。",
       "cases": [
         "tests/checks/c66-verifier-agent-selection.js",
+        "app/test/verify_capability_test.js",
         "tests/acceptance/verifier-agent-selection.md"
       ]
+    },
+    {
+      "id": "VRF-02",
+      "area": "复核与举证",
+      "title": "自动补证逐条携带目标提交的改动，只按真实 Agent 结论过滤",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "检查 handler 在临时仓库准备 worktree，断言 /explain 请求及原 finding；覆盖缺上下文、空结果、认证失败和模型降级。",
+      "cases": [
+        "tests/checks/c66-verifier-agent-selection.js",
+        "app/test/verify_state_test.js"
+      ]
+    },
+    {
+      "id": "CLI-01",
+      "area": "工具设置",
+      "title": "只选客户端即可试跑，CLI 明确认证失败时丢弃部分正文",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "随包桥接实际启动模拟 CLI，检查其端点与 cwd，覆盖整条诊断、正常引用、部分失败、桥接口令和旧主条目的迁移。",
+      "cases": [
+        "app/test/agent_preset_default_test.js"
+      ]
+    },
+    {
+      "id": "CLI-02",
+      "area": "工具设置",
+      "title": "显式配置默认客户端、取消、回显与独立复核方",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "note": "u15 点击空池配置、普通添加、编辑、取消及保存，检查请求、回显、默认关闭与复核选择。",
+      "cases": [
+        "tests/ui/u15-agent-env-fields.js"
+      ]
+    },
+    {
+      "id": "TS-08",
+      "area": "任务状态",
+      "title": "按实例、项目和 IID 汇总可见任务，按本轮结果互斥分段",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c67-mr-task-history.js",
+        "tests/acceptance/mr-task-history.md"
+      ],
+      "note": "A01–A14、A17 的接口与队列用例已编写。Redis 重启及 C1–C5 真机验收待执行。"
+    },
+    {
+      "id": "TS-09",
+      "area": "任务状态",
+      "title": "打开进行中的 MR、恢复逐任务进度与按可见成员停止",
+      "type": "UI布局",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u22-active-history.js",
+        "tests/acceptance/mr-task-history.md"
+      ],
+      "note": "A15–A20 的隔离实例浏览器用例已编写，执行结果待本机记录。"
+    },
+    {
+      "id": "GL-P0-01",
+      "area": "GitLab 集成",
+      "title": "项目与 MR 行绑定实例、切换清空、逆序响应丢弃、确认实例与写入目标一致",
+      "type": "安全与行为",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p0_ui_test.js",
+        "app/test/gitlab_p0_safety_test.js",
+        "tests/checks/c47-gitlab-multi-instance.js"
+      ],
+      "note": "UI 等待行监听器完成，覆盖切换、逆序响应及导入确认。接口核对三套同号 MR 的各自产物 key、差异正文、评论和描述，以及实例删除后的 502 INSTANCE_DELETED。本轮未执行。"
+    },
+    {
+      "id": "GL-P0-02",
+      "area": "GitLab 集成",
+      "title": "旧产物按 URL 证据预览确认；0/1/2 实例不自动认领；迁址确认并轮换 secret",
+      "type": "安全与行为",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p0_safety_test.js",
+        "tests/checks/c47-gitlab-multi-instance.js",
+        "app/test/git_auth_test.js",
+        "app/test/gitlab_p0_ui_test.js",
+        "tests/checks/c63-mr-instance-payload.js",
+        "tests/checks/c67-mr-task-history.js"
+      ],
+      "note": "覆盖同地址多候选、缺失 URL、过期或跨用户预览、迁址轮换及新服务身份。c63 比对三个拒绝请求前后的队列记录，c67 A08 核对未归属历史。本轮未执行。"
+    },
+    {
+      "id": "GL-P0-03",
+      "area": "GitLab 集成",
+      "title": "敏感接口日志入口不保留正文；嵌套字段/串化 JSON/错误/审计合成凭据脱敏",
+      "type": "安全与行为",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p0_safety_test.js",
+        "tests/checks/c16-runlog.js"
+      ],
+      "note": "以合成 PAT、密码、secret 和 Authorization 核对敏感接口元数据、普通日志字段脱敏、内存和日志文件。本轮未执行。"
+    },
+    {
+      "id": "GL-P0-04",
+      "area": "GitLab 集成",
+      "title": "viewer/匿名 MR 缓存阅读无副作用；review-done 仅 admin、owner 或内部钩子；认领不越权",
+      "type": "安全与行为",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p0_safety_test.js",
+        "tests/checks/c3-authz.js",
+        "tests/checks/c36-deeplink-readonly.js"
+      ],
+      "note": "真实 HTTP 权限矩阵和直调覆盖匿名与 viewer 认领 403、只读打开、管理员收尾及 owner 专有操作。本轮未执行。"
+    },
+    {
+      "id": "GL-P1-05",
+      "area": "GitLab 集成",
+      "title": "实例草稿保存、保存并测试、取消及回链字段定位",
+      "type": "功能与行为",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p1_ui_test.js",
+        "tests/checks/c48-instance-panel-ui.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "GL-P1-06",
+      "area": "GitLab 集成",
+      "title": "Webhook Secret Token 优先级、缺失提示及轮换",
+      "type": "功能与行为",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p1_test.js",
+        "app/test/gitlab_webhook_route_test.js",
+        "app/test/gitlab_instance_store_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "GL-P1-07",
+      "area": "GitLab 集成",
+      "title": "API / git 分阶段诊断与项目及 IID 可见性",
+      "type": "功能与行为",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p1_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "GL-P1-08",
+      "area": "GitLab 集成",
+      "title": "评论与描述独立发布、局部重试和真实计数",
+      "type": "功能与行为",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p1_test.js",
+        "app/test/gitlab_p1_ui_test.js",
+        "tests/checks/c35-mr-single-note.js",
+        "tests/checks/c38-mr-desc-block.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "GL-P1-09",
+      "area": "GitLab 集成",
+      "title": "实例回链与本轮任务终态落盘后的结果发布",
+      "type": "功能与行为",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p1_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "GL-P1-10",
+      "area": "GitLab 集成",
+      "title": "团队组合失效与修复后原事件重投",
+      "type": "功能与行为",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p1_test.js",
+        "app/test/gitlab_p1_ui_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "GL-P1-11",
+      "area": "GitLab 集成",
+      "title": "同号 MR 的实例、端口、本轮组合与配置读取失败",
+      "type": "功能与行为",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p1_test.js",
+        "app/test/gitlab_p1_ui_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
     }
   ]
 }

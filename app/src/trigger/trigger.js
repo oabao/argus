@@ -15,6 +15,7 @@
 //   - idem 幂等键走独立命名空间 externalSeen（与 webhookSeen 隔离）；
 //   - MR 模式先把源码拉到本地 git 仓库，再走与本地仓库完全一致的路径（不降级 agent 深读）。
 'use strict';
+const { TERMINAL_STATUSES } = require('../queue/inqueue');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -131,13 +132,12 @@ function lruSet(map, k, v, max) {
 // 锁的 key = path.resolve(targetDir)：同一目录的后到者排队等先到者完成后，重新 dirState
 // 判断（此时已是 repo，走 fetch），不再二次 clone。
 const dirLocks = new Map();
-function withDirLock(dir, fn) {
-  const key = path.resolve(String(dir || ''));
-  const prev = dirLocks.get(key) || Promise.resolve();
+function withKeyLock(locks, key, fn) {
+  const prev = locks.get(key) || Promise.resolve();
   const run = prev.catch(() => {}).then(fn);
   const tail = run.catch(() => {});
-  dirLocks.set(key, tail);
-  tail.then(() => { if (dirLocks.get(key) === tail) dirLocks.delete(key); });
+  locks.set(key, tail);
+  tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
   return run;
 }
 
@@ -160,6 +160,21 @@ function diffFilesCached(repo, base, target) {
   const files = decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`])));
   if (bs && ts) lruSet(diffCache, k, { files }, DIFF_CACHE_MAX);
   return files;
+}
+
+// files 已按确认窗提交的 hunkIds 和跳过规则裁剪。替换时只允许在这个范围内扣掉已完成项。
+function retryScope(body, files, store, kind, expectsAgent, allowShrink) {
+  const { filterRetryFiles } = require('../../public/retry-scope');
+  const remaining = filterRetryFiles(files, store, kind, expectsAgent, {
+    paths: body.failedPaths, hunkIds: body.failedHunkIds, at: body.failureAt
+  });
+  const ids = remaining.flatMap(f => f.hunks.map(h => h.id));
+  if (!ids.length) return { response: { ok: true, noTask: true, message: '当前范围已全部完成，无需重试。' } };
+  const requested = new Set(body.hunkIds);
+  if (ids.some(id => !requested.has(id)) || (!allowShrink && ids.length !== requested.size)) {
+    return { response: { ok: true, scopeChanged: true, message: '待补的改动已变化，请确认更新后的估算。' } };
+  }
+  return { files: remaining, hunkIds: ids.length === requested.size ? body.hunkIds : ids };
 }
 
 async function estimateCached(repo, base, target, opts) {
@@ -219,6 +234,7 @@ function mrStoreMeta(mr, background) {
     iid: mr.iid,
     // v2.23：产物所属实例（唯一权威来源；回写评论/描述时只认它，不看请求上下文）
     instanceId: String(mr.instanceId || ''),
+    instanceName: mr.instanceName || '', instanceHost: mr.instanceHost || '',
     title: mr.title,
     author,
     webUrl: mr.webUrl,
@@ -252,6 +268,8 @@ function mrCacheDirName(instanceId, projectId) {
 }
 
 function createTriggerService(deps) {
+  // 同一身份同一类型串行完成查重、停止和入队；其他类型仍可并行。
+  const submissionLocks = new Map();
   const artifacts = deps.artifacts;
   const queue = deps.queue;
   const llm = deps.llm;
@@ -264,18 +282,14 @@ function createTriggerService(deps) {
   const meta = deps.meta || { get: () => null, put: () => {}, delete: () => {} };
   // v2.18：评审组合存储（server.js 注入）。缺省 null = 未装配，此时传 preset 会明确报错而不是静默忽略。
   const presets = deps.presets || null;
-  // v2.23：GitLab 实例存储（用于「旧产物回落」判定：恰好一个启用实例且 id 相同才回落）
+  // 生产装配有实例存储，MR 任务必须指定实例。
   const instances = deps.instances || null;
 
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   const loadStore = (key) => artifacts.loadReview(key);
   const saveStore = (key, store) => artifacts.saveReview(key, store);
   // MR 产物定位器（与 http/api.js 同一实现：按 repo 反查、正反方向都比）
-  const mrStoreLocator = createMrStoreLocator({
-    artifacts, gitlab,
-    legacyFallbackAllowed: instances && typeof instances.legacyFallbackAllowed === 'function'
-      ? (id) => instances.legacyFallbackAllowed(id) : null
-  });
+  const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
   const idem = createIdempotency(meta);
 
   const getDataDir = () =>
@@ -385,15 +399,36 @@ function createTriggerService(deps) {
     } catch (e) { return null; }
   }
   async function cancelAndWait(id, ms) {
-    try { await queue.cancel(id); } catch (e) { /* silent-ok: 取消失败不阻断替换流程 */ }
+    try { await queue.cancel(id); } catch (e) { return false; }
     const deadline = Date.now() + (ms || 6000);
     while (Date.now() < deadline) {
-      let j = null;
-      try { j = await queue.get(id); } catch (e) { /* silent-ok: 取任务失败按「未结束」处理继续等待 */ j = null; }
-      if (!j || j.done || ['canceled', 'failed', 'done'].includes(j.status)) return true;
+      try {
+        const j = await queue.get(id);
+        if (j && (j.done || TERMINAL_STATUSES.includes(j.status))) return true;
+      } catch (e) { /* silent-ok: 读取失败时继续等待可确认的终态，不把一次读失败当成任务结束 */ }
       await new Promise(r => setTimeout(r, 150));
     }
     return false;
+  }
+
+  async function prepareReviewRun(body, busy, mr, key, files, est, kind, expectsAgent) {
+    const replace = busy && (body.replaceActive || (mr && !body.missingOnly));
+    const confirmedReplacement = body.replaceActive && body.confirmCost;
+    let scope = { files, hunkIds: body.hunkIds };
+    if (body.missingOnly && !confirmedReplacement) {
+      scope = retryScope(body, files, await loadStore(key), kind, expectsAgent, false);
+      if (scope.response) return scope;
+    }
+    if (est.confirmNeeded && !body.confirmCost) return { response: { ok: true, needConfirm: true, estimate: est } };
+    if (busy && !replace) return { response: { ok: true, activeJob: busy } };
+    if (replace && !await cancelAndWait(busy.id, 12000)) {
+      return { response: bad(409, '旧任务尚未确认退出，请稍后重试') };
+    }
+    // 即使旧任务在用户选择替换时刚好退出，也要以收尾后的产物计算剩余范围。
+    if (body.missingOnly && (replace || confirmedReplacement)) {
+      return retryScope(body, files, await loadStore(key), kind, expectsAgent, confirmedReplacement);
+    }
+    return scope;
   }
 
   // ---- 鉴权上下文里的仓库白名单（viewer 只能评审 codeDir 之内）----
@@ -461,7 +496,7 @@ function createTriggerService(deps) {
     }
     const snap = {
       at: new Date().toISOString(),
-      kind: o.kind,
+      kind: o.kind, ...(payload.historyRound ? { historyRound: payload.historyRound } : {}),
       by: o.by || '',
       via: o.via || 'ui',
       repo: payload.repo || '',
@@ -510,7 +545,13 @@ function createTriggerService(deps) {
   // ---- 运行历史（meta.runs[]，cap 20）+ 本次快照落盘 ----
   async function appendRun(key, run) {
     let store = await loadStore(key) || { repo: '', base: '', target: '', hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
-    if (run.mr) store.mr = run.mr;
+    if (run.mr) {
+      store.mr = run.mr;
+      store.repo ||= mrRepoIdOf(run.mr);
+      store.base ||= run.runConfig.base;
+      store.target ||= run.runConfig.target;
+      store.historyStartedAt = run.historyStartedAt || run.runConfig.at;
+    }
     store.meta = Object.assign({}, store.meta || {}, { runConfig: run.runConfig });
     store.meta.runs = (store.meta.runs || []).concat([
       { jobId: run.jobId, at: run.runConfig.at, kind: run.runConfig.kind, runConfig: run.runConfig }
@@ -644,6 +685,9 @@ function createTriggerService(deps) {
       };
     }
     const one = parsed.preset;
+    if (ctx?.via === 'webhook' && one.scope !== 'team') {
+      return { code: 409, field: 'preset', error: '此组合是个人组合。请在实例中选择团队组合，或清空后按模式跑。' };
+    }
     const meta = { id: one.id, name: one.name, scope: one.scope };
 
     // 引用失效 → 硬失败（入队之前拦住，不产生空任务/半份产物）
@@ -801,17 +845,21 @@ function createTriggerService(deps) {
   // =========================================================================
   async function triggerExplain(input, ctx) {
     const body = input || {};
+    if (body.missingOnly && (!Array.isArray(body.hunkIds) || !body.hunkIds.length)) {
+      return { ok: true, noTask: true, message: '当前范围没有待补的改动。' };
+    }
     const user = (ctx && ctx.user) || { username: 'local', displayName: '本地模式', role: 'owner' };
     const allowRepo = (ctx && typeof ctx.allowRepo === 'function') ? ctx.allowRepo : () => true;
     const via = (ctx && ctx.via) || 'ui';
-    const { repo, base, target, key, force, paths, hunkIds, useKb, confirmCost, viaAgent, flowchart, journey, autoCritic } = body;
+    const { repo, base, target, key, force, paths, useKb, viaAgent, flowchart, journey, autoCritic } = body;
+    let hunkIds = body.hunkIds;
 
     // v2.18：组合优先 —— 解析 + 互斥 + 失效校验（全部在入队之前，任何失败都不产生空任务）
     const px = await presetExpansion(body, ctx, 'explain');
     if (px.error) return bad(px.code || 400, px.error, px);
     let explainSel = toolSelectionOf(body, 'explain');
     if (explainSel.error) return bad(400, explainSel.error);
-    // 组合存在时：工具来自组合；viaAgent 也由组合决定（含流程图前置）
+    // 组合存在时：说明与流程图按组合内的工具选择，保留组合的 viaAgent 供旧客户端查看。
     let viaAgentEff = viaAgent;
     let presetMeta = null;
     let presetWarnings = [];
@@ -851,7 +899,7 @@ function createTriggerService(deps) {
     // MR 模式：key 用 MR 产物的 key（不是本地 clone 路径的 key，见 mrExpectKey 注释）
     let expectKey = storeKey(localRepo, localBase, localTarget);
     if (mr) expectKey = await mrExpectKey(mr, localBase, localTarget, key);
-    if (key && key !== expectKey) {
+    if (!expectKey || (key && key !== expectKey && !(mr && await keyIsOtherInstance(key, mr)))) {
       return bad(400, mr ? 'key 与本次比对的 MR 不匹配' : 'key 与本次比对的仓库/分支不匹配');
     }
     if (body.idem != null && String(body.idem).length > 128) return bad(400, '幂等键过长（≤128 字符）');
@@ -952,147 +1000,149 @@ function createTriggerService(deps) {
         ? `；多生成器择优 ×${n}（${picked.picked.map(e => e.label || e.name).join('、')}）+ 事实核查（每份候选一次核查）`
         : `；按勾选的生成器（${picked.picked.map(e => e.label || e.name).join('、')}）计价`;
     }
-    if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
-
-    // 同 key 不叠跑
-    // v2.22.7：MR 场景按「MR 身份」去重（key 会漂移）；用户口径：同类型重复触发 → 取消旧的跑新的
+    const expectsAgent = pickedExplain ? pickedExplain.some(e => e.kind === 'agent') : !!viaAgentEff;
     const mrIdentity = mr ? identity.mrIdentityOf(mr) : '';
-    const busyG = await activeJobOf(expectKey, 'generate', mrIdentity);
-    if (busyG) {
-      // MR 场景（或显式 replaceActive）：用户重复触发就是想按新配置重跑 → 取消旧的
-      if (!body.replaceActive && !mr) return { ok: true, activeJob: busyG };
-      await cancelAndWait(busyG.id, 12000);
-    }
+    return withKeyLock(submissionLocks, 'generate:' + (mrIdentity || expectKey), async () => {
+      const busyG = await activeJobOf(expectKey, 'generate', mrIdentity);
+      const run = await prepareReviewRun(body, busyG, mr, expectKey, files, est, 'explain', expectsAgent);
+      if (run.response) return run.response;
+      files = run.files;
+      hunkIds = run.hunkIds;
 
-    // 幂等键
-    const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
-    if (idemKey) {
-      const claim = await idem.claim('externalSeen', idemKey);
-      if (claim.dup) {
-        return {
-          ok: true, deduplicated: true,
-          jobId: (claim.seen && claim.seen.jobId) || '',
-          key: (claim.seen && claim.seen.key) || expectKey
-        };
+      // 幂等键
+      const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
+      if (idemKey) {
+        const claim = await idem.claim('externalSeen', idemKey);
+        if (claim.dup) {
+          return {
+            ok: true, deduplicated: true,
+            jobId: (claim.seen && claim.seen.jobId) || '',
+            key: (claim.seen && claim.seen.key) || expectKey
+          };
+        }
       }
-    }
 
-    // 归档上一版产物（reused 已在上方短路，不会走到这里）
-    await archiveCurrentVersion(expectKey);
+      // 归档上一版产物（reused 已在上方短路，不会走到这里）
+      await archiveCurrentVersion(expectKey);
 
-    // MR description 提炼「项目背景知识」+ 与 intent 合并（放在 reused/needConfirm/deduplicated
-    // 短路之后、构造 payload 之前：避免为待确认/复用/幂等命中白花一次 LLM 调用；
-    // 提炼失败/空 → background=''，降级为仅 intent）。
-    //
-    // v2.34.2「手动点生成 AI 说明 == webhook 触发」口径（只对齐 preset 与最终 intent 两个字段）：
-    //   · webhook 轮读「该 MR 所属实例当前的 autoReview.preset」并把 MR 描述提炼背景合进 intent；
-    //     手动轮由前端按同一实例预选组合、把同一段背景预填进 textarea，后端在此复用已落盘背景
-    //     并 strip 去重，两条链路最终 intent 一致。**不冻结历史快照**：实例配置以当前为准，
-    //     因为 webhook 下次触发也是读当前配置，同源才一致（产物不新增 autoReviewSnapshot 字段）。
-    //   · 「默认」不是「强制」：前端只预选（用户改下拉以用户为准），后端 preset 解析一字不改
-    //     （保留「不指定」的权利与 presetExpansion 里的互斥约束）。
-    //   · 不对齐字段：via / headSha / runId / paths / hunkIds / confirmCost / autoCritic /
-    //     flowchart / journey / skipDirs / skipNonCode / explain / onActions / mode ——
-    //     这些分别是「来源标记」「本次开关」「触发门槛」，本就应随触发方式不同而不同，
-    //     强行对齐会抹掉来源语义、剥夺用户本次的选择。
-    let mrBackground = '';
-    let backgroundFromDescription = false;
-    if (mr) {
-      // 非 webhook 轮（手动 /api/generate 的 via='api' 与重跑）复用 webhook 轮已落盘的
-      // store.mr.background：既省一次 LLM，又保证两轮用的是同一段提炼背景；
-      // webhook 轮仍重新 prepare（MR 描述可能已更新，由它负责刷新）。
-      // 找不到产物 / 读取失败 / 背景为空 → 静默回落到 prepare(mr.description)，绝不阻断。
-      let reusedBg = '';
-      if (via !== 'webhook') {
-        try {
-          const prevStore = await loadStore(expectKey);
-          reusedBg = (prevStore && prevStore.mr) ? String(prevStore.mr.background || '').trim() : '';
-        } catch (e) { reusedBg = ''; /* silent-ok: 取产物失败静默回落到重新提炼 */ }
+      // MR description 提炼「项目背景知识」+ 与 intent 合并（放在 reused/needConfirm/deduplicated
+      // 短路之后、构造 payload 之前：避免为待确认/复用/幂等命中白花一次 LLM 调用；
+      // 提炼失败/空 → background=''，降级为仅 intent）。
+      //
+      // v2.34.2「手动点生成 AI 说明 == webhook 触发」口径（只对齐 preset 与最终 intent 两个字段）：
+      //   · webhook 轮读「该 MR 所属实例当前的 autoReview.preset」并把 MR 描述提炼背景合进 intent；
+      //     手动轮由前端按同一实例预选组合、把同一段背景预填进 textarea，后端在此复用已落盘背景
+      //     并 strip 去重，两条链路最终 intent 一致。**不冻结历史快照**：实例配置以当前为准，
+      //     因为 webhook 下次触发也是读当前配置，同源才一致（产物不新增 autoReviewSnapshot 字段）。
+      //   · 「默认」不是「强制」：前端只预选（用户改下拉以用户为准），后端 preset 解析一字不改
+      //     （保留「不指定」的权利与 presetExpansion 里的互斥约束）。
+      //   · 不对齐字段：via / headSha / runId / paths / hunkIds / confirmCost / autoCritic /
+      //     flowchart / journey / skipDirs / skipNonCode / explain / onActions / mode ——
+      //     这些分别是「来源标记」「本次开关」「触发门槛」，本就应随触发方式不同而不同，
+      //     强行对齐会抹掉来源语义、剥夺用户本次的选择。
+      let mrBackground = '';
+      let backgroundFromDescription = false;
+      if (mr) {
+        // 非 webhook 轮（手动 /api/generate 的 via='api' 与重跑）复用 webhook 轮已落盘的
+        // store.mr.background：既省一次 LLM，又保证两轮用的是同一段提炼背景；
+        // webhook 轮仍重新 prepare（MR 描述可能已更新，由它负责刷新）。
+        // 找不到产物 / 读取失败 / 背景为空 → 静默回落到 prepare(mr.description)，绝不阻断。
+        let reusedBg = '';
+        if (via !== 'webhook') {
+          try {
+            const prevStore = await loadStore(expectKey);
+            reusedBg = (prevStore && prevStore.mr) ? String(prevStore.mr.background || '').trim() : '';
+          } catch (e) { reusedBg = ''; /* silent-ok: 取产物失败静默回落到重新提炼 */ }
+        }
+        if (reusedBg) {
+          mrBackground = reusedBg;
+          backgroundFromDescription = true;
+        } else {
+          const mrBg = await mrBgPreparer.prepare(mr.description);
+          mrBackground = mrBg.background;
+          backgroundFromDescription = mrBg.used;
+        }
+        // 去重接线：strip 必须作用在 intentPreparer.prepare **之前** —— prepare 会把原文提炼成
+        // 要点，前缀不再等于背景原文，之后再比对必然失配。最终仍由下方 payload 里的
+        // assembleBackground(mrBackground, intentPrep.intent) 合并一次。
+        intentPrep = await intentPreparer.prepare(
+          stripLeadingBackground(intentInput.raw, mrBackground), expectKey
+        );
       }
-      if (reusedBg) {
-        mrBackground = reusedBg;
-        backgroundFromDescription = true;
-      } else {
-        const mrBg = await mrBgPreparer.prepare(mr.description);
-        mrBackground = mrBg.background;
-        backgroundFromDescription = mrBg.used;
+      // 入队 payload 里的 mr 必须带实例标识：漏了会让产物算到旧 key 上（串台），
+      // 而这是**静默**的 —— 所以这里硬失败，绝不悄悄退化成旧串。
+      // 例外仅限「根本没装配实例存储」的内嵌/单测形态（此时不存在多实例，也就不存在串台）。
+      if (mr && !String(mr.instanceId || '') && instances) {
+        return bad(400, '这个 MR 没有所属的 GitLab 实例标识（instanceId），无法确定用哪套令牌，请重新导入后再试');
       }
-      // 去重接线：strip 必须作用在 intentPreparer.prepare **之前** —— prepare 会把原文提炼成
-      // 要点，前缀不再等于背景原文，之后再比对必然失配。最终仍由下方 payload 里的
-      // assembleBackground(mrBackground, intentPrep.intent) 合并一次。
-      intentPrep = await intentPreparer.prepare(
-        stripLeadingBackground(intentInput.raw, mrBackground), expectKey
-      );
-    }
-    // 入队 payload 里的 mr 必须带实例标识：漏了会让产物算到旧 key 上（串台），
-    // 而这是**静默**的 —— 所以这里硬失败，绝不悄悄退化成旧串。
-    // 例外仅限「根本没装配实例存储」的内嵌/单测形态（此时不存在多实例，也就不存在串台）。
-    if (mr && !String(mr.instanceId || '') && instances) {
-      return bad(400, '这个 MR 没有所属的 GitLab 实例标识（instanceId），无法确定用哪套令牌，请重新导入后再试');
-    }
-    const storeMr = mrStoreMeta(mr, mrBackground);
+      const storeMr = mrStoreMeta(mr, mrBackground);
 
-    // v2.27（规范 5.1）：任务不可变快照。headSha 是「来源版本」，runId 是「这次运行的身份」——
-    // 两者都进 payload：引擎落盘时盖章（sourceHeadSha）、写入时校验（runId 是否仍是当前有效 run）。
-    // 没给 headSha（本地仓库场景没有 MR 提交号）时用 target 的 sha 兜底，仍在平台可证范围内。
-    const headSha = String(body.headSha || (mr && mr.lastCommit) || targetSha || '');
-    const runId = String(body.runId || ts.makeRunId(via === 'webhook' ? 'wh' : 'ui'));
-    const payload = {
-      repo: localRepo, base: localBase, target: localTarget, key: expectKey, paths: paths || null, hunkIds: hunkIds || null,
-      runId, headSha, inputHunkIds: (hunkIds || []).slice(), triggerSource: via,
-      useKb: !!useKb, viaAgent: !!viaAgentEff, flowchart: !!(flowchart && viaAgentEff),
-      tools: explainIds ? { explain: explainIds } : null,
-      kbBranchMap, kbWarnings,
-      autoCritic: !!autoCritic,
-      journey: !!journey,
-      skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
-      intent: assembleBackground(mrBackground, intentPrep.intent),
-      intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
-      mrBackground,
-      baseSha, targetSha, mr,
-      // 产物身份 repo：MR 产物必须挂 gitlab-mr:<pid>!<iid>（运行期 repo 是本地 clone 路径，
-      // 引擎落盘时用这个字段，新建产物才不会把本地路径写成身份）。非 MR = null，口径不变。
-      storeRepo: mr ? mrRepoIdOf(mr) : null,
-      remaining: null,
-      via
-    };
-    // v2.19（T02）：会话复用只在**有组合时**才进 payload（老 payload 形状逐字不变）。
-    // 说明侧会把它透传给 agent（逐处调用与 genFlowchartsForFile 都读 payload.sessionReuse）。
-    if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
-    // v2.26（增量重生成 T4）：增量规划随 payload 下发，引擎要在进度与产物里如实记账。
-    // 只在真带规划时写，老 payload 形状一个字都不变。
-    if (body.incremental) payload.incremental = body.incremental;
-    // v2.22.6：把「这批生成器是从哪个组合展开的」记进 payload —— 进度文案要如实说明来源，
-    // 否则用户选了组合、日志却说「已勾选 N 个生成器」，看起来像平台自作主张加了主模型。
-    // 只在真有组合时写，老 payload 形状不变。
-    if (px.preset) payload.preset = px.preset;
-    const label = `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
-      `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
-      `${flowchart && viaAgentEff ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
-    const job = queue.enqueue('generate', payload, label);
+      // v2.27（规范 5.1）：任务不可变快照。headSha 是「来源版本」，runId 是「这次运行的身份」——
+      // 两者都进 payload：引擎落盘时盖章（sourceHeadSha）、写入时校验（runId 是否仍是当前有效 run）。
+      // 没给 headSha（本地仓库场景没有 MR 提交号）时用 target 的 sha 兜底，仍在平台可证范围内。
+      const headSha = String(body.headSha || (mr && mr.lastCommit) || targetSha || '');
+      const runId = String(body.runId || ts.makeRunId(via === 'webhook' ? 'wh' : 'ui'));
+      const wantFlowchart = !!flowchart && expectsAgent;
+      const payload = {
+        repo: localRepo, base: localBase, target: localTarget, key: expectKey, paths: paths || null, hunkIds: hunkIds || null,
+        ...(ctx?.historyRound || busyG ? { historyRound: ctx?.historyRound || ts.makeRunId('review') } : {}),
+        ...(ctx?.webhookEvent ? { webhookEvent: ctx.webhookEvent } : {}),
+        runId, headSha, inputHunkIds: (hunkIds || []).slice(), triggerSource: via,
+        useKb: !!useKb, viaAgent: !!viaAgentEff, flowchart: wantFlowchart,
+        tools: explainIds ? { explain: explainIds } : null,
+        kbBranchMap, kbWarnings,
+        autoCritic: !!autoCritic,
+        ...(body.missingOnly ? { missingOnly: true, expectedAgent: expectsAgent } : {}),
+        journey: !!journey,
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
+        intent: assembleBackground(mrBackground, intentPrep.intent),
+        intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
+        mrBackground,
+        baseSha, targetSha, mr,
+        // 产物身份 repo：MR 产物必须挂 gitlab-mr:<pid>!<iid>（运行期 repo 是本地 clone 路径，
+        // 引擎落盘时用这个字段，新建产物才不会把本地路径写成身份）。非 MR = null，口径不变。
+        storeRepo: mr ? mrRepoIdOf(mr) : null,
+        remaining: null,
+        via
+      };
+      // v2.19（T02）：会话复用只在**有组合时**才进 payload（老 payload 形状逐字不变）。
+      // 说明侧会把它透传给 agent（逐处调用与 genFlowchartsForFile 都读 payload.sessionReuse）。
+      if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
+      // v2.26（增量重生成 T4）：增量规划随 payload 下发，引擎要在进度与产物里如实记账。
+      // 只在真带规划时写，老 payload 形状一个字都不变。
+      if (body.incremental) payload.incremental = body.incremental;
+      // v2.22.6：把「这批生成器是从哪个组合展开的」记进 payload —— 进度文案要如实说明来源，
+      // 否则用户选了组合、日志却说「已勾选 N 个生成器」，看起来像平台自作主张加了主模型。
+      // 只在真有组合时写，老 payload 形状不变。
+      if (px.preset) payload.preset = px.preset;
+      const label = `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
+        `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
+        `${wantFlowchart ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
+      const job = queue.enqueue('generate', payload, label);
 
-    const runConfig = buildRunConfigSnapshot(payload, {
-      kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap,
-      mr: storeMr, backgroundFromDescription,
-      // v2.26（T4）：任务内并行度的三个数（全局/任务内/生效）——
-      // 读不到（老装配 / 单测注入的 llm 没这个方法）就不记，老快照字段逐字不变。
-      concurrency: (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null,
-      // v2.18：只记组合身份（id/name/scope），不存展开快照用于复现（用户决策 1）；
-      // 说明侧被截断时额外记 {total,used}，历史里能查到「当时只用了前 3 个」
-      preset: presetMeta, presetTruncated
+      const runConfig = buildRunConfigSnapshot(payload, {
+        kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap,
+        mr: storeMr, backgroundFromDescription,
+        // v2.26（T4）：任务内并行度的三个数（全局/任务内/生效）——
+        // 读不到（老装配 / 单测注入的 llm 没这个方法）就不记，老快照字段逐字不变。
+        concurrency: (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null,
+        // v2.18：只记组合身份（id/name/scope），不存展开快照用于复现（用户决策 1）；
+        // 说明侧被截断时额外记 {total,used}，历史里能查到「当时只用了前 3 个」
+        preset: presetMeta, presetTruncated
+      });
+      await appendRun(expectKey, {
+        jobId: job.id, runConfig, mr: storeMr, historyStartedAt: payload.historyStartedAt,
+        snapshot: ts.runSnapshot({ runId, inputHeadSha: headSha, inputHunkIds: hunkIds || [], triggerSource: via })
+      });
+
+      if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
+
+      // v2.18：warnings / preset 是可选字段 —— 无警示时不出现，老客户端无感
+      const out = { ok: true, jobId: job.id, key: expectKey };
+      if (presetWarnings.length) out.warnings = presetWarnings;
+      if (presetMeta) out.preset = presetMeta;
+      return out;
     });
-    await appendRun(expectKey, {
-      jobId: job.id, runConfig, mr: storeMr,
-      snapshot: ts.runSnapshot({ runId, inputHeadSha: headSha, inputHunkIds: hunkIds || [], triggerSource: via })
-    });
-
-    if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
-
-    // v2.18：warnings / preset 是可选字段 —— 无警示时不出现，老客户端无感
-    const out = { ok: true, jobId: job.id, key: expectKey };
-    if (presetWarnings.length) out.warnings = presetWarnings;
-    if (presetMeta) out.preset = presetMeta;
-    return out;
   }
 
   // =========================================================================
@@ -1100,10 +1150,14 @@ function createTriggerService(deps) {
   // =========================================================================
   async function triggerFindings(input, ctx) {
     const body = input || {};
+    if (body.missingOnly && (!Array.isArray(body.hunkIds) || !body.hunkIds.length)) {
+      return { ok: true, noTask: true, message: '当前范围没有待补的改动。' };
+    }
     const user = (ctx && ctx.user) || { username: 'local', displayName: '本地模式', role: 'owner' };
     const allowRepo = (ctx && typeof ctx.allowRepo === 'function') ? ctx.allowRepo : () => true;
     const via = (ctx && ctx.via) || 'ui';
-    const { repo, base, target, key, paths, hunkIds, useKb, confirmCost, mode, autoVerify } = body;
+    const { repo, base, target, key, paths, useKb, mode, autoVerify } = body;
+    let hunkIds = body.hunkIds;
 
     // v2.18：组合优先 —— 解析 + 互斥 + 失效校验（入队之前；PRESET_STALE 不产生空任务）
     const px = await presetExpansion(body, ctx, 'check');
@@ -1145,7 +1199,7 @@ function createTriggerService(deps) {
     // MR 模式：key 用 MR 产物的 key（与 triggerExplain 同口径，见 mrExpectKey 注释）
     let expectKey = storeKey(localRepo, localBase, localTarget);
     if (mr) expectKey = await mrExpectKey(mr, localBase, localTarget, key);
-    if (key && key !== expectKey) {
+    if (!expectKey || (key && key !== expectKey && !(mr && await keyIsOtherInstance(key, mr)))) {
       return bad(400, mr ? 'key 与本次比对的 MR 不匹配' : 'key 与本次比对的仓库/分支不匹配');
     }
     if (body.idem != null && String(body.idem).length > 128) return bad(400, '幂等键过长（≤128 字符）');
@@ -1252,124 +1306,131 @@ function createTriggerService(deps) {
     if (checkIds) {
       est.priceNote += `；按勾选的 ${checkIds.length} 个工具计价（模型 ×${models.length}${agentRunners.length ? '、本地 agent ×' + agentRunners.length : ''}）`;
     }
-    if (est.confirmNeeded && !confirmCost) return { ok: true, needConfirm: true, estimate: est };
-
-    // v2.22.7：同 generate，MR 场景按 MR 身份去重；同类型重复触发 → 取消旧的跑新的
     const mrIdentityF = mr ? identity.mrIdentityOf(mr) : '';
-    const busyF = await activeJobOf(expectKey, 'findings', mrIdentityF);
-    if (busyF) {
-      if (!body.replaceActive && !mr) return { ok: true, activeJob: busyF };
-      await cancelAndWait(busyF.id, 12000);
-    }
+    return withKeyLock(submissionLocks, 'findings:' + (mrIdentityF || expectKey), async () => {
+      const busyF = await activeJobOf(expectKey, 'findings', mrIdentityF);
+      const run = await prepareReviewRun(body, busyF, mr, expectKey, files, est, 'findings');
+      if (run.response) return run.response;
+      files = run.files;
+      hunkIds = run.hunkIds;
 
-    const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
-    if (idemKey) {
-      const claim = await idem.claim('externalSeen', idemKey);
-      if (claim.dup) {
-        return {
-          ok: true, deduplicated: true,
-          jobId: (claim.seen && claim.seen.jobId) || '',
-          key: (claim.seen && claim.seen.key) || expectKey
-        };
+      const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
+      if (idemKey) {
+        const claim = await idem.claim('externalSeen', idemKey);
+        if (claim.dup) {
+          return {
+            ok: true, deduplicated: true,
+            jobId: (claim.seen && claim.seen.jobId) || '',
+            key: (claim.seen && claim.seen.key) || expectKey
+          };
+        }
       }
-    }
 
-    await archiveCurrentVersion(expectKey);
+      await archiveCurrentVersion(expectKey);
 
-    const baseSha = revResolve(localRepo, localBase);
-    const targetSha = revResolve(localRepo, localTarget);
+      const baseSha = revResolve(localRepo, localBase);
+      const targetSha = revResolve(localRepo, localTarget);
 
-    // MR description 提炼「项目背景知识」+ 与 intent 合并（同 triggerExplain：短路后、payload 前）。
-    // 口径与说明侧完全一致（只对齐 preset 与最终 intent；不对齐 via/headSha/runId/paths/
-    // hunkIds/confirmCost/autoCritic/flowchart/journey/skipDirs/skipNonCode/explain/onActions/mode
-    // 这些「来源标记 / 本次开关 / 触发门槛」），完整注释见上方 triggerExplain 的背景块。
-    let mrBackground = '';
-    let backgroundFromDescription = false;
-    if (mr) {
-      // 非 webhook 轮复用 webhook 轮已落盘的 store.mr.background（省一次 LLM、两轮同源）；
-      // webhook 轮重新 prepare 以刷新 MR 描述变更。读不到/为空/异常 → 静默回落，绝不阻断。
-      let reusedBg = '';
-      if (via !== 'webhook') {
-        try {
-          const prevStore = await loadStore(expectKey);
-          reusedBg = (prevStore && prevStore.mr) ? String(prevStore.mr.background || '').trim() : '';
-        } catch (e) { reusedBg = ''; /* silent-ok: 取产物失败静默回落到重新提炼 */ }
+      // MR description 提炼「项目背景知识」+ 与 intent 合并（同 triggerExplain：短路后、payload 前）。
+      // 口径与说明侧完全一致（只对齐 preset 与最终 intent；不对齐 via/headSha/runId/paths/
+      // hunkIds/confirmCost/autoCritic/flowchart/journey/skipDirs/skipNonCode/explain/onActions/mode
+      // 这些「来源标记 / 本次开关 / 触发门槛」），完整注释见上方 triggerExplain 的背景块。
+      let mrBackground = '';
+      let backgroundFromDescription = false;
+      if (mr) {
+        // 非 webhook 轮复用 webhook 轮已落盘的 store.mr.background（省一次 LLM、两轮同源）；
+        // webhook 轮重新 prepare 以刷新 MR 描述变更。读不到/为空/异常 → 静默回落，绝不阻断。
+        let reusedBg = '';
+        if (via !== 'webhook') {
+          try {
+            const prevStore = await loadStore(expectKey);
+            reusedBg = (prevStore && prevStore.mr) ? String(prevStore.mr.background || '').trim() : '';
+          } catch (e) { reusedBg = ''; /* silent-ok: 取产物失败静默回落到重新提炼 */ }
+        }
+        if (reusedBg) {
+          mrBackground = reusedBg;
+          backgroundFromDescription = true;
+        } else {
+          const mrBg = await mrBgPreparer.prepare(mr.description);
+          mrBackground = mrBg.background;
+          backgroundFromDescription = mrBg.used;
+        }
+        // strip 在 prepare 之前（prepare 会把原文提炼成要点，之后再比对必然失配）；
+        // 最终由下方 payload 的 assembleBackground(mrBackground, intentPrep.intent) 合并一次。
+        intentPrep = await intentPreparer.prepare(
+          stripLeadingBackground(intentInput.raw, mrBackground), expectKey
+        );
       }
-      if (reusedBg) {
-        mrBackground = reusedBg;
-        backgroundFromDescription = true;
-      } else {
-        const mrBg = await mrBgPreparer.prepare(mr.description);
-        mrBackground = mrBg.background;
-        backgroundFromDescription = mrBg.used;
+      if (mr && !String(mr.instanceId || '') && instances) {
+        return bad(400, '这个 MR 没有所属的 GitLab 实例标识（instanceId），无法确定用哪套令牌，请重新导入后再试');
       }
-      // strip 在 prepare 之前（prepare 会把原文提炼成要点，之后再比对必然失配）；
-      // 最终由下方 payload 的 assembleBackground(mrBackground, intentPrep.intent) 合并一次。
-      intentPrep = await intentPreparer.prepare(
-        stripLeadingBackground(intentInput.raw, mrBackground), expectKey
-      );
-    }
-    if (mr && !String(mr.instanceId || '') && instances) {
-      return bad(400, '这个 MR 没有所属的 GitLab 实例标识（instanceId），无法确定用哪套令牌，请重新导入后再试');
-    }
-    const storeMr = mrStoreMeta(mr, mrBackground);
+      const storeMr = mrStoreMeta(mr, mrBackground);
 
-    // v2.27（规范 5.1）：同说明侧的任务快照（检查侧单独一个 runId，互不作废写入）
-    const headSha = String(body.headSha || (mr && mr.lastCommit) || targetSha || '');
-    const runId = String(body.runId || ts.makeRunId(via === 'webhook' ? 'whf' : 'uif'));
-    const payload = {
-      repo: localRepo || null, base: localBase, target: localTarget, key: expectKey,
-      runId, headSha, inputHunkIds: (hunkIds || []).slice(), triggerSource: via,
-      paths: paths || null, useKb: !!useKb,
-      mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
-      tools: checkIds ? { check: checkIds } : null,
-      autoVerify: !!autoVerify,
-      kbBranchMap, kbWarnings,
-      skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
-      intent: assembleBackground(mrBackground, intentPrep.intent),
-      intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
-      mrBackground,
-      baseSha, targetSha,
-      // 产物身份 repo（与 triggerExplain 同口径，见那里的注释）
-      storeRepo: mr ? mrRepoIdOf(mr) : null,
-      remaining: null,
-      via
-    };
-    // v2.18：仲裁开关只在**有组合时**才进 payload（保持老 payload 形状逐字不变）。
-    // detector 的判定：payload.arbitrator 存在 → 组合说了算；不存在 → 读全局 settings（老行为）。
-    if (presetArbitrator !== null) payload.arbitrator = presetArbitrator;
-    // v2.26（T2）：增量时只检查这一批改动；不传就是全量（老 payload 形状因此逐字不变）
-    if (hunkIds && hunkIds.length) payload.hunkIds = hunkIds;
-    // v2.19（T02）：仲裁者（工具 id）与会话复用同样是组合属性，一起透传。
-    if (presetArbitratorTool !== null) payload.arbitratorTool = presetArbitratorTool;
-    if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
-    // v2.26（增量重生成 T4）：与说明侧同一份增量规划（谁重跑、为什么）
-    if (body.incremental) payload.incremental = body.incremental;
-    const label = `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
-      (checkIds
-        ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
-        : (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : '')));
-    const job = queue.enqueue('findings', payload, label);
+      // v2.27（规范 5.1）：同说明侧的任务快照（检查侧单独一个 runId，互不作废写入）
+      const headSha = String(body.headSha || (mr && mr.lastCommit) || targetSha || '');
+      const runId = String(body.runId || ts.makeRunId(via === 'webhook' ? 'whf' : 'uif'));
+      const payload = {
+        repo: localRepo || null, base: localBase, target: localTarget, key: expectKey,
+        ...(ctx?.historyRound || busyF ? { historyRound: ctx?.historyRound || ts.makeRunId('review') } : {}),
+        ...(ctx?.webhookEvent ? { webhookEvent: ctx.webhookEvent } : {}),
+        runId, headSha, inputHunkIds: (hunkIds || []).slice(), triggerSource: via,
+        paths: paths || null, useKb: !!useKb,
+        mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
+        ...(agentRunners.length ? { expectedAgent: true } : {}),
+        tools: checkIds ? { check: checkIds } : null,
+        autoVerify: !!autoVerify,
+        kbBranchMap, kbWarnings,
+        skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
+        intent: assembleBackground(mrBackground, intentPrep.intent),
+        intentRaw: intentPrep.intentRaw, intentFile: intentPrep.intentFile,
+        mrBackground,
+        baseSha, targetSha,
+        // 产物身份 repo（与 triggerExplain 同口径，见那里的注释）
+        storeRepo: mr ? mrRepoIdOf(mr) : null,
+        remaining: null,
+        via
+      };
+      // v2.18：仲裁开关只在**有组合时**才进 payload（保持老 payload 形状逐字不变）。
+      // detector 的判定：payload.arbitrator 存在 → 组合说了算；不存在 → 读全局 settings（老行为）。
+      if (px.preset) { payload.sourcePresetId = px.preset.id; payload.preset = presetMeta; }
+      if (presetArbitrator !== null) payload.arbitrator = presetArbitrator;
+      // v2.26（T2）：增量时只检查这一批改动；不传就是全量（老 payload 形状因此逐字不变）
+      if (hunkIds && hunkIds.length) payload.hunkIds = hunkIds;
+      if (body.missingOnly) {
+        payload.missingOnly = true;
+        if (body.failedPaths?.length) payload.jobFailure = { paths: body.failedPaths, hunkIds: body.failedHunkIds, at: body.failureAt };
+      }
+      // v2.19（T02）：仲裁者（工具 id）与会话复用同样是组合属性，一起透传。
+      if (presetArbitratorTool !== null) payload.arbitratorTool = presetArbitratorTool;
+      if (presetSessionReuse !== null) payload.sessionReuse = presetSessionReuse;
+      // v2.26（增量重生成 T4）：与说明侧同一份增量规划（谁重跑、为什么）
+      if (body.incremental) payload.incremental = body.incremental;
+      const label = `AI 评审发现：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
+        (checkIds
+          ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
+          : (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : '')));
+      const job = queue.enqueue('findings', payload, label);
 
-    const runConfig = buildRunConfigSnapshot(payload, {
-      kind: 'findings', by: actorOf(user), via,
-      pickedCheck, models: checkIds ? null : models, agentRunners: checkIds ? null : agentRunners,
-      intentInput, kbBranchMap,
-      mr: storeMr, backgroundFromDescription,
-      concurrency: (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null,
-      preset: presetMeta
+      const runConfig = buildRunConfigSnapshot(payload, {
+        kind: 'findings', by: actorOf(user), via,
+        pickedCheck, models: checkIds ? null : models, agentRunners: checkIds ? null : agentRunners,
+        intentInput, kbBranchMap,
+        mr: storeMr, backgroundFromDescription,
+        concurrency: (llm && typeof llm.resolveIntra === 'function') ? llm.resolveIntra() : null,
+        preset: presetMeta
+      });
+      await appendRun(expectKey, {
+        jobId: job.id, runConfig, mr: storeMr, historyStartedAt: payload.historyStartedAt,
+        snapshot: ts.runSnapshot({ runId, inputHeadSha: headSha, inputHunkIds: hunkIds || [], triggerSource: via })
+      });
+
+      if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
+
+      // v2.18：可选字段，无组合/无警示时不出现（老客户端无感）
+      const out = { ok: true, jobId: job.id, key: expectKey };
+      if (presetMeta) out.preset = presetMeta;
+      return out;
     });
-    await appendRun(expectKey, {
-      jobId: job.id, runConfig, mr: storeMr,
-      snapshot: ts.runSnapshot({ runId, inputHeadSha: headSha, inputHunkIds: hunkIds || [], triggerSource: via })
-    });
-
-    if (idemKey) await idem.markDone('externalSeen', idemKey, { jobId: job.id, key: expectKey });
-
-    // v2.18：可选字段，无组合/无警示时不出现（老客户端无感）
-    const out = { ok: true, jobId: job.id, key: expectKey };
-    if (presetMeta) out.preset = presetMeta;
-    return out;
   }
 
   /**
@@ -1398,17 +1459,29 @@ function createTriggerService(deps) {
   //     例如用户眼前那份是 storeKey('gitlab-mr:1!1','feature/drop-logger','main')，
   //     按 localBase/localTarget 硬算却得到 'main'/'feature/drop-logger' 的 key，方向相反）；
   //  · 确实没有已有产物 → 才按 MR 标识 + 真实分支新建。
+  async function keyIsOtherInstance(key, mr) {
+    if (!/^[0-9a-f]{16}$/.test(String(key))) return false;
+    const store = await loadStore(key);
+    const origin = identity.historyIdentity(store?.mr, store?.repo);
+    const target = identity.historyIdentity(mr);
+    return !!(origin?.instanceId && target?.instanceId && origin.instanceId !== target.instanceId);
+  }
   async function mrExpectKey(mr, localBase, localTarget, frontKey) {
     const want = String(frontKey || '').trim();
-    if (want) {
+    if (/^[0-9a-f]{16}$/.test(want)) {
       const st = await loadStore(want);
       const sm = (st && st.mr) || null;
-      if (sm && String(sm.projectId) === String(mr.projectId) && String(sm.iid) === String(mr.iid)) return want;
+      const owner = identity.historyIdentity(sm, st?.repo);
+      const requested = identity.historyIdentity(mr);
+      if (sm && owner && requested && owner.projectId === requested.projectId && owner.iid === requested.iid &&
+          (instances ? !!owner.instanceId && owner.instanceId === requested.instanceId
+            : (!owner.instanceId || !requested.instanceId || owner.instanceId === requested.instanceId))) return want;
     }
     const repoId = mrRepoIdOf(mr);
     const found = await mrStoreLocator.findMrEntry(repoId, localBase, localTarget);
     if (found && found.key) return found.key;
-    return storeKey(repoId, localBase, localTarget);
+    const fallback = storeKey(repoId, localBase, localTarget);
+    return await keyIsOtherInstance(fallback, mr) ? null : fallback;
   }
 
   // =========================================================================
@@ -1465,11 +1538,10 @@ function createTriggerService(deps) {
     if (!projectId || iid == null) return bad(400, 'mr 需要 projectId 与 iid');
     if (!gitlab) return bad(502, 'GitLab 集成不可用');
     // v2.23：先解析「这个 MR 属于哪个 GitLab 实例」，再拿**那个实例**的 client。
-    // 规则与 webhook 同口径（绝不猜）：显式给了 instanceId 就必须存在；没给则
-    //   0 个启用实例 → NO_INSTANCE(502) / 恰好 1 个 → 用它 / ≥2 个 → INSTANCE_REQUIRED(400)。
-    // 这也是「入队 payload 里的 mr 一定带 instanceId」的唯一来源。
+    // 任务只接受明确归属；未归属产物留待预览认领或重新导入。
     let gl = gitlab;
-    let instanceId = String((mrInput && mrInput.instanceId) || '');
+    let instanceId = String((mrInput && mrInput.instanceId) || '').trim();
+    if (instances && !instanceId) return bad(400, 'MR 尚未确认实例归属，请预览认领或在明确实例下重新导入');
     let instanceRec = null;
     if (typeof gitlab.resolveForRequest === 'function') {
       const resolved = await gitlab.resolveForRequest(instanceId);
@@ -1486,6 +1558,7 @@ function createTriggerService(deps) {
       const { mr } = await gl.getMRDiff(projectId, iid);
       // 实例身份由「解析结果」注入，绝不从请求体/事件体反推
       if (instanceId) mr.instanceId = instanceId;
+      if (instanceRec) Object.assign(mr, identity.displayInstance(instanceRec));
       const sourceProjectId = mr.sourceProjectId || mr.projectId;
       let gitUrl = '';
       if (typeof gl.getProject === 'function') {
@@ -1508,7 +1581,7 @@ function createTriggerService(deps) {
       // 同一项目（同一 targetDir）的并发 MR 冷启动会同时读到 dirState=='missing' 并都去 clone，
       // 后到者 502。整段「判断 → clone/fetch → 补分支」放进目录级锁里：后到者排队等先到者完成，
       // 再重新 dirState 判断（此时已是 repo，走 fetch）。
-      return await withDirLock(targetDir, async () => {
+      return await withKeyLock(dirLocks, path.resolve(targetDir), async () => {
         const st = dirState(targetDir);
         if (st === 'file' || st === 'nonempty') {
           return bad(409, `本地已有同名非空目录（${targetDir}），不会覆盖；请清理或改用它`);
@@ -1764,7 +1837,7 @@ function createTriggerService(deps) {
     // ③ MR 身份串（生成口径，唯一真源在 gitlab/identity.js）。
     // 暴露而不是在 http/api.js 再写一套：两条链路各写一份必然漂移，
     // 一旦漂移就是「旅程写进另一份产物」（现象：任务显示完成，抽屉里还是空的）。
-    resolveMrRepo, mrExpectKey, mrRepoIdOf
+    resolveMrRepo, mrExpectKey, keyIsOtherInstance, mrRepoIdOf
   };
 }
 

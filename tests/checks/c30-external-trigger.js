@@ -613,13 +613,18 @@ const repos = [];
     // K. 任务可见性（API 触发 vs 前端触发无区别）
     // =====================================================================
     const k1 = await call(port, 'GET', '/api/jobs?key=' + a1Key, undefined, COOKIE(cookies.viewer));
+    const k1Own = await call(port, 'GET', '/api/jobs?key=' + a1Key, undefined, COOKIE(cookies.owner));
+    const sharedJob = k1.json?.jobs?.find(j => j.id === a1.json.jobId);
+    const ownedJob = k1Own.json?.jobs?.find(j => j.id === a1.json.jobId);
     await R.checkAsync('K1 API 触发的任务 → 出现在现有任务列表（与前端触发无区别）',
-      k1.status === 200 && k1.json && Array.isArray(k1.json.jobs) && k1.json.jobs.length > 0,
+      k1.status === 200 && k1Own.status === 200 && sharedJob && ownedJob &&
+        sharedJob.progressReadable === false && sharedJob.progress.length === 0 && sharedJob.cancelable === false &&
+        ownedJob.progressReadable === true,
       'status=' + k1.status + ' ' + bodyText(k1).slice(0, 200));
 
     const a1Job = readJob(inst, a1.json.jobId);
     await R.checkAsync('K2 触发来源可追溯 → 任务 payload 带 via 标识（api）',
-      a1Job && a1Job.payload && a1Job.payload.via === 'api',
+      a1Job && a1Job.payload && a1Job.payload.via === 'api' && a1Job.payload.jobOwner === 'ext_owner',
       'via=' + JSON.stringify(a1Job && a1Job.payload && a1Job.payload.via));
 
     // =====================================================================

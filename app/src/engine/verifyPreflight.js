@@ -17,7 +17,7 @@
 
 // 结论档位：给 UI 直接用的四种显示态
 const CAP = {
-  EVIDENCE: 'evidence',        // 可取证：agent 可用
+  CONNECTED: 'connected',      // 桥接连通；实际认证及取证由执行记录确认
   DEGRADED: 'degraded',        // 会降级：配置要 agent，但 agent 不可用
   LOGIC_ONLY: 'logic_only',    // 仅逻辑审阅：配置就是模型
   UNKNOWN: 'unknown'           // 未探测 / 探测失败
@@ -30,7 +30,6 @@ const CAP = {
  *   input.configuredType   配置里的复核方类型：'agent' | 'model'
  *   input.probe            agent 探测结果：{ ok:boolean, error?:string, agent?:string, model?:string } | null
  *                          null = 还没探测（不要当成"不可用"，那是另一种误导）
- *   input.hasTools         该路径是否具备只读工具能力（由调用方按实测给出）
  * @returns {{capability, title, detail, canCollectEvidence, probeError}}
  */
 function describeCapability(input) {
@@ -40,16 +39,18 @@ function describeCapability(input) {
   const probeOk = !!(probe && probe.ok);
   const probeErr = probe && probe.error ? String(probe.error).slice(0, 300) : '';
 
-  // 配置要 agent 且探测成功 → 可取证
+  if (configured === 'agent' && probeOk && probe.cliAvailable === false) {
+    return { capability: CAP.DEGRADED, canCollectEvidence: false, probeError: '', title: '未找到复核客户端',
+      detail: '桥接已连通，但未找到 ' + (probe.agent || '所选 CLI') + '。请检查客户端安装或可执行文件路径。' };
+  }
   if (configured === 'agent' && probeOk) {
-    const who = probe && probe.agent ? String(probe.agent) : '';
+    const who = probe.agent || 'Agent';
+    const cli = probe.cliAvailable ? '已找到 CLI' : 'CLI 状态未知';
     return {
-      capability: CAP.EVIDENCE,
-      canCollectEvidence: true,
-      probeError: '',
-      title: '复核可取证',
-      detail: '本地 agent 可用' + (who ? '（' + who + '）' : '') +
-        '：能读取仓库、执行只读检索，反例与复现证据都是真实取证结果。'
+      capability: CAP.CONNECTED, canCollectEvidence: false, probeError: '',
+      title: '桥接已连通',
+      detail: who + ' · ' + cli + ' · ' + (probe.repoResolved ? '仓库路径已解析' : '仓库路径未确认') +
+        '。登录状态及本次取证结果以复核执行记录为准。'
     };
   }
 

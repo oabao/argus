@@ -19,7 +19,7 @@ http://<平台地址>/api/webhook/gitlab?project=<项目ID>&token=<webhookSecret
 | `skipDirs` | 逗号/空格分隔的仓库根相对路径前缀；可写多级（`vendor/lib`），也可写完整文件路径精确排单个文件（`CLAUDE.md`、`src/legacy.js`） | 不过滤 |
 | `skipNonCode` | `1/true/yes/on` → 跳过 .md/.txt/.rst/.pdf/图片/音视频/压缩包/字体/jar/so/dll 等 | 不跳过 |
 | `autoCritic` | `1/true/yes/on` → 说明跑完自动审稿，判「建议改进」的按意见重写 | 不审稿 |
-| `flowchart` | `1/true/yes/on` → 生成 HTML 流程图（**还要求评审组合开了 viaAgent 且本机 agent 可用**） | 不生成 |
+| `flowchart` | `1/true/yes/on` → 生成 HTML 流程图（**要求组合选中可用的本地 Agent；流程图由选中的第一条 Agent 生成**） | 不生成 |
 | `journey` | `1/true/yes/on` → 说明跑完自动接「代码走读旅程」 | 不生成 |
 | `project` | GitLab 项目 ID（数字） | 不限定（与现行为一致） |
 | `token` | 与 `gitlab.webhookSecret` 相同的值 | 回落 `x-gitlab-token` 头 |
@@ -34,12 +34,12 @@ http://<平台地址>/api/webhook/gitlab?project=<项目ID>&token=<webhookSecret
 | W4 | 写 `journey=1`，说明任务跑完自动接走读旅程 | generate payload 的 journey 为真 |
 | W5 | 写 `flowchart=1` 但组合没开 agent 深读时，**不能假装生成了**，要写明原因 | 返回/评论里有「未生成流程图」+ 原因 |
 | W6 | 参数拼错（如 `skipNonCode=yesplease`、`skipDirs=../etc`）时按**没填**处理，不能变成「跳过一切」或路径逃逸 | 非法项被丢弃 |
-| W7 | token 可以写在 URL 上（配置阶段方便），也可以继续用 Secret Token 头 | 两种都验得过 |
+| W7 | 使用 Secret Token 头；无此头时兼容旧 URL token | 正确的头优先，缺凭据返回 401 |
 | W8 | 带了 `project=123` 时，其他项目的 MR 事件被拒 | 不匹配 → 拒绝，不跑任务 |
 | W9 | 不写任何参数时，行为与现在**完全一致** | 老 URL 原样可用 |
 | W10 | 平台设置里**没有**新增这些全局开关（不能出现「设置里改了影响所有仓库」） | settings 接口无这些字段 |
 | W11 | 参数过于夸张（500 个目录、单目录 5000 字）时被截断而不是拖垮服务 | 上限生效且返回说明 |
-| W12 | 面板里能直接生成带参数的 URL，并提示「配好把 token 从 URL 删掉」 | 生成器存在且文案齐全 |
+| W12 | 面板里能直接生成带参数的 URL，并指引填写 Secret Token | URL 无 secret 或占位 token |
 
 ## 形态矩阵
 

@@ -55,10 +55,16 @@ function makeRepo() {
 
 // 假 agent：/explain 按 payload.kind 分流。hunk → 返回带 HUNK_ID 的说明；
 // flowchart → 返回严格 JSON（每个 hunkId 一条），这样才走得到 renderFlowchartHtml。
-function fakeAgent(calls) {
+function fakeAgent(calls, records) {
   return {
-    agentToolEntries: () => [{ id: 'main-agent', kind: 'agent', main: true, label: '本地 agent（主）', cfg: { enabled: true } }],
-    agentExplain: async (p) => {
+    agentConfig: () => ({ enabled: false }),
+    agentToolEntries: () => ['main-agent', 'a_second'].map(id => ({ id, kind: 'agent', label: id, cfg: { id, enabled: true } })),
+    agentExplain: async (p, cfg) => {
+      records.push({ kind: p.kind, id: cfg && cfg.id, dir: p.repoPath });
+      if (p.kind === 'flowchart' && cfg && cfg.id === 'a_second' && !p.question.includes('上一次输出')) {
+        return { answer: '{}', agent: cfg.id };
+      }
+      if (p.kind === 'journey') return { answer: '{}', agent: cfg.id };
       calls.push(p.kind);
       if (p.kind === 'flowchart') {
         const ids = (String(p.diffText || '').match(/\[HUNK_ID\]\s*(\S+)/g) || [])
@@ -79,7 +85,7 @@ function fakeAgent(calls) {
       const body = ids.map(id => `**${id}**\n**改动逻辑**：加了缓存。\n**为什么这样改**：省重复计算。\n**影响面**：a 的调用方。\n**风险点**：缓存不失效。`).join('\n\n');
       return { answer: body, agent: 'fake-agent', ms: 5 };
     },
-    agentExplainWith: async (cfg, p) => fakeAgent(calls).agentExplain(p),
+    agentExplainWith: async (cfg, p) => fakeAgent(calls, records).agentExplain(p, cfg),
     agentStatus: () => ({ enabled: true }),
     reviewAgentsInUse: () => [],
     mainRunner: () => ({ id: 'main-agent', label: '本地 agent（主）', cfg: { enabled: true } }),
@@ -104,7 +110,7 @@ function fakeLlm(calls) {
   return {
     modelToolEntries: () => entries,
     llmChat: chat,
-    llmChatWith: () => chat(),
+    llmChatWith: (cfg, msgs) => chat(msgs),
     loadSettings: () => ({}),
     resolveConcurrency: () => ({ model: 1, agent: 1, score: 1 }),
     resolveLLM: () => ({ model: 'fake-model' }),
@@ -115,23 +121,32 @@ function fakeLlm(calls) {
 (async () => {
   R.begin();
   const repo = makeRepo();
+  const tempDirs = [repo];
+  const repoGit = (...args) => execFileSync('git', args, { cwd: repo });
   const { createExplainer } = require(path.join(APP, 'src/engine/explainer.js'));
   const { LocalFsArtifactStore } = require(path.join(APP, 'src/storage/artifactStore.js'));
 
   try {
     // 一次说明任务：payload 形态与 trigger 产出的完全一致
-    async function runOne(tag, payloadExtra) {
+    async function runOne(tag, payloadExtra, failAgent = false) {
       const dataDir = tmpDir('data');
+      tempDirs.push(dataDir);
       const artifacts = new LocalFsArtifactStore(dataDir);
       const acalls = [];
       const lcalls = [];
-      const ex = createExplainer({
+      const records = [], queued = [];
+      const deps = {
         artifacts,
         llm: fakeLlm(lcalls),
-        agent: fakeAgent(acalls),
+        agent: fakeAgent(acalls, records),
         kb: { buildBlock: async () => ({ block: '', used: 0 }), docsFor: () => [] },
-        queue: { enqueue: () => ({ id: 'derived' }), on() { }, off() { } }
-      });
+        queue: { enqueue: (kind, payload) => { queued.push({ kind, payload }); return { id: 'derived' }; }, on() {}, off() {} }
+      };
+      if (failAgent) deps.agent.agentExplainWith = async (cfg, p) => {
+        records.push({ kind: p.kind, id: cfg.id });
+        throw new Error('CLI 认证失败');
+      };
+      const ex = createExplainer(deps);
       const key = artifacts.storeKey(repo, 'main', 'feature');
       const job = {
         id: 'job-' + tag,
@@ -148,7 +163,7 @@ function fakeLlm(calls) {
       const fcFiles = (() => {
         try { return fs.readdirSync(path.join(dataDir, 'flowcharts', key)); } catch (e) { return []; }
       })();
-      return { store, fcFiles, progress, job, artifacts, key, dataDir, acalls, lcalls };
+      return { store, fcFiles, progress, job, artifacts, key, dataDir, acalls, lcalls, deps, records, queued, ctx };
     }
 
     // ---------- F1：组合 = 模型 + agent（viaAgent=true）+ flowchart=1 → 必须有流程图 ----------
@@ -199,19 +214,92 @@ function fakeLlm(calls) {
       const r = await runOne('f6', { viaAgent: false, flowchart: false, tools: { explain: ['main-agent'] } });
       const meta = (r.store && r.store.meta) || {};
       await R.checkAsync('F6 agent 产出的说明，generator 必须是 local-agent（不能标成 model）',
-        meta.generator === 'local-agent', JSON.stringify({ generator: meta.generator, model: meta.model }));
+        meta.generator === 'local-agent' && r.acalls.includes('hunk') && r.lcalls.length === 0 &&
+        Object.values(r.store.hunks).every(h => h.via === 'agent'), JSON.stringify({ generator: meta.generator, model: meta.model }));
     }
 
-    // ---------- F5/F7：静态断言（判据三处必须同源，且都不再被 viaAgent 卡住） ----------
+    // ---------- 选定工具贯穿派生链路，兼容旧请求 ----------
     {
       const ex = fs.readFileSync(path.join(APP, 'src/engine/explainer.js'), 'utf8');
-      await R.checkAsync('F5 引擎画流程图的判据不再要求 payload.viaAgent',
-        /const fcAllowed = !!\(agentInGens \|\| viaAgent\)/.test(ex) && /payload\.flowchart && fcAllowed/.test(ex),
-        '引擎仍在用 payload.viaAgent 单独决定流程图');
-      const api = fs.readFileSync(path.join(APP, 'src/http/api.js'), 'utf8');
-      const fnBody = api.slice(api.indexOf('function presetHasAgentDeepRead'), api.indexOf('function presetHasAgentDeepRead') + 700);
-      await R.checkAsync('F5 webhook 入口的「能画流程图」判据不再要求 viaAgent',
-        /hit\.agents\.length/.test(fnBody) && !/hit\.viaAgent/.test(fnBody), fnBody.slice(0, 240));
+      const r = await runOne('selected', { viaAgent: false, flowchart: true, journey: true, tools: { explain: ['a_second'] } });
+      R.check('仅选第二条，说明、流程图首调与重试都收到第二个 cfg', r.fcFiles.length > 0 &&
+        r.records.filter(c => c.kind === 'flowchart').length >= 2 && r.records.some(c => c.kind === 'hunk') &&
+        r.records.every(c => c.id === 'a_second'));
+      const derived = r.queued.find(j => j.kind === 'journey');
+      R.check('旅程仅携带来源 ID', derived && derived.payload.sourceToolId === 'a_second' && !derived.payload.agentCfg);
+      repoGit('checkout', '-q', 'main');
+      await require('../../app/src/engine/journey').createJourney(r.deps).handler(derived, r.ctx);
+      const jc = r.records.filter(c => c.kind === 'journey');
+      R.check('默认关闭时派生旅程仍准备目标检出，实际调用第二条 Agent', jc.length > 0 &&
+        jc.every(c => c.id === 'a_second' && c.dir && c.dir !== repo));
+      const store = r.artifacts.loadReview(r.key);
+      store.meta.runConfig = { kind: 'findings', tools: { check: [{ id: 'main-agent' }] } };
+      r.artifacts.saveReview(r.key, store);
+      const seen = [];
+      r.deps.agent.aiAnswer = async (request, cfg) => {
+        seen.push(cfg && cfg.id);
+        return { via: 'agent', answer: '回答' };
+      };
+      const hunkId = Object.keys(store.hunks)[0];
+      const handler = require('../../app/src/http/api').createApi(r.deps).handleApi;
+      const call = async (url, body) => {
+        const res = { writeHead() {}, end() {} };
+        await handler({ method: 'POST', url, headers: {} }, res, url, { key: r.key, hunkId, ...body }, { role: 'owner' });
+        if (res._runlogRes.status !== 200) throw new Error(JSON.stringify(res._runlogRes));
+        return res._runlogRes.body;
+      };
+      const ask = (body = {}) => call('/api/ask', { question: '为什么', ...body });
+      await ask();
+      R.check('说明后再跑检查，追问仍由说明选择的第二条回答', seen.at(-1) === 'a_second');
+      store.findings[hunkId] = [{ findingsGenerators: ['main-agent'] }];
+      r.artifacts.saveReview(r.key, store);
+      await ask({ sourceKind: 'findings' });
+      R.check('同一处同时有说明与发现，引用发现采用检查侧选择', seen.at(-1) === 'main-agent');
+      await call('/api/sel-explain', { selId: 'selection', code: 'return a;', file: 'src/a.js' });
+      const withSelection = r.artifacts.loadReview(r.key);
+      withSelection.hunks[hunkId].explainGenerators = ['main-agent'];
+      r.artifacts.saveReview(r.key, withSelection);
+      await call('/api/sel-ask', { selId: 'selection', question: '谁调用？' });
+      R.check('划词后的追问保持原选区执行者', seen.slice(-2).every(id => id === 'a_second'));
+      const onlyFinding = structuredClone(store);
+      delete onlyFinding.hunks[hunkId];
+      onlyFinding.meta.generatedAt = '2026-01-01';
+      r.artifacts.saveReview(r.key, onlyFinding);
+      await ask();
+      R.check('目标只有发现，即使别处有说明也按检查侧选择', seen.at(-1) === 'main-agent');
+      delete store.meta.explainGenerators;
+      delete store.hunks[hunkId].explainGenerators;
+      r.artifacts.saveReview(r.key, store);
+      await ask();
+      R.check('旧说明无选择记录，追问使用旧默认', !seen.at(-1));
+      store.meta.explainGenerators = ['a_expired'];
+      r.artifacts.saveReview(r.key, store);
+      let why = '';
+      const before = seen.length;
+      try { await ask(); } catch (e) { why = e.message; }
+      R.check('追问显式 ID 失效时明确失败并且不改绑', why.includes('a_expired') && seen.length === before);
+      const fallback = await runOne('agent-failure', { tools: { explain: ['a_second'] }, viaAgent: false }, true);
+      const notes = Object.values(fallback.store.hunks);
+      R.check('单 Agent 失败退回模型，执行记录、报告和每处说明来源一致',
+        fallback.records.some(c => c.id === 'a_second' && c.kind === 'hunk') &&
+        fallback.lcalls.length > 0 && notes.length > 0 && notes.every(n => n.via === 'model') &&
+        fallback.store.meta.generator === 'model' && fallback.progress.some(s => s.includes('退回模型直连')));
+      const oldEntries = r.deps.agent.agentToolEntries;
+      r.deps.agent.agentToolEntries = () => oldEntries().filter(t => t.id !== 'a_second');
+      const beforeJourney = r.records.length;
+      let staleJourney = '';
+      try {
+        await require('../../app/src/engine/journey').createJourney(r.deps).handler(derived, r.ctx);
+      } catch (e) { staleJourney = e.message; }
+      R.check('派生旅程的来源被停用，报告其 ID 且不调用池里的另一条', staleJourney.includes('a_second') &&
+        r.records.length === beforeJourney);
+      r.deps.agent.agentToolEntries = oldEntries;
+      const legacy = await runOne('legacy', { tools: null, viaAgent: true, flowchart: true });
+      R.check('未选择工具的旧请求仍走旧默认', legacy.acalls.includes('hunk') && legacy.fcFiles.length > 0 &&
+        legacy.records.every(c => !c.id));
+      const modelOnly = await runOne('model-only', { tools: { explain: ['main-model'] }, viaAgent: true, flowchart: true });
+      R.check('仅选模型，旧 viaAgent 标志不触发流程图或 Agent 说明', !modelOnly.acalls.length &&
+        modelOnly.store.meta.generator === 'model' && !modelOnly.fcFiles.length);
       const page = fs.readFileSync(path.join(APP, 'public/app.js'), 'utf8');
       await R.checkAsync('F5 界面「含流程图」勾选框的可用判据同样只认 agent（三处同源）',
         /return !!\(p && presetAgents\(p\)\.length\);/.test(page),
@@ -224,6 +312,7 @@ function fakeLlm(calls) {
   } catch (e) {
     await R.checkAsync('用例未抛异常', false, (e && e.stack) || String(e));
   }
+  for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
   const fail = R.done();
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error('异常：', (e && e.stack) || e); process.exit(2); });

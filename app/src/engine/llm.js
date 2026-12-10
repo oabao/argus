@@ -63,7 +63,7 @@ engineTools.setPresets(PROVIDERS);
 //   ③ engine/tools.js 的指纹（modelFingerprint / agentFingerprint）**绝不能**掺进 timeoutMs
 //      或任何「只影响这一次怎么跑」的字段 —— 否则 m_xxx / a_xxx 全部重算，老组合同样全废。
 // ============================================================================
-const SCHEMA_VERSION = 2;                       // 迁移幂等标记（settings.schemaVersion）
+const SCHEMA_VERSION = 3;                       // 迁移幂等标记（settings.schemaVersion）
 const DEFAULT_MODEL_ID = 'main-model';          // 池里「默认模型」的固定 id
 const DEFAULT_AGENT_ID = 'main-agent';          // 池里「默认 Agent」的固定 id
 // 并发度默认值（model 上限 10：再高基本必被网关 429；agent 上限 4：桥接是单进程，再大只是排队）
@@ -227,6 +227,17 @@ function migrateSettings(s) {
   if (!Array.isArray(s.reviewAgents)) s.reviewAgents = [];
   if (Number(s.schemaVersion) >= SCHEMA_VERSION) return false;
 
+  if ((Number(s.schemaVersion) || 0) < 2) migrateLegacyPools(s);
+  // 旧版本仅在主条目读取时隐式指定这个端点。固化它一次，用户随后可以清空以跟随桥接。
+  const main = s.reviewAgents.find(a => a && a.id === DEFAULT_AGENT_ID);
+  if (main && !main.preset && ['claude', 'costrict'].includes(String(main.agent).toLowerCase())) {
+    main.preset = 'deepseek-anthropic';
+  }
+  s.schemaVersion = SCHEMA_VERSION;
+  return true;
+}
+
+function migrateLegacyPools(s) {
   // 1) 主模型 → reviewModels[] 里 id='main-model' 的一条（字段名原样搬，组合兼容靠 id 不变）
   if (s.apiKey || s.model || s.baseUrl) {
     if (!s.reviewModels.some(m => m && String(m.id || '') === DEFAULT_MODEL_ID)) {
@@ -278,9 +289,6 @@ function migrateSettings(s) {
   // 而且污染了本不该被改写的用户设置文件。
   // 正确位置：读侧兜底（见 settingsForRuntime / 判定侧的 repoKey 合并），
   // 「没配」= 走代码默认，「配了」= 以用户为准，全程不写盘。
-
-  s.schemaVersion = SCHEMA_VERSION;
-  return true;
 }
 
 // v2.15.28：运行日志注入点（server.js 装配时 setRunLog）；没装就静默不记，测试不受影响

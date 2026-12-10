@@ -233,10 +233,15 @@ function callOf(api) {
     assert.ok(dedup, '其中一个响应应标记 deduplicated');
   });
   await ok('webhook 幂等：完成后同一事件重发 → deduplicated，不再入队', async () => {
+    const writes = [];
     const gl = {
       configured: () => true, baseUrl: 'http://gl',
       verifyWebhook: (req, body) => ({ ok: true, event: body.ev }),
       idempotencyKey: ev => 'evt-' + ev.iid,
+      // 评论可能已经创建，只是响应缺了 ID。重投事件不能再写一次。
+      postMRNote: async () => { writes.push('note'); return {}; },
+      getMR: async () => ({ description: '' }),
+      updateMRDescription: async () => { writes.push('description'); throw Error('描述暂不可写'); },
       getMRDiff: async () => ({ mr: { projectId: 12, iid: 35, sourceBranch: 'src', targetBranch: 'tgt' }, diffText: DIFF_TEXT })
     };
     const meta = asyncMeta();
@@ -246,11 +251,19 @@ function callOf(api) {
     const r1 = await call('POST', '/api/webhook/gitlab', { ev });
     assert.strictEqual(r1.status, 200);
     assert.strictEqual(jobs.length, 1);
+    assert.strictEqual(r1.json().publication, 'pending');
+    assert.match(r1.json().comment.error, /未返回新评论 ID/);
+    assert.deepStrictEqual(writes, ['note', 'description']);
+    const accepted = structuredClone(await meta.get('webhookSeen', 'evt-35'));
+    assert.strictEqual(accepted.jobId, jobs[0].id);
+    assert.strictEqual(accepted.digest, r1.json().digest);
     const r2 = await call('POST', '/api/webhook/gitlab', { ev });
     assert.strictEqual(r2.status, 200);
     assert.strictEqual(r2.json().deduplicated, true, '重发应去重');
     assert.strictEqual(jobs.length, 1, '去重后不再入队');
+    assert.deepStrictEqual(writes, ['note', 'description'], '重投不能再次回写 GitLab');
     const rec = meta._store.get('webhookSeen').get('evt-35');
+    assert.deepStrictEqual(rec, accepted, '重投应保留原任务和待发布记录');
     assert.strictEqual(rec.state, 'done', '幂等记录应为 done 态');
   });
   await ok('webhook 幂等：执行失败清占位，同一事件重发可重试', async () => {

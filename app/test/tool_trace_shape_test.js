@@ -75,11 +75,15 @@ ok('T7 落库白名单放行 timeline / toolTrace / 六态 / 定级理由', () =
   }
 });
 
-ok('T8 时间线的 action 按「实际收到的 trace」判定可读性，不按调用前的声明', () => {
+ok('T8 时间线按返回来源判定复核方，只记录实际收到的工具轨迹', () => {
   const V = fs.readFileSync(path.join(APP, 'src/engine/verify.js'), 'utf8');
-  assert.ok(/actuallyTooled/.test(V), '缺少 actuallyTooled 判定');
-  assert.ok(/lastToolTrace && lastToolTrace\.length/.test(V) || /Array\.isArray\(lastToolTrace\)/.test(V),
-    '应以实际 trace 是否存在为准');
+  assert.match(V, /const via = raw && raw\.via;\s*const actuallyTooled = via === 'agent';/,
+    'actuallyTooled 应按复核方返回的 via 判定');
+  assert.match(V, /const viaTool = via == null \? keepEvidence : actuallyTooled;/,
+    '返回了 via 时应按实际来源决定能否记录工具轨迹');
+  assert.match(V, /if\s*\(viaTool && Array\.isArray\(raw && raw\.toolTrace\)\)\s*lastToolTrace = raw\.toolTrace;/,
+    '只有允许使用工具证据且收到 toolTrace 数组时才记录该数组');
+  assert.match(V, /toolTrace: lastToolTrace\b/, '时间线应写入实际收到的工具轨迹');
 });
 
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');

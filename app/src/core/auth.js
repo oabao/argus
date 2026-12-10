@@ -75,9 +75,10 @@ const ROUTE_PERMS = {
   'POST /api/kb/source/add': 'reviewer',
   'POST /api/kb/source/sync': 'reviewer',
   'POST /api/kb/source/delete': 'reviewer',
-  // GitLab 写操作：导入 MR 会触发 AI 评审（消耗配额）/ 打开 MR 需 developer；回写评论对外可见 → reviewer
-  'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'developer',
+  // 导入 MR 需 developer；viewer 打开 MR 只读缓存产物；回写评论对外可见 → reviewer
+  'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'viewer',
   'POST /api/gitlab/push': 'reviewer',
+  'POST /api/webhook/gitlab/review-done': 'admin',
   // v2.23 多 GitLab 实例面板：读实例列表/Webhook 地址 → viewer（只读访客能看见「接了哪几套」）；
   // 增删改 / 试连 / 重置 secret / 显示 secret 都会改变全站自动评审行为或吐出密钥 → developer；
   // 审计记录里是「谁在什么时候看过密钥」→ 只有 owner 能读（PRD 6.8）。
@@ -372,12 +373,12 @@ class Auth {
     return pick(this.cookieName) || (this.cookieName === LEGACY_COOKIE ? null : pick(LEGACY_COOKIE));
   }
 
-  userOf(req) {
+  userOf(req, options) {
     if (!this.enabled) return { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' };
     const token = this.tokenOf(req);
     if (!token) return null;
     const s = this.sessions.get(token);
-    if (!s || new Date(s.expiresAt) <= new Date()) { if (s) this._dropSession(token); return null; }
+    if (!s || new Date(s.expiresAt) <= new Date()) { if (s && !options?.readOnly) this._dropSession(token); return null; }
     const u = this._readUsers().find(x => x.id === s.userId);
     if (!u || u.disabled) return null;
     return this.sanitize(u);

@@ -161,7 +161,7 @@ function mockRes() {
       '/api/report/archive', '/api/reports/delete', '/api/kb/add', '/api/kb/delete',
       '/api/rules/save', '/api/rules/delete', '/api/settings', '/api/agent/status',
       '/api/site/init', '/api/fs/mkdir', '/api/repo/prepare', '/api/repo/fetch',
-      '/api/gitlab/import', '/api/gitlab/open', '/api/gitlab/push', '/api/job/cancel',
+      '/api/gitlab/import', '/api/gitlab/push', '/api/job/cancel',
       '/api/ask', '/api/explain', '/api/sel-explain', '/api/sel-ask', '/api/llm/test',
       '/api/users/create', '/api/users/update', '/api/users/delete'
     ];
@@ -173,6 +173,7 @@ function mockRes() {
     assert.strictEqual(ROUTE_PERMS['POST /api/diff'], 'developer');
     assert.strictEqual(ROUTE_PERMS['POST /api/agent/status'], 'developer');
     // 只读路由保持 viewer 不变（防顺手收紧影响正常浏览）
+    assert.strictEqual(routePerm('POST', '/api/gitlab/open'), 'viewer', '只读打开已导入的 MR');
     assert.strictEqual(routePerm('POST', '/api/files'), 'viewer');
     assert.strictEqual(routePerm('GET', '/api/code'), 'viewer');
   });

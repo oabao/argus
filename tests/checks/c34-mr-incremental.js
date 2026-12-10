@@ -187,6 +187,8 @@ function seedDone(artifacts, diffText, modelName) {
       await R.checkAsync('C2b 旧改动的说明原样保留（不覆盖已有内容）',
         after && after.hunks[seeded.ids[0]] && after.hunks[seeded.ids[0]].body === oldBody,
         'body=' + JSON.stringify(after && after.hunks[seeded.ids[0]] && after.hunks[seeded.ids[0]].body).slice(0, 120));
+      await R.checkAsync('C2c 只有说明、没有检查记录的未变改动仍待补检查',
+        after && seeded.ids.every(id => !after.findingStates?.[id]), JSON.stringify(after?.findingStates));
     }
 
     // ===================================================================
@@ -294,20 +296,39 @@ function seedDone(artifacts, diffText, modelName) {
     {
       const env = buildEnv(DIFF_V2, REPO_DIR);
       const seeded = seedDone(env.artifacts, DIFF_V1);
+      // 本场景上一轮也完成了检查，零发现同样是有效结论。只有旧说明不足以复用检查。
+      const previous = env.artifacts.loadReview(seeded.key);
+      previous.findingStates = Object.fromEntries(seeded.ids.map(id => [id, 'fresh']));
+      env.artifacts.saveReview(seeded.key, previous);
       env.gl._commit = 'sha8';
       await env.call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
-      const genJob = env.jobs.find(j => j.type === 'generate');
-      const changedIds = ((genJob && genJob.payload && genJob.payload.hunkIds) || []);
+      const affected = env.jobs.find(j => j.type === 'findings')?.payload.hunkIds || [];
       const after = env.artifacts.loadReview(seeded.key);
       const stale = after.stale || {};
       const states = after.findingStates || {};
-      const marked = changedIds.every(id => !!stale[id]);
-      const pending = changedIds.every(id => states[id] === 'pending');
-      const reused = seeded.ids.every(id => states[id] === 'reused-unchanged');
+      const marked = affected.length > 0 && Object.keys(stale).length === affected.length && affected.every(id => !!stale[id]);
+      const pending = affected.every(id => states[id] === 'pending');
+      const reused = seeded.ids.length > 0 && seeded.ids.every(id => !stale[id] && states[id] === 'reused-unchanged');
       await R.checkAsync('C11 影响集里的改动被标「过时」（重新检查中）+ 四态可查，没受影响的标「内容未变复用」',
         marked && pending && reused,
-        'changed=' + JSON.stringify(changedIds) + ' stale=' + JSON.stringify(Object.keys(stale)) +
+        'affected=' + JSON.stringify(affected) + ' stale=' + JSON.stringify(Object.keys(stale)) +
         ' states=' + JSON.stringify(states));
+    }
+
+    {
+      const env = buildEnv(DIFF_V2, REPO_DIR);
+      const { key, ids: [id] } = seedDone(env.artifacts, DIFF_V1);
+      const previous = env.artifacts.loadReview(key);
+      previous.findingStates = { [id]: 'failed' };
+      previous.stale = { [id]: { reason: '上轮重新检查失败' } };
+      env.artifacts.saveReview(key, previous);
+      env.gl._commit = 'sha8b';
+      const result = await env.call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+      const after = env.artifacts.loadReview(key);
+      const affected = env.jobs.find(j => j.type === 'findings')?.payload.hunkIds || [];
+      await R.checkAsync('C11b 上轮重查失败的改动本轮未受影响，仍保留过时标记',
+        result.status === 200 && affected.length > 0 && !affected.includes(id) &&
+        after.findingStates[id] === 'failed' && after.stale[id]?.reason === previous.stale[id].reason);
     }
 
     // ===================================================================

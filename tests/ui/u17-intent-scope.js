@@ -45,7 +45,7 @@ R.begin();
     // 成本确认：一律要求确认（这样每次都能观察 #genIntent / #fndIntent）
     await page.route('**/api/estimate**', route => route.fulfill({
       status: 200, contentType: 'application/json',
-      body: JSON.stringify({ needConfirm: true, estimate: { files: 1, hunks: 1, totalIn: 100, totalOut: 100, estCost: 0 } })
+      body: JSON.stringify({ fileCount: 1, totalHunks: 1, totalIn: 100, totalOut: 100, estCost: 0 })
     }));
     // 抓真正发出去的 payload（C1 只能从这里验）
     const sent = [];
@@ -109,6 +109,7 @@ R.begin();
     // 返回是否出现过该提醒（C1 场景下它本身就是「现在确实是空的」的一个旁证）。
     const warned = { n: 0 };
     const clickCostGo = async () => {
+      await page.check('input[name="genScope"][value="all"]');
       await page.click('#btnCostGo');
       await page.waitForTimeout(350);
       const shown = await page.evaluate(() => {
@@ -152,9 +153,9 @@ R.begin();
     // ---------- C1 切分支后不填直接生成 → 发给服务端的 intent 必须为空 ----------
     await clickCostGo();
     await page.waitForTimeout(700);
-    const sentOnHotfix = (sent[1] && sent[1].intent) || '';
+    const sentOnHotfix = sent.find(body => body.target === 'hotfix');
     R.check('C1 切分支后不填就生成：发给服务端的 intent 是空的（绝不带上一分支的遗留）',
-      sentOnHotfix.trim() === '', JSON.stringify(sentOnHotfix));
+      sentOnHotfix?.intent === '', JSON.stringify(sentOnHotfix));
     R.check('C1 旁证：这次因为背景是空的，系统确实提醒过「没填改动背景」',
       warned.n >= 1, String(warned.n));
 

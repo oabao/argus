@@ -169,8 +169,39 @@ function mrMatches(identity, mr) {
   return true;
 }
 
-module.exports = {
-  MR_PREFIX, INSTANCE_PREFIX, INSTANCE_ID_RE,
+// 展示与批量操作需要确切身份。缺实例时只允许在确切 key 内关联。
+function historyIdentity(mr, repo) {
+  const parsed = parseRepoId(repo);
+  const clean = n => /^\d{1,20}$/.test(str(n)) ? str(n).replace(/^0+(?=\d)/, '') : '';
+  const pid = clean(mr?.projectId), number = clean(mr?.iid);
+  const repoPid = clean(parsed?.projectId), repoIid = clean(parsed?.iid);
+  const sameRepo = !!parsed && (!pid || pid === repoPid) && (!number || number === repoIid);
+  const projectId = pid || (sameRepo && repoPid), iid = number || (sameRepo && repoIid);
+  if (!projectId || !iid) return null;
+  return { projectId, iid, instanceId: str(mr?.instanceId) || (sameRepo && parsed.instanceId) || '' };
+}
+
+// 已指定实例的产物读取不能使用队列去重的宽松规则。旧身份只匹配原来的旧 repo。
+function artifactMatches(requested, store) {
+  if (!requested || !store?.mr) return false;
+  const owner = historyIdentity(store.mr, store.repo);
+  if (!owner || owner.projectId !== requested.projectId || owner.iid !== requested.iid) return false;
+  return requested.instanceId ? owner.instanceId === requested.instanceId
+    : store.repo === mrRepoIdLegacy(requested.projectId, requested.iid);
+}
+
+// Presentation only. Never resolve a client or a write target from these fields.
+function displayInstance(instance) {
+  let instanceHost = '';
+  try {
+    const u = new URL(instance?.baseUrl);
+    instanceHost = u.hostname + ':' + (u.port || (u.protocol === 'https:' ? '443' : '80'));
+  } catch (e) { /* silent-ok: 旧记录缺少合法地址时留空，仅用于展示。 */ }
+  return { instanceName: String(instance?.name || ''), instanceHost };
+}
+
+module.exports = { displayInstance,
+  artifactMatches, historyIdentity, MR_PREFIX, INSTANCE_PREFIX, INSTANCE_ID_RE,
   newInstanceId, isValidInstanceId,
   mrRepoId, mrRepoIdLegacy, parseRepoId, isMrRepo, mrIdentityOf, mrMatches
 };

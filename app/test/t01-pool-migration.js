@@ -11,7 +11,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createLlm } = require('../src/engine/llm');
+const { createLlm, SCHEMA_VERSION } = require('../src/engine/llm');
 const engineTools = require('../src/engine/tools');
 const { createAgent } = require('../src/engine/agent');
 
@@ -84,7 +84,7 @@ console.log('T01 统一工具池 + 迁移');
     // 落盘的那份也不能重复
     const onDisk = readSettings(dir);
     assert.strictEqual(count(onDisk.reviewModels, 'main-model'), 1, 'settings.json 里有重复 main-model');
-    assert.strictEqual(onDisk.schemaVersion, 2);
+    assert.strictEqual(onDisk.schemaVersion, SCHEMA_VERSION);
   });
   ok('迁移保留原有副项（顺序与条数不丢）', () => {
     const sub = s1.reviewModels.find(m => m.id === 'm_aaaaaaaa');
@@ -329,7 +329,7 @@ console.log('T01 统一工具池 + 迁移');
   ok('全新安装：没有 settings.json 时 loadSettings 不抛错、不悄悄写盘', () => {
     const s = llm.loadSettings();
     assert.ok(s && Array.isArray(s.reviewModels));
-    assert.strictEqual(s.schemaVersion, 2);
+    assert.strictEqual(s.schemaVersion, SCHEMA_VERSION);
     assert.strictEqual(fs.existsSync(path.join(dir, 'settings.json')), false, '读设置不该创建文件');
   });
   ok('全新安装且没配模型 → pickDefaultModel 给出可行动的报错', () => {

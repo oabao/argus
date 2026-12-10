@@ -105,7 +105,10 @@ function cleanGitUsername(v) {
 function cleanBaseUrl(v) {
   const s = str(v).replace(/\/+$/, '');
   if (!s || !/^https?:\/\//i.test(s)) return '';
-  try { new URL(s); } catch (e) { return ''; }   // 只有在真的能解析时才接受
+  try {
+    const url = new URL(s);
+    if (url.username || url.password || url.search || url.hash) return '';
+  } catch (e) { /* silent-ok: 由保存接口返回对应地址字段的校验提示。 */ return ''; }
   return s;
 }
 
@@ -113,7 +116,7 @@ function cleanBaseUrl(v) {
 function cleanPublicBaseUrl(v) {
   const s = str(v);
   if (!s) return '';
-  return backlink.normalizeBase(s);   // 非 http(s) → ''，由调用方判定是不是「填错了」
+  return cleanBaseUrl(s) && backlink.normalizeBase(s);   // 非 http(s) → ''，由调用方判定是不是「填错了」
 }
 
 /** 组合里的 onActions：只留 open/update/reopen 的交集，空则默认三项。 */
@@ -173,6 +176,7 @@ function shapeRecord(raw) {
       preset: str(ar.preset),
       mode: MODES.includes(str(ar.mode)) ? str(ar.mode) : 'single',
       explain: backlink.onOff(ar.explain, true),
+      autoVerify: backlink.onOff(ar.autoVerify, true),
       onActions: cleanOnActions(ar.onActions)
     },
     // 组合不可用的**落盘标记**（T15/T16）：'' | 'personal' | 'missing'。
@@ -243,6 +247,7 @@ function createGitlabInstanceStore(deps) {
   // 进程内缓存：只用于「同步读」路径（legacyFallbackAllowed / gateway.forInstance / idsSync）。
   // 本地 json/sqlite 实现的 meta 是同步的，所以同步路径每次都能读到最新值；
   // postgres 实现只能读这份缓存（list()/warmup() 时刷新）—— 已在文档里写明取舍。
+  let asyncMetadata = false;
   const cache = { records: [], byId: new Map(), warmed: false };
   // 播种只在每个进程尝试一次（内存 memo）；标记写失败时置回 false 以便下次重试
   const seed = { tried: false, pendingMarker: false };
@@ -322,8 +327,11 @@ function createGitlabInstanceStore(deps) {
 
   // ---------- 底层读 ----------
   async function rawList() {
-    const rows = await meta.list(COLLECTION);
-    return Array.isArray(rows) ? rows : [];
+    const result = meta.list(COLLECTION, { strict: true });
+    asyncMetadata = typeof result?.then === 'function';
+    const rows = await result;
+    if (!Array.isArray(rows)) throw new Error('实例列表读取失败：响应格式不完整');
+    return rows;
   }
   function refreshCache(rows) {
     const list = (Array.isArray(rows) ? rows : [])
@@ -344,8 +352,9 @@ function createGitlabInstanceStore(deps) {
   }
   /** 同步快照：能用同步 meta 就现读（永远最新），异步实现退回缓存。 */
   function recordsSync() {
+    if (asyncMetadata) return cache.records;
     try {
-      const rows = meta.list(COLLECTION);
+      const rows = meta.list(COLLECTION, { strict: true });
       if (Array.isArray(rows)) return refreshCache(rows);
     } catch (e) { /* silent-ok: 同步读失败退回上次缓存（面板/回退判定不该因此崩溃） */ }
     return cache.records;
@@ -405,6 +414,7 @@ function createGitlabInstanceStore(deps) {
           preset: seededPreset,
           mode: str(cfgAr.mode) || 'single',
           explain: backlink.onOff(cfgAr.explain, true),
+          autoVerify: cfgAr.autoVerify,
           onActions: cleanOnActions(cfgAr.onActions)
         },
         presetInvalid: seededInvalid,
@@ -516,22 +526,33 @@ function createGitlabInstanceStore(deps) {
     const key = str(id);
     if (!identity.isValidInstanceId(key)) return null;
     await ensureSeeded();
-    const raw = await meta.get(COLLECTION, key);
-    if (!raw || typeof raw !== 'object') return null;
+    const result = meta.get(COLLECTION, key, { strict: true });
+    asyncMetadata = typeof result?.then === 'function';
+    const raw = await result;
+    if (!raw || raw.id !== key) {
+      cache.byId.delete(key);
+      return null;
+    }
     const rec = hydrate(raw);
-    return identity.isValidInstanceId(rec.id) ? rec : null;
+    if (asyncMetadata) cache.byId.set(key, rec);
+    return rec;
+  }
+
+  // 产物阅读专用：不播种、不解密凭据、不触发解密错误日志。
+  async function readIdentity(id) {
+    if (!identity.isValidInstanceId(str(id))) return null;
+    const raw = await meta.get(COLLECTION, str(id), { strict: true });
+    return raw?.id === id ? { id: raw.id, name: raw.name, baseUrl: raw.baseUrl, enabled: raw.enabled !== false,
+      currentDefault: raw.autoReview?.preset || '按模式跑（未指定组合）' } : null;
   }
 
   /** 同步取实例（gateway / 旧产物回落判定用）。异步实现退回缓存。 */
   function getSync(id) {
     const key = str(id);
     if (!identity.isValidInstanceId(key)) return null;
-    try {
-      const raw = meta.get(COLLECTION, key);
-      if (raw && typeof raw === 'object') return hydrate(raw);
-      if (raw === null) return cache.byId.get(key) || null;   // 同步实现返回 null = 真的没有
-    } catch (e) { /* silent-ok: 同步读失败退回缓存，宁可用旧值也不要让判定抛错 */ }
-    return cache.byId.get(key) || null;
+    if (asyncMetadata) return cache.byId.get(key) || null;
+    const raw = meta.get(COLLECTION, key, { strict: true });
+    return raw?.id === key ? hydrate(raw) : null;
   }
 
   /** 启用中的实例 id（同步；`enabled !== false`）。 */
@@ -663,6 +684,7 @@ function createGitlabInstanceStore(deps) {
         preset: rec.autoReview.preset,
         mode: rec.autoReview.mode,
         explain: rec.autoReview.explain,
+        autoVerify: rec.autoReview.autoVerify,
         onActions: rec.autoReview.onActions.slice()
       },
       presetStatus,
@@ -848,6 +870,11 @@ function createGitlabInstanceStore(deps) {
     // 失去自动评审能力（后台静默失败）；拒绝则一定会被看见。
     const urlChanged = !isNew && prev.baseUrl !== baseUrl;
     if (urlChanged) {
+      const change = src.addressChange || {};
+      if (change.kind !== 'same-service' || change.previousBaseUrl !== prev.baseUrl) {
+        throw fail('INSTANCE_ADDRESS_CONFIRM_REQUIRED', 409,
+          '修改地址必须确认是同一 GitLab 服务迁址；接入另一套服务请新增实例，历史归属不能迁往另一套服务。');
+      }
       const tokenRetyped = !!(src.token !== undefined && src.token !== null && str(src.token));
       // 连「解不开的旧密文」也算「有凭据」：地址一变它同样不可用，必须让用户显式处理，
       // 而不是留一条谁也读不出来的信封跟着换地址走。
@@ -861,7 +888,9 @@ function createGitlabInstanceStore(deps) {
     if (src.webhookSecret !== undefined && src.webhookSecret !== null && str(src.webhookSecret)) {
       webhookSecret = str(src.webhookSecret);
     }
-    if (!webhookSecret) webhookSecret = secrets.newSecret();
+    // 迁址后旧 webhook 验签值作废；不得将旧 secret 带到新地址。
+    if (urlChanged || !webhookSecret) webhookSecret = secrets.newSecret();
+    if (urlChanged) warnings.push('已确认同一服务迁址；webhook secret 已轮换，请更新 GitLab 的 Secret Token。');
 
     // ⑤ publicBaseUrl：缺省 = 不修改；**空串 = 清空**（回落到 config / 请求 origin）
     let publicBaseUrl = prev ? prev.publicBaseUrl : '';
@@ -871,14 +900,15 @@ function createGitlabInstanceStore(deps) {
       else {
         const cleaned = cleanPublicBaseUrl(raw);
         // 非空但拼不出合法基址 = 用户填错了，明确拒绝（静默清空会让人以为保存成功）
-        if (!cleaned) throw fail('INSTANCE_BASEURL_INVALID', 400,
-          '回链基址要以 http:// 或 https:// 开头，例如 http://192.168.1.10:8799（留空则用请求地址）。');
+        if (!cleaned) throw Object.assign(fail('INSTANCE_BASEURL_INVALID', 400,
+          '回链基址要以 http:// 或 https:// 开头，例如 http://192.168.1.10:8799（留空则用请求地址）。'), { field: 'publicBaseUrl' });
         publicBaseUrl = cleaned;
       }
     }
 
     const arIn = (src.autoReview && typeof src.autoReview === 'object') ? src.autoReview : null;
-    const arPrev = prev ? prev.autoReview : { preset: '', mode: 'single', explain: true, onActions: ON_ACTIONS.slice() };
+    const arPrev = prev ? prev.autoReview : { preset: '', mode: 'single', explain: true, autoVerify: true, onActions: ON_ACTIONS.slice() };
+    const autoVerify = backlink.onOff(arIn?.autoVerify, arPrev.autoVerify);
 
     // ⑥ autoReview.preset：缺省 = 不修改；**空串 = 清空**；传值必须是可见的团队组合
     let presetId = arPrev.preset;
@@ -933,7 +963,7 @@ function createGitlabInstanceStore(deps) {
         secretEnc: keepSecretEnc,
         secretUpdatedAt: gaSecretUpdatedAt
       },
-      autoReview: { preset: presetId, mode, explain, onActions },
+      autoReview: { preset: presetId, mode, explain, autoVerify, onActions },
       presetInvalid,
       enabled,
       // 用户手工「测试连接」后状态由 A4 刷新；保存不改状态（换了地址/令牌旧状态就不可信）
@@ -998,7 +1028,7 @@ function createGitlabInstanceStore(deps) {
     return { removed: true, id: key };
   }
 
-  /** 重新生成平台 secret（旧地址立即失效，不设宽限期）。 */
+  /** 重新生成平台 secret（旧 Secret Token 立即失效，不设宽限期）。 */
   async function regenerateSecret(id) {
     const prev = await get(id);
     if (!prev) throw ERR.notFound();
@@ -1092,7 +1122,7 @@ function createGitlabInstanceStore(deps) {
 
   return {
     COLLECTION, META_COLLECTION, AUDIT_COLLECTION, CONFIG_IMPORT_ID, NAME_MAX,
-    warmup, list, listSync, get, getSync, idsSync, enabledIdsSync, legacyFallbackAllowed, counts,
+    warmup, list, listSync, get, getSync, readIdentity, idsSync, enabledIdsSync, legacyFallbackAllowed, counts,
     listDtos, getDto, toDto, dtoCtx,
     save, remove, regenerateSecret, revealSecret, audit, setStatus,
     setRoot

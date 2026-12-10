@@ -83,19 +83,34 @@ function cfgWith(extra) {
 
   // ---------- 播种 ----------
   await ok('M2 从 config.yaml 播种一条实例（name=默认，字段取 config，explain 按 asBool 归一）', async () => {
-    const store = createGitlabInstanceStore({ meta: memMeta(), config: cfgWith(), presets: fakePresets([TEAM]) });
+    const meta = memMeta();
+    const store = createGitlabInstanceStore({ meta, config: cfgWith(), presets: fakePresets([TEAM]) });
     const rows = await store.list();
     eq(rows.length, 1);
     eq(rows[0].name, '默认');
     eq(rows[0].baseUrl, 'http://gitlab.corp:8929');
     eq(rows[0].token, 'FAKE-TOKEN-from-yaml-0001');
     eq(rows[0].autoReview.mode, 'parallel');
+    eq(rows[0].autoReview.autoVerify, true);
+    eq(meta.get('gitlabInstance', rows[0].id).autoReview.autoVerify, true);
     eq(rows[0].autoReview.explain, false, 'config 里 explain: false（字符串）必须读成 false');
     assert.deepStrictEqual(rows[0].autoReview.onActions, ['open', 'reopen']);
     eq(rows[0].status.state, 'untested');
     eq(rows[0].createdBy, 'config-import');
     eq(rows[0].enabled, true);
     assert.ok(/^gli_[0-9a-f]{8}$/.test(rows[0].id), rows[0].id);
+  });
+
+  await ok('播种保留 config.yaml 中显式关闭的自动补证，重启后仍按实例值回显', async () => {
+    const meta = memMeta();
+    const config = cfgWith();
+    config.gitlab.autoReview.autoVerify = 'false';
+    const store = createGitlabInstanceStore({ meta, config });
+    const [seeded] = await store.listDtos(OWNER);
+    eq(seeded.autoReview.autoVerify, false);
+    eq(meta.get('gitlabInstance', seeded.id).autoReview.autoVerify, false);
+    const restarted = createGitlabInstanceStore({ meta, config: cfgWith() });
+    eq((await restarted.getDto(seeded.id)).autoReview.autoVerify, false);
   });
 
   await ok('播种幂等：连跑两次 list() 只有一条实例，标记只写一次', async () => {
@@ -317,6 +332,32 @@ function cfgWith(extra) {
     eq(r2.instance.autoReview.mode, 'single');
   });
 
+  await ok('autoReview.autoVerify 默认开启，局部保存保留原值，显式开关落盘并回显', async () => {
+    const meta = memMeta();
+    const deps = { meta, presets: fakePresets([TEAM]) };
+    const store = createGitlabInstanceStore(deps);
+    const { instance } = await store.save({ name: 'n', baseUrl: 'http://a:1', token: 't' }, OWNER);
+    const { id } = instance;
+    eq(instance.autoReview.autoVerify, true);
+    const raw = meta.get('gitlabInstance', id);
+    eq(raw.autoReview.autoVerify, true);
+    delete raw.autoReview.autoVerify;   // 升级前已落盘的实例
+    meta.put('gitlabInstance', raw);
+    eq((await store.getDto(id)).autoReview.autoVerify, true);
+    for (const value of [false, true]) {
+      const saved = await store.save({ id, autoReview: { autoVerify: value } }, OWNER);
+      eq(saved.instance.autoReview.autoVerify, value);
+      await store.save({ id, name: '改名' }, OWNER);
+      await store.save({ id, autoReview: { preset: TEAM.id } }, OWNER);
+      eq(meta.get('gitlabInstance', id).autoReview.autoVerify, value);
+      const restarted = createGitlabInstanceStore(deps);
+      eq((await restarted.get(id)).autoReview.autoVerify, value);
+      eq((await restarted.list())[0].autoReview.autoVerify, value);
+      eq((await restarted.listDtos(OWNER))[0].autoReview.autoVerify, value);
+      eq((await restarted.getDto(id)).autoReview.preset, TEAM.id);
+    }
+  });
+
   await ok('autoReview.onActions 只留 open/update/reopen 的交集；空 → 默认三项', async () => {
     const store = createGitlabInstanceStore({ meta: memMeta(), config: {}, presets: fakePresets([TEAM]) });
     const r = await store.save({ name: 'n', baseUrl: 'http://a:1', token: 't', autoReview: { onActions: ['open', 'merge', 'reopen'] } }, OWNER);
@@ -467,11 +508,15 @@ function cfgWith(extra) {
     await assert.rejects(() => store.revealSecret(r.instance.id, OWNER), (e) => e.code === 'INSTANCE_REVEAL_TOO_FREQUENT' && e.status === 429);
   });
 
-  await ok('regenerateSecret：换新值 + rev 递增（旧地址立即失效）', async () => {
+  await ok('regenerateSecret：旧 secret 立即失效，常规地址与实例 ID 保持稳定', async () => {
     const store = createGitlabInstanceStore({ meta: memMeta(), config: {}, presets: fakePresets([TEAM]) });
     const r = await store.save({ name: 'n', baseUrl: 'http://a:1', token: 't' }, OWNER);
     const before = await store.get(r.instance.id);
+    const ctx = { origin: 'https://argus.test' };
+    const url = (await store.getDto(r.instance.id, ctx)).webhookUrl;
     const after = await store.regenerateSecret(r.instance.id);
+    eq((await store.getDto(after.id, ctx)).webhookUrl, url);
+    eq(new URL(url).search, '?gl=' + before.id);
     assert.notStrictEqual(after.webhookSecret, before.webhookSecret);
     eq(after.rev, before.rev + 1);
   });

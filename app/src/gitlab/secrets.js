@@ -63,6 +63,7 @@ function webhookUrl(baseOrOrigin, instanceId, params) {
   if (identity.INSTANCE_ID_RE.test(inst)) qs.push('gl=' + encodeURIComponent(inst));
   const extra = (params && typeof params === 'object') ? params : {};
   for (const k of Object.keys(extra)) {
+    if (k === 'token' || k === 'gl') continue;
     const v = extra[k];
     if (v === undefined || v === null || v === '') continue;
     qs.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));

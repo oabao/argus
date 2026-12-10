@@ -52,17 +52,23 @@ function buildRepo(dir, files) {
   g('commit', '-q', '-am', 'change');
 }
 
-// 慢模型：每个文件 1.6s，保证「第一个任务还在跑」时有足够窗口去点第二次
-function startFakeModel(delayMs) {
+// 第一处等测试确认收到停止请求才返回，其余处留给接手任务，直至完成切换评审的断言。
+function startFakeModel() {
+  let finishFirst, finishRest, firstId;
+  const first = new Promise(resolve => { finishFirst = resolve; });
+  const rest = new Promise(resolve => { finishRest = resolve; });
   const srv = http.createServer((req, res) => {
     let raw = '';
     req.on('data', d => { raw += d; });
     req.on('end', async () => {
       let body = {};
       try { body = JSON.parse(raw || '{}'); } catch (e) { body = {}; }
-      const text = (body.messages || []).map(m => m.content || '').join('\n');
+      const text = (body.messages || []).filter(m => m.role === 'user').map(m => m.content || '').join('\n');
       const ids = [...new Set([...text.matchAll(/\[HUNK_ID\]\s*([0-9a-f]{8})/g)].map(m => m[1]))];
-      await sleep(delayMs);
+      if (ids.length) {
+        firstId ||= ids[0];
+        await (ids[0] === firstId ? first : rest);
+      }
       const content = ids.map(id => [
         '### ' + id + ' stub @@ stub',
         '**改动逻辑**：stub 说明',
@@ -75,7 +81,7 @@ function startFakeModel(delayMs) {
       res.end(payload);
     });
   });
-  return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port })));
+  return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port, finishFirst, finishRest })));
 }
 
 async function httpJson(port, method, pathname, body) {
@@ -96,7 +102,7 @@ async function httpJson(port, method, pathname, body) {
     console.log('同一份评审不叠着跑（v2.15.4）浏览器级验证');
     buildRepo(REPO);
     buildRepo(REPO2, ['w1.js']);      // 第二个仓库：用来「切走再切回来」
-    fake = await startFakeModel(1600);
+    fake = await startFakeModel();
 
     fs.mkdirSync(APP, { recursive: true });
     execFileSync('rsync', ['-a', '--exclude', 'data', APP_SRC + '/', APP + '/'], { stdio: 'pipe' });
@@ -104,7 +110,7 @@ async function httpJson(port, method, pathname, body) {
     fs.mkdirSync(DATA, { recursive: true });
     fs.writeFileSync(path.join(DATA, 'settings.json'), JSON.stringify({
       provider: 'custom', baseUrl: 'http://127.0.0.1:' + fake.port, apiKey: 'k', model: 'stub',
-      reviewModels: [], reviewAgents: []
+      reviewModels: [], reviewAgents: [], concurrency: { intra: { model: 1, agent: 1 } }
     }, null, 2), 'utf8');
 
     let port = 0;
@@ -147,7 +153,9 @@ async function httpJson(port, method, pathname, body) {
     await page.waitForTimeout(700);
     await page.fill('#baseBranch', 'main');
     await page.fill('#targetBranch', 'feature');
+    const diffResponse = page.waitForResponse(r => new URL(r.url()).pathname === '/api/diff' && r.request().method() === 'POST');
     await page.click('#btnDiff');
+    const reviewKey = (await (await diffResponse).json()).key;
     await page.waitForFunction(() => document.querySelectorAll('#fileTree .titem.file').length === 3, null, { timeout: 30000 });
     await page.waitForTimeout(300);
 
@@ -160,11 +168,9 @@ async function httpJson(port, method, pathname, body) {
       text: (b.textContent || '').replace(/\s+/g, ' ').slice(0, 80)
     })));
     const activeJobs = async () => {
-      const key = await page.evaluate(() => (document.querySelector('#jobBar .progress[data-key]') || {}).dataset
-        ? document.querySelector('#jobBar .progress[data-key]').dataset.key : '');
-      if (!key) return { key: '', jobs: [] };
-      const r = await httpJson(port, 'GET', '/api/jobs?key=' + encodeURIComponent(key) + '&active=1');
-      return { key, jobs: (r.json && r.json.jobs) || [] };
+      const r = await httpJson(port, 'GET', '/api/jobs?key=' + encodeURIComponent(reviewKey) + '&active=1');
+      if (r.status !== 200) throw Error('查询活动任务失败：' + r.text);
+      return { key: reviewKey, jobs: r.json.jobs };
     };
     // 载入某个仓库的差异（换仓库前先把自动折叠的配置区展开）
     async function loadRepo(repo, wantFile) {
@@ -223,51 +229,45 @@ async function httpJson(port, method, pathname, body) {
     // 4) 再点一次，这次选「停掉它，按当前设置重新生成」
     await clickGenerate();
     check('（第三次）仍然弹「已有任务在跑」', await waitMask('busyMask', 8000));
+    const replacementResponse = page.waitForResponse(r => new URL(r.url()).pathname === '/api/generate' &&
+      r.request().postDataJSON()?.replaceActive === true);
     await page.click('#btnBusyReplace');
-    // 旧任务被取消 + 新任务入队：等到出现一个与 firstId 不同的活动任务。
-    // v2.24.4：这里原来只要「看到 1 个非 firstId 的任务」就跳出，但抢占后的新任务可能
-    // 还在 pending→running 的过渡里，紧接着（同一批 webhook/串行入队）再冒出一个，
-    // 于是后面 jobBefore 采到的是过渡态，切回来时被误判成「鼓出了新任务」——
-    // 实测同一份代码连跑三次，18/1 与 15/4 交替，属用例竞态而非功能回归。
-    // 改为：必须**连续两次**采样都稳定为「1 个、且不是 firstId」，才算接手完成。
-    let replaced = null;
-    for (let i = 0; i < 150; i++) {
-      const st = await activeJobs();
-      if (st.jobs.length === 1 && st.jobs[0].id !== firstId) {
-        await sleep(400);
-        const again = await activeJobs();
-        if (again.jobs.length === 1 && again.jobs[0].id === st.jobs[0].id) { replaced = again; break; }
-        continue;
-      }
-      if (st.jobs.length === 0) { await sleep(200); continue; }
-      await sleep(200);
-    }
-    check('选「停掉它并重新生成」→ 旧任务退场、新任务接手（活动任务仍只有 1 个，且是新 id）',
-      !!(replaced && replaced.jobs.length === 1 && replaced.jobs[0].id !== firstId),
-      JSON.stringify(replaced && replaced.jobs.map(j => j.id)));
+    const readFirst = async () => (await httpJson(port, 'GET', '/api/job?id=' + firstId)).json;
+    let old = await readFirst();
+    for (let i = 0; i < 60 && !old.canceled; i++) { await sleep(50); old = await readFirst(); }
+    check('旧任务收到停止请求时尚未退出，新说明尚未入队',
+      old.canceled && !old.done && !(await activeJobs()).jobs.some(j => j.type === 'generate' && j.id !== firstId));
+    fake.finishFirst();
+    const replacement = await (await replacementResponse).json();
+    const retired = await readFirst();
+    check('旧任务进入取消终态后替换请求返回新任务号',
+      retired.status === 'canceled' && !!replacement.jobId && replacement.jobId !== firstId, JSON.stringify(replacement));
+    check('替换请求结束后成本窗和占用提示均已关闭',
+      await page.isHidden('#costMask') && await page.isHidden('#busyMask'));
+    // 第二个模型请求仍在等待，只有替换成功才可能看到这个 ID。
+    const replaced = await activeJobs();
+    check('选「停掉它并重新生成」→ 唯一活动任务接手剩下的两个文件',
+      replaced.jobs.length === 1 && replaced.jobs[0].id === replacement.jobId &&
+      replaced.jobs[0].type === 'generate' && /2 个文件/.test(replaced.jobs[0].label), JSON.stringify(replaced.jobs));
+    check('旧任务终态时间不晚于新任务入队时间',
+      Date.parse(retired.updatedAt) <= Date.parse(replaced.jobs[0]?.createdAt),
+      JSON.stringify({ retired: retired.updatedAt, enqueued: replaced.jobs[0]?.createdAt }));
 
-    // 页面上最终只应剩 1 个「未结束」的进度框
-    let liveBoxes = null;
-    for (let i = 0; i < 60; i++) {
-      const bs = (await boxes()).filter(b => !b.finished);
-      liveBoxes = bs;
-      if (bs.length === 1 && bs[0].jobId !== firstId) break;
-      await sleep(250);
-    }
+    const onlyReplacement = id => {
+      const live = document.querySelectorAll('#jobBar .progress:not([data-finished="1"])');
+      return live.length === 1 && live[0].dataset.jobId === id;
+    };
     check('页面上最终只有 1 个在跑的进度框，且是新任务',
-      !!(liveBoxes && liveBoxes.length === 1 && liveBoxes[0].jobId !== firstId),
-      JSON.stringify(liveBoxes));
+      !!replacement.jobId && !!await page.waitForFunction(onlyReplacement, replacement.jobId, { timeout: 8000 }).catch(() => null),
+      JSON.stringify(await boxes()));
 
     // 4.5) 用户报的真实路径：任务在跑 → 切走 → 切回来 → 不该弹「代码有更新」
     // 为了让这条断言有鉴别力，故意把产物里的指纹改成一个对不上的值（等价于「代码真的变了」）：
     // 旧代码此时必然判 changed=true 并弹窗；新代码因为「任务进行中」必须压住。
     console.log('· 任务进行中切走再切回来 …');
-    const jobBefore = (await activeJobs()).jobs.map(j => j.id);
-    const keyNow = (await activeJobs()).key;
-    const storeFile = path.join(DATA, 'reviews', keyNow + '.json');
+    const storeFile = path.join(DATA, 'reviews', reviewKey + '.json');
     {
-      let st = {};
-      try { st = JSON.parse(fs.readFileSync(storeFile, 'utf8')); } catch (e) { st = {}; }
+      const st = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
       st.hunks = st.hunks || {};
       st.contexts = st.contexts || {};
       st.meta = Object.assign({}, st.meta || {}, {
@@ -293,78 +293,21 @@ async function httpJson(port, method, pathname, body) {
     }));
     check('切回原来那份评审：没有弹「代码有更新」（进行中缺说明不算代码变了）',
       backState.staleMask === false, JSON.stringify(backState));
-    // v2.24.4：切回后不能只采样一次。
-    // loadRepo() 返回时，页面刚重拉过 diff、刚 resumeJobs() 恢复进度框，
-    // 而抢占式调度下「旧任务取消 → 新任务接手」本身就有 pending→running 的过渡窗口
-    // （同一份代码连跑三次 18/1、15/4 交替即为证：这是采样时机，不是功能改动）。
-    // 原意必须守住的是：**不存在「同一份评审、同一类型」两个同时活着的任务**，
-    // 且原来那次任务要么还在、要么已明确进入终态 —— 而不是「这一瞬间恰好只有 1 个」。
-    let afterBack = null;
-    for (let i = 0; i < 60; i++) {
-      const st = await activeJobs();
-      const ids = st.jobs.map(j => j.id);
-      const types = new Set(st.jobs.map(j => j.type));
-      // 同一个 key 下同类型只剩一个（或 0 个）才算稳定
-      if (ids.length <= 1 || types.size === ids.length) {
-        await sleep(300);
-        const again = await activeJobs();
-        if (again.jobs.map(j => j.id).sort().join(',') === ids.slice().sort().join(',')) {
-          afterBack = again; break;
-        }
-        continue;
-      }
-      await sleep(250);
-    }
-    if (!afterBack) afterBack = await activeJobs();
-    const backIds = afterBack.jobs.map(j => j.id);
-    const backTypes = afterBack.jobs.map(j => j.type);
-    check('切回来后同一份评审没有并存两个同类型任务（没被误判鼓出一个新任务）',
-      new Set(backTypes).size === backTypes.length,
-      JSON.stringify({ ids: backIds, types: backTypes }));
-    // v2.24.4：这里原来的判据是「切回来后活动任务数 === 1、且 id 未变」，
-    // 但存在两个合法变化，让那个判据必然误报：
-    //   ① 说明跑完会自动串联 journey（勾选「同时生成旅程」）与 critic → 活动任务本来就可能是 2 个，
-    //      且类型不同（实测切回后看到的是 journey + critic，generate 已 done）；
-    //   ② 抢占式调度下「旧任务取消 → 新任务接手」有过渡窗口，id 会变。
-    // 本用例真正要守的只有一件事：**同一份评审、同一类型不允许有两个同时在跑**
-    // （那才会出现两个任务往同一份产物里写、用户看到互相覆盖）。
-    // 另外守住：原任务要么还在，要么已进入终态（不能凭空消失后又被重建同类型）。
-    const dupByType = {};
-    for (const j of afterBack.jobs) dupByType[j.type] = (dupByType[j.type] || 0) + 1;
-    const duplicated = Object.keys(dupByType).filter(t => dupByType[t] > 1);
-    check('切回来后同类型任务没有并存（不会两个任务往同一份产物里写）',
-      duplicated.length === 0,
-      JSON.stringify({ ids: backIds, types: backTypes, duplicated }));
-    const genCount = backTypes.filter(t => t === 'generate').length;
-    check('切回来后同类型里最多只有一个在跑（说明侧不会被鼓出第二个）',
-      genCount <= 1, JSON.stringify({ ids: backIds, types: backTypes }));
+    const afterBack = await activeJobs();
+    check('切回后同一份评审仍只有原来的接手任务',
+      afterBack.jobs.length === 1 && afterBack.jobs[0].id === replacement.jobId &&
+      await page.waitForFunction(onlyReplacement, replacement.jobId, { timeout: 8000 }).then(() => true, () => false),
+      JSON.stringify(afterBack.jobs));
 
-    // 5) 服务端直连同样被拦（不看前端脸色）
-    // v2.24.4：前提必须先摆正 —— 这一段要验的是「**已经有 generate 在跑**时再调一次被拦」。
-    // 原来它直接拿当前 key 就调，但此刻活动的可能只有 journey/critic（说明已完成并串联出后继），
-    // 那种情况下服务端**本来就应该**新建一个说明任务（不是重复触发），断言必然误报。
-    // 所以先确保有一个 generate 在跑；若没有就自己起一个，再验第二次被拦。
-    const key = (await activeJobs()).key;
-    const hasGenRunning = async () => (await activeJobs()).jobs.some(j => j.type === 'generate');
-    if (!(await hasGenRunning())) {
-      await httpJson(port, 'POST', '/api/generate', {
-        repo: REPO, base: 'main', target: 'feature', key, confirmCost: true, force: true
-      });
-      for (let i = 0; i < 40; i++) {
-        if (await hasGenRunning()) break;
-        await sleep(250);
-      }
-    }
-    const runningIdsBefore = (await activeJobs()).jobs.filter(j => j.type === 'generate').map(j => j.id);
+    // 5) 从 API 重复提交，仍应返回同一个活动任务。
     const direct = await httpJson(port, 'POST', '/api/generate', {
-      repo: REPO, base: 'main', target: 'feature', key, confirmCost: true, force: true
+      repo: REPO, base: 'main', target: 'feature', key: reviewKey, confirmCost: true, force: true
     });
-    check('绕过前端直接调接口：已经有说明在跑时同样返回 activeJob 而不是再开一个',
-      !!(direct.json && direct.json.activeJob && direct.json.activeJob.id), JSON.stringify(direct.json).slice(0, 200));
+    check('绕过前端直接调接口：返回正在接手的说明任务', direct.json?.activeJob?.id === replacement.jobId &&
+      !!replacement.jobId, JSON.stringify(direct.json));
     const afterDirect = await activeJobs();
-    const genAfter = afterDirect.jobs.filter(j => j.type === 'generate').map(j => j.id);
-    check('直连接口被拦后，说明任务没有变成 2 个',
-      genAfter.length <= 1, JSON.stringify({ before: runningIdsBefore, genAfter, all: afterDirect.jobs.map(j => j.id) }));
+    check('直连接口被拦后，说明任务仍只有一个',
+      afterDirect.jobs.length === 1 && afterDirect.jobs[0].id === replacement.jobId, JSON.stringify(afterDirect.jobs));
 
     check('无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
     if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
@@ -374,7 +317,7 @@ async function httpJson(port, method, pathname, body) {
   } finally {
     try { if (browser) await browser.close(); } catch (e) { /* 忽略 */ }
     try { if (server && !server.killed) server.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
-    try { if (fake && fake.srv) fake.srv.close(); } catch (e) { /* 忽略 */ }
+    if (fake) { fake.finishFirst(); fake.finishRest(); fake.srv.close(); }
     try { fs.rmSync(WORK, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
   }
   const fail = results.filter(x => !x).length;

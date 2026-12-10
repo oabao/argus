@@ -277,6 +277,17 @@ const fakeFinder = (obj) => async () => (typeof obj === 'string' ? obj : JSON.st
     assert.strictEqual(nv.status, 'refuted', '有工具时不该被降级');
   });
 
+  await ok('TL15 配置要求 Agent，但实际模型的命令、轨迹不能成为取证记录', async () => {
+    const reply = { via: 'model', answer: JSON.stringify({ status: 'refuted', commands: [{ cmd: 'ls' }],
+      counter: [{ text: '自述', cmd: 'ls', output: '声称执行过' }] }), trace: ['Read'], toolTrace: [{ name: 'Read' }] };
+    const v = await V.verifyOne({ finder: async () => reply, verifierType: 'agent' }, mkFinding(), {}, { realToolExecution: true });
+    const ch = v.timeline.find(s => s.phase === 'challenge');
+    assert.strictEqual(v.verifier.type, 'model');
+    assert.strictEqual(ch.actor, 'verifier-model');
+    assert.strictEqual(v.counterSearch.state, 'not_attempted');
+    assert.ok(!ch.trace?.length && !ch.toolTrace?.length && !v.commands.length && !v.counter[0].output);
+  });
+
   console.log('\n== 向后兼容：老产物不能炸 ==');
 
   await ok('V11 老产物（没有 counterSearch / timeline / severityDecision）能正常读', async () => {

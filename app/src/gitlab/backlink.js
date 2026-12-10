@@ -59,7 +59,7 @@ function reviewUrl(base, key, opts) {
 // v2.27（任务状态管理规范 3.4）：canceled / abandoned 必须与 failed 分开。
 // 抢占时旧任务会被取消/放弃 —— 那是**正常调度**，把它显示成「未能完成」等于把
 // 「我们按规范换了目标版本」说成了故障（用户会去查一个不存在的错误）。
-const ICON = { done: '✅', running: '🟡', queued: '⏳', failed: '⚠️', skipped: '⏭️', canceled: '⏹️', abandoned: '↩️' };
+const ICON = { partial: '⚠️', done: '✅', running: '🟡', queued: '⏳', failed: '⚠️', skipped: '⏭️', canceled: '⏹️', abandoned: '↩️' };
 
 /**
  * 把队列里的任务记录压成评论用的一行（v2.20.8）。
@@ -75,7 +75,7 @@ function taskView(job) {
   const m = /^\((\d+)\/(\d+)\)\s*(.*)$/.exec(String(stepLine).trim());
   const state = (job.abandoned || st === 'abandoned') ? 'abandoned'
     : st === 'running' ? 'running'
-      : st === 'done' ? 'done'
+      : st === 'done' ? (job.error ? 'failed' : job.partial?.failed ? 'partial' : 'done')
         : st === 'failed' ? 'failed'
           : st === 'canceled' ? 'canceled'
             : 'queued';
@@ -90,6 +90,7 @@ function taskView(job) {
 /** 一行进度文案（给评论正文用）。 */
 function progressText(t) {
   if (!t || !t.state) return '';
+  if (t.state === 'partial') return '部分完成，有失败项';
   if (t.state === 'done') return '已完成';
   if (t.state === 'canceled') return '已取消（当前版本未完成）';
   if (t.state === 'abandoned') return '已被新一轮取代';
@@ -168,6 +169,7 @@ function noteBody(o) {
     const lines = [t[0], ''];
     if (x.conclusion) lines.push(`> ${String(x.conclusion).slice(0, 300)}`);
     if (x.findings && x.findings.total) {
+      lines.push('> ' + line);
       lines.push('> AI 发现仅辅助判断，采纳 / 驳回由评审人决定。');
     }
     if (progressBlock) lines.push('', progressBlock);
@@ -206,8 +208,12 @@ function noteBody(o) {
     ].join('\n');
   }
   // done
-  const anyRunning = ['explain', 'findings'].some((k) => pg[k] && pg[k].state === 'running');
-  const title = anyRunning
+  const states = Object.values(pg).map(t => t?.state);
+  const failed = states.includes('failed') || states.includes('partial');
+  const incomplete = failed ? (states.includes('done') || states.includes('partial') ? 'partially_failed' : 'blocked')
+    : states.includes('abandoned') ? 'abandoned' : states.includes('canceled') ? 'canceled' : '';
+  const anyRunning = states.includes('running') || states.includes('queued');
+  const title = incomplete ? STATE_TITLE[incomplete][0] : anyRunning
     ? '**【智鉴 Argus】AI 评审部分完成** 🟡'
     : '**【智鉴 Argus】AI 评审完成** ✅';
   return [

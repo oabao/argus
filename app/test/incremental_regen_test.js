@@ -27,6 +27,7 @@ const path = require('path');
 const { parseUnifiedDiff, decorateHunks, relocateOrphans, hunkContentId } = require('../src/core/diffparse');
 const { contentFingerprint } = require('../src/core/anchor');
 const impact = require('../src/engine/impact');
+const { ensureFinding } = require('../src/core/versions');
 const { createDetector } = require('../src/engine/detector');
 
 let pass = 0, fail = 0;
@@ -482,12 +483,14 @@ function mkDetector(opts) {
       meta: { model: 'm', generatedAt: '2026-01-01T00:00:00Z' }
     };
     seeded.hunks[ids[0]] = { file: 'src/a.js', body: '老说明' };
+    seeded.findings[ids[0]] = [ensureFinding({ hunkId: ids[0], title: '上轮发现', severity: 'major', status: 'adopted' })];
     const { handler, artifacts } = mkDetector({ store: seeded, llmThrows: true });
     const job = { payload: { repo: null, base: 'b', target: 't', key: 'k', useKb: false, mode: 'single', diffText: DIFF, hunkIds: [ids[0]] } };
     await handler(job, { report: () => {}, touch: () => {}, isCanceled: () => false });
     const after = artifacts.current();
     assert.ok(after.stale && after.stale[ids[0]], '失败时不许摘「过时」标记（否则界面会把旧结论当本轮结论）');
-    assert.strictEqual((after.findingStates || {})[ids[0]], 'pending', '仍然是「尚未重新验证」');
+    assert.strictEqual(after.findingStates[ids[0]], 'failed', '检查已返回失败，旧结论仍过时');
+    assert.deepStrictEqual(after.findings[ids[0]], seeded.findings[ids[0]], '保留上轮发现和采纳状态');
   });
 
   await ok('F4 增量任务的进度里要有一句人话（几处明确变化 / 几处受影响 / 各重跑几处）', async () => {

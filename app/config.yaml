@@ -98,6 +98,7 @@ gate:
 #   autoReview:
 #     mode: single        # single | parallel（多模型/多 agent 并行自动评审）；preset 指定时本项失效
 #     explain: true       # 自动评审同时生成 AI 说明（不填视同 true）
+#     autoVerify: true    # 首次导入实例时默认复核证据不足的发现，之后由实例面板管理
 #     onActions: [open, reopen]   # 触发动作。update 太吵（改描述/标签也会发）——真改代码会有新 lastCommit
 #     # preset: ps_1a2b3c4d   # 用某个评审组合跑自动评审（组合 ID 见「设置 → 评审组合」）
 #     # 注意：跳过目录 / 跳过文档 / 自动审稿 / 流程图 / 走读旅程 **不在这里配** ——

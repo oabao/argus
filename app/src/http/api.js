@@ -14,7 +14,7 @@ const crypto = require('crypto');
 const { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, isSafeRef, fileLines, lsRemote } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo, relocateOrphans } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
-const { asBool, rank, atLeast } = require('../core/auth');
+const { asBool, rank, atLeast, routePerm } = require('../core/auth');
 const {
   ensureStoreShape, findingsSummary, commentsSummary, threadComments,
   validateComment, validateFindings, validateFinding
@@ -22,11 +22,13 @@ const {
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 // v2.14.0：走读旅程 —— 路由层只用到「顺序排列校验」与估算口径常量（纯函数，无副作用）
 const {
-  validateOrder, SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS, SKELETON_BATCH
+  validateOrder, missingJourneyStages, SKELETON_IN_TOKENS, PER_HUNK_IN_TOKENS, PER_HUNK_OUT_TOKENS, SKELETON_BATCH
 } = require('../engine/journey');
 const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 // v2.27：任务状态管理规范（docs/任务状态管理规范.md）的确定性实现 —— 调度/范围/状态与结论
 const ts = require('../core/taskstate');
+const { buildHistory, artifactPresets } = require('../core/taskhistory');
+const { TERMINAL_STATUSES, leaseExpired } = require('../queue/inqueue');
 const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（api 与 trigger 共用）
 // v2.34：拉代码凭据（实例 → 凭据解析 + 目标同源校验）；「测试拉代码」与自动评审/AI 走同一套
 const gitAuthLib = require('../gitlab/gitAuth');
@@ -47,11 +49,23 @@ const { createTriggerService, estimateCalls, estimateMinutes } = require('../tri
 const presetCore = require('../core/presets');
 // v2.20（回链）：GitLab ↔ 平台的深链拼装（纯函数；webhook 评论与徽章模板共用一套口径）
 const backlink = require('../gitlab/backlink');
+const { diagnosis } = require('../gitlab/diagnostics');
+
+function gitlabFailure(res, err, target, code) {
+  const d = err?.details || diagnosis(err, target);
+  return safeJson(res, d.upstreamStatus >= 400 ? d.upstreamStatus : 502, {
+    ok: false, code: code || ({ permission: 'INSTANCE_PERMISSION_DENIED', project_invisible: 'INSTANCE_PROJECT_INVISIBLE',
+      mr_not_found: 'INSTANCE_MR_NOT_FOUND', token_invalid: 'INSTANCE_TOKEN_INVALID' }[d.reason]) || 'INSTANCE_UNREACHABLE', ...d, error: d.message
+  });
+}
 // MR 身份串的唯一真源（生成/解析/匹配都不在这里手写 —— P0-9 的唯一硬改点）
 const identity = require('../gitlab/identity');
 const secrets = require('../gitlab/secrets');
+const { sensitivePath } = require('../core/logprivacy');
+const { createAdoptionPreview } = require('../gitlab/ownership');
 // v2.20.4：一个 MR 只留一条智鉴评论（webhook / 手动回写 / 处置同步三处共用）
 const { createMrNoteStore } = require('../gitlab/mrnote');
+const { createPublisher } = require('../gitlab/publication');
 // v2.21.0：结论写进 MR 描述顶部（评论会被后续提交记录压到最下，描述不会）
 const mrdesc = require('../gitlab/mrdesc');
 
@@ -85,7 +99,7 @@ function safeJson(res, code, obj, headers) {
   const body = JSON.stringify(obj);
   // v2.15.28：把响应挂到 res 上，交给 server.js 在请求结束时统一写运行日志。
   // 不在这里直接写日志，是为了让「一条请求 = 一条日志」包含状态码与耗时（由 server.js 计时）。
-  try { res._runlogRes = { status: code, body: obj }; } catch (e) { /* silent-ok: 运行日志挂载失败不影响响应写出 */ }
+  try { res._runlogRes = res._runlogSensitive ? { status: code } : { status: code, body: obj }; } catch (e) { /* silent-ok: 运行日志挂载失败不影响响应写出 */ }
   res.writeHead(code, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, headers || {}));
   res.end(body);
 }
@@ -108,14 +122,17 @@ function readBody(req) {
     });
     req.on('end', () => {
       if (rejected) return;
-      if (!buf) { req._runlogBody = {}; return resolve({}); }
+      const privateBody = req._runlogSensitive || sensitivePath((req.url || '/').split('?')[0]);
       try {
-        const parsed = JSON.parse(buf);
-        req._runlogBody = parsed;      // v2.15.28：给运行日志留一份（日志层会打码 + 截断）
+        const parsed = buf ? JSON.parse(buf) : {};
+        if (privateBody) {
+          const id = String(parsed?.id || parsed?.instanceId || '');
+          req._runlogInstance = /^gli_[a-f0-9]{8}$/.test(id) ? id : '';
+        } else req._runlogBody = parsed;      // v2.15.28：给运行日志留一份（日志层会打码 + 截断）
         resolve(parsed);
       }
       catch (e) {
-        req._runlogBody = '（请求体不是合法 JSON，原长 ' + buf.length + '）';
+        if (!privateBody) req._runlogBody = '（请求体不是合法 JSON，原长 ' + buf.length + '）';
         const err = new Error('请求体不是合法 JSON'); err.status = 400;
         reject(err);
       }
@@ -173,17 +190,21 @@ function diffFilesCached(repo, base, target) {
   return files;
 }
 
-// v2.6.33（加固 4）：/api/estimate 与 /api/generate 的成本评估改用缓存 diff。
-// 口径与 engine/cost.js 的 estimateGeneration 完全一致（该文件不在本次改动范围），
-// 区别只在「取 diff」这一步走 diffFilesCached；KB 检索量同样计入输入 token。
-async function estimateCached(repo, base, target, { paths, hunkIds, useKb, kind, kb, kbBranchMap } = {}) {
-  let files = diffFilesCached(repo, base, target);
+function selectDiffScope(files, paths, hunkIds) {
   if (paths && paths.length) files = files.filter(f => paths.includes(f.path));
   if (hunkIds && hunkIds.length) {
     const want = new Set(hunkIds);
     files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
       .filter(f => f.hunks.length);
   }
+  return files;
+}
+
+// v2.6.33（加固 4）：/api/estimate 与 /api/generate 的成本评估改用缓存 diff。
+// 口径与 engine/cost.js 的 estimateGeneration 完全一致（该文件不在本次改动范围），
+// 区别只在「取 diff」这一步走 diffFilesCached；KB 检索量同样计入输入 token。
+async function estimateCached(repo, base, target, { paths, hunkIds, useKb, kind, kb, kbBranchMap } = {}) {
+  const files = selectDiffScope(diffFilesCached(repo, base, target), paths, hunkIds);
   const est = estimateFromFiles(files, kind || 'explain');
   if (!useKb || !kb) return est;
   for (const pf of est.files) {
@@ -377,11 +398,17 @@ function readSource(repo, ref, rawPath, hint) {
 // 生成走队列（explainer / detector 内已对齐 target），这几条是同步接口，在这里对齐一次：
 // 本地已在该提交 → 直接读工作区；不一致 → 建临时检出，用完立刻删（不常驻磁盘）。
 // 返回值就是原来那个 repoPath 语义：GitLab MR 模式没有本地仓库，给 null。
-async function withAgentRepo(repo, ref, fn) {
-  if (!repo || /^gitlab-mr:/.test(repo)) return fn(null);
+async function withAgentRepo(repo, ref, fn, requireAligned = false) {
+  if (!repo || /^gitlab-mr:/.test(repo)) {
+    if (requireAligned) throw new Error('缺少可复核的目标仓库');
+    return fn(null);
+  }
   const key = 'ask-' + crypto.createHash('sha1').update(path.resolve(repo) + '|' + (ref || '')).digest('hex').slice(0, 10);
   const ws = await worktree.prepareAgentWorkspace({ repo, ref: ref || 'HEAD', key });
-  try { return await fn(ws.dir); } finally { await worktree.releaseAgentWorkspace(ws); }
+  try {
+    if (requireAligned && ws.mode !== 'worktree' && ws.reason !== 'already-exact') throw new Error(ws.warning || '无法准备目标检出');
+    return await fn(ws.dir);
+  } finally { await worktree.releaseAgentWorkspace(ws); }
 }
 
 // 函数声明行识别（语言无关启发式，不引入语法解析）：搜索时「声明」排在「调用」前面，
@@ -436,6 +463,15 @@ function askHistoryMaxOf(llm) {
   return Math.min(20, Math.floor(n));
 }
 
+// 说明与检查共享 meta.runConfig。派生操作只取来源类型相同的快照。
+function sourceRunConfig(store, kind) {
+  const meta = (store && store.meta) || {};
+  const latest = meta.runConfig;
+  if (!kind || (latest && latest.kind === kind)) return latest;
+  const run = (meta.runs || []).slice().reverse().find(r => r.kind === kind && r.runConfig);
+  return run ? run.runConfig : (latest && !latest.kind ? latest : null);
+}
+
 /**
  * v2.19（T02）：这份产物「用哪个组合生成的」→ 该组合的会话复用开关。
  *
@@ -449,9 +485,8 @@ function askHistoryMaxOf(llm) {
  * @param {object|null} presets 组合存储（未装配时为 null）
  * @returns {Promise<boolean>}
  */
-async function reuseOfReview(store, presets) {
-  const rc = (store && store.meta && store.meta.runConfig) || null;
-  const id = String((rc && rc.preset && rc.preset.id) || '');
+async function reuseOfReview(store, presets, kind, presetId) {
+  const id = presetId ?? sourceRunConfig(store, kind)?.preset?.id;
   if (!id || !presets) return false;
   try {
     const one = await presets.get(id);
@@ -469,6 +504,42 @@ function createApi(deps) {
   // v2.23：GitLab 实例存储（server.js 注入）。缺省 null = 未装配（单测直调 createApi 时）——
   // 此时所有「实例」相关接口明确报错，而不是静默返回空表或落到某个实例上。
   const instances = deps.instances || null;
+  const adoptionPreview = deps.adoptionPreview || createAdoptionPreview();
+
+  async function withReviewRepo(store, repo, fn, ref, requireAligned = false) {
+    if (!/^gitlab-mr:/.test(repo || '')) return withAgentRepo(repo, ref || store.target, fn, requireAligned);
+    const rp = await trigger.resolveMrRepo(store.mr);
+    if (!rp.ok) throw new Error(rp.error || '无法准备 MR 检出目录');
+    return withAgentRepo(rp.repo, ref || rp.target, fn, requireAligned);
+  }
+
+  async function answerForReview(store, repo, ids, makeRequest) {
+    const tools = engineTools.selectedTools(ids, llm, agent);
+    const runner = tools && (tools.find(t => t.kind === 'agent') || tools[0]);
+    if (runner && runner.kind === 'model') {
+      return { answer: await llm.llmChatWith(runner.cfg, makeRequest(null).messages), via: 'model' };
+    }
+    const cfg = runner ? runner.cfg : agent.agentConfig?.();
+    const answer = path => agent.aiAnswer(makeRequest(path), cfg);
+    return cfg?.enabled !== false ? withReviewRepo(store, repo, answer) : answer(null);
+  }
+
+  function reviewSource(store, hunkId, sourceKind, findingIndex) {
+    const meta = store.meta || {};
+    const hunk = (store.hunks || {})[hunkId];
+    const findings = (store.findings || {})[hunkId] || [];
+    const finding = findings[findingIndex] || findings[0];
+    const hasExplanation = hunk || (!finding && (Object.keys(store.hunks || {}).length || 'explainGenerators' in meta));
+    const kind = sourceKind === 'findings' || !hasExplanation ? 'findings' : 'explain';
+    const field = kind === 'explain' ? 'explainGenerators' : 'findingsGenerators';
+    const item = kind === 'explain' ? hunk : finding;
+    const rc = sourceRunConfig(store, kind);
+    const presetId = item?.sourcePresetId ?? rc?.preset?.id ?? '';
+    if (item && field in item) return { kind, ids: item[field], presetId };
+    if (field in meta) return { kind, ids: meta[field], presetId };
+    const tools = rc && rc.tools && rc.tools[kind === 'explain' ? 'explain' : 'check'];
+    return { kind, ids: Array.isArray(tools) ? tools.map(t => t.id).filter(Boolean) : null, presetId };
+  }
 
   /**
    * 这个实例配置的组合「能不能用于自动评审」（T16）。返回 'personal' | 'missing' | 'stale' | ''。
@@ -482,17 +553,17 @@ function createApi(deps) {
    * @param {string} presetRef 实例配置里的组合 id
    * @returns {Promise<'personal'|'missing'|'stale'|''>}
    */
-  async function presetProblemOf(instance, presetRef) {
+  async function presetProblemOf(instance, presetRef, presetState) {
     const ref = String(presetRef == null ? '' : presetRef).trim();
     if (!ref) return '';
     const marked = String((instance && instance.presetInvalid) || '');
-    const ps = await presetStateOf(ref);
+    const ps = presetState || await presetStateOf(ref);
     if (ps.state === 'personal') return 'personal';
-    if (ps.state === 'missing') return marked === 'personal' ? 'personal' : 'missing';
+    if (ps.state === 'missing') return 'missing';
     if (ps.state === 'stale') return 'stale';
     if (ps.state === 'ok') return '';
     // 组合表读不到（unknown）：只能信落盘标记
-    return marked === 'personal' ? 'personal' : (marked === 'missing' ? 'missing' : '');
+    return marked || 'unknown';
   }
 
   /**
@@ -535,6 +606,7 @@ function createApi(deps) {
           preset: cfgAr.preset || '',
           mode: cfgAr.mode || 'single',
           explain: backlink.onOff(cfgAr.explain, true),
+          autoVerify: backlink.onOff(cfgAr.autoVerify, true),
           onActions: Array.isArray(cfgAr.onActions) && cfgAr.onActions.length ? cfgAr.onActions : backlink.DEFAULT_ON_ACTIONS
         }
       }
@@ -551,28 +623,9 @@ function createApi(deps) {
     return identity.mrRepoIdLegacy(projectId, iid);
   }
 
-  /**
-   * 旧产物（`store.mr.instanceId` 为空）的实例归属：**只在「恰好一个启用实例」时**幂等补写。
-   *
-   * 为什么不猜：多实例下猜错 = 用别人的令牌写别人的 MR（P0-9 直接不过）。
-   * 为什么必须补：升级后老产物没有实例段，不补就永远回写不了评论（U5「历史评审消失」）。
-   * 补的是「归属」而不是身份串：不搬 key、不改 store.repo、不复制文件（设计 §4.4-①）。
-   *
-   * @returns {Promise<string>} 归属到的实例 id（补不了就是空串）
-   */
-  async function adoptInstanceForLegacy(key, store) {
-    if (!store || !store.mr) return '';
-    const cur = String(store.mr.instanceId || '');
-    if (cur) return cur;
-    if (!instances || typeof instances.enabledIdsSync !== 'function') return '';
-    const enabled = instances.enabledIdsSync();
-    if (enabled.length !== 1) return '';
-    const id = enabled[0];
-    try {
-      store.mr = Object.assign({}, store.mr, { instanceId: id });
-      if (key && typeof saveStore === 'function') await saveStore(key, store);
-    } catch (e) { /* silent-ok: 补写失败不影响本次回写（下次还会再试一次） */ }
-    return id;
+  // 只读身份解析：启用实例数量与远端同号 MR 均不是归属证明。
+  function storedInstanceId(store) {
+    return String(identity.historyIdentity(store?.mr, store?.repo)?.instanceId || '');
   }
 
   /**
@@ -652,25 +705,26 @@ function createApi(deps) {
   const saveStore = (key, store) => artifacts.saveReview(key, store);
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   // MR 产物定位器（api 与 trigger 共用同一实现，见 core/mrstores.js）
-  const mrStoreLocator = createMrStoreLocator({
-    artifacts, gitlab,
-    // 旧产物回落：只有「当前启用实例恰好 1 个且 id 相同」才允许（设计 §4.4-①）
-    legacyFallbackAllowed: instances && typeof instances.legacyFallbackAllowed === 'function'
-      ? (id) => instances.legacyFallbackAllowed(id) : null
-  });
+  const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
   // v2.20.4：MR 评论「只留一条」的统一入口（有就 edit，没有才 post；noteId 落盘）
   const mrNoteStore = createMrNoteStore({
     meta: deps.meta,
     // 每次调用现解析 client（实例改了令牌/地址，下一次回写立刻用新的 —— 保存即生效）
-    resolveClient: (id) => (gitlab && typeof gitlab.forInstance === 'function' ? gitlab.forInstance(id) : gitlab),
-    legacyFallbackAllowed: (id) => (instances && typeof instances.legacyFallbackAllowed === 'function'
-      ? instances.legacyFallbackAllowed(id) : false),
+    resolveClient: instanceClientOf,
+    legacyFallbackAllowed: () => false,
     gitlab,
     log: (level, msg) => {
       try { if (runlog && typeof runlog.write === 'function') runlog.write({ kind: 'api', level, path: 'mrnote', status: 200, actor: 'gitlab-sync', res: String(msg).slice(0, 400) }); }
       catch (e) { /* silent-ok: 日志失败不影响同步本身 */ }
     }
   });
+
+  const publication = createPublisher({ meta: deps.meta, writeNote: mrNoteStore.upsert, writeDescription: syncMRDescription });
+  function publicationView(result) {
+    return result && { publication: result.publication, comment: result.comment, desc: result.desc, digest: result.digest,
+      ...(result.noteId ? { noteId: result.noteId } : {}),
+      ...(Number.isInteger(result.commentCount) ? { commentCount: result.commentCount } : {}) };
+  }
 
   /**
    * 某个评审组合「在自动评审（webhook）下能不能用」（T07 §5 的守卫依据）。
@@ -687,12 +741,12 @@ function createApi(deps) {
     if (!presets || typeof presets.get !== 'function') return { state: 'unknown' };
     let p = null;
     try { p = await presets.get(id); }
-    catch (e) { p = null; }   // silent-ok: 组合读不到按「不存在」处理（下面会明确拒绝执行并说明原因）
+    catch (e) { /* silent-ok: 存储不可读时阻止入队，保留重投入口。 */ return { state: 'unknown' }; }
     if (!p) return { state: 'missing' };
     if (p.scope !== 'team') return { state: 'personal', name: p.name };
     let refs = { ok: true, missing: [] };
-    try { refs = presets.checkRefs(p) || refs; }
-    catch (e) { refs = { ok: true, missing: [] }; }   // silent-ok: 校验函数异常时不阻断（按可用处理）
+    try { refs = presets.checkRefs ? presets.checkRefs(p) : presetCore.validateRefs(p, presets.catalog?.() || []); }
+    catch (e) { /* silent-ok: 无法校验引用时阻止本次入队，保留重投入口。 */ return { state: 'unknown' }; }
     if (refs.ok === false) return { state: 'stale', name: p.name, missing: refs.missing || [] };
     return { state: 'ok', name: p.name, preset: p };
   }
@@ -705,9 +759,10 @@ function createApi(deps) {
 
   const currentUser = (req) => {
     if (auth && auth.userOf) {
-      const u = auth.userOf(req);
+      const u = auth.userOf(req, { readOnly: !!req._guest || req.method === 'GET' || req.url?.split('?')[0] === '/api/gitlab/open' });
       if (u) return u;
     }
+    if (auth?.enabled) return { username: '', role: 'viewer' };
     return { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' };
   };
 
@@ -793,13 +848,48 @@ function createApi(deps) {
     onSaved: () => { try { if (kb && typeof kb.bust === 'function') kb.bust(); } catch (e) { /* 忽略 */ } }
   });
 
+  // 活动判断和进度列表共用 key、实例及 MR 的匹配规则。
+  async function listReviewJobs(key, store, activeOnly, listedJob = () => true) {
+    let rows = (await queue.listByKey(key, { activeOnly })).filter(listedJob);
+    let keyMissed = false;
+    // v2.22.7（用户报障：用深链打开页面时看不到正在跑的任务进度，但「生成 AI 说明」还能点）：
+    // 任务实际用的 key 可能和产物 key 不同 —— MR 场景的 storeKey 由 clone 后的实际分支算出，
+    // 两次并发请求各算一个 key 时就分裂了。用深链里的 key 查不到任务，进度框自然出不来。
+    // 兜底：这个产物是 MR 评审 → 再按「MR 身份」查一次，把在跑的都带回来（并回传实际 key，
+    // 前端据此把进度框挂到正确的那份任务上）。
+    const owner = identity.historyIdentity(store?.mr, store?.repo);
+    if (owner) {
+      const instanceId = owner.instanceId;
+      const exact = j => {
+        const p = j.payload || {};
+        const m = identity.historyIdentity(p.mr, p.storeRepo);
+        if (!m) return p.key === key;
+        if (m.iid !== owner.iid || m.projectId !== owner.projectId) return false;
+        if (!m.instanceId) return p.key === key;
+        return m.instanceId === instanceId;
+      };
+      rows = rows.filter(exact);
+      const direct = rows.length;
+      const matches = new Map(rows.map(j => [j.id, j]));
+      if (instanceId && typeof queue.listActiveOfMr === 'function') {
+        for (const id of await queue.listActiveOfMr(identity.mrIdentityOf({ ...owner, instanceId }))) {
+          const j = await queue.get(id);
+          if (j && ['pending', 'running'].includes(j.status) && !j.canceled && exact(j) && !leaseExpired(j) && listedJob(j)) matches.set(id, j);
+        }
+      }
+      rows = [...matches.values()];
+      keyMissed = !direct && rows.length > 0;
+    }
+    return { rows, keyMissed };
+  }
+
   // v2.15.4：同一份评审同时只允许一个任务在跑。
   // 之前再点一次「生成」会真的并行跑两个（队列 concurrency=2）：成本翻倍、两个进度框，
   // 而且两个任务都是「读最新产物 → 整份写回」，并发写会互相覆盖（丢更新）。
-  async function activeJobOf(key) {
+  async function activeJobOf(key, store) {
     if (!key || typeof queue.listByKey !== 'function') return null;
     try {
-      const rows = await queue.listByKey(key, { activeOnly: true });
+      const { rows } = await listReviewJobs(key, store, true);
       const j = (rows || [])[0];
       if (!j) return null;
       return {
@@ -1066,8 +1156,8 @@ function createApi(deps) {
       const stale = seen.state === 'running' && at > 0 && (Date.now() - at >= WEBHOOK_STALE_MS);
       // 更完整的参数可以接管一条「占位中 / 已完成」的记录 —— 但只在它还没真正建立任务时，
       // 否则会把同一个 MR 的评审跑两遍（那才是真正的浪费）。
-      const richer = o.rich && !seen.jobId && !(Array.isArray(seen.jobs) && seen.jobs.length);
-      if (!stale && !richer) { webhookInFlight.delete(idem); return { dup: true }; }
+      const richer = o.rich && !seen.rich && !seen.jobId && !(Array.isArray(seen.jobs) && seen.jobs.length);
+      if (seen.publication === 'pending' || (!stale && !richer)) { webhookInFlight.delete(idem); return { dup: true }; }
     }
     try {
       // 占位写必须真正落盘成功才放行（此处的失败要让请求 502，而不是静默失去幂等性）
@@ -1086,6 +1176,14 @@ function createApi(deps) {
   async function handleApi(req, res, pathname, body, user) {
     const q = new URL(req.url, 'http://x').searchParams;
     const me = user || currentUser(req);
+    if (req.method === 'POST' && (pathname.startsWith('/api/gitlab/') || pathname === '/api/webhook/gitlab/review-done')) {
+      const required = routePerm(req.method, pathname);
+      if (required !== 'viewer' && (req._guest || (auth?.enabled && !atLeast(me.role, required)))) {
+        return json(res, 403, { error: '该操作需要 ' + required + ' 权限' });
+      }
+    }
+    const allJobsVisible = !auth?.enabled || (!req._guest && ['owner', 'admin'].includes(me.role));
+    const visibleJob = j => allJobsVisible || (!req._guest && !!me.username && j.payload?.jobOwner === me.username);
 
     // v2.20（T06）：补记「谁触发的这个任务」。
     // 为什么不放进 trigger：入队的调用方有四种身份（页面 / REST 外部调用 / MCP / GitLab webhook），
@@ -1210,7 +1308,7 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/auth/me') {
       const flags = authFlags();
       // 登录模式下未登录 = user:null（前端据此弹登录框）；免登录模式回传 local 用户
-      const meUser = flags.enabled ? (me && me.username !== 'local' ? me : null) : me;
+      const meUser = flags.enabled ? (me && me.username && me.username !== 'local' ? me : null) : me;
       return json(res, 200, { ...flags, user: meUser });
     }
     if (req.method === 'GET' && pathname === '/api/users/list') {
@@ -1482,6 +1580,29 @@ function createApi(deps) {
       // 指向的条目被删掉了 → 清空指针，避免「默认 Agent 指向一个不存在的 id」这种半套状态
       if (next.defaultAgentId && !poolEntryOf(next.reviewAgents, next.defaultAgentId)) next.defaultAgentId = '';
       if (next.defaultModelId && !poolEntryOf(next.reviewModels, next.defaultModelId)) next.defaultModelId = '';
+
+      if (body.verify !== undefined) {
+        const patch = body.verify;
+        const object = value => value && typeof value === 'object' && !Array.isArray(value);
+        if (!object(patch)) return json(res, 400, { error: 'verify 必须是对象' });
+        next.verify = Object.assign({}, cur.verify, patch);
+        for (const field of ['verifier', 'judge']) {
+          if (patch[field] === undefined) continue;
+          if (!object(patch[field])) return json(res, 400, { error: 'verify.' + field + ' 必须是对象' });
+          next.verify[field] = Object.assign({}, (cur.verify || {})[field], patch[field]);
+        }
+        if (patch.verifier) {
+          const v = next.verify.verifier;
+          if (!['agent', 'model'].includes(v.type)) return json(res, 400, { error: '请选择有效的复核方类型' });
+          if (v.type === 'model') v.agent = '';
+          if (v.agent !== undefined && typeof v.agent !== 'string') return json(res, 400, { error: '复核 Agent 必须使用工具 ID' });
+          if (v.agent && !next.reviewAgents.some(a => a && a.enabled !== false &&
+              (a.id || engineTools.agentIdOf(a)) === v.agent &&
+              (v.agent === POOL_AGENT_ID ? next.defaultAgentId === v.agent : (a.name || a.agent)))) {
+            return json(res, 400, { error: '指定的复核 Agent 未启用或已失效：' + v.agent, field: 'verify.verifier.agent' });
+          }
+        }
+      }
 
       // ---- 4) 全局默认过滤：不再接受（口径改为「本次比对」，按仓库记忆在确认窗里选） ----
       // 仍是「写了就生效」的字段一律清空，否则老客户端会把隐形生效的默认值又写回来。
@@ -1841,6 +1962,7 @@ function createApi(deps) {
         publicBaseUrl: cfgBase,
         autoReview: {
           explain: backlink.onOff(ar.explain, true),
+          autoVerify: ar.autoVerify !== false,
           onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS,
           preset: ar.preset || '',
           mode: ar.mode || 'single'
@@ -1858,26 +1980,33 @@ function createApi(deps) {
       const rt = await resolveGitlabFor(q.get('instanceId') || '');
       if (!rt.ok) return json(res, rt.status, rt.body);
       try { return json(res, 200, { projects: await rt.client.listProjects(q.get('search') || ''), instanceId: rt.instance ? rt.instance.id : '' }); }
-      catch (e) { return json(res, 502, { error: e.message, code: 'INSTANCE_UNREACHABLE' }); }
+      catch (e) { return gitlabFailure(res, e, { stage: '项目列表' }); }
     }
     if (req.method === 'GET' && pathname === '/api/gitlab/mrs') {
       const rt = await resolveGitlabFor(q.get('instanceId') || '');
       if (!rt.ok) return json(res, rt.status, rt.body);
       try { return json(res, 200, { mrs: await rt.client.listMRs(q.get('projectId') || '', q.get('state') || 'opened'), instanceId: rt.instance ? rt.instance.id : '' }); }
-      catch (e) { return json(res, 502, { error: e.message, code: 'INSTANCE_UNREACHABLE' }); }
+      catch (e) { return gitlabFailure(res, e, { stage: 'MR 列表', projectId: q.get('projectId') }); }
     }
     if (req.method === 'POST' && pathname === '/api/gitlab/import') {
       // 导入 MR：拉 diff 文本 → 建产物（不依赖本地 git）→ 前端用 /api/gitlab/open 打开
-      // v2.23：body 可带 instanceId；缺省按 0/1/多 规则解析（多实例时明确 400，不猜）
+      // 实例存储已装配时，导入必须来自明确选择的项目行。
+      if (instances && !String(body.instanceId || '').trim()) return json(res, 400, { error: '导入必须明确选择 GitLab 实例', code: 'INSTANCE_REQUIRED' });
       const rtImp = await resolveGitlabFor(body.instanceId || '');
       if (!rtImp.ok) return json(res, rtImp.status, rtImp.body);
+      if (rtImp.instance && (!rtImp.instance.enabled || (body.instanceBaseUrl && body.instanceBaseUrl !== rtImp.instance.baseUrl))) return json(res, 409, { code: 'INSTANCE_CHANGED', error: '实例已停用或地址已变化，请重新选择' });
       try {
         const { projectId, iid } = body;
         const { mr, diffText } = await rtImp.client.getMRDiff(projectId, iid);
+        if (instances) {
+          const current = await instances.get(rtImp.instance.id);
+          if (!current?.enabled || current.baseUrl !== rtImp.instance.baseUrl) return json(res, 409, { code: 'INSTANCE_CHANGED', error: '实例已变化，请重新选择' });
+        }
         if (!diffText.trim()) return json(res, 400, { error: '该 MR 没有可评审的文件变更' });
         // 实例身份写进产物：之后回写评论/描述只认 store.mr.instanceId（唯一权威来源）
         const instId = String((rtImp.instance && rtImp.instance.id) || body.instanceId || '');
         if (instId) mr.instanceId = instId;
+        if (rtImp.instance) Object.assign(mr, identity.displayInstance(rtImp.instance));
         const files = decorateHunks(parseUnifiedDiff(diffText));
         // /changes 一定会带 project_id/iid；万一上游缺字段，用请求参数兜住（不能因此算出一个坏身份串）
         const pidOf = (mr.projectId === undefined || mr.projectId === null || mr.projectId === '') ? projectId : mr.projectId;
@@ -1896,37 +2025,48 @@ function createApi(deps) {
           }
         }
         store.mr = mr;
+        store.historyStartedAt = new Date().toISOString();
         const fsum = findingsSummary(store);
         store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: Object.keys(store.hunks || {}).length, at: new Date().toISOString() };
         await saveStore(key, store);
         return json(res, 200, { ok: true, key, mr, instanceId: instId });
-      } catch (e) { return json(res, 502, { error: e.message }); }
+      } catch (e) { return gitlabFailure(res, e, { stage: '导入', projectId: body.projectId, iid: body.iid }); }
     }
     if (req.method === 'POST' && pathname === '/api/gitlab/open') {
       // 打开已导入的 MR 产物：返回与 /api/diff 同构的载荷（前端复用同一渲染链路）
-      const store = await loadStore(body.key);
+      if (!/^[0-9a-f]{16}$/.test(String(body.key || ''))) return json(res, 404, { error: 'MR 产物不存在' });
+      const loaded = await loadStore(body.key);
+      const store = loaded ? JSON.parse(JSON.stringify(loaded)) : null;
       if (!store || !store.mr) return json(res, 404, { error: 'MR 产物不存在' });
       // v2.20.4：访客（未登录）只能打开 MR 评审 —— 本地仓库的评审不对访客开放。
       // 这里再兜一道：即使有人构造了 key，也只能落在「MR 产物」这条路径上。
       if (req._guest && !store.mr) return json(res, 403, { error: '只读预览仅限 MR 评审' });
       // v2.23：实例从产物里取（store.mr.instanceId，权威来源）。实例已被删除 → **不报错**，
       // 照常返回产物与（空的）diff，并用 instanceMissing 让前端把工具条标成「已删除（只读）」。
-      // 旧产物（升级前建的）在「恰好一个启用实例」时补写归属 —— 不补的话工具条只能显示「未知」
-      const openInstId = await adoptInstanceForLegacy(body.key, store) || String(store.mr.instanceId || '');
-      const openClient = instanceClientOf(openInstId);
-      const instanceMissing = !!openInstId && !openClient;
-      const instanceName = instanceMissing
-        ? '（已删除）'
-        : (openClient && instances ? (((await instances.get(openInstId)) || {}).name || '') : '');
-      const { mr, diffText } = await (openClient && !instanceMissing
-        ? openClient.getMRDiff(store.mr.projectId, store.mr.iid)
-        : Promise.reject(new Error('实例不可用'))
-      ).catch(() => ({ mr: store.mr, diffText: '' }));
+      // viewer 的历史恢复只读缓存，不认领实例、不拉远端、不写回产物。
+      const readOnlyOpen = !!req._guest || !!(auth?.enabled && !atLeast(me.role, 'developer'));
+      const openInstId = storedInstanceId(store);
+      if (body.instanceId && body.instanceId !== openInstId) return json(res, 409, { code: 'INSTANCE_CHANGED', error: '产物归属与选择的实例不一致' });
+      let openIdentity = null, instanceLookupError = false;
+      if (openInstId && instances) {
+        try { openIdentity = readOnlyOpen ? await instances.readIdentity(openInstId) : await instances.get(openInstId); }
+        catch (e) { /* silent-ok: 读取失败时只提供缓存，用户可重新读取实例。 */ instanceLookupError = true; }
+      }
+      const instanceMissing = !!openInstId && !!instances && !instanceLookupError && !openIdentity;
+      const openClient = readOnlyOpen || instanceLookupError || instanceMissing || openIdentity?.enabled === false ? null : instanceClientOf(openInstId);
+      const instanceName = instanceMissing ? '（已删除）' : (openIdentity?.name || '');
+      const snapshot = { mr: store.mr, diffText: '', cached: true };
+      const { mr, diffText, cached } = openClient
+        ? await openClient.getMRDiff(store.mr.projectId, store.mr.iid).catch(() => {
+          /* silent-ok: 远端暂不可读时，深链返回已保存的差异。 */
+          return snapshot;
+        })
+        : snapshot;
       // v2.20.7：MR 就是 git 仓库 —— 界面要显示**真实 git 克隆地址**（http/ssh），
       // 而不是 `root/argusrepo` 这种项目路径（那个填进「本地目录」框里点什么都失败）。
       // changes 接口不带克隆地址，这里补一次 project（失败不影响评审，只是退化成显示项目路径）。
       try {
-        if (!instanceMissing && openClient && typeof openClient.getProject === 'function' && !(mr && mr.httpUrlToRepo)) {
+        if (!cached && !instanceMissing && openClient && typeof openClient.getProject === 'function' && !(mr && mr.httpUrlToRepo)) {
           const pj = await openClient.getProject(mr.sourceProjectId || mr.projectId);
           if (pj) {
             mr.httpUrlToRepo = pj.httpUrlToRepo || '';
@@ -1935,8 +2075,9 @@ function createApi(deps) {
           }
         }
       } catch (e) { /* silent-ok: 取不到克隆地址不影响评审浏览，前端会退回显示项目路径 */ }
-      const files = diffText ? decorateHunks(parseUnifiedDiff(diffText)) : [];
-      if (files.length) {
+      const cachedPaths = cached ? Object.values(store.contexts || {}).map(c => c?.file) : [];
+      const files = cached ? Object.values(mrHunksFromContexts(store, cachedPaths)) : decorateHunks(parseUnifiedDiff(diffText || ''));
+      if (!cached && files.length) {
         store.contexts = {};
         for (const f of files) {
           for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
@@ -1945,15 +2086,25 @@ function createApi(deps) {
       store.mr = Object.assign({}, store.mr, mr);
       const stale = staleInfo(store, files);
       // v2.15.5：与 /api/diff 同口径 —— 这份评审正在跑任务时，不判「代码有更新」、也不整份写回
-      const runningMr = await activeJobOf(body.key);
+      const runningMr = await activeJobOf(body.key, store);
       stale.running = !!runningMr;
       if (runningMr) stale.changed = false;
       // v2.20.4：访客是只读 —— 不写回产物（只读请求不该改磁盘）
-      else if (!req._guest) { store.stats = store.stats || {}; await saveStore(body.key, store); }
+      else if (!req._guest && !readOnlyOpen && !cached) { store.stats = store.stats || {}; await saveStore(body.key, store); }
+      let lastPublication = null;
+      if (openInstId) {
+        try {
+          const record = await publication.read(openInstId, store.mr.projectId, store.mr.iid);
+          if (record?.key === body.key) lastPublication = publicationView(record);
+        } catch (e) {
+          /* silent-ok: 回写记录暂不可读时仍允许查看缓存产物。 */
+          lastPublication = { unavailable: true };
+        }
+      }
       const fsum = findingsSummary(store);
       const totalHunks = files.reduce((s, f) => s + f.hunks.length, 0);
       return json(res, 200, {
-        key: body.key, repo: store.repo,
+        key: body.key, repo: store.repo || identity.mrIdentityOf(store.mr),
         // v2.20.5：必须回 base/target —— MR 模式没有输入框，前端全靠这里渲染
         // 「仓库 · 分支 → 分支」。漏掉这两个字段，工具条就一直显示 `? → ?`（用户截图）。
         // 兜底用 mr 分支名：老产物可能没写 store.base/target。
@@ -1961,10 +2112,13 @@ function createApi(deps) {
         target: store.target || (store.mr && store.mr.sourceBranch) || '',
         files: files.map(liteFile),
         light: true, totalHunks,
-        hasStore: true, hasReview: !!(store.meta && Object.keys(store.hunks).length),
+        hasStore: true, hasReview: !!(store.meta && Object.keys(store.hunks || {}).length),
         meta: store.meta || null, mr: store.mr,
         // v2.23：实例信息（工具条「实例：X · 组合：Y」与「已删除（只读）」都靠它）
-        instanceId: openInstId, instanceName, instanceMissing,
+        roundPresets: artifactPresets(store.meta),
+        instanceId: openInstId, instanceName, instanceMissing, instanceLookupError, readOnly: readOnlyOpen,
+        currentDefault: readOnlyOpen && !req._guest ? openIdentity?.currentDefault : undefined,
+        publication: lastPublication,
         stale, findings: { total: fsum.total, bySeverity: fsum.bySeverity, open: fsum.open },
         // v2.26（§1.4）：检查结果的四态与「过时」标记 —— 界面必须能说出
         // 「这处是本次重新检查的 / 内容未变复用 / 尚未重新验证」，不能把旧结论冒充成本轮结论。
@@ -1980,9 +2134,11 @@ function createApi(deps) {
       const store = await loadStore(key);
       if (!store || !store.mr) return json(res, 400, { error: '该产物不是 MR 评审（没有可回写的 MR）' });
       // v2.23：实例从产物里取（唯一权威来源）。实例已被删除 → 502 专用文案（历史评审仍可查看，Q2/F6）
-      const pushInstId = await adoptInstanceForLegacy(key, store);
-      const pushClient = instanceClientOf(pushInstId);
-      if (pushInstId && !pushClient) {
+      const pushInstId = storedInstanceId(store);
+      if (body.instanceId && body.instanceId !== pushInstId) return json(res, 409, { code: 'INSTANCE_CHANGED', error: '产物归属与确认实例不一致' });
+      const instance = instances && pushInstId ? await instances.get(pushInstId) : null;
+      if (instance && !instance.enabled) return json(res, 409, { code: 'INSTANCE_UNAVAILABLE', error: '实例已停用，不能回写' });
+      if (pushInstId && (instances ? !instance : !instanceClientOf(pushInstId))) {
         return json(res, 502, {
           ok: false, code: 'INSTANCE_DELETED',
           error: '这个 MR 所属的 GitLab 实例已被删除，无法回写评论（历史评审仍可查看）。'
@@ -1994,6 +2150,22 @@ function createApi(deps) {
           ok: true, skipped: true,
           reason: '这份评审创建于旧版本，无法确定它属于哪个 GitLab 实例；请在对应实例里重新导入'
         });
+      }
+      async function finishPush(result) {
+        if (result.ok && result.findingCount != null) {
+          const latest = await loadStore(key);
+          if (latest?.mr && storedInstanceId(latest) === pushInstId) {
+            latest.mr.pushedAt = new Date().toISOString();
+            latest.mr.pushedCount = (latest.mr.pushedCount || 0) + result.findingCount;
+            await saveStore(key, latest);
+          }
+        }
+        return json(res, result.skipped ? 409 : result.ok ? 200 : 502, {
+          ...result, pushed: result.ok ? result.findingCount || 0 : 0
+        });
+      }
+      if (body.retryPublication) {
+        return finishPush(await publication.publish(pushInstId, store.mr, key, null, { retryDigest: body.retryPublication }));
       }
       const sum = findingsSummary(store);
       const fscope = String(scope || 'adopted');
@@ -2021,13 +2193,7 @@ function createApi(deps) {
           ? `\n\n<details><summary>展开 ${parts.length} 条发现明细</summary>\n\n${parts.join('\n\n')}\n\n</details>`
           : '';
         const pushBody = header + '\n\n> AI 发现仅辅助判断，采纳/驳回由评审人决定。' + detail;
-        await mrNoteStore.upsert(pushInstId, store.mr.projectId, store.mr.iid, pushBody);
-        await syncMRDescription(pushInstId, store.mr.projectId, store.mr.iid, pushBody);   // v2.21.0：描述同步
-        store.mr = store.mr || {};
-        store.mr.pushedAt = new Date().toISOString();
-        store.mr.pushedCount = (store.mr.pushedCount || 0) + pushed;
-        await saveStore(key, store);
-        return json(res, 200, { ok: true, pushed });
+        return await finishPush(await publication.publish(pushInstId, store.mr, key, pushBody, { findingCount: pushed }));
       } catch (e) { return json(res, 502, { error: '回写失败：' + e.message }); }
     }
 
@@ -2036,19 +2202,16 @@ function createApi(deps) {
     // **所有实例对象一律来自 instances.toDto()**（P0-11：token / webhookSecret 永不出现在响应里）。
     const instFail = (e, fallback) => json(res, (e && e.status) || 500, {
       ok: false,
-      code: (e && e.code) || fallback || 'INSTANCE_STORE_FAILED',
+      code: (e && e.code) || fallback || 'INSTANCE_STORE_FAILED', ...(e?.field ? { field: e.field } : {}),
       error: (e && e.message) || '操作失败'
     });
-    const needInstances = () => {
-      if (instances && typeof instances.list === 'function') return null;
+    if ((pathname === '/api/gitlab/instances' || pathname.startsWith('/api/gitlab/instances/')) && !instances) {
       return json(res, 500, { ok: false, code: 'INSTANCE_STORE_FAILED', error: '读取 GitLab 实例失败：实例存储未装配（请检查服务端启动配置）' });
-    };
+    }
     const dtoCtxOf = async () => ({ origin: originOf(req) });
 
     // A1 列表（读：viewer）
     if (req.method === 'GET' && pathname === '/api/gitlab/instances') {
-      const miss = needInstances();
-      if (miss) return miss;
       try {
         const ctx = await dtoCtxOf();
         const list = await instances.listDtos(me, ctx);
@@ -2068,8 +2231,6 @@ function createApi(deps) {
 
     // A7 Webhook 地址（读：viewer）
     if (req.method === 'GET' && pathname === '/api/gitlab/instances/webhook-url') {
-      const miss = needInstances();
-      if (miss) return miss;
       try {
         const id = String(q.get('id') || '').trim();
         const rec = await instances.get(id);
@@ -2090,28 +2251,23 @@ function createApi(deps) {
 
     // A8 审计（读：owner —— 只有 owner 能看「谁在什么时候显示过密钥」）
     if (req.method === 'GET' && pathname === '/api/gitlab/instances/audit') {
-      const miss = needInstances();
-      if (miss) return miss;
       try {
         const records = await instances.audit(String(q.get('id') || '').trim(), Number(q.get('limit') || 20) || 20);
         return json(res, 200, { ok: true, records });
       } catch (e) { return instFail(e, 'INSTANCE_STORE_FAILED'); }
     }
 
-    // A2 保存（写：developer）。字段语义逐个判断在 store 里（token/webhookSecret 空串=不改）
+    // A2 保存（写：owner）。字段语义逐个判断在 store 里（token/webhookSecret 空串=不改）
     if (req.method === 'POST' && pathname === '/api/gitlab/instances/save') {
-      const miss = needInstances();
-      if (miss) return miss;
       try {
         const out = await instances.save(body || {}, me, await dtoCtxOf());
+        req._runlogInstance = out.instance.id;
         return json(res, 200, { ok: true, instance: out.instance, warnings: out.warnings || [] });
       } catch (e) { return instFail(e, 'INSTANCE_SAVE_FAILED'); }
     }
 
-    // A3 删除（写：developer）。不级联删产物/评论（Q2）
+    // A3 删除（写：owner）。不级联删产物/评论（Q2）
     if (req.method === 'POST' && pathname === '/api/gitlab/instances/delete') {
-      const miss = needInstances();
-      if (miss) return miss;
       try {
         const out = await instances.remove(String((body && body.id) || ''));
         if (gitlab && typeof gitlab.invalidate === 'function') gitlab.invalidate(out.id);
@@ -2119,10 +2275,8 @@ function createApi(deps) {
       } catch (e) { return instFail(e, 'INSTANCE_SAVE_FAILED'); }
     }
 
-    // A4 测试连接（写：developer —— 会出网，并且会把状态点写回实例）
+    // A4 测试连接（写：owner —— 会出网，并且会把状态点写回实例）
     if (req.method === 'POST' && pathname === '/api/gitlab/instances/test') {
-      const miss = needInstances();
-      if (miss) return miss;
       try {
         const id = String((body && body.id) || '').trim();
         const rec = await instances.get(id);
@@ -2139,22 +2293,20 @@ function createApi(deps) {
         if (!out.ok) {
           return json(res, 502, {
             ok: false, code: out.state === 'token_invalid' ? 'INSTANCE_TOKEN_INVALID' : 'INSTANCE_UNREACHABLE',
-            state: out.state, message: out.message, error: out.message, instance: dto
+            reason: out.reason, upstreamStatus: out.upstreamStatus, stage: out.stage, state: out.state, message: out.message, error: out.message, instance: dto
           });
         }
         // identity 同时出现在顶层与 instance.status.identity（老/新前端读哪一处都拿得到）
         return json(res, 200, {
-          ok: true, instance: dto, state: 'ok', message: '',
+          ok: true, instance: dto, state: 'ok', message: out.message || '',
           identity: out.identity || {},
           version: (out.identity && out.identity.version) || ''
         });
       } catch (e) { return instFail(e, 'INSTANCE_UNREACHABLE'); }
     }
 
-    // A5 重新生成 secret（写：developer）。旧地址立即失效，不设宽限期
+    // A5 重新生成 secret（写：owner）。旧 Secret Token 立即失效
     if (req.method === 'POST' && pathname === '/api/gitlab/instances/regenerate-secret') {
-      const miss = needInstances();
-      if (miss) return miss;
       try {
         const rec = await instances.regenerateSecret(String((body && body.id) || ''));
         if (gitlab && typeof gitlab.invalidate === 'function') gitlab.invalidate(rec.id);
@@ -2163,21 +2315,11 @@ function createApi(deps) {
       } catch (e) { return instFail(e, 'INSTANCE_SAVE_FAILED'); }
     }
 
-    // A6 显示 secret（写：developer）。**唯一**允许返回明文的地方：按次 + 写审计 + 10s 节流
+    // A6 显示 secret（写：owner）。**唯一**允许返回明文的地方：按次 + 写审计 + 10s 节流
     if (req.method === 'POST' && pathname === '/api/gitlab/instances/reveal-secret') {
-      const miss = needInstances();
-      if (miss) return miss;
       try {
         const out = await instances.revealSecret(String((body && body.id) || ''), me);
-        // 审计同时进运行日志（日志里只有「谁/哪个实例」，不记值）
-        try {
-          if (runlog && typeof runlog.write === 'function') {
-            runlog.write({
-              kind: 'audit', level: 'info', path: '/api/gitlab/instances/reveal-secret', status: 200,
-              actor: actorOf(me), res: '显示平台 secret（实例 ' + String((body && body.id) || '') + '）'
-            });
-          }
-        } catch (e) { /* silent-ok: 运行日志写不进去不该让「已经写好的审计」失败 */ }
+        // revealSecret 已写审计；HTTP 完成时统一记录动作、实例、状态和耗时。
         return json(res, 200, { ok: true, secret: out.secret, expiresIn: out.expiresIn });
       } catch (e) { return instFail(e, 'INSTANCE_STORE_FAILED'); }
     }
@@ -2192,8 +2334,6 @@ function createApi(deps) {
     //   ② 解析出的地址必须过 allowGitTarget()（同 host / 同路径前缀 / 不许 https→http 降级）；
     //   ③ 与自动评审复用**完全相同**的凭据与 credential helper（同一条代码路径，不另写一套）。
     if (req.method === 'POST' && pathname === '/api/gitlab/instances/test-git') {
-      const miss = needInstances();
-      if (miss) return miss;
       const b = body || {};
       for (const k of ['url', 'gitUrl', 'repo', 'repoUrl', 'httpUrlToRepo', 'sshUrlToRepo']) {
         if (Object.prototype.hasOwnProperty.call(b, k)) {
@@ -2226,15 +2366,17 @@ function createApi(deps) {
         }
         // ① API 侧：取克隆地址（顺带验证令牌与项目可见性）
         let proj = null;
-        let apiError = '';
         try { proj = await client.getProject(projectId); }
         catch (e) {
-          /* silent-ok: 不是静默 —— 错误已存入 apiError，下方 !gitUrl 分支把它作为 502 的 api.message 回给调用方 */
-          apiError = (e && e.message) || '取项目失败';
+          const d = e.details || diagnosis(e, { stage: '读取项目', projectId });
+          return json(res, d.upstreamStatus >= 400 ? d.upstreamStatus : 502, {
+            ok: false, code: 'INSTANCE_API_FAILED', ...d, api: { ok: false, ...d },
+            git: { ok: false, skipped: true }, error: d.message
+          });
         }
         const gitUrl = String((proj && (proj.httpUrlToRepo || proj.sshUrlToRepo)) || '');
         if (!gitUrl) {
-          const why = apiError || '取不到该项目的克隆地址（http_url_to_repo）';
+          const why = '项目 ' + projectId + ' 缺少克隆地址（http_url_to_repo）';
           return json(res, 502, {
             ok: false, code: 'INSTANCE_API_FAILED',
             api: { ok: false, message: why },
@@ -2282,40 +2424,20 @@ function createApi(deps) {
             message: `拉代码正常（${out.refs} 个分支，凭据方式：${modeText}）`
           });
         } catch (e) {
-          const message = (e && e.message) || '拉取失败';
+          const message = '项目 ' + projectId + ' · git ls-remote：' + (e.message || '拉取失败');
           return json(res, 502, {
             ok: false, code: (e && e.gitCode) ? ('GIT_' + String(e.gitCode).toUpperCase()) : 'INSTANCE_GIT_FAILED',
             api: { ok: true, message: '' },
-            git: { ok: false, mode: auth.mode, url: target.url, message, elapsedMs: Date.now() - startedAt },
+            projectId, upstreamStatus: e.upstreamStatus || null, git: { ok: false, mode: auth.mode, url: target.url, message, elapsedMs: Date.now() - startedAt },
             error: message
           });
         }
       } catch (e) { return instFail(e, 'INSTANCE_GIT_FAILED'); }
     }
 
-    // A10 认领实例（写：developer，v2.34.2）
-    //
-    // 要解决的问题：升级前创建的 MR 产物 `store.mr.instanceId` 为空。而「多实例下绝不猜归属」
-    // （adoptInstanceForLegacy 的 547 行）在 0 个/≥2 个启用实例时直接放弃补写，于是界面上
-    // **没有任何地方可以让用户说出「这份产物属于哪套 GitLab」** —— 徽章显示「未知实例」，
-    // 点「生成 AI 说明」被 400「当前有多套 GitLab 接入…」挡住，这份产物就彻底死了。
-    // 这个接口把「选择权」明确地交回用户，但**不放弃校验**：
-    //   ① 实例必须存在且启用（否则 404 / 400）；
-    //   ② 只在归属为空时允许（已有归属 → 409，`force:true` 才改绑，绝不静默覆盖）；
-    //   ③ **必须用该实例的令牌真的查到 projectId + iid 这个 MR**（查不到 → 400）——
-    //      没有这条，用户随便点一个实例就能把产物绑到一个不存在的 MR 上，之后每次回写
-    //      都往虚空里发评论，而且再也没法纠正（归属一旦写进去就有值了）。
-    //
-    // 为什么不复用 /api/gitlab/instances/test：那个只证明「这套 GitLab 连得上」，
-    // 证明不了「这个 MR 在它上面」。两个实例各有 projectId=1/iid=1 是完全可能的
-    // （实测环境 8930/8931 就是），所以只能在**具体 MR 粒度**上校验。
-    //
-    // 请求：{ key, instanceId, force? }
-    // 响应：200 { ok, key, instanceId, instanceName, previousInstanceId, rebind, mr, warnings }
-    //       4xx/5xx { ok:false, code, error }（code 见下）
+    // 旧产物认领：developer 先预览原/候选 URL，再提交绑定实例版本的确认摘要。
+    // 缺少完整 URL、跨主机/端口或预览变化均保留未归属；同号存在不能证明归属。
     if (req.method === 'POST' && pathname === '/api/gitlab/instances/adopt') {
-      const miss = needInstances();
-      if (miss) return miss;
       const b = body || {};
       const key = String(b.key == null ? '' : b.key).trim();
       const instanceId = String(b.instanceId == null ? '' : b.instanceId).trim();
@@ -2350,13 +2472,13 @@ function createApi(deps) {
       if (!adStore.mr) {
         return json(res, 400, { ok: false, code: 'ARTIFACT_NOT_MR', error: '这份产物不是 MR 评审（没有可认领的 MR），本地仓库的评审不需要指定实例。' });
       }
-      const before = String(adStore.mr.instanceId || '').trim();
+      const before = String(identity.historyIdentity(adStore.mr, adStore.repo)?.instanceId || '').trim();
       const prevName = before ? String(((await instances.get(before)) || {}).name || before) : '';
-      if (before && before !== rec.id && !force) {
+      if (before && before !== rec.id && (!force || identity.parseRepoId(adStore.repo)?.instanceId)) {
         return json(res, 409, {
           ok: false, code: 'INSTANCE_ALREADY_ADOPTED',
           currentInstanceId: before, currentInstanceName: prevName,
-          error: `这份产物已属于实例「${prevName || before}」。如果当初选的不是它，请点「仍然改绑」确认（会重新校验该实例上有没有这个 MR）。`
+          error: `这份产物已属于实例「${prevName || before}」。请在目标实例下重新导入 MR。`
         });
       }
       // ③ 可信度：用**该实例**的令牌查这个 MR 是否真的存在
@@ -2377,28 +2499,18 @@ function createApi(deps) {
         });
       }
       let remote = null;
-      let probeErr = '';
       try { remote = await adClient.getMR(projectId, iid); }
       catch (e) {
-        /* silent-ok: 错误已存入 probeErr，紧接着下面按 HTTP 404 / 502 分别返回可行动的错误码与文案，没有吞掉失败 */
-        probeErr = (e && e.message) || '查询 MR 失败';
-      }
-      if (!remote) {
-        // 404 = 这个 MR 在该实例上不存在（用户选错了实例）→ 400；其余 = 实例不可达/令牌失效 → 502
-        if (/HTTP 404\b/.test(probeErr)) {
-          return json(res, 400, {
-            ok: false, code: 'INSTANCE_MR_NOT_FOUND',
-            instanceId: rec.id, instanceName: rec.name || '',
-            error: `该实例（${rec.name || rec.id}）上找不到这个 MR（!${iid}），请确认选对了实例。`
-          });
+        const details = e.details || diagnosis(e, { stage: '查询 MR', projectId, iid });
+        if (details.upstreamStatus !== 404) return gitlabFailure(res, e, { stage: '查询 MR', projectId, iid });
+        if (adClient.getProject) {
+          try { await adClient.getProject(projectId); }
+          catch (projectError) { return gitlabFailure(res, projectError, { stage: '查询项目', projectId }); }
         }
-        return json(res, 502, {
-          ok: false, code: 'INSTANCE_UNREACHABLE', instanceId: rec.id,
-          error: '无法用该实例查询这个 MR：' + (probeErr || '未知错误')
-        });
       }
-      // 附加判断（不阻断，只提示）：两个实例都有 projectId=1/iid=1 时，只有分支/标题能区分，
-      // 对不上就把差别如实告诉用户 —— 硬拦会让人无路可走（比如 MR 目标分支被改过）。
+      if (!remote) return json(res, 404, { ok: false, code: 'INSTANCE_MR_NOT_FOUND', upstreamStatus: 404,
+        instanceId: rec.id, projectId, iid, error: `实例「${rec.name || rec.id}」项目 ${projectId} 找不到 MR !${iid}（HTTP 404）。请在该项目的合并请求列表核对 IID 和可见性。` });
+      // 分支/标题差异仅是预览提示；真正的归属校验在下方完整 URL 与实例地址边界。
       const warnings = [];
       const cmp = (label, a, bb) => {
         const x = String(a == null ? '' : a);
@@ -2409,10 +2521,26 @@ function createApi(deps) {
       cmp('目标分支', adStore.mr.targetBranch, remote.target_branch);
       cmp('标题', adStore.mr.title, remote.title);
 
-      // ④ 写入归属（只改 store.mr.instanceId，不搬 key、不改 store.repo —— 设计 §4.4-①）
+      const candidates = await instances.list();
+      const actor = me.id || me.username;
+      const preview = adoptionPreview(key, adStore, rec, remote, candidates, actor);
+      if (b.preview === true) return json(res, 200, { ok: true, preview, warnings });
+      if (!preview.canAdopt || b.confirmation !== preview.confirmation) {
+        return json(res, 409, { ok: false, code: 'INSTANCE_IDENTITY_UNCONFIRMED',
+          error: '请先核对原 MR URL 与候选 URL。无法辨认或预览已变化时保留未归属，不会写入。' });
+      }
+      const current = await instances.get(rec.id);
+      if (!current || !current.enabled || current.baseUrl !== rec.baseUrl || current.rev !== rec.rev) {
+        return json(res, 409, { ok: false, code: 'INSTANCE_CHANGED', error: '实例已变化，请重新预览认领' });
+      }
+      // ④ URL 证明与用户确认均通过后才写归属。
+
       if (before !== rec.id) {
-        adStore.mr = Object.assign({}, adStore.mr, { instanceId: rec.id });
-        await saveStore(key, adStore);
+        const latest = await loadStore(key);
+        if (!latest?.mr || adoptionPreview(key, latest, current, remote, candidates, actor).confirmation !== preview.confirmation) {
+          return json(res, 409, { code: 'INSTANCE_CHANGED', error: '产物已变化，请重新预览认领' });
+        }
+        await saveStore(key, { ...latest, mr: { ...latest.mr, instanceId: rec.id } });
       }
       // 审计：谁把哪份产物认领/改绑到了哪个实例（不记任何密钥）
       try {
@@ -2447,8 +2575,8 @@ function createApi(deps) {
     // v2.20（回链）：评审收尾内部回调。webhook 触发的任务跑完/失败时由 server.js 的收尾钩子打到这里，
     // 把那一条「已开始评审」的评论编辑成结论（实现在 webhookReviewDone，见文件下方）。
     if (req.method === 'POST' && pathname === '/api/webhook/gitlab/review-done') {
-      const r = await webhookReviewDone(body || {});
-      return json(res, 200, r);
+      const r = await webhookReviewDone({ ...body, originBase: originOf(req) });
+      return json(res, r.ok === false && r.publication === 'pending' ? 502 : 200, r);
     }
 
     // v2.20（回链）：给 GitLab 徽章用的配置模板（用户去 GitLab 点一次「添加徽章」）
@@ -2474,6 +2602,7 @@ function createApi(deps) {
         legacyAllowed: !!(inst && instances && instances.legacyFallbackAllowed(inst.id)),
         autoReview: {
           explain: backlink.onOff(ar.explain, true),
+          autoVerify: ar.autoVerify !== false,
           onActions: Array.isArray(ar.onActions) && ar.onActions.length ? ar.onActions : backlink.DEFAULT_ON_ACTIONS,
           preset: ar.preset || '',
           mode: ar.mode || 'single'
@@ -2504,20 +2633,6 @@ function createApi(deps) {
       return Object.keys(out).length ? out : null;
     }
 
-    // v2.22.8：流程图的前置条件 = 组合里有本地 agent（与引擎 explainer.js / 前端 fcDisabledReason 同源）。
-    // 以前这里还要求 viaAgent 为真，但 viaAgent 只是「生成方式」开关：组合里同时勾了模型时会走
-    // 「逐处择优」，viaAgent 即便为真也不代表走整窗深读 —— 旧的与逻辑会把「agent + 模型」这种
-    // 最常见组合判成没有深读，用户按界面开了流程图却一张都拿不到（用户报障）。
-    function presetHasAgentDeepRead(presetId) {
-      const id = String(presetId || '').trim();
-      if (!id || !presets || typeof presets.catalog !== 'function') return false;
-      try {
-        const list = presets.catalog() || [];
-        const hit = list.find(p => p && p.id === id);
-        return !!(hit && Array.isArray(hit.agents) && hit.agents.length);
-      } catch (e) { return false; }
-    }
-
     if (req.method === 'POST' && pathname === '/api/webhook/gitlab') {
       // ---- v2.23 多实例：入口先解析「这条事件属于哪个实例」并验签（设计 §5.2 W1–W10）----
       // 失败一律直接回 route.status / route.body：
@@ -2528,7 +2643,7 @@ function createApi(deps) {
       const client = route.client;
       const instance = route.instance;
       const ev = route.event;
-      // 自动评审的四项配置**全部来自该实例**（不再读全站 config.gitlab.autoReview，D-6）
+      // 自动评审配置取自本次验签命中的实例。
       const ar = instance.autoReview || {};
       // v2.22.1：Webhook URL 上的「按仓库」配置（跳过目录/跳过文档/自动审稿/流程图/走读旅程）。
       // 解析规则见 app/src/gitlab/webhookParams.js（白名单 + 上限 + 非法当没填）。
@@ -2537,7 +2652,7 @@ function createApi(deps) {
       // 回链基址：实例 publicBaseUrl → config.gitlab.publicBaseUrl → 请求 origin（§5.4）
       const base = (typeof gitlab.backlinkBase === 'function')
         ? gitlab.backlinkBase(instance, originOf(req))
-        : ((config.gitlab && config.gitlab.publicBaseUrl) || '');
+        : (instance.publicBaseUrl || config.gitlab?.publicBaseUrl || originOf(req));
       // 幂等键带实例段：两个实例的同一 pid!iid 永不互相去重（P0-9）
       const idemOf = (e) => (typeof gitlab.idempotencyKey === 'function'
         ? gitlab.idempotencyKey(e) : `mr-${e.projectId}-${e.iid}-${e.lastCommit || 'na'}`);
@@ -2551,24 +2666,25 @@ function createApi(deps) {
         } catch (e) { /* silent-ok: 状态点写不进去不该影响错误返回 */ }
         try {
           if (key && mr) {
-            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, backlink.noteBody({
+            await publication.publish(instance.id, mr, key, backlink.noteBody({
               kind: 'failed', base, key,
               reason: '本次未完成评审：该 GitLab 实例的访问令牌无效或权限不足。请在「GitLab 集成」面板更新访问令牌后重新推送代码。'
             }));
           }
         } catch (e) { /* silent-ok: 评论写不进去也要如实返回 502（用户至少能在 GitLab 的 webhook 日志里看到） */ }
       };
-      // 组合不可用的统一处置（F3/F4）：**不静默降级成默认组合**，写清原因后 200 返回
+      // 组合不可用的统一处置（F3/F4）：**不静默降级成默认组合**，写清原因并释放未入队占位
       const presetUnusable = async (key, mr, why, code) => {
         try {
           if (key && mr) {
             const failBody = backlink.noteBody({ kind: 'failed', base, key, reason: why });
             // 评论 + 描述顶部都写清原因（用户可能先看描述区；只写一处等于半途而废）
-            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, failBody);
-            await syncMRDescription(instance.id, mr.projectId, mr.iid, failBody);
+            await publication.publish(instance.id, mr, key, failBody);
           }
         } catch (e) { /* silent-ok: 评论写不进去不影响「没跑」这个事实 */ }
-        return json(res, 200, { ok: false, code: code || 'INSTANCE_PRESET_UNUSABLE', error: why });
+        await deps.meta.delete('webhookSeen', idem);
+        return json(res, 409, { ok: false, code: code || 'INSTANCE_PRESET_UNUSABLE', instanceId: instance.id,
+          presetId: ar.preset, error: why + ' 也可清空绑定后按模式跑。修复后请重新投递本事件。' });
       };
 
       // ---- M6：MR 合并 → 自动归档评审报告（快照留痕，与手动「归档报告」同一入口） ----
@@ -2612,15 +2728,18 @@ function createApi(deps) {
       // v2.22.2：带参数（且有实际内容）的事件算「更完整」，遇到同一事件已被一条**无参**的
       // webhook 占掉时可以接管 —— 否则项目上同时挂着两条时，用户配的参数永远不生效。
       // ⚠ 这里绝不能把 gl 算进 hasAny（否则每条事件都「更完整」→ 已完成的记录被接管 → 同一事件重跑）。
+      const rich = !!wp.hasAny;
       const claim = await webhookClaim(idem, {
-        rich: !!(wp && wp.hasAny),
+        rich,
         summary: require('../gitlab/webhookParams').summaryOf(wp)
       });
+      // 事件已经受理。发布失败由回写入口按 digest 补发。
       if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
       try {
         const { mr, diffText } = await client.getMRDiff(ev.projectId, ev.iid);
         // 实例身份由解析结果注入：产物落盘后，「回写评论用哪套令牌」只认 store.mr.instanceId
         mr.instanceId = instance.id;
+        Object.assign(mr, identity.displayInstance(instance));
         const repoId = mrRepoIdOf(instance.id,
           mr.projectId === undefined || mr.projectId === '' ? ev.projectId : mr.projectId,
           mr.iid === undefined || mr.iid === '' ? ev.iid : mr.iid);
@@ -2629,16 +2748,16 @@ function createApi(deps) {
         // 评论写「本次没有可评审的代码改动」。之前这里什么都不写，评论会永远停在上一轮的话术里。
         if (!diffText.trim()) {
           const concl = ts.conclusionText(ts.STATE.COMPLETED_NO_CHANGES);
+          let published = { publication: 'pending' };
           try {
             const emptyBody = backlink.noteBody({ state: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl, base, key, mr });
-            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, emptyBody);
-            await syncMRDescription(instance.id, mr.projectId, mr.iid, emptyBody);
+            published = await publication.publish(instance.id, mr, key, emptyBody);
           } catch (e) { /* silent-ok: 评论写不进去不影响「没有改动」这个事实 */ }
           await metaRepoPut('webhookSeen', {
-            id: idem, at: new Date().toISOString(), state: 'done', key,
+            ...publicationView(published), id: idem, rich, at: new Date().toISOString(), state: 'done', key,
             taskState: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl
           });
-          return json(res, 200, { ok: true, empty: true, key, taskState: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl });
+          return json(res, 200, { ...publicationView(published), ok: true, empty: true, key, taskState: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl });
         }
         const files = decorateHunks(parseUnifiedDiff(diffText));
         let store = await loadStore(key) || { repo: repoId, base: mr.targetBranch, target: mr.sourceBranch, hunks: {}, contexts: {}, threads: {}, md: '', meta: null };
@@ -2663,24 +2782,56 @@ function createApi(deps) {
         });
         // 过滤后为空 / 原始 diff 为空 → **不建任务**（铁律 7）：状态与结论按规范写，绝不写失败。
         if (scopeV.kind !== 'kept') {
+          let published = { publication: 'pending' };
           try {
             const noteB = backlink.noteBody({
               state: scopeV.state, conclusion: scopeV.conclusion, base, key, mr,
               detail: scopeV.configSuspicion ? '如确认这些改动应当评审，请在 webhook URL 上调整 skipDirs / skipNonCode 参数' : ''
             });
-            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, noteB);
-            await syncMRDescription(instance.id, mr.projectId, mr.iid, noteB);
+            published = await publication.publish(instance.id, mr, key, noteB);
           } catch (e) { /* silent-ok: 评论写不进去不影响「没有需要评审的改动」这个事实 */ }
           await metaRepoPut('webhookSeen', {
-            id: idem, at: new Date().toISOString(), state: 'done', key,
+            ...publicationView(published), id: idem, rich, at: new Date().toISOString(), state: 'done', key,
             taskState: scopeV.state, conclusion: scopeV.conclusion,
             skipped: fr.skipped.map(s => s.path).slice(0, 200)
           });
-          return json(res, 200, {
+          return json(res, 200, { ...publicationView(published),
             ok: true, key, jobs: [], taskState: scopeV.state, conclusion: scopeV.conclusion,
             skipped: fr.skipped.length, configSuspicion: !!scopeV.configSuspicion,
             ...(webhookConfigSummary(wp) ? { config: webhookConfigSummary(wp), summary: require('../gitlab/webhookParams').summaryOf(wp) } : {})
           });
+        }
+
+        // ---- 触发前的组合守卫（T07 §5）----
+        // 口径变更（用户拍板）：实例的组合**只能用团队组合**。这里三道都可能拒绝执行，
+        // 但**绝不静默降级成默认组合**（用户会以为跑的是自己配的组合）。
+        const presetRef = String(ar.preset || '').trim();
+        const ps = await presetStateOf(presetRef);
+        if (presetRef) {
+          const problem = await presetProblemOf(instance, presetRef, ps);
+          // T16（历史遗留 personal 组合的可见降级）：**不入队任何任务、不回落 mode**，
+          // 写清原因并释放未入队占位。为什么不能「退回按 mode 跑」：用户配了组合就是要那个组合的评审质量，
+          // 悄悄换一套跑等于给他一份他不知道来源的结论（PRD P0-6 / 口径变更都明令禁止）。
+          if (problem === 'unknown') return await presetUnusable(key, mr, '无法读取团队组合或校验工具引用，请检查组合配置。');
+          if (problem === 'personal') {
+            return await presetUnusable(key, mr,
+              '本次未按预期评审：实例配置的组合是个人组合，团队模式下不可用。' +
+              '请到「评审组合」把该组合改为团队可见，或在「GitLab 集成」面板给这个实例另选一个团队组合。',
+              'INSTANCE_PRESET_NOT_TEAM');
+          }
+          if (problem === 'missing') {
+            return await presetUnusable(key, mr,
+              `本次未按预期评审：评审组合「${presetRef}」已失效（组合不存在）。` +
+              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。',
+              'INSTANCE_PRESET_UNUSABLE');
+          }
+          if (problem === 'stale') {
+            const miss = (ps.missing || []).map(m => (m.label || m.id)).join('、');
+            return await presetUnusable(key, mr,
+              `本次未按预期评审：评审组合「${ps.name || presetRef}」已失效（缺少：${miss || '模型或 agent 已删除'}）。` +
+              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。',
+              'INSTANCE_PRESET_UNUSABLE');
+          }
         }
 
         // ---- v2.20.3：增量判定（复用页面上已有的 staleInfo，不另造逻辑） ----
@@ -2741,8 +2892,8 @@ function createApi(deps) {
           // 而那两个任务其实早就跑完了（实测：评论卡在「第 5/5 个文件」）。
           // v2.27（规范 4.1 A6「保持原状态」/ 3.3）：刷新时**按状态机判定**，不再无条件写「已完成」。
           // 指纹未变 = 该重建的锚点是空集；剩下要看的就是「产物是否适用于当前版本」与「有没有任务在跑」。
-          let stateUnchanged = ts.STATE.COMPLETED;
-          let conclusionUnchanged = ts.conclusionText(ts.STATE.COMPLETED);
+          let stateUnchanged = ts.STATE.IDLE;
+          let conclusionUnchanged = ts.conclusionText(stateUnchanged);
           try {
             const activeU = [];
             try {
@@ -2777,6 +2928,7 @@ function createApi(deps) {
               conclusionUnchanged = ts.conclusionText(vU.state, { skippedCount: fr.skipped.length });
             }
           } catch (e) { /* silent-ok: 判定失败时退回「已完成」以外的最保守结论 */ }
+          let published = { publication: 'pending' };
           try {
             const fs4 = findingsSummary(ensureStoreShape(store));
             const prog4 = await taskProgressOf(key);
@@ -2786,15 +2938,14 @@ function createApi(deps) {
               findings: fs4 && fs4.total ? fs4 : null, progress: prog4,
               detail: [fr.skipped.length ? ts.skippedNote(fr.skipped, skip) : '', '本次提交未改动代码内容（diff 指纹未变），未重跑评审'].filter(Boolean).join('；')
             });
-            await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, body4);
-            await syncMRDescription(instance.id, mr.projectId, mr.iid, body4);
+            published = await publication.publish(instance.id, mr, key, body4);
           } catch (e) { /* silent-ok: 评论/描述刷新失败不影响「没变化」的结论 */ }
           await metaRepoPut('webhookSeen', {
-            id: idem, at: new Date().toISOString(), key, state: 'done',
+            ...publicationView(published), id: idem, rich, at: new Date().toISOString(), key, state: 'done',
             taskState: stateUnchanged,
             note: 'diff 指纹未变（仅描述/标签变化），不重跑'
           });
-          return json(res, 200, { ok: true, unchanged: true, key, reason: 'diff 指纹未变', taskState: stateUnchanged, conclusion: conclusionUnchanged });
+          return json(res, 200, { ...publicationView(published), ok: true, unchanged: true, key, reason: 'diff 指纹未变', taskState: stateUnchanged, conclusion: conclusionUnchanged });
         }
         // 已消失的改动：把它们的说明从产物里剪掉（与 /api/diff 剪枝同口径），否则界面会留着幽灵说明。
         // v2.26（保守口径）：只删**确实消失**的那些（reloc.removed）。凡是「有重叠但对不上」的
@@ -2814,37 +2965,6 @@ function createApi(deps) {
 
         // 增量时「明确变化」的改动（没有对应说明的这几处）。空数组 = 没有新改动。
         const missingIds = (isIncremental && stale.missingCount) ? stale.missing.slice() : null;
-
-        // ---- 触发前的组合守卫（T07 §5）----
-        // 口径变更（用户拍板）：实例的组合**只能用团队组合**。这里三道都可能拒绝执行，
-        // 但**绝不静默降级成默认组合**（用户会以为跑的是自己配的组合）。
-        const presetRef = String(ar.preset || '').trim();
-        if (presetRef) {
-          const problem = await presetProblemOf(instance, presetRef);
-          // T16（历史遗留 personal 组合的可见降级）：**不入队任何任务、不回落 mode**，
-          // 写清原因后 200 返回。为什么不能「退回按 mode 跑」：用户配了组合就是要那个组合的评审质量，
-          // 悄悄换一套跑等于给他一份他不知道来源的结论（PRD P0-6 / 口径变更都明令禁止）。
-          if (problem === 'personal') {
-            return await presetUnusable(key, mr,
-              '本次未按预期评审：实例配置的组合是个人组合，团队模式下不可用。' +
-              '请到「评审组合」把该组合改为团队可见，或在「GitLab 集成」面板给这个实例另选一个团队组合。',
-              'INSTANCE_PRESET_NOT_TEAM');
-          }
-          if (problem === 'missing') {
-            return await presetUnusable(key, mr,
-              `本次未按预期评审：评审组合「${presetRef}」已失效（组合不存在）。` +
-              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。',
-              'INSTANCE_PRESET_UNUSABLE');
-          }
-          if (problem === 'stale') {
-            const ps = await presetStateOf(presetRef);   // 只为拿「缺了哪几个」给用户看
-            const miss = (ps.missing || []).map(m => (m.label || m.id)).join('、');
-            return await presetUnusable(key, mr,
-              `本次未按预期评审：评审组合「${ps.name || presetRef}」已失效（缺少：${miss || '模型或 agent 已删除'}）。` +
-              '请在「GitLab 集成」面板把该实例的组合换成可用的团队组合。',
-              'INSTANCE_PRESET_UNUSABLE');
-          }
-        }
 
         // ---- 做什么：说明 + 检查（用户诉求「创建 MR 时自动生成 AI 说明 + 运行 AI 检查」） ----
         // 用 trigger 而不是直插队列：组合（preset）展开、失效校验、MR 拉源码、runConfig 快照
@@ -2880,6 +3000,7 @@ function createApi(deps) {
           } catch (e) { /* silent-ok: 列任务失败按「没有在跑的」处理，会让新任务照常启动 */ }
           return [...byId.values()].map(j => ({
             id: j.id, type: j.type, status: j.status, canceled: !!j.canceled,
+            historyRound: j.payload?.historyRound,
             headSha: String((j.payload && (j.payload.headSha || j.payload.inputHeadSha)) || '')
           }));
         };
@@ -2898,6 +3019,8 @@ function createApi(deps) {
           const dg = ts.preemptDecision({ activeJobs: actives, type: 'generate', targetHeadSha: headSha });
           const df = ts.preemptDecision({ activeJobs: actives, type: 'findings', targetHeadSha: headSha });
           preemptJoin = { generate: dg.action === 'join', findings: df.action === 'join' };
+          const joined = actives.find(j => preemptJoin[j.type] && j.headSha === headSha && j.historyRound);
+          if (joined) webhookCtx.historyRound = joined.historyRound;
           const stop = [...dg.stop, ...df.stop];
           const byId = new Map();
           for (const st of stop) if (!byId.has(st.id)) byId.set(st.id, st);
@@ -2930,7 +3053,7 @@ function createApi(deps) {
         const notes = [];
         // trigger 若回报「过滤后为空」（noTask），把它的范围结论存这里，收尾时按它写评论
         let scopeNoTask = null;
-        const webhookCtx = { user: null, via: 'webhook', allowRepo: () => true };
+        const webhookCtx = { user: null, webhookEvent: idem, historyRound: ts.makeRunId('review'), via: 'webhook', allowRepo: () => true };
         // mr 必须带实例标识（trigger 侧也断言一次；漏了就会算到旧 key 上串台）
         const mrRef = { projectId: mr.projectId, iid: mr.iid, instanceId: instance.id };
         // 稳定的 MR 身份（key 会因分支名/检出路径漂移，去重与抢占都靠它）
@@ -2962,7 +3085,7 @@ function createApi(deps) {
         // v2.22.8：判据与引擎/界面统一为「组合里有本地 agent」，不再额外要求 viaAgent ——
         // viaAgent 只是生成方式开关，组合里同时有模型时会走逐处择优，agent 照样在跑；
         // 旧判据会把这种情况误判成「没开深读」，用户明明按界面开了流程图却一张都拿不到。
-        if (common.flowchart && !presetHasAgentDeepRead(ar.preset)) {
+        if (common.flowchart && !ps.preset?.agents?.length) {
           wpNotes.push('流程图未生成：评审组合里没有本地 agent（或未指定组合），无法深读仓库画调用链');
           delete common.flowchart;
         }
@@ -2970,11 +3093,6 @@ function createApi(deps) {
         // 工具池为空（没配模型 / 没装配组合）时，trigger 会在「拉源码」以外的环节就拒掉，
         // 而 MR diff 我们手上已经有了 —— 这种情况直接按最朴素的方式入队检查（v2.19 之前的行为），
         // 不让「没配组合」演变成「webhook 完全不工作」。
-        // v2.22.5 修复（用户报障：MR 事件返回 502 {"error":"anyActive is not defined"}）：
-        // `anyActive` 原来声明在下面的 else 分支里，但判定失败时在分支外使用它 ——
-        // 只要走 poolEmpty 分支（没配评审组合/工具池为空），就必然 ReferenceError → 502。
-        // 声明提到两个分支共同的外层，两个分支都能正确判定。
-        let anyActive = false;
         // v2.27：增量规划提到分支外声明 —— 收尾的完成判定要读它（否则「本次没建任务」那一段
         // 算不出「还有哪几处该重建」，只能退化成猜「已完成」）。
         let incPlan = null;
@@ -2990,18 +3108,22 @@ function createApi(deps) {
           } catch (e) { return true; }
         })();
 
-        if (poolEmpty) {
+        const autoVerify = ar.autoVerify !== false;
+        if (poolEmpty && !presetRef) {
           // v2.27（规范 5.1/5.2）：这条路径不经过 trigger，快照与「当前有效 run」要在这里补上，
           // 否则它写出的产物没有来源标识（事后一律算「来源不明」）、也无法被抢占隔离。
           const runId = ts.makeRunId('whf');
           const job = queue.enqueue('findings', {
             repo: null, base: mr.targetBranch, target: mr.sourceBranch, key,
             paths: null, useKb: false, mode: (ar.mode === 'parallel' ? 'parallel' : 'single'),
-            diffText, mr, remaining: null, via: 'webhook',
+            diffText, mr, autoVerify, remaining: null, via: 'webhook',
+            historyRound: webhookCtx.historyRound, webhookEvent: idem, jobOwner: 'gitlab-webhook',
             runId, headSha, inputHunkIds: keptIds.slice(), triggerSource: 'webhook'
           }, `webhook 自动评审：MR !${mr.iid}`);
           try {
+            store.historyStartedAt = job.createdAt;
             store.meta = Object.assign({}, store.meta || {}, {
+              runConfig: { kind: 'findings', historyRound: webhookCtx.historyRound, at: job.createdAt, via: 'webhook', mode: job.payload?.mode || (ar.mode === 'parallel' ? 'parallel' : 'single') },
               currentRuns: Object.assign({}, (store.meta && store.meta.currentRuns) || {}, { findings: runId }),
               headSha: headSha || ((store.meta && store.meta.headSha) || ''),
               runSnapshot: { runId, inputHeadSha: headSha, inputHunkIds: keptIds.slice(), triggerSource: 'webhook', kind: 'findings', jobId: job.id }
@@ -3051,8 +3173,10 @@ function createApi(deps) {
             store.stats = Object.assign({}, store.stats, { incremental: incPlan });
             // 过时标记（设计文档 §1.4）：影响集里的改动在重跑完成前**不得**显示成「已确认无问题」。
             // 检查侧重新跑完写发现时会清掉这个标记（detector 落盘时带 clearStale）。
-            const checkSet = new Set(incPlan.check || []);
+            const checkSet = new Set(incPlan.error && !incPlan.check?.length ? keptIds : incPlan.check || []);
+            const previousStale = store.stale || {};
             store.stale = {};
+            const previousStates = store.findingStates || {};
             store.findingStates = {};
             for (const f of files) {
               for (const h of f.hunks || []) {
@@ -3065,7 +3189,13 @@ function createApi(deps) {
                   store.findingStates[h.id] = 'pending';          // 尚未重新验证
                 } else {
                   // 没进影响集：内容未变、引用扫描也没发现依赖 → 复用旧结论（如实标注复用原因）
-                  store.findingStates[h.id] = incPlan.inconclusive ? 'reused-no-dependency' : 'reused-unchanged';
+                  const previous = previousStates[h.id];
+                  if (previousStale[h.id]) {
+                    store.stale[h.id] = previousStale[h.id];
+                    store.findingStates[h.id] = previous === 'failed' ? 'failed' : 'pending';
+                  } else if (['fresh', 'reused-unchanged', 'reused-no-dependency'].includes(previous)) {
+                    store.findingStates[h.id] = incPlan.inconclusive ? 'reused-no-dependency' : 'reused-unchanged';
+                  } else if (previous) store.findingStates[h.id] = previous;
                 }
               }
             }
@@ -3083,7 +3213,6 @@ function createApi(deps) {
           nothingToExplain = !!(incPlan && !incPlan.error && !explainIds.length);
           if (nothingToCheck && nothingToExplain) {
             notes.push('本次改动没有影响任何已有说明与检查，无需重新生成');
-            anyActive = true;
           }
           // trigger 有几种「ok 但没有 jobId」的正常短路，webhook 必须如实区分：
           //   · { reused: true }        —— 这次 diff 已有说明，跳过（说明侧不重复花钱）
@@ -3099,40 +3228,38 @@ function createApi(deps) {
             if (r && r.ok && r.noTask && r.scope) {
               notes.push(`${who}：${r.scope.conclusion || '本次改动全部在跳过范围，无需评审'}`);
               scopeNoTask = r.scope;
-              anyActive = true;
               return;
             }
-            if (r && r.ok && r.reused) { notes.push(`${who}：已有结果，本次复用`); anyActive = true; return; }
+            if (r && r.ok && r.reused) { notes.push(`${who}：已有结果，本次复用`); return; }
             // 抢占之后仍然「有任务在跑」只有一种可能：那是**同一目标版本**的任务（A8 原子 claim /
             // 同一份 diff 的重复事件）。此时不重复建任务，也不写失败 —— 只推进目标版本。
             if (r && r.ok && r.activeJob) {
               notes.push(`${who}：同一版本的任务已在跑（${r.activeJob.id}），本次不重复建`);
-              anyActive = true;
               return;
             }
             failures.push({ type, error: (r && r.error) || '入队失败' });
           };
           const explainBody = Object.assign({ force: true }, common, explainIds.length ? { hunkIds: explainIds.slice() } : {});
-          const findingsBody = Object.assign({ force: true }, common, checkIds.length ? { hunkIds: checkIds.slice() } : {});
+          const findingsBody = Object.assign({ force: true, autoVerify }, common, checkIds.length ? { hunkIds: checkIds.slice() } : {});
           // 建任务之前先做一次抢占（规范 1.3：只保留最新目标版本，中间版本不单独执行）
           const willCreate = (wantExplain && !nothingToExplain) || !nothingToCheck;
           if (willCreate) await preemptPass();
           if (wantExplain && !nothingToExplain) {
-            if (preemptJoin.generate) { notes.push('说明：同一版本的任务已在跑，本次不重复建'); anyActive = true; }
+            if (preemptJoin.generate) { notes.push('说明：同一版本的任务已在跑，本次不重复建'); }
             else take('generate', await trigger.triggerExplain(Object.assign({}, explainBody, { replaceActive: true }), webhookCtx));
           }
           if (!nothingToCheck) {
-            if (preemptJoin.findings) { notes.push('检查：同一版本的任务已在跑，本次不重复建'); anyActive = true; }
+            if (preemptJoin.findings) { notes.push('检查：同一版本的任务已在跑，本次不重复建'); }
             else take('findings', await trigger.triggerFindings(Object.assign({}, findingsBody, { replaceActive: true }), webhookCtx));
           }
         }
         // 判定失败的标准是「**确实失败了**」（failures 非空），而不是「没有新任务」：
         // 说明被复用、检查已在跑都会得到 0 个新任务，但那是正常结果，不该报错、更不该改评论。
-        if (failures.length && !jobs.length && !anyActive) {
+        if (failures.length && !jobs.length) {
           const why = failures.map(f => f.error).join('；').slice(0, 300) || '评审任务没能入队';
-          if (noteId) await client.editMRNote(mr.projectId, mr.iid, noteId, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why })).catch(() => {});
-          await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
-          return json(res, 200, { ok: false, error: why, failures });
+          const published = await publication.publish(instance.id, mr, key, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why }));
+          await deps.meta.delete('webhookSeen', idem);
+          return json(res, 409, { ...publicationView(published), ok: false, error: why, failures });
         }
         // 有「已在跑/已复用」但没有任何新任务：稍等那一轮跑完会回调收尾，
         // 但若它其实是上一次的遗留（早已 done），就再也不会回调 —— 所以这里主动写一次结论。
@@ -3173,7 +3300,7 @@ function createApi(deps) {
           const concl2 = scopeNoTask
             ? String(scopeNoTask.conclusion || '')
             : ts.conclusionText(v.state, { skippedCount: fr.skipped.length, failedCount: 0 });
-          let publicOk = false;
+          let published = { publication: 'pending' };
           try {
             const fs2 = store2 ? findingsSummary(store2) : null;
             // v2.20.8：带上两类任务的真实进度 —— 否则会一直显示「进行中」，
@@ -3188,10 +3315,8 @@ function createApi(deps) {
               findings: fs2 && fs2.total ? fs2 : null, progress: prog,
               detail: detailBits.filter(Boolean).join('；')
             });
-            const up = await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, body2);
-            await syncMRDescription(instance.id, mr.projectId, mr.iid, body2);   // v2.21.0：描述同步
-            publicOk = true;
-            noteId = (up && up.noteId) || noteId;
+            published = await publication.publish(instance.id, mr, key, body2);
+            noteId = published.noteId || noteId;
           } catch (e) {
             // 规范 5.3：执行完成但评论没发出去 → publication=pending（重试发布，不重跑 agent）
             try {
@@ -3201,17 +3326,17 @@ function createApi(deps) {
             } catch (e2) { /* silent-ok: 日志失败不影响评审 */ }
           }
           await metaRepoPut('webhookSeen', {
-            id: idem, at: new Date().toISOString(), key, noteId, base,
+            id: idem, rich, at: new Date().toISOString(), key, noteId, base,
             projectId: mr.projectId, iid: mr.iid, state: 'done', notes,
             taskState: scopeNoTask ? scopeNoTask.state : v.state,
-            publication: publicOk ? 'done' : 'pending',
+            ...publicationView(published),
             preempted: preemptedIds, abandoned: abandonedIds
           });
           return json(res, 200, {
             ok: true, key, jobs: [], noteId, notes,
             taskState: scopeNoTask ? scopeNoTask.state : v.state,
             conclusion: concl2,
-            execution: v.execution, publication: publicOk ? 'done' : 'pending',
+            execution: v.execution, ...publicationView(published),
             ...(preemptedIds.length ? { preempted: preemptedIds.map(x => x.id) } : {}),
             ...(abandonedIds.length ? { abandoned: abandonedIds.map(x => x.id) } : {}),
             ...(webhookConfigSummary(wp) ? { config: webhookConfigSummary(wp), summary: require('../gitlab/webhookParams').summaryOf(wp) } : {}),
@@ -3219,9 +3344,10 @@ function createApi(deps) {
           });
         }
         const primary = jobs[jobs.length - 1];
+        let startedPublication = { publication: 'pending' };
         for (const j of jobs) stampOwner(j.id, 'gitlab-webhook');
         // v2.20.8：入队后再发评论 —— 能带上 jobId + 各任务的初始状态（排队中）。
-        // 之后每跑完一个任务，收尾钩子会再更新一次（删旧建新，保持最前）。
+        // 本轮成员均持久化终态后，收尾钩子更新原评论。
         try {
           const progress = await (async () => {
             const out = {};
@@ -3245,9 +3371,8 @@ function createApi(deps) {
             state: startState, conclusion: ts.conclusionText(startState),
             base, key, mr, jobId: primary.id, progress, detail: startDetail
           });
-          const kicked = await mrNoteStore.upsert(instance.id, mr.projectId, mr.iid, startBody);
-          noteId = (kicked && kicked.noteId) || null;
-          await syncMRDescription(instance.id, mr.projectId, mr.iid, startBody);   // v2.21.0：描述同步
+          startedPublication = await publication.publish(instance.id, mr, key, startBody);
+          noteId = startedPublication.noteId || null;
         } catch (e) {
           // 评论写不进去不影响评审（平台上照常能看结果）
           try {
@@ -3263,16 +3388,23 @@ function createApi(deps) {
           }
         } catch (e) { /* silent-ok: 状态点写不进去不影响本次评审 */ }
         await metaRepoPut('webhookSeen', {
-          id: idem, at: new Date().toISOString(), key: primary.key, jobId: primary.id,
+          id: idem, rich, at: new Date().toISOString(), key: primary.key, jobId: primary.id,
           jobs, noteId, base, projectId: mr.projectId, iid: mr.iid, state: 'done',
+          instanceId: instance.id, round: webhookCtx.historyRound, failures, ...publicationView(startedPublication),
           // v2.27（规范 5.1）：这次事件的目标版本与调度动作 —— 事后排查「为什么停了那个任务」只看这里
           headSha, triggerSource: 'webhook',
           taskState: preemptedIds.length ? ts.STATE.PREEMPTING : ts.STATE.RUNNING,
           preempted: preemptedIds, abandoned: abandonedIds,
           inputHunkIds: common.hunkIds || []
         });
+        // A fast handler can finish before the start message and event membership are saved.
+        // Recheck the same persisted state after closing registration.
+        if (queue.onTerminal) {
+          const job = await queue.get(primary.id);
+          if (job) Promise.resolve(queue.onTerminal(job)).catch(e => console.error('[gitlab] 发布收尾失败：' + e.message));
+        }
         return json(res, 200, {
-          ok: true, jobId: primary.id, key: primary.key, jobs: jobs.map(j => j.type), noteId,
+          ok: true, ...publicationView(startedPublication), jobId: primary.id, key: primary.key, jobs: jobs.map(j => j.type), noteId,
           instanceId: instance.id,
           // 当前版本的状态与调度动作：抢占过就是 preempting，否则 running
           taskState: preemptedIds.length ? ts.STATE.PREEMPTING : ts.STATE.RUNNING,
@@ -3287,10 +3419,11 @@ function createApi(deps) {
         await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试
         // 令牌失效（401/403 或「令牌无效」类文案）→ 状态点变红 + 502 专用机器码（F5）
         const msg = String((e && e.message) || '');
-        if (/HTTP 40[13]|令牌|PRIVATE-TOKEN|Unauthorized/i.test(msg)) {
+        if (e.upstreamStatus === 401 || /HTTP 401|Unauthorized/i.test(msg)) {
           await tokenInvalid(null, null, msg);
-          return json(res, 502, { ok: false, code: 'INSTANCE_TOKEN_INVALID', error: `本次未完成评审：该 GitLab 实例的访问令牌无效或权限不足（${msg.slice(0, 160)}）。请在「GitLab 集成」面板更新访问令牌后重新推送代码。` });
+          return json(res, 502, { ok: false, code: 'INSTANCE_TOKEN_INVALID', error: `本次未完成评审：该 GitLab 实例的访问令牌无效或已过期（${msg.slice(0, 160)}）。请在「GitLab 集成」面板更新访问令牌后重新推送代码。` });
         }
+        if (e.details) return gitlabFailure(res, e);
         return json(res, 502, { error: e.message });
       } finally {
         webhookRelease(idem);
@@ -3342,7 +3475,7 @@ function createApi(deps) {
             '可以「直接打开本地已有的」；如果确实要重新拉取，请更换一个空的工作目录——系统不会覆盖或删除本地已有内容。'
         });
       }
-      const job = queue.enqueue('clone', { gitUrl, target, branch }, `克隆仓库：${name}`);
+      const job = queue.enqueue('clone', { jobOwner: me.username, gitUrl, target, branch }, `克隆仓库：${name}`);
       return json(res, 200, { ok: true, jobId: job.id, path: target, name });
     }
 
@@ -3352,7 +3485,7 @@ function createApi(deps) {
       if (isLogicalRepoId(body.repo)) return json(res, 400, { error: MR_NO_LOCAL_REPO_MSG });
       const repo = path.resolve(String(body.repo || ''));
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
-      const job = queue.enqueue('fetch', { repo }, `拉取远端更新：${path.basename(repo)}`);
+      const job = queue.enqueue('fetch', { jobOwner: me.username, repo }, `拉取远端更新：${path.basename(repo)}`);
       return json(res, 200, { ok: true, jobId: job.id });
     }
 
@@ -3475,7 +3608,7 @@ function createApi(deps) {
       //  ① 不要判「代码有更新」：产物正被逐文件写，覆盖数当然是缺的，判出来全是假阳性，
       //     用户一点「重建」就叠出第二个任务（用户截图那件事的另一半原因）；
       //  ② 也不要把整份 store 再写回去：任务正在逐文件 mergeSave，这里读写整份会互相覆盖（丢更新）。
-      const runningJob = await activeJobOf(key);
+      const runningJob = await activeJobOf(key, store);
       stale.running = !!runningJob;
       if (runningJob) stale.changed = false;
       if (!runningJob) {
@@ -3514,7 +3647,14 @@ function createApi(deps) {
         if (!Array.isArray(paths) || !paths.length) return json(res, 400, { error: '缺少 paths' });
         if (paths.length > 40) return json(res, 400, { error: '一次最多加载 40 个文件' });
         const wantPaths = paths.map(String).filter(Boolean);
-        const store = await findMrStore(repo, base, target);
+        let store;
+        if (body.key) {
+          if (!/^[0-9a-f]{16}$/.test(String(body.key))) return json(res, 400, { error: '产物 key 不合法' });
+          store = await loadStore(body.key);
+          if (!identity.artifactMatches(identity.parseRepoId(repo), store)) store = null;
+        } else {
+          store = await findMrStore(repo, base, target);
+        }
         if (!store) return json(res, 404, { error: 'MR 产物不存在' });
         const out = mrHunksFromContexts(store, wantPaths);
         // 需要现场补拉的两种情况：
@@ -3529,8 +3669,8 @@ function createApi(deps) {
             return !!(c && c.truncated);
           });
         });
-        const filesInstId = String((store.mr && store.mr.instanceId) || '');
-        const filesClient = instanceClientOf(filesInstId);
+        if (req._guest || (auth?.enabled && !atLeast(me.role, 'developer'))) return json(res, 200, { files: out });
+        const filesClient = instanceClientOf(storedInstanceId(store));
         if (needLive.length && store.mr && store.mr.projectId && store.mr.iid && filesClient) {
           try {
             const { diffText } = await filesClient.getMRDiff(store.mr.projectId, store.mr.iid);
@@ -3569,111 +3709,43 @@ function createApi(deps) {
     // 为什么不新开一个接口：三块要一起刷新（关掉任务时三块同时变），分三次请求必然出现
     // 「产物已消失但任务还在进行中」这种自相矛盾的中间态。
     if (req.method === 'GET' && pathname === '/api/history') {
-      const list = (await artifacts.listReviews()).map(({ key, store: s }) => {
-        const ctxCount = Object.keys(s.contexts || {}).length;
-        const stats = s.stats || {};
-        const fsum = findingsSummary(s);
-        const csum = commentsSummary(s);
-        return {
-          key,
-          repo: s.repo || '',
-          repoExists: !!(s.repo && fs.existsSync(s.repo)),
-          source: s.source || null,
-          base: s.base, target: s.target,
-          mr: s.mr ? { iid: s.mr.iid, title: s.mr.title, author: s.mr.author || '', webUrl: s.mr.webUrl, background: s.mr.background || '' } : null,
-          intent: ((s.meta && s.meta.intent) || '').slice(0, 800),
-          files: stats.files !== undefined ? stats.files : null,
-          hunks: stats.hunks !== undefined ? stats.hunks : ctxCount,
-          covered: Object.keys(s.hunks || {}).length,
-          findings: { total: fsum.total, blocker: fsum.bySeverity.blocker, major: fsum.bySeverity.major },
-          comments: { threads: csum.threads, open: csum.open },
-          generatedAt: s.meta ? s.meta.generatedAt : null,
-          openedAt: s.updatedAt || stats.at || null,
-          hasMeta: !!s.meta
-        };
+      const [reviews, jobs, events, deleted] = await Promise.all([
+        artifacts.listReviews({ currentOnly: true, includeIncompleteMr: true }), queue.listJobs ? queue.listJobs() : deps.meta?.list?.('jobs') || [],
+        deps.meta?.list?.('webhookSeen') || [], deps.meta?.list?.('historyDeleted') || []
+      ]);
+      const snap = queue.snapshot?.() || { waiting: [], active: 0, concurrency: 0 };
+      const now = deps.now ? deps.now() : Date.now();
+      const view = buildHistory({ reviews, jobs, events, deleted, snapshot: snap, now,
+        visible: visibleJob,
+        mayStop: !auth?.enabled || (!req._guest && atLeast(me.role, 'developer'))
       });
-      list.sort((a, b) => String(b.openedAt || '').localeCompare(String(a.openedAt || '')));
-
-      // ---- 任务（jobs）----
-      // jobs 集合是所有任务的权威记录（落盘、重启还在）。这里不碰 queue 内部状态，
-      // 只借 queue.snapshot() 拿「排队位置」——位置是队列自己的知识，别在接口层重算。
-      // 注意：meta 不在本函数的解构里，走 deps.meta（同文件其它地方也是这么取的）。
-      // 没装配 meta（极老的直调 createApi）时退化成「没有任务可展示」，产物列表照常给。
-      let jobs = [];
-      try {
-        jobs = (deps.meta && typeof deps.meta.list === 'function') ? (await deps.meta.list('jobs')) : [];
-      } catch (e) { jobs = []; /* silent-ok: 读不到任务集合就只展示产物，别让整个页面 500 */ }
-      jobs = (jobs || []).filter(j => j && j.id);
-      jobs.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-      const snap = (typeof queue.snapshot === 'function') ? queue.snapshot() : { waiting: [], active: 0, concurrency: 0 };
-      const queuedAt = new Map((snap.waiting || []).map(w => [String(w.id), w.position]));
-
-      // 每个 key 的「最近一条任务」——产物行据此显示「上次评审结果」（失败原因、谁跑的）
-      const lastJobOfKey = new Map();
-      for (const j of jobs) {
-        const k = String((j.payload && j.payload.key) || '');
-        if (!k || lastJobOfKey.has(k)) continue;     // jobs 已按 createdAt 降序，第一条就是最近
-        lastJobOfKey.set(k, j);
+      // Older jobs may only carry an instance ID. Read display metadata once per such ID.
+      const historicalRows = [...view.active, ...view.items, ...view.taskItems].filter(r =>
+        r.mr?.instanceId && (!r.mr.instanceName || !r.mr.instanceHost));
+      if (instances?.readIdentity) {
+        const labels = new Map();
+        for (const id of new Set(historicalRows.map(r => r.mr.instanceId))) {
+          try { labels.set(id, identity.displayInstance(await instances.readIdentity(id))); }
+          catch (e) { /* silent-ok: 名称读取失败时仍按已有 ID 与历史主机展示任务。 */ }
+        }
+        for (const { mr } of historicalRows) {
+          mr.instanceName ||= labels.get(mr.instanceId)?.instanceName || '';
+          mr.instanceHost ||= labels.get(mr.instanceId)?.instanceHost || '';
+        }
       }
-
-      const activeJobs = jobs.filter(j => j.status === 'running' || j.status === 'pending');
-      // 角色隔离：只隔离「进行中」这一小段（谁在跑什么 = 资源占用与进度），
-      // **产物列表一行不动** —— 团队里 developer 互看产物是既有协作行为，收紧会破坏 review。
-      const canSeeAll = !(auth && auth.enabled) || !me || ['owner', 'admin'].includes(String(me.role || ''));
-      const mine = String((me && me.username) || 'local');
-      const active = activeJobs
-        .filter(j => canSeeAll || String((j.payload && j.payload.jobOwner) || '') === mine)
-        .map(j => {
-          const p = j.payload || {};
-          const queued = j.status === 'pending';
-          return {
-            jobId: j.id,
-            key: p.key ? String(p.key) : null,
-            repo: String(p.storeRepo || p.repo || ''),
-            // MR 产物的运行期 repo 是本地 clone 路径，展示用 p.storeRepo（gitlab-mr:pid!iid）；两者都留着
-            base: p.base || '', target: p.target || '',
-            type: j.type,
-            label: j.label || j.type,
-            status: queued ? 'queued' : 'running',
-            position: queued ? (queuedAt.get(String(j.id)) || null) : null,
-            createdAt: j.createdAt || null,
-            startedAt: j.startedAt || null,
-            progress: (Array.isArray(j.progress) ? j.progress : []).slice(-10),
-            by: String(p.jobOwner || '')
-          };
-        });
-
-      // 顺序：先「在跑的」（按开始时间早→晚），再「排队的」（按位置 1→N）。
-      // 不按 createdAt 倒序：用户最关心「现在在跑什么」，把最新的排队项顶到最上面会让人以为它在跑。
-      active.sort((a, b) => {
-        if (a.status !== b.status) return a.status === 'running' ? -1 : 1;
-        if (a.status === 'running') return String(a.startedAt || '').localeCompare(String(b.startedAt || ''));
-        return (a.position || 999) - (b.position || 999);
-      });
-      return json(res, 200, {
-        items: list.slice(0, 60).map(it => {
-          const j = lastJobOfKey.get(String(it.key));
-          const act = j && (j.status === 'running' || j.status === 'pending');
-          return Object.assign({}, it, {
-            // 产物行只带「最近一条任务」的结论，不带进度数组（60 行 × 10 条进度会把响应撑大一倍）
-            job: j ? {
-              id: j.id, status: j.status, by: String((j.payload && j.payload.jobOwner) || ''),
-              startedAt: j.startedAt || null, finishedAt: j.finishedAt || null,
-              error: j.error ? String(j.error).slice(0, 300) : ''
-            } : null,
-            active: !!act
-          });
-        }),
-        active,
-        // 页头一行「网关繁忙：3 个请求在等（上限 8）」用它
-        gate: gateStats(),
-        queue: { concurrency: Number(snap.concurrency) || 0, active: Number(snap.active) || 0, waiting: (snap.waiting || []).length }
-      });
+      return json(res, 200, { ...view, gate: gateStats(), queue: {
+        concurrency: Number(snap.concurrency) || 0,
+        active: allJobsVisible ? Number(snap.active) || 0 : jobs.filter(j => visibleJob(j) && j.status === 'running').length,
+        waiting: allJobsVisible ? snap.waiting.length : jobs.filter(j => visibleJob(j) && j.status === 'pending').length
+      } });
     }
 
     // ================= 成本评估（kind: explain | findings；mode 乘以并行模型数） =================
     if (req.method === 'POST' && pathname === '/api/estimate') {
       const { repo, base, target, paths, useKb, hunkIds, kind, mode, mr: mrParam } = body;
+      if (instances && mrParam && (body.key || identity.isMrRepo(repo)) && !String(mrParam.instanceId || '').trim()) {
+        return json(res, 400, { code: 'INSTANCE_REQUIRED', error: 'MR 尚未确认实例归属，请预览认领或在明确实例下重新导入' });
+      }
       // v2.18：组合 → 展开成与 tools 完全相同的形状，后面复用**同一套**算价分支
       // （解析/互斥/失效判定只在 trigger.presetExpansion 一份，REST 与 MCP 同源）
       const px = await trigger.presetExpansion(body, { user: me }, kind === 'explain' ? 'explain' : 'check');
@@ -3695,7 +3767,8 @@ function createApi(deps) {
         if (!rtEst.ok) return json(res, rtEst.status, rtEst.body);
         try {
           const { diffText } = await rtEst.client.getMRDiff(mrParam.projectId, mrParam.iid);
-          const fr = filterFiles(decorateHunks(parseUnifiedDiff(diffText)), skip);
+          const files = selectDiffScope(decorateHunks(parseUnifiedDiff(diffText)), paths, hunkIds);
+          const fr = filterFiles(files, skip);
           est = estimateFromFiles(fr.files, kind || 'findings');
           if (fr.skipped.length) est.skipNote = skipNote(fr.skipped);
         } catch (e) { return json(res, 502, { error: e.message }); }
@@ -3813,7 +3886,7 @@ function createApi(deps) {
     // 关键口径修正：响应与入队 payload 的 key 一律用服务端重算的 expectKey（不再用用户未传时的 body.key）。
     if (req.method === 'POST' && pathname === '/api/generate') {
       const r = await trigger.triggerExplain(body, { user: me, allowRepo: repo => repoWhitelisted(repo, req), via: 'api' });
-      stampOwner(r && r.jobId);                 // v2.20（T06）：任务记录显示「谁触发的」
+      if (!r?.deduplicated) stampOwner(r?.jobId);                 // v2.20（T06）：任务记录显示「谁触发的」
       return respondTrigger(res, r);
     }
 
@@ -3829,6 +3902,7 @@ function createApi(deps) {
       // 165 处改动重排一次要几分钟，而实际可能只是「节点文案缺了」。
       // 因此按阶段给粒度：只重跑坏掉的那一段，其余（尤其人工顺序与已有文案）保留。
       const RETRY_STAGES = {
+        'missing':       '仅生成缺失部分',
         'file-order':    '只重试文件级排序（保留已有节点文案与模块）',
         'module':        '只重试模块聚类与知识点（不动顺序）',
         'batch':         '只重试失败的批次（其余批次保持逻辑顺序）',
@@ -3873,10 +3947,31 @@ function createApi(deps) {
       // 所以 MR 一律走「MR 产物 key」（gitlab-mr:<pid>!<iid> 参与哈希，见 core/mrstores.js）。
       let expectKey = storeKey(repo, base, target);
       if (mr) expectKey = await trigger.mrExpectKey(mr, base, target, key);
-      if (key && key !== expectKey) {
+      if (!expectKey || (key && key !== expectKey && !(mr && await trigger.keyIsOtherInstance?.(key, mr)))) {
         return json(res, 400, { error: mr ? 'key 与本次比对的 MR 不匹配' : 'key 与本次比对的仓库/分支不匹配' });
       }
       const jkey = expectKey;
+      // 估算与执行同口径：过滤后的文件集（跳过目录 / 跳过非代码文档）
+      const skip = resolveSkip(body);
+      const diffFiles = diffFilesCached(repo, base, target);
+      let files = paths?.length ? diffFiles.filter(f => paths.includes(f.path)) : diffFiles;
+      const fr = filterFiles(files, skip);
+      files = fr.files.filter(f => (f.hunks || []).length);
+      if (!files.length) {
+        if (retryStage === 'missing') return json(res, 200, { noTask: true, message: '当前范围没有可补生成的旅程节点。' });
+        return json(res, 400, {
+          error: (fr.skipped.length ? skipNote(fr.skipped) + '，' : '') + '两个分支没有可走读的代码差异'
+        });
+      }
+      if (retryStage === 'missing') {
+        const store0 = await loadStore(jkey);
+        const ids = selectDiffScope(files, null, hunkIds).flatMap(f => f.hunks.map(h => h.id));
+        const outsideIds = new Set(diffFiles.flatMap(f => f.hunks.map(h => h.id)));
+        for (const id of ids) outsideIds.delete(id);
+        if (!missingJourneyStages(store0?.journey, ids, outsideIds).length) {
+          return json(res, 200, { noTask: true, message: '当前范围的走读旅程已完整，无需生成。' });
+        }
+      }
       // v2.15.0：知识库 git 来源（旅程本身不用知识库文档，但同一个仓库的评审口径要一致；
       // 且「每次生成前强制先拉」对旅程同样成立 —— 否则旅程引用的术语解释会落后于文档）
       // MR 模式跳过：源码刚刚拉过，本地已有真实分支（与 trigger.triggerExplain 的 mr 分支同口径）
@@ -3888,17 +3983,6 @@ function createApi(deps) {
         kbBranchMap = kbPrep.branchMap || {};
         kbWarnings = kbPrep.warnings || [];
       }
-      // 估算与执行同口径：过滤后的文件集（跳过目录 / 跳过非代码文档）
-      const skip = resolveSkip(body);
-      let files = diffFilesCached(repo, base, target);
-      if (paths && paths.length) files = files.filter(f => paths.includes(f.path));
-      const fr = filterFiles(files, skip);
-      files = fr.files.filter(f => (f.hunks || []).length);
-      if (!files.length) {
-        return json(res, 400, {
-          error: (fr.skipped.length ? skipNote(fr.skipped) + '，' : '') + '两个分支没有可走读的代码差异'
-        });
-      }
       let est = await estimateCached(repo, base, target, {
         paths: files.map(f => f.path), hunkIds: hunkIds || null, kind: 'journey'
       });
@@ -3907,9 +3991,9 @@ function createApi(deps) {
       if (est.confirmNeeded && !confirmCost) return json(res, 200, { needConfirm: true, estimate: est });
       // 人工顺序受保护：**只要**存在 manual 且请求没带 overwriteManual，就要求前端确认
       // （产品口径：重新生成一律先问，与 force 无关；选「不覆盖」时前端不发任务）
-      const store0 = await loadStore(jkey);
-      const manual = store0 && store0.journey && store0.journey.manual;
-      if (manual && !overwriteManual) return json(res, 200, { needOverwriteConfirm: true });
+      if (retryStage !== 'missing' && !overwriteManual && (await loadStore(jkey))?.journey?.manual) {
+        return json(res, 200, { needOverwriteConfirm: true });
+      }
       const steps = est.totalHunks || files.reduce((s, f) => s + f.hunks.length, 0);
       const busyJ = await activeJobOf(jkey);
       if (busyJ) {
@@ -3917,9 +4001,10 @@ function createApi(deps) {
         await cancelAndWait(busyJ.id);
       }
       const job = queue.enqueue('journey', {
+        jobOwner: me?.username || 'local',
         repo, base, target, key: jkey, paths: paths || null, hunkIds: hunkIds || null,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
-        force: !!force, overwriteManual: !!overwriteManual,
+        force: !!force, overwriteManual: retryStage !== 'missing' && !!overwriteManual,
         // v2.24：重试范围（空 = 完整生成，与旧行为完全一致）
         stage: retryStage || '',
         kbBranchMap, kbWarnings,
@@ -3930,7 +4015,7 @@ function createApi(deps) {
         // storeRepo 是「产物身份 repo」（gitlab-mr:<pid>!<iid>）：万一份产物还不存在（外部 API 先跑旅程），
         // 新建的产物也要挂在 MR 逻辑标识下，而不是把本地检出路径写成身份。
         // 非 MR 时这两个键都不出现 —— 老 payload 形状一字不变。
-        ...(mr ? { mr, storeRepo: trigger.mrRepoIdOf(mr) } : {})
+        ...(mr ? { mr, headSha: mr.lastCommit || '', storeRepo: trigger.mrRepoIdOf(mr) } : {})
       }, retryStage ? `走读旅程重试（${RETRY_STAGES[retryStage]}）：${steps} 步` : `走读旅程：${steps} 步`);
       stampOwner(job.id);                        // v2.20（T06）
       return json(res, 200, mr ? { jobId: job.id, key: jkey, mr: true } : { jobId: job.id, key: jkey });
@@ -4099,6 +4184,7 @@ function createApi(deps) {
         return json(res, 400, { error: '还没有 AI 说明，先把说明生成出来再审稿' });
       }
       const job = queue.enqueue('critic', {
+        ...(store.mr ? { mr: store.mr, headSha: store.meta?.headSha || '' } : {}), jobOwner: me?.username || 'local',
         key, hunkIds: Array.isArray(hunkIds) ? hunkIds : null, force: !!force,
         sessionReuse: await reuseOfReview(store, presets)   // v2.19（T02）：审稿跟随产物所属组合
       }, '审稿：检查 AI 说明是否清晰、不偷懒');
@@ -4147,6 +4233,7 @@ function createApi(deps) {
       if (!weak.length) return json(res, 400, { error: '没有「建议改进」的说明（先跑一次审稿）' });
       const useAgent = judgeType === 'agent' || (judgeType == null && llm.loadSettings().agentEnabled);
       const job = queue.enqueue('criticfix', {
+        ...(store.mr ? { mr: store.mr, headSha: store.meta?.headSha || '' } : {}), jobOwner: me?.username || 'local',
         key, hunkIds: Array.isArray(hunkIds) && hunkIds.length ? hunkIds : null,
         useAgent, rounds: Math.max(1, Math.min(3, Number(rounds) || 1)),
         sessionReuse: await reuseOfReview(store, presets)   // v2.19（T02）
@@ -4175,7 +4262,7 @@ function createApi(deps) {
     // v2.16.0：退化为薄壳 —— 校验/评审器选择/估算/幂等/快照/入队收敛到触发服务层（trigger.triggerFindings）。
     if (req.method === 'POST' && pathname === '/api/findings/generate') {
       const r = await trigger.triggerFindings(body, { user: me, allowRepo: repo => repoWhitelisted(repo, req), via: 'api' });
-      stampOwner(r && r.jobId);                 // v2.20（T06）
+      if (!r?.deduplicated) stampOwner(r?.jobId);                 // v2.20（T06）
       return respondTrigger(res, r);
     }
 
@@ -4231,27 +4318,18 @@ function createApi(deps) {
         let runner = null;
         // 只有配置要 agent 时才真去探 —— 模型直连不需要探（探了也没意义，还拖慢页面）
         if (configuredType === 'agent') {
-          // v2.34.4：探测必须打**复核真正会用的那条 agent**，否则探的是主 agent、
-          // 复核跑的是另一条，结论不可信。解析口径与 /api/findings/verify 完全一致：
-          //   ① verify.verifier.agent 命中的池条目 → ② 池里第一条可用 → ③ 主 agent
-          let tools = [];
-          try { tools = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : []; }
-          catch (e) { /* silent-ok: 读不到工具池时按「无可用 agent」处理，调用方随后会返回可行动的提示（探测：probe.error；复核：warnings），不会假装有 agent */ tools = []; }
-          const want = String(vv.agent || '').trim();
-          const hit = want
-            ? tools.find(t => t && t.kind === 'agent' && (String(t.id || '') === want || String(t.label || '') === want))
-            : null;
-          const first = tools.find(t => t && t.kind === 'agent' && t.cfg && t.cfg.enabled !== false);
-          runner = (hit && hit.cfg) ? { cfg: hit.cfg, label: hit.label || hit.id, matched: 'verifier' }
-            : (first ? { cfg: first.cfg, label: first.label || first.id, matched: 'first' } : null);
+          runner = engineTools.verifierRunner(agent, vv.agent);
           const repo = String(q.get('repo') || '');
           if (!runner) {
             // 一条可用 agent 都没有：如实回「没配」，不要让 describeCapability 误判成可取证
-            probe = { ok: false, error: '设置里没有启用的本地 agent 条目', agent: '', model: '' };
+            probe = { ok: false, error: vv.agent ? '指定的复核方已失效：' + vv.agent : '设置里没有启用的本地 agent 条目', agent: '', model: '' };
           } else {
             try {
               const r = await agent.agentStatus(repo, runner.cfg);
-              probe = { ok: !!(r && r.ok), error: (r && r.error) || '', agent: (r && r.agent) || '', model: (r && r.model) || '' };
+              const cli = r && r.agents && r.agents[r.agent];
+              probe = { ok: !!(r && r.ok), error: (r && r.error) || '', agent: (r && r.agent) || '',
+                cliAvailable: cli ? !!cli.available : null, repoResolved: !!(repo && r && r.resolved && r.resolved.repo && r.resolved.how !== 'defaultRepo 兜底'),
+                model: (r && r.model) || '' };
             } catch (e) {
               probe = { ok: false, error: String((e && e.message) || e).slice(0, 200) };
             }
@@ -4260,8 +4338,8 @@ function createApi(deps) {
         const desc = pre.describeCapability({ configuredType, probe });
         return json(res, 200, Object.assign({
           configuredType,
-          verifier: runner ? { label: runner.label, matched: runner.matched } : null,
-          probe: probe ? { ok: probe.ok, agent: probe.agent || '', model: probe.model || '', error: probe.error || '' } : null,
+          verifier: runner ? { id: runner.id, label: runner.label, matched: runner.matched } : null,
+          probe,
           checkedAt: new Date().toISOString()
         }, desc));
       } catch (e) {
@@ -4307,125 +4385,10 @@ function createApi(deps) {
       // 此前这里只 push 一条 warning 就继续用 VERIFY_SYSTEM（内含「你可以读取仓库任意文件」），
       // 模型于是照抄「我 grep 了…」，前端再把它标成「实际执行的命令」—— 那是伪证据。
       const verifyMod = require('../engine/verify');
+      const { mergeSave, verificationSnapshot } = require('../engine/explainer');
       const warnings = [];
-      let usedAgent = false;        // 本次复核是否真的由 agent 执行（决定 realToolExecution）
-      let degradedInfo = null;      // { from, to, why }：真实降级时才有
-      // v2.34.4：复核方到底用哪条 agent 配置。
-      //
-      // 修的是什么（真实缺陷，非猜测）：改前复核只调 agent.aiAnswer()，内部固定走
-      // agentConfig() → 只认 settings.defaultAgentId，而该字段被钳死为 'main-agent'。
-      // 于是 vCfg.agent 被读进来了却**只当显示名**（见下方 name 字段），
-      // 组合里勾选的其它 agent（如 csc / a_489df21f）对复核完全无效。
-      // 更糟的是 defaultAgentId 为空时 agentConfig() 返回 enabled:false，
-      // aiAnswer 直接跳过 agent 分支、**不报错也不写 warning**，用户只看到
-      // 「verifier-model · 模型直连，不可读仓库」，无从得知是配置没生效。
-      //
-      // 现在的解析顺序（显式指定优先，取不到才回落，行为可预期）：
-      //   ① settings.verify.verifier.agent 命中池里某条（按 id 或名称）
-      //   ② 组合里勾选的第一条 agent（vCfg.agent 未指定时也用它 —— 与说明/检查同源）
-      //   ③ 全局主 agent（agentConfig()，完全等于改前行为）
-      // 全部取不到 → 返回 null，由调用方按「没配 agent」明确告知，不再静默降级。
-      function resolveVerifierCfg() {
-        let tools = [];
-        try { tools = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : []; }
-        catch (e) { /* silent-ok: 读不到工具池时按「无可用 agent」处理，调用方随后会返回可行动的提示（探测：probe.error；复核：warnings），不会假装有 agent */ tools = []; }
-        const want = String(vCfg.agent || '').trim();
-        if (want) {
-          const hit = tools.find(t => t && t.kind === 'agent' &&
-            (String(t.id || '') === want || String(t.label || '') === want));
-          if (hit && hit.cfg) return { cfg: hit.cfg, label: hit.label || hit.id, matched: 'verifier' };
-        }
-        // 未指定（或指定的那条已被删除 / 停用）：退回第一条可用的 agent，与说明侧同源
-        const first = tools.find(t => t && t.kind === 'agent' && t.cfg && t.cfg.enabled !== false);
-        if (first) return { cfg: first.cfg, label: first.label || first.id, matched: 'first' };
-        return null;
-      }
-      const vRunner = (vCfg.type === 'agent') ? resolveVerifierCfg() : null;
-      if (vCfg.type === 'agent' && !vRunner) {
-        // 配置要 agent 但一条可用的都没有：说清楚原因，别让用户对着「模型直连」猜
-        warnings.push('复核方没有可用的本地 agent（设置里没有启用的 agent 条目），本次按模型直连做逻辑审阅，未做仓库取证');
-      }
-      // v2.28：finder 是闭包，但复核是逐条循环的 —— 需要把「当前这条」的文件与改动带进去，
-      // 桥接的 /explain 要求必填 diffText（它是 agent 的起点，没有它 agent 不知道要看什么）。
-      let curCtx = null;
-      const finder = async (prompt) => {
-        // v2.34.4：必须同时「配置要 agent」且「真的解析到了可用 agent」才走 agent。
-        // 只判 vCfg.type 会让「配了 agent 但池里一条都没有」的情况走进 agent 分支再静默降级，
-        // 用户看到的仍是「verifier-model」而不知道原因。
-        if (vCfg.type === 'agent' && vRunner) {
-          try {
-            // v2.28 重要修复：这里原来调 `agent.ask(...)`，但 createAgent() 的导出对象
-            // **根本没有 ask 方法**（只有 aiAnswer / agentExplain / agentStatus …）。
-            // 于是 `typeof agent.ask === 'function'` 恒为 false，直接落到下面的「本地 agent 未启用」分支
-            // —— 「复核走 agent」这条路径**从来没有真正通过**，每次都静默降级为模型直连。
-            // （detector.js:1172 的自动复核也是同一个错，见那边的修复。）
-            // 正确入口是 aiAnswer({ agentPayload, messages })，它内部会走桥接并在失败时退模型，
-            // 返回 { via: 'agent' | 'model' } 明确告诉我们实际是谁干的。
-            // v2.28 重要修复 2：**必须给 agent 一个真实存在的本地路径**。
-            // 实测：直接传 store.repo 时，MR 场景它是逻辑标识 `gitlab-mr:1!1`，
-            // 桥接会回 400「找不到本地仓库：项目「gitlab-mr:1!1」」——
-            // 因为 agent 是在真实文件系统里 Grep/Read 的，认不了逻辑 key。
-            // 所以 MR 场景先 resolveMrRepo 把它拉成本地检出（内部 clone/fetch，不动用户工作区），
-            // 再把检出目录当 repoPath 传下去。本地仓库则用 withAgentRepo 对齐到目标提交。
-            let agentRepoPath = null;
-            try {
-              if (/^gitlab-mr:/.test(String(repo || '')) && store.mr) {
-                const rp = await trigger.resolveMrRepo(store.mr);
-                if (rp && rp.ok && rp.repo) agentRepoPath = rp.repo;
-              }
-            } catch (e) {
-              warnings.push('准备 MR 检出目录失败（复核将无法读仓库）：' + String((e && e.message) || e).slice(0, 120));
-            }
-            const runAiAnswer = (repoPath) => agent.aiAnswer({
-              agentPayload: {
-                kind: 'verify',
-                repoPath,
-                filePath: (curCtx && curCtx.file) || '',
-                header: (curCtx && curCtx.header) || '',
-                // 桥接必填：没有 diffText 会直接 400「缺少 diffText」
-                diffText: (curCtx && curCtx.diffText) || '',
-                question: prompt,
-                sessionReuse: false   // 复核要独立上下文，不复用会话（避免被上一轮结论带跑）
-              },
-              messages: [{ role: 'user', content: prompt }]
-              // v2.34.4：显式指定用哪条 agent —— 否则 aiAnswer 内部会走 agentConfig()
-              // （只认 defaultAgentId），组合里勾选的其它 agent 永远用不上。
-            }, vRunner.cfg);
-            const r = agentRepoPath
-              ? await runAiAnswer(agentRepoPath)
-              // 本地仓库：withAgentRepo 会把工作区对齐到目标提交（不一致时建临时检出）
-              : await withAgentRepo(repo, store.target, (p) => runAiAnswer(p));
-            if (r && r.via === 'agent' && r.answer) {
-              usedAgent = true;
-              if (r.warning) warnings.push('复核方 agent 有个警告：' + String(r.warning).slice(0, 160));
-              // v2.28：把 agent **内部动作原文**（桥接 step 事件）与**工具完整调用**一起带回去，
-              // 审查时间线才能显示「它读了哪些文件、跑了哪些命令、返回了什么」。
-              return {
-                answer: r.answer,
-                via: 'agent',
-                trace: Array.isArray(r.trace) ? r.trace : null,
-                toolTrace: Array.isArray(r.toolTrace) ? r.toolTrace : null
-              };
-            }
-            // aiAnswer 自己已经降级过（内部 catch 后走模型）：如实记录，不要假装是 agent
-            const why = (r && r.warning) ? String(r.warning).slice(0, 160) : '本地 agent 没有返回内容';
-            degradedInfo = { from: 'agent', to: 'model', why };
-            warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
-            if (r && r.answer) return { answer: r.answer, via: 'model', trace: null, toolTrace: null };
-          } catch (e) {
-            const why = String((e && e.message) || e).slice(0, 160);
-            degradedInfo = { from: 'agent', to: 'model', why };
-            warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
-          }
-        }
-        // 模型直连：用「无工具」口径的提示词，明确告诉它看不到仓库。
-        // 返回 { answer } 形式，让 verify.js 统一按对象取值（模型没有 trace，这是事实）
-        const txt = await llm.llmChat([
-          { role: 'system', content: verifyMod.buildVerifySystem(false) },
-          { role: 'user', content: prompt }
-        ]);
-        return { answer: txt, via: 'model', trace: null, toolTrace: null };
-      };
+      const vRunner = vCfg.type === 'agent' ? engineTools.verifierRunner(agent, vCfg.agent) : null;
+      const unavailable = vCfg.agent ? '指定的复核方已失效：' + vCfg.agent : '复核方没有可用的本地 agent';
       const judgeFn = jCfg.type === 'model'
         ? async ({ finding, verdict, judged }) => {
             const txt = await llm.llmChat([
@@ -4436,49 +4399,70 @@ function createApi(deps) {
             return j;
           }
         : null;
-      const out = [];
+      const changes = [];
       for (const t of targets) {
+        const before = verificationSnapshot(t.f);
         const ctx = (store.contexts && store.contexts[t.hid]) || {};
-        // 每个 target 单独重置：上一个若降级，不能影响下一个的判定
-        usedAgent = false;
-        degradedInfo = null;
-        // finder 要知道「当前在复核哪一处」——桥接的 diffText 是必填
-        curCtx = { file: ctx.file || t.f.file || '', header: ctx.header || '', diffText: ctx.diffText || '' };
-        // v2.28 **时序 bug 修复**：原来这三个字段在调用 verifyOne **之前**求值，
-        // 但用于判定它们的 usedAgent / degradedInfo 是在 finder 内部（即 verifyOne 执行期间）
-        // 才被赋值的 —— 于是永远读到初始值 false / null：
-        //   · verifierType 恒为 'model'（哪怕 agent 真的跑了）
-        //   · realToolExecution 恒为 false（于是模型自述命令被清空、真实工具轨迹也不被承认）
-        // 这正好解释了实测里「warnings 为空（说明没降级）却 verifier.type=model」的矛盾。
-        // 修法：先跑 verifyOne，**跑完再**用当时的真实状态把这三项补回去。
+        const issueCtx = { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo };
+        const finder = async (_prompt, { recordFallback }) => {
+          if (vCfg.type === 'agent') {
+            try {
+              if (!vRunner) throw new Error(unavailable);
+              if (!issueCtx.diffText.trim()) throw new Error('缺少改动上下文');
+              const sourceSha = /^[a-f0-9]{7,64}$/i.test(t.f.sourceHeadSha || '') ? t.f.sourceHeadSha : '';
+              return await withReviewRepo(store, repo, async repoPath => {
+                const prompt = verifyMod.buildVerifySystem(true) + '\n\n' +
+                  verifyMod.buildChallengePrompt(t.f, { ...issueCtx, repo: repoPath });
+                const r = await agent.aiAnswer({
+                  agentPayload: { kind: 'verify', repoPath, filePath: issueCtx.file, header: ctx.header || '',
+                    diffText: issueCtx.diffText, question: prompt, sessionReuse: false },
+                  agentOnly: true
+                }, vRunner.cfg);
+                if (!r || r.via !== 'agent' || !String(r.answer || '').trim()) {
+                  throw new Error((r && r.warning) || '没有收到 Agent 取证结果');
+                }
+                return { ...r, prompt };
+              }, sourceSha, true);
+            } catch (e) {
+              const why = String(e.message || e).slice(0, 160);
+              recordFallback({ from: 'agent', to: 'model', why });
+              warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
+            }
+          }
+          const messages = [
+            { role: 'system', content: verifyMod.buildVerifySystem(false) },
+            { role: 'user', content: verifyMod.buildChallengePrompt(t.f, issueCtx) }
+          ];
+          return { via: 'model', answer: await llm.llmChat(messages), prompt: messages.map(m => m.content).join('\n\n') };
+        };
         const v = await verifyMod.verifyOne(
           { finder, judge: judgeFn, judgeType: jCfg.type, judgeName: jCfg.model || jCfg.agent || '' },
-          t.f, { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo },
-          // v2.28：这里只是**保守初值**（配置不是 agent 就一定没有工具能力）。
-          // 真正的判定在 finder 里 —— 它返回的对象带 `via: 'agent' | 'model'`，
-          // verify.js 会以 via 为准（只有 finder 知道那一刻实际跑的是哪条路）。
-          // v2.34.4：必须是「配置要 agent」**且**「真的解析到可用 agent」，
-          // 否则会把「没有 agent 可用」误报成 realToolExecution=true。
-          { realToolExecution: vCfg.type === 'agent' && !!vRunner }
+          t.f, issueCtx, { realToolExecution: !!vRunner }
         );
-        // 回填**实际执行者**（v2.27 的意图：记实际，不是记"想要"）
-        // v2.34.4：name 记「真的跑起来的那条 agent」（vRunner.label），
-        // 不再记 vCfg.agent —— 它可能是用户手填的别名/已删条目，与实际执行者不符。
-        v.verifier = {
-          type: (vCfg.type === 'agent' && usedAgent) ? 'agent' : 'model',
-          name: (vCfg.type === 'agent' && usedAgent)
-            ? ((vRunner && vRunner.label) || vCfg.agent || '')
-            : (vCfg.model || ''),
-          matched: (vCfg.type === 'agent' && vRunner) ? vRunner.matched : ''
-        };
-        v.degraded = degradedInfo;
+        const usedAgent = v.verifier.type === 'agent';
+        v.verifier.name = usedAgent ? vRunner.label : (vCfg.model || '');
+        v.verifier.id = usedAgent ? vRunner.id : '';
+        v.verifier.matched = usedAgent ? vRunner.matched : '';
         // 落盘：只改 verification，不动 status（人守门的采纳/驳回不受影响）
         const nf = validateFinding(Object.assign({}, t.f, { verification: v }));
-        if (nf) store.findings[t.hid][t.i] = nf;
-        out.push({ id: t.hid + '#' + t.i, status: v.status, from: v.originalSeverity, to: v.finalSeverity, rule: v.rule, error: v.error || '' });
+        if (nf) {
+          changes.push({ hid: t.hid, index: t.i, before, fields: { verification: nf.verification } });
+        } else {
+          warnings.push(t.hid + '#' + t.i + ' 的发现记录不完整，请重新运行检查后再复核' + (v.error ? '。' + v.error : ''));
+        }
       }
-      await saveStore(key, store);
-      const sum = findingsSummary(store);
+      const latest = await mergeSave(artifacts, key, { verifications: changes });
+      const out = [];
+      for (const change of changes) {
+        const id = change.hid + '#' + change.index;
+        const v = change.fields.verification;
+        if (latest.findings[change.hid]?.[change.index]?.verification !== v) {
+          warnings.push(id + ' 已被更新，保留当前发现，请重新复核');
+          continue;
+        }
+        out.push({ id, status: v.status, from: v.originalSeverity, to: v.finalSeverity, rule: v.rule, error: v.error || '' });
+      }
+      const sum = findingsSummary(latest);
       return json(res, 200, {
         ok: true, verified: out.length, items: out, warnings,
         summary: { total: sum.total, bySeverity: sum.bySeverity, open: sum.open }
@@ -4491,10 +4475,21 @@ function createApi(deps) {
       if (!job) return json(res, 404, { error: '任务不存在' });
       // v2.6.33（加固 7）：job.partial 透出 —— 部分失败（P1-5）此前只写进 job 不回给前端，
       // 用户看到 done 却不知道有文件失败；没有该字段时省略（保持旧响应形状）
+      if (!visibleJob(job)) return json(res, 403, { error: '没有权限查看其他成员的任务进度' });
       const out = {
-        id: job.id, status: job.status, done: ['done', 'failed', 'canceled'].includes(job.status),
+        id: job.id, status: job.status, done: TERMINAL_STATUSES.includes(job.status),
+        stale: leaseExpired(job, deps.now?.() ?? Date.now()), updatedAt: job.updatedAt, abandonReason: job.abandonReason,
         error: job.error || null, canceled: !!job.canceled, progress: job.progress || []
       };
+      if (job.payload?.followUpIds?.length) {
+        out.followUps = [];
+        for (const id of job.payload.followUpIds) {
+          const child = await queue.get(id);
+          if (child?.payload?.parentJobId === job.id && visibleJob(child)) {
+            out.followUps.push({ id, label: child.label, type: child.type });
+          }
+        }
+      }
       if (job.partial !== undefined && job.partial !== null) out.partial = job.partial;
       // v2.15.12：检查失败要说清「哪些文件没成功 / 为什么」—— 此前只回 partial 计数，
       // 前端因此无法给出原因与「重试失败的 N 个文件」入口（用户看到的是「✓ 未发现问题」）。
@@ -4509,40 +4504,29 @@ function createApi(deps) {
       if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: 'key 不合法' });
       if (typeof queue.listByKey !== 'function') return json(res, 200, { jobs: [] });
       const activeOnly = q.get('active') === '1';
-      let rows = await queue.listByKey(key, { activeOnly });
-      let keyMissed = false;
-      // v2.22.7（用户报障：用深链打开页面时看不到正在跑的任务进度，但「生成 AI 说明」还能点）：
-      // 任务实际用的 key 可能和产物 key 不同 —— MR 场景的 storeKey 由 clone 后的实际分支算出，
-      // 两次并发请求各算一个 key 时就分裂了。用深链里的 key 查不到任务，进度框自然出不来。
-      // 兜底：这个产物是 MR 评审 → 再按「MR 身份」查一次，把在跑的都带回来（并回传实际 key，
-      // 前端据此把进度框挂到正确的那份任务上）。
-      if (!rows.length) {
-        try {
-          const st = await loadStore(key);
-          const m = st && st.mr;
-          if (m && m.projectId && m.iid != null && typeof queue.listActiveOfMr === 'function') {
-            // v2.23：身份串交给 identity（m 是 store.mr，已带 instanceId）；旧产物无实例段时它会给出旧串
-            const ids = await queue.listActiveOfMr(identity.mrIdentityOf(m));
-            const got = [];
-            for (const id of ids) {
-              let j = null;
-              try { j = await queue.get(id); } catch (e) { j = null; }
-              if (j) got.push(j);
-            }
-            if (got.length) { rows = got; keyMissed = true; }
-          }
-        } catch (e) { /* silent-ok: 兜底查询失败就按「没有任务」处理，不影响产物本身 */ }
-      }
+      // 按评审 key 查询的任务摘要是共享的（含外部 API 触发）；历史聚合及详细进度仍按 owner 授权。
+      const listedJob = j => !req._guest || visibleJob(j);
+      const { rows, keyMissed } = await listReviewJobs(key, await loadStore(key), activeOnly, listedJob);
       return json(res, 200, {
         // keyMissed：命中的是「同一 MR 但不同 key」的任务 —— 前端据此提示「已切到在跑的那份产物」
         ...(keyMissed ? { keyMissed: true, actualKey: (rows[0] && rows[0].payload && rows[0].payload.key) || '' } : {}),
         jobs: (rows || []).map(j => ({
           id: j.id, type: j.type, label: j.label, status: j.status,
-          createdAt: j.createdAt, progress: (j.progress || []).slice(-20)
+          createdAt: j.createdAt, progress: visibleJob(j) ? (j.progress || []).slice(-20) : [],
+          progressReadable: visibleJob(j),
+          cancelable: visibleJob(j) && (!auth?.enabled || atLeast(me.role, 'developer')) &&
+            ['pending', 'running'].includes(j.status) && !j.canceled
         }))
       });
     }
     if (req.method === 'POST' && pathname === '/api/job/cancel') {
+      if (auth?.enabled && (req._guest || !atLeast(me.role, 'developer'))) {
+        return json(res, 403, { error: '停止任务需要开发者权限' });
+      }
+      if (!allJobsVisible) {
+        const j = await queue.get(body.id);
+        if (j && !visibleJob(j)) return json(res, 403, { error: '没有权限停止其他成员的任务' });
+      }
       const ok = queue.cancel(body.id);
       return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '任务不存在或已结束' });
     }
@@ -4654,8 +4638,20 @@ function createApi(deps) {
       // ② 不存在时明确 404 —— 静默 200 会让人以为「删掉了」，其实什么也没发生（刷新后又出现）。
       const clearKey = String(body.key || '');
       if (!/^[0-9a-f]{16}$/.test(clearKey)) return json(res, 400, { error: '历史标识不合法' });
-      if (!(await loadStore(clearKey))) return json(res, 404, { error: '这条历史不存在（可能已被删除）' });
-      await artifacts.deleteReview(body.key);
+      const cleared = await loadStore(clearKey);
+      if (!cleared) return json(res, 404, { error: '这条历史不存在（可能已被删除）' });
+      // 先写标记再删除。标记写失败时保留产物，防止下次轮询用旧 job 或别名复活记录。
+      const mr = identity.historyIdentity(cleared.mr, cleared.repo);
+      const previous = await deps.meta?.get?.('historyDeleted', clearKey);
+      if (deps.meta) await deps.meta.put('historyDeleted', {
+        id: clearKey, mr, at: new Date(deps.now?.() ?? Date.now()).toISOString()
+      });
+      try { await artifacts.deleteReview(clearKey); }
+      catch (e) {
+        if (previous) await deps.meta.put('historyDeleted', previous);
+        else await deps.meta?.delete?.('historyDeleted', clearKey);
+        throw e;
+      }
       if (typeof artifacts.deleteFlowcharts === 'function') {
         try { await artifacts.deleteFlowcharts(body.key); } catch (e) { /* 忽略 */ }
       }
@@ -4962,8 +4958,9 @@ function createApi(deps) {
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, ctx.file + '\n' + ctx.diffText + '\n' + question, 2) : { block: '', used: 0 };
       // v2.19（T02）：追问的会话复用跟随「这份产物所属的组合」（见 reuseOfReview）
-      const reuse = await reuseOfReview(store, presets);
-      const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
+      const source = reviewSource(store, hunkId, body.sourceKind, body.findingIndex);
+      const reuse = await reuseOfReview(store, presets, source.kind, source.presetId);
+      const r = await answerForReview(store, repo, source.ids, (repoPath) => ({
         agentPayload: {
           kind: 'hunk', repoPath, filePath: ctx.file, header: ctx.header,
           diffText: ctx.diffText, sessionReuse: reuse,
@@ -4995,8 +4992,9 @@ function createApi(deps) {
       if (!ctx) return json(res, 400, { error: '找不到该处改动的上下文' });
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, ctx.file + '\n' + ctx.diffText, 2) : { block: '', used: 0 };
-      const reuse = await reuseOfReview(store, presets);   // v2.19（T02）
-      const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
+      const source = reviewSource(store, hunkId);
+      const reuse = await reuseOfReview(store, presets, source.kind, source.presetId);   // v2.19（T02）
+      const r = await answerForReview(store, repo, source.ids, (repoPath) => ({
         agentPayload: {
           kind: 'hunk', repoPath, filePath: ctx.file, header: ctx.header, diffText: ctx.diffText,
           sessionReuse: reuse,
@@ -5019,8 +5017,10 @@ function createApi(deps) {
       if (!code || !String(code).trim()) return json(res, 400, { error: '选区内容为空' });
       const repo = store.repo || body.repo;
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, `${file || ''}\n${code}`, 2) : { block: '', used: 0 };
-      const reuse = await reuseOfReview(store, presets);   // v2.19（T02）
-      const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
+      const source = reviewSource(store, body.hunkId);
+      const reuse = await reuseOfReview(store, presets, source.kind, source.presetId);   // v2.19（T02）
+      const toolIds = source.ids;
+      const r = await answerForReview(store, repo, toolIds, (repoPath) => ({
         agentPayload: {
           kind: 'selection', repoPath, filePath: file, header: lines,
           diffText: code, selectionText: code, sessionReuse: reuse,
@@ -5051,7 +5051,7 @@ function createApi(deps) {
       const sels = store.sels || {};
       const prev = sels[selId] || { thread: [] };
       sels[selId] = {
-        file, lines, hunkHeader, code,
+        file, lines, hunkHeader, hunkId: body.hunkId, code, toolIds, sourcePresetId: source.presetId,
         // v2.15.30：把改动的上下文一起存下来 —— 原来只存 code，导致「划词后的追问」
         // 完全看不到这处改动的其余部分（用户反馈的核心问题）。
         hunkContext: hunkContext || '',
@@ -5071,8 +5071,9 @@ function createApi(deps) {
       const history = (sel.thread || []).slice(-askHistoryMaxOf(llm))
         .map(t => `${t.q ? '问：' + t.q : '（首次解读）'}\n答：${t.a}`).join('\n\n');
       const kbRes = useKb && repo && !/^gitlab-mr:/.test(repo || '') ? await kb.buildBlock(repo, `${sel.file || ''}\n${sel.code}\n${question}`, 2) : { block: '', used: 0 };
-      const reuse = await reuseOfReview(store, presets);   // v2.19（T02）
-      const r = await withAgentRepo(repo, store.target, (repoPath) => agent.aiAnswer({
+      const source = sel.hunkId ? reviewSource(store, sel.hunkId) : { ids: null };
+      const reuse = await reuseOfReview(store, presets, source.kind, sel.sourcePresetId ?? source.presetId);   // v2.19（T02）
+      const r = await answerForReview(store, repo, 'toolIds' in sel ? sel.toolIds : source.ids, (repoPath) => ({
         agentPayload: {
           kind: 'selection', repoPath, filePath: sel.file, header: sel.lines,
           diffText: sel.code, selectionText: sel.code, sessionReuse: reuse,
@@ -5302,9 +5303,69 @@ function createApi(deps) {
   // v2.20（回链）：GitLab ↔ 平台的深链
   // =========================================================================
 
+  const settling = new Map();
+  async function withReviewLock(key, action) {
+    const prior = settling.get(key) || Promise.resolve();
+    const next = prior.then(action, action);
+    settling.set(key, next);
+    try { return await next; } finally { if (settling.get(key) === next) settling.delete(key); }
+  }
+
+  // 进程可能在任务终态落盘之后、发布收尾之前退出。启动恢复时补做这一轮收尾。
+  async function recoverReviewRounds() {
+    for (const event of await metaRepoList('webhookSeen')) {
+      if (!event.round || !event.jobId || event.finishedRound) continue;
+      try {
+        const job = await queue.get(event.jobId);
+        if (job && queue.terminalIsPersisted(job)) await settleReviewRound(job);
+      } catch (e) {
+        console.error('[gitlab] 恢复评审收尾失败：' + event.jobId + ' ' + e.message);
+      }
+    }
+  }
+
+  async function settleReviewRound(job) {
+    const p = job?.payload || {}, key = p.key, round = p.historyRound;
+    if (!key || !(p.mr || p.parentJobId || p.webhookEvent)) return;
+    // Serialize notifications per artifact. Re-read membership inside the lock.
+    return withReviewLock(key, async () => {
+      const rows = await queue.reviewJobsByKey(key);
+      const members = rows.filter(j => round ? j.payload?.historyRound === round : j.id === job.id);
+      const root = members.find(j => j.payload?.mr && ['generate', 'findings'].includes(j.type));
+      if (!root) return;
+      const eventId = p.webhookEvent || members.find(j => j.payload?.webhookEvent)?.payload.webhookEvent;
+      const event = eventId ? await metaRepoGet('webhookSeen', eventId) : null;
+      if (eventId && (!event?.jobId || event.finishedRound || event.round !== round)) return;
+      if (event?.jobs?.some(j => !members.some(m => m.id === j.id))) return;
+      if (!members.every(j => queue.terminalIsPersisted(j))) return;
+      const started = members.map(j => j.payload?.historyStartedAt || j.createdAt).filter(Boolean).sort()[0];
+      if (rows.some(j => j.payload?.mr && ['generate', 'findings'].includes(j.type) &&
+        j.payload.historyRound !== round && (j.payload.historyStartedAt || j.createdAt) > started)) return;
+      const membership = members.map(j => j.id).sort().join(',');
+      if (!event && (await metaRepoGet('mrSettledRounds', key))?.membership === membership) return;
+      const failed = members.filter(j => j.error || j.status === 'failed' || j.partial?.failed);
+      const failureCount = failed.reduce((sum, j) => sum + (Number(j.partial?.failed) || 1), 0) + (event?.failures?.length || 0);
+      const canceled = members.find(j => j.status === 'canceled');
+      const abandoned = members.find(j => j.status === 'abandoned');
+      const ok = !failureCount && !canceled && !abandoned;
+      const partial = failed.some(j => j.partial?.failed) || members.some(j => j.status === 'done' && !failed.includes(j));
+      const taskState = failureCount ? (partial ? ts.STATE.PARTIALLY_FAILED : ts.STATE.BLOCKED)
+        : abandoned ? ts.STATE.ABANDONED : canceled ? ts.STATE.CANCELED : ts.STATE.COMPLETED;
+      const reason = [ts.conclusionText(taskState, { failedCount: failureCount, reason: failed[0]?.error || event?.failures?.[0]?.error }),
+        taskState === ts.STATE.PARTIALLY_FAILED && (failed[0]?.error || event?.failures?.[0]?.error)].filter(Boolean).join(' · ');
+      const result = await webhookReviewDone({ key, round, jobId: event?.jobId || job.id, taskState,
+        ok, reason, originBase: event?.base, headSha: event?.headSha || root.payload.headSha, owner: event?.instanceId || root.payload.mr.instanceId });
+      if (result.skipped) return;
+      if (!event) await metaRepoPut('mrSettledRounds', { id: key, membership });
+      else await metaRepoPut('webhookSeen', {
+        ...event, taskState, conclusion: reason, finishedRound: true, ...publicationView(result)
+      });
+    });
+  }
+
   // 评审跑完/失败后，把那条「已开始评审」的评论编辑成结论。
   // 由 server.js 的任务收尾钩子调用（api 不订阅队列完成事件 —— 那是装配层的事）。
-  // 只在「这次 webhook 建过评论」时才写（noteId 为空 = 用户没配 publicBaseUrl 或 GitLab 不可写）。
+  // 开始消息发布失败时，终态仍独立发布，并记录需要补发的部分。
   async function webhookReviewDone(info) {
     const x = info || {};
     const key = String(x.key || '');
@@ -5317,26 +5378,26 @@ function createApi(deps) {
     if (!mrOf || !mrOf.projectId || mrOf.iid == null) {
       return { ok: true, skipped: true, reason: '这份产物不是 MR 评审，无需同步' };
     }
+    // v2.23：实例从产物里取（唯一权威来源）；实例已被删除 → 跳过回写（历史评审仍可查看，Q2/F6）
+    const mrInst = storedInstanceId(store);
+    const instance = instances && mrInst ? await instances.get(mrInst) : null;
+    if ((x.owner && x.owner !== mrInst) || (x.headSha && store.meta?.headSha && store.meta.headSha !== x.headSha))
+      return { ok: true, skipped: true, reason: '产物已切换归属或提交' };
+    if (instances && !instance?.enabled) return { ok: true, skipped: true, reason: '实例归属未确认、已停用或删除' };
     const fsum = findingsSummary(ensureStoreShape(store));
     // v2.20.8：带上「说明 / 检查」各自的进度，让 GitLab 上能看出跑到哪一步了
-    const progress = await taskProgressOf(key);
+    const progress = await taskProgressOf(key, x.round);
     const body = backlink.noteBody({
       kind: x.ok === false ? 'failed' : 'done',
-      base: (config.gitlab && config.gitlab.publicBaseUrl) || '',
-      key, mr: { iid: mrOf.iid },
+      state: x.taskState, conclusion: x.reason,
+      base: gitlab?.backlinkBase ? gitlab.backlinkBase(instance, x.originBase)
+        : instance?.publicBaseUrl || config.gitlab?.publicBaseUrl || x.originBase || '',
+      key, jobId: x.jobId, mr: { iid: mrOf.iid },
       reason: x.reason,
       findings: fsum && fsum.total ? fsum : null,
       progress
     });
-    // v2.23：实例从产物里取（唯一权威来源）；实例已被删除 → 跳过回写（历史评审仍可查看，Q2/F6）
-    const mrInst = String(mrOf.instanceId || '');
-    const r = await mrNoteStore.upsert(mrInst, mrOf.projectId, mrOf.iid, body);
-    // v2.21.0：同时写进 MR 描述顶部的固定区块 —— 那里不会被后续提交记录挤走。
-    // 失败只记在返回值里，不影响评论与平台上的评审。
-    const descSync = await syncMRDescription(mrInst, mrOf.projectId, mrOf.iid, body);
-    return r.ok
-      ? { ok: true, edited: !r.created, noteId: r.noteId, desc: descSync }
-      : { ok: false, error: r.error, desc: descSync };
+    return publication.publish(mrInst, mrOf, key, body);
   }
 
   /**
@@ -5344,13 +5405,13 @@ function createApi(deps) {
    * 用户诉求：「gitlab 上能不能有个进度说明，比如说进行中或者已完成这些」
    * 取不到就返回空对象 —— 评论退化成只有结论，不显示空进度。
    */
-  async function taskProgressOf(key) {
+  async function taskProgressOf(key, round) {
     const out = {};
     try {
       if (!queue || typeof queue.listByKey !== 'function') return out;
       const rows = await queue.listByKey(key);
       const pick = (type) => {
-        const list = (rows || []).filter(j => j && j.type === type);
+        const list = (rows || []).filter(j => j && j.type === type && (!round || j.payload?.historyRound === round));
         // 优先「正在跑」，其次「排队中」，否则取最新一条。
         // v2.27：抢占之后旧任务会留下 canceled/abandoned 记录，若按「最新一条」直接取，
         // 刚入队的新任务反而看不到 —— 评论会显示上一轮「已取消」，与实际正在跑的事矛盾。
@@ -5379,6 +5440,7 @@ function createApi(deps) {
     // 兼容旧签名 syncMRDescription(projectId, iid, body)：实例为空 → 走「默认解析规则」
     if (arguments.length === 3) { body = iid; iid = projectId; projectId = instanceId; instanceId = ''; }
     const inst = String(instanceId || '').trim();
+    if (instances && !inst) return { ok: false, skipped: true, reason: '未确认实例归属' };
     const client = inst
       ? (gitlab && typeof gitlab.forInstance === 'function' ? gitlab.forInstance(inst) : null)
       : (gitlab && typeof gitlab.updateMRDescription === 'function' ? gitlab : null);
@@ -5391,7 +5453,8 @@ function createApi(deps) {
       const before = String((cur && cur.description) || '');
       const after = mrdesc.applyBlock(before, body);
       if (after === before) return { ok: true, unchanged: true };
-      await client.updateMRDescription(projectId, iid, after);
+      const updated = await client.updateMRDescription(projectId, iid, after);
+      if (updated?.ok === false) return { ok: false, error: updated.error || 'GitLab 未能更新 MR 描述' };
       return { ok: true, unchanged: false, hadBlock: mrdesc.hasBlock(before) };
     } catch (e) {
       // 权限不足 / 网络 / 描述被锁：都不影响平台上的评审结果
@@ -5410,7 +5473,7 @@ function createApi(deps) {
     catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
   }
 
-  return { handleApi, readBody, json, webhookReviewDone };
+  return { handleApi, readBody, json, webhookReviewDone, settleReviewRound, recoverReviewRounds };
 }
 
 module.exports = { createApi, safeJson, isFuncLine, diffFilesCached, _diffCache: diffCache, _repoFileIdxCache: repoFileIdxCache };

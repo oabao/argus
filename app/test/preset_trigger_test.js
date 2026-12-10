@@ -18,7 +18,7 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const APP = path.join(__dirname, '..');
-const { createTriggerService } = require(path.join(APP, 'src/trigger/trigger'));
+const { createTriggerService, diffFilesCached } = require(path.join(APP, 'src/trigger/trigger'));
 const { createPresetStore } = require(path.join(APP, 'src/storage/presetStore'));
 const { createDetector } = require(path.join(APP, 'src/engine/detector'));
 const { createTools } = require(path.join(APP, 'src/mcp/tools'));
@@ -123,20 +123,20 @@ function mkTrigger(opts) {
     site: { get: () => null, getDataDir: () => os.tmpdir() },
     presets
   });
-  return { trigger, presets, enqueued, saved };
+  return { trigger, presets, enqueued, saved, artifacts, queue };
 }
 
 /** 临时 git 仓库：两次提交（a.js 一行改动 → 1 个 hunk） */
-function mkRepo() {
+function mkRepo(lines) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-preset-'));
   const git = (...a) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
   git('init', '-q', '.');
   git('config', 'user.email', 't@t');
   git('config', 'user.name', 't');
-  fs.writeFileSync(path.join(dir, 'a.js'), 'const x = 1;\nkeep();\n');
+  fs.writeFileSync(path.join(dir, 'a.js'), lines?.before || 'const x = 1;\nkeep();\n');
   git('add', '-A');
   git('commit', '-qm', 'v1');
-  fs.writeFileSync(path.join(dir, 'a.js'), 'const x = 2;\nkeep();\n');
+  fs.writeFileSync(path.join(dir, 'a.js'), lines?.after || 'const x = 2;\nkeep();\n');
   git('add', '-A');
   git('commit', '-qm', 'v2');
   return dir;
@@ -252,6 +252,115 @@ const FIVE = {
   console.log('\n-- triggerExplain：展开与响应 --');
   const repo = mkRepo();
 
+  await okAsync('缺失范围按处估算、入队和执行；全正常时没有任务', async () => {
+    const { retryHunkIds } = require('../public/retry-scope');
+    const { mergeSave, createExplainer } = require('../src/engine/explainer');
+    const { createDetector } = require('../src/engine/detector');
+    const lines = Array.from({ length: 70 }, (_, i) => 'line' + i);
+    const mixedRepo = mkRepo({ before: lines.join('\n'), after: lines.map((l, i) => i % 10 === 0 ? l + ' changed' : l).join('\n') });
+    try {
+      const { trigger, enqueued, saved, artifacts } = mkTrigger();
+      const body = { repo: mixedRepo, base: 'HEAD~1', target: 'HEAD', confirmCost: true, force: true };
+      const key = artifacts.storeKey(mixedRepo, body.base, body.target);
+      const deps = { artifacts, queue: { on() {} } };
+      const explainer = createExplainer(deps);
+      const detector = createDetector(deps);
+      const files = explainer.deriveFiles(body);
+      const ids = files[0].hunks.map(h => h.id);
+      assert.equal(ids.length, 7);
+      const [normal, model, failed, blank, reused, absent, pending] = ids;
+      const missingFindings = [model, failed, absent, pending];
+      const store = { hunks: Object.fromEntries(ids.map(id => [id, { via: 'agent', body: '保留正文' }])),
+        findingStates: { [normal]: 'fresh', [model]: 'degraded', [failed]: 'failed', [blank]: 'reused-no-dependency',
+          [reused]: 'reused-unchanged', [pending]: 'pending' }, findings: { [normal]: [{ title: '已有发现' }] } };
+      store.hunks[model].via = 'model';
+      store.hunks[blank].body = '  ';
+      delete store.hunks[absent];
+      saved.set(key, store);
+      await mergeSave(artifacts, key, { explainFailedIds: [failed] });
+      const snapshot = saved.get(key);
+      assert.deepStrictEqual(retryHunkIds(files, snapshot, 'explain', false).includes(model), false);
+      for (const kind of ['explain', 'findings']) {
+        const explain = kind === 'explain';
+        const hunkIds = retryHunkIds(files, snapshot, kind, true);
+        const expected = explain ? [model, failed, blank, absent] : missingFindings;
+        assert.deepStrictEqual(hunkIds, expected);
+        const scope = { ...body, hunkIds, missingOnly: true, ...(explain ? { tools: { explain: ['main-model', 'main-agent'] } } : {}) };
+        const est = await trigger.estimate({ ...scope, kind }, { user: ALICE });
+        assert.equal(est.estimate.totalHunks, expected.length);
+        assert.equal(est.estimate.fileCount, 1);
+        const r = explain
+          ? await trigger.triggerExplain(scope, { user: ALICE })
+          : await trigger.triggerFindings(scope, { user: ALICE });
+        assert.ok(r.jobId, JSON.stringify(r));
+        const payload = enqueued.at(-1).payload;
+        assert.deepStrictEqual(payload.hunkIds, expected);
+        assert.deepStrictEqual((explain ? explainer : detector).deriveFiles(payload)[0].hunks.map(h => h.id), expected);
+      }
+      const changed = await trigger.triggerExplain({
+        ...body, hunkIds: [normal, failed], tools: { explain: ['main-agent'] }, missingOnly: true
+      }, { user: ALICE });
+      assert.ok(changed.scopeChanged && !changed.jobId, '部分已补齐时重新确认费用');
+      const checkedAt = '2026-01-02T00:00:00Z';
+      const later = '2026-01-03T00:00:00Z';
+      for (const [updatedAt, at, hunkIds, expected] of [
+        [undefined, later, undefined, missingFindings],
+        [checkedAt, undefined, undefined, missingFindings],
+        [checkedAt, 'invalid', undefined, missingFindings],
+        [checkedAt, '2026-01-01T00:00:00Z', undefined, missingFindings],
+        [checkedAt, checkedAt, undefined, missingFindings],
+        [checkedAt, later, undefined, ids],
+        [checkedAt, later, [normal], [normal, ...missingFindings]]
+      ]) {
+        const review = { ...snapshot, updatedAt };
+        const failure = { paths: ['a.js'], at, hunkIds };
+        assert.deepStrictEqual(retryHunkIds(files, review, 'findings', false, failure), expected);
+        review.meta = { findingsFailures: { files: [{ path: 'a.js' }], at, hunkIds } };
+        assert.deepStrictEqual(retryHunkIds(files, review, 'findings'), expected);
+      }
+      for (const id of ids) snapshot.findingStates[id] = 'fresh';
+      snapshot.hunks = Object.fromEntries(ids.map(id => [id, { body: '完整', via: 'model' }]));
+      saved.set(key, snapshot);
+      await mergeSave(artifacts, key, { hunks: { [failed]: snapshot.hunks[failed] }, explainFailedIds: [] });
+      assert.ok(!saved.get(key).explainFailed?.[failed], '成功生成后清除该处的失败标记');
+      delete snapshot.explainFailed;
+      for (const kind of ['explain', 'findings']) {
+        assert.deepStrictEqual(retryHunkIds(files, snapshot, kind, false), []);
+        const send = kind === 'explain' ? trigger.triggerExplain : trigger.triggerFindings;
+        assert.ok((await send({ ...body, hunkIds: ids, missingOnly: true }, { user: ALICE })).noTask);
+      }
+      assert.equal(enqueued.length, 2);
+    } finally { fs.rmSync(mixedRepo, { recursive: true, force: true }); }
+  });
+
+  await okAsync('替换任务时停止失败不入队，旧任务收尾已全部补齐也不入队', async () => {
+    const { trigger, enqueued, saved, artifacts, queue } = mkTrigger();
+    const body = { repo, base: 'HEAD~1', target: 'HEAD', force: true, confirmCost: true, replaceActive: true };
+    const key = artifacts.storeKey(repo, body.base, body.target);
+    const hunkIds = diffFilesCached(repo, body.base, body.target).flatMap(f => f.hunks.map(h => h.id));
+    assert.ok(hunkIds.length);
+    for (const [type, send] of [['generate', trigger.triggerExplain], ['findings', trigger.triggerFindings]]) {
+      const old = { id: 'old', status: 'running', type, payload: { key } };
+      queue.listByKey = async () => [old];
+      queue.get = async () => old;
+      queue.cancel = async () => { throw Error('无法停止'); };
+      assert.equal((await send(body, { user: ALICE })).code, 409);
+      saved.delete(key);
+      queue.cancel = async () => {
+        saved.set(key, {
+          hunks: Object.fromEntries(hunkIds.map(id => [id, { body: '说明', via: 'model' }])),
+          findingStates: Object.fromEntries(hunkIds.map(id => [id, 'fresh']))
+        });
+        old.status = 'canceled';
+        return true;
+      };
+      const updated = await send({ ...body, missingOnly: true, hunkIds }, { user: ALICE });
+      assert.equal(old.status, 'canceled');
+      assert.ok(updated.noTask && !updated.jobId, JSON.stringify(updated));
+      assert.equal(enqueued.length, 0);
+    }
+  });
+
   await okAsync('老路径（不传 preset）：payload 形状逐字不变（无 arbitrator 键、tools 为 null）', async () => {
     const { trigger, enqueued } = mkTrigger();
     const r = await trigger.triggerExplain({ repo, base: 'HEAD~1', target: 'HEAD' }, { user: ALICE });
@@ -329,7 +438,7 @@ const FIVE = {
     assert.strictEqual(enqueued.length, 0);
   });
 
-  await okAsync('组合里 viaAgent=false 时 flowchart 不生效（含流程图必须有 agent 深读）', async () => {
+  await okAsync('组合含 Agent 且 viaAgent=false 时流程图请求仍能入队', async () => {
     const { trigger, presets, enqueued } = mkTrigger();
     await presets.save(Object.assign({}, FIVE, { viaAgent: false, name: '不开深读' }));
     const r = await trigger.triggerExplain(
@@ -338,7 +447,7 @@ const FIVE = {
     );
     assert.ok(r.ok, JSON.stringify(r));
     assert.strictEqual(enqueued[0].payload.viaAgent, false);
-    assert.strictEqual(enqueued[0].payload.flowchart, false, 'viaAgent=false 时流程图必须关掉');
+    assert.strictEqual(enqueued[0].payload.flowchart, true, '组合里有 Agent 时要保留流程图请求');
   });
 
   // ---------------- ③ triggerFindings ----------------
@@ -351,6 +460,7 @@ const FIVE = {
     const p = enqueued[0].payload;
     assert.strictEqual(p.arbitrator, undefined, '没有组合就不该出现 arbitrator（老客户端继续读全局设置）');
     assert.strictEqual(p.mode, 'parallel');
+    assert.strictEqual(Object.hasOwn(p, 'jobOwner'), false, '触发人由接口层 stampOwner 后置写入');
     assert.strictEqual(r.preset, undefined);
   });
 

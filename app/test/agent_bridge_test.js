@@ -193,15 +193,16 @@ function mkAgent(dir, config) {
   // 用户完全看不出真正原因是"没登录"。这比直接报错更糟：它伪装成了别的问题。
   await ok('8 CLI 未登录的文本会被识别成错误，而不是当成回答', async () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'src/engine/agent.js'), 'utf8');
-    assert.ok(/Not logged in/.test(src), '没有识别 Not logged in');
-    assert.ok(/Please run \/login/.test(src), '没有识别 /login 提示');
-    // 必须是 throw（走错误路径 → 上层降级并给出可行动提示），不能当回答 return。
-    // 注意：'Not logged in' 在注释里也出现过，所以要找**代码行**（cliAuthHint 那个正则所在处）。
-    const i = src.indexOf('cliAuthHint');
-    assert.ok(i > 0, '找不到未登录识别逻辑 cliAuthHint');
-    const seg = src.slice(i, i + 900);
-    assert.ok(/throw new Error/.test(seg), '识别到未登录后必须 throw，不能当回答返回');
-    assert.ok(/\/login/.test(seg) && /登录/.test(seg), '错误文案要给出可行动指引（去登录）');
+    const diagnostic = src.match(/^const LOGIN_DIAGNOSTIC = \/(.+)\/([a-z]*);$/m);
+    assert.ok(diagnostic, '找不到 LOGIN_DIAGNOSTIC 的正则定义');
+    const loginHint = new RegExp(diagnostic[1], diagnostic[2]);
+    assert.ok(loginHint.test('Not logged in · Please run /login'), '必须能识别 CLI 的完整未登录提示');
+
+    const branch = src.match(/if\s*\(LOGIN_DIAGNOSTIC\.test\(text\.trim\(\)\)\)\s*\{([^}]+)\}/);
+    assert.ok(branch, '必须检查 CLI 返回的正文');
+    const thrown = branch[1].match(/throw new Error\(([^;]+)\);/);
+    assert.ok(thrown && !/\breturn\b/.test(branch[1]), '识别到未登录后必须 throw，不能当回答返回');
+    assert.match(thrown[1], /请[^'"]*(?:登录|\/login)/, '抛出的错误要说明如何检查登录状态');
   });
 
   try { fs.rmSync(root, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }

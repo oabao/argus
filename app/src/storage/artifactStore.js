@@ -116,14 +116,15 @@ class LocalFsArtifactStore {
     out.sort((a, b) => String(a.version).localeCompare(String(b.version)));
     return out;
   }
-  listReviews() {
+  listReviews(options) {
     const out = [];
     for (const f of fs.readdirSync(this.reviewsDir)) {
       if (!f.endsWith('.json')) continue;
       const key = f.slice(0, -5);
+      if (options?.currentOnly && !/^[0-9a-f]{16}$/.test(key)) continue;
       let s = null;
       try { s = JSON.parse(fs.readFileSync(path.join(this.reviewsDir, f), 'utf8')); } catch (e) { continue; }
-      if (s && s.base && s.target) out.push({ key, store: s });
+      if (s && ((s.base && s.target) || (options?.includeIncompleteMr && s.mr))) out.push({ key, store: s });
     }
     return out;
   }

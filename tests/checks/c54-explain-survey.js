@@ -194,20 +194,15 @@ async function runOne(ctx) {
 }
 
 // ---------------- 桥接提示词的取用方式 ----------------
-// local-agent/server.js 末尾会 server.listen()（副作用：占端口、进程不退出），直接 require 不可行。
-// 这里用 Module._compile 就地求值「server.listen 之前的全部源码」+ 追加一行导出 —— 测的是**真源码**，
-// 不是复刻一份提示词（复刻会跟源码漂移，那种用例等于没测）。若该文件结构变化（找不到 listen 锚点、
-// 或跳过了 buildPrompt 导出），S28 会直接变红，不会静默测了个残片。
+// 以模块身份加载完整桥接源码，不监听端口；追加导出以检验实际提示词。
 function loadBridge() {
   const srcFile = path.join(ROOT, 'local-agent', 'server.js');
   const src = fs.readFileSync(srcFile, 'utf8');
-  const anchor = src.indexOf('server.listen(');
-  if (anchor < 0) throw new Error('local-agent/server.js 里找不到 server.listen( 锚点，用例需同步更新');
   const fakeName = path.join(ROOT, 'local-agent', '__c54_probe__.js');
   const m = new Module(fakeName, null);
   m.filename = fakeName;
   m.paths = Module._nodeModulePaths(path.join(ROOT, 'local-agent'));
-  m._compile(src.slice(0, anchor) +
+  m._compile(src +
     '\nmodule.exports = { buildPrompt, renderFileContext, buildSurveyPrompt };\n', fakeName);
   return { B: m.exports, src };
 }
@@ -357,7 +352,13 @@ let REPO = null;
     // ================= 七、桥接提示词口径 =================
     {
       const { B, src } = loadBridge();
-      await R.checkAsync('S28 桥接可被测试进程取到（server.listen 锚点在，buildPrompt 可调）',
+      for (const kind of ['verify', 'flowchart', 'journey']) {
+        const prompt = B.buildPrompt({ kind, question: '只输出 JSON 对象', repoPath: '/work', filePath: 'src/a.js',
+          header: '@@ -1 +1 @@', diffText: '+return value' });
+        R.check(kind + ' 的桥接指令保留改动和结构化输出契约', prompt.includes('只输出 JSON 对象') &&
+          prompt.includes('@@ -1 +1 @@') && prompt.includes('+return value') && !prompt.includes('2-5 句'));
+      }
+      await R.checkAsync('S28 桥接可被测试进程取到（buildPrompt 与勘察提示词可调）',
         typeof B.buildPrompt === 'function' && typeof B.renderFileContext === 'function' &&
         typeof B.buildSurveyPrompt === 'function');
 

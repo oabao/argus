@@ -49,22 +49,20 @@ function startStub() {
     req.on('end', () => {
       const url = req.url || '';
       // ---- 假 GitLab ----
-      if (url.includes('/merge_requests/') && url.includes('/changes')) {
-        state.mrDiffAsks++;
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({
-          changes: [{
-            old_path: 'src/mr.js', new_path: 'src/mr.js',
-            diff: '@@ -1,3 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 22;\n const c = 3;\n'
-          }]
-        }));
-      }
       if (url.includes('/merge_requests/')) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({
+        const mr = {
           iid: 7, title: 'MR c9', source_branch: 'feature', target_branch: 'main',
           sha: 'abc1234def', web_url: 'http://stub/mr/7', project_id: 42
-        }));
+        };
+        if (url.includes('/changes')) {
+          state.mrDiffAsks++;
+          mr.changes = [{
+            old_path: 'src/mr.js', new_path: 'src/mr.js',
+            diff: '@@ -1,3 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 22;\n const c = 3;\n'
+          }];
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify(mr));
       }
       if (url.includes('/projects')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -261,8 +259,9 @@ function startStub() {
     } finally { inst2.stop(); }
 
     // ---------- 6. GL-04：merge 事件自动归档 ----------
-    // 先用 MR 模式建一份评审产物（key = gitlab-mr:<pid>!<iid> 的哈希）
-    const imp = await httpJsonAs(inst.port, 'POST', '/api/gitlab/import', { projectId: 42, iid: 7 }, ck);
+    const seed = glOk.json?.instances?.find(one => one.baseUrl === base);
+    if (!seed?.id) throw new Error('GL-04 找不到测试端点的播种实例：' + base);
+    const imp = await httpJsonAs(inst.port, 'POST', '/api/gitlab/import', { instanceId: seed.id, projectId: 42, iid: 7 }, ck);
     R.checkAsync('GL-04 准备：导入 MR 建立评审', imp.status === 200, imp.status + ' ' + JSON.stringify(imp.json || {}).slice(0, 200));
     const mrKey = (imp.json || {}).key || '';
     if (mrKey) {
@@ -278,7 +277,7 @@ function startStub() {
       const items = (afterList.json || {}).items || [];
       R.checkAsync('GL-04 merge 后报告中心多了一条归档（不用人手动点归档）', items.length === n0 + 1,
         { before: n0, after: items.length });
-      const merged = items.find(x => x && (x.archivedBy === 'merge' || x.createdBy === 'gitlab-webhook'));
+      const merged = items.find(x => x?.key === mrKey && (x.archivedBy === 'merge' || x.createdBy === 'gitlab-webhook'));
       R.checkAsync('GL-04 归档条目标明来源是 merge / gitlab-webhook（可追溯）', !!merged,
         JSON.stringify(items.slice(0, 2)).slice(0, 240));
       const wh2 = await postHeaders(inst.port, '/api/webhook/gitlab', {

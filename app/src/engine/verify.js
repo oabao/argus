@@ -215,8 +215,8 @@ function normalizeVerdict(raw, opts) {
     premises: arr(raw.premises, 10).map(x => ({ text: str(x.text, 300), verified: !!x.verified, how: str(x.how, 200) })).filter(x => x.text),
     counter,
     support,
-    counterSearch: resolveSearchState(raw.counterSearch, counter),
-    supportSearch: resolveSearchState(raw.supportSearch, support),
+    counterSearch: realTool ? resolveSearchState(raw.counterSearch, counter) : { state: 'not_attempted', why: '模型直连未搜索仓库', queries: [] },
+    supportSearch: realTool ? resolveSearchState(raw.supportSearch, support) : { state: 'not_attempted', why: '模型直连未搜索仓库', queries: [] },
     // origin: 'agent' = 平台经 agent 真实执行的只读命令；'model' = 模型自述（平台未执行）
     commands: (realTool ? arr(raw.commands, 12).map(x => ({
       cmd: str(x.cmd, 300), ok: x.ok !== false, output: str(x.output, 1200), origin: 'agent'
@@ -311,7 +311,7 @@ async function verifyOne(deps, finding, ctx, opts) {
     return timeline[timeline.length - 1];
   };
   const base = {
-    verifier: { type: d.verifierType || 'model', name: d.verifierName || '' },
+    verifier: { type: 'model', name: '' },
     originalSeverity: String(finding.severity || ''),
     finalSeverity: String(finding.severity || ''),
     status: 'unverified',
@@ -320,14 +320,16 @@ async function verifyOne(deps, finding, ctx, opts) {
     timeline
   };
   // 降级必须先说：它决定了后面所有证据的可信度
-  if (o.degraded) {
+  const recordFallback = degraded => {
+    base.degraded = degraded;
     say({
       phase: 'fallback', actor: 'platform', ok: true,
-      action: '复核方降级：' + String(o.degraded.from || 'agent') + ' 不可用 → 改用' + String(o.degraded.to || 'model') + '直连',
+      action: '复核方降级：' + String(degraded.from || 'agent') + ' 不可用 → 改用' + String(degraded.to || 'model') + '直连',
       output: '本次未做仓库取证，只能给逻辑审阅意见',
-      error: String(o.degraded.why || '')
+      error: String(degraded.why || '')
     });
-  }
+  };
+  if (o.degraded) recordFallback(o.degraded);
   let verdict = null;
   // v2.28：**留原文**。用户要求「模型质疑的提问原文、复核提示词、agent 返回了什么、
   // agent 内部执行了哪些动作」都要能看到 —— 只留一句结论等于过程不可复核。
@@ -344,25 +346,24 @@ async function verifyOne(deps, finding, ctx, opts) {
     const fullPrompt = sys + '\n\n' + prompt;
     lastPrompt = fullPrompt;
     const t1 = Date.now();
-    const raw = await d.finder(fullPrompt, { signal: o.signal });
+    const raw = await d.finder(fullPrompt, { signal: o.signal, recordFallback });
     const msCall = Date.now() - t1;
     // finder 可以回传 { answer, trace } 形式（agent 路径会带内部动作），也可以只回字符串
     lastAnswer = String((raw && typeof raw === 'object' ? (raw.answer || '') : raw) || '');
-    if (raw && typeof raw === 'object' && Array.isArray(raw.trace)) lastTrace = raw.trace;
-    if (raw && typeof raw === 'object' && Array.isArray(raw.toolTrace)) lastToolTrace = raw.toolTrace;
-    // v2.28：**finder 可以显式声明本次有没有工具能力**（raw.via = 'agent' | 'model'）。
-    // 这解决了「配置说要 agent、但执行时降级成模型」的判定难题 ——
-    // 只有 finder 自己知道那一刻到底跑的是哪条路，事后回填已经晚了。
-    // 有 via 就以 via 为准；没有（老调用点/单测）则沿用 keepEvidence。
-    const viaTool = (raw && typeof raw === 'object' && (raw.via === 'agent' || raw.via === 'model'))
-      ? (raw.via === 'agent')
-      : keepEvidence;
+    // 显式 via 决定来源；只有旧的无 via 调用沿用传入的证据契约。
+    const via = raw && raw.via;
+    const actuallyTooled = via === 'agent';
+    const viaTool = via == null ? keepEvidence : actuallyTooled;
+    if (actuallyTooled) base.verifier = { type: 'agent', name: d.verifierName || '' };
+    if (viaTool && Array.isArray(raw && raw.trace)) lastTrace = raw.trace;
+    if (viaTool && Array.isArray(raw && raw.toolTrace)) lastToolTrace = raw.toolTrace;
+    if (raw && raw.prompt) lastPrompt = raw.prompt;
     const parsed = extractJson(lastAnswer);
     verdict = normalizeVerdict(parsed, { realToolExecution: viaTool });
     if (!verdict) {
       say({
-        phase: 'error', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: false, ms: msCall,
-        action: '询问复核方（' + (realTool ? '本地 agent' : '模型直连') + '）',
+        phase: 'error', actor: actuallyTooled ? 'verifier-agent' : 'verifier-model', ok: false, ms: msCall,
+        action: '询问复核方（' + (actuallyTooled ? '本地 agent' : '模型直连') + '）',
         prompt: str(lastPrompt, PROMPT_KEEP),
         answer: str(lastAnswer, ANSWER_KEEP),
         trace: lastTrace,
@@ -380,12 +381,7 @@ async function verifyOne(deps, finding, ctx, opts) {
         ms: Date.now() - started
       });
     }
-    // v2.28：口径以**实际收到的内容**为准，不以配置声明为准。
-    // 实测：agent 真的跑了并回了 trace / toolTrace，但 realTool 是调用方在 verifyOne 之前传的
-    // （那一刻还不知道会不会降级），于是显示成「模型直连，不可读仓库」——
-    // 和同一条记录里的 toolTrace 自相矛盾，这本身就是一种误导。
-    const actuallyTooled = realTool || (Array.isArray(lastToolTrace) && lastToolTrace.length > 0) ||
-      (Array.isArray(lastTrace) && lastTrace.length > 0);
+
     say({
       phase: 'challenge', actor: actuallyTooled ? 'verifier-agent' : 'verifier-model', ok: true, ms: msCall,
       action: '询问复核方（' + (actuallyTooled ? '本地 agent，可读仓库' : '模型直连，不可读仓库') + '）',
@@ -401,7 +397,7 @@ async function verifyOne(deps, finding, ctx, opts) {
   } catch (e) {
     const msg = String((e && e.message) || e).slice(0, 300);
     say({
-      phase: 'error', actor: realTool ? 'verifier-agent' : 'verifier-model', ok: false,
+      phase: 'error', actor: realTool && !base.degraded ? 'verifier-agent' : 'verifier-model', ok: false,
       action: '询问复核方',
       prompt: str(lastPrompt, PROMPT_KEEP),
       answer: str(lastAnswer, ANSWER_KEEP),

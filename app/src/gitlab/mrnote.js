@@ -14,7 +14,7 @@
 //   · 旧 id `<projectId>!<iid>` 仍可读，但**只在 legacyFallbackAllowed(instanceId) 为真时读**
 //     （恰好一个启用实例且 id 相同）。多实例下旧记录永不读取 → 表现为「第一次会新建一条评论」，
 //     这是可接受的（且不会覆盖别的实例的评论），也绝不猜归属。
-//   · 命中旧 id 后：删旧建新照常执行（用旧 noteId、该实例的 client），然后**写新 id 的记录**，
+//   · 命中旧 id 后：编辑原评论（用旧 noteId、该实例的 client），然后**写新 id 的记录**，
 //     旧 id 记录保留作审计 —— 不会导致第二条评论，因为新 id 一定先命中。
 'use strict';
 const COLLECTION = 'mrNote';
@@ -57,8 +57,7 @@ function createMrNoteStore(deps) {
 
   async function readOne(id) {
     if (!meta || typeof meta.get !== 'function') return null;
-    try { return await meta.get(COLLECTION, id); }
-    catch (e) { return null; }   // 读不到就当没有：最坏退化成「再建一条」，不让评审失败
+    return meta.get(COLLECTION, id, { strict: true });
   }
 
   /**
@@ -78,17 +77,11 @@ function createMrNoteStore(deps) {
 
   async function write(row) {
     if (!meta || typeof meta.put !== 'function') return;
-    try { await meta.put(COLLECTION, row); }
-    catch (e) { log('warn', 'mrNote 记录落盘失败：' + (e && e.message)); }
+    await meta.put(COLLECTION, row);
   }
 
   /**
    * 把这个 MR 的智鉴评论写成 body。有旧的就改，没有就建。
-   *
-   * v2.20.8（用户诉求「能不能默认显示在最上方，不然多提交几次就被刷没了」）：
-   * GitLab 的 note **没有置顶能力**，唯一的办法是让它的时间戳始终最新 ——
-   * 所以这里改成「**删旧建新**」：先删掉上一次那条，再发一条新的。
-   * 代价（已知并接受）：noteId 每次都变；安全网：删除失败时不硬删，退化成「编辑旧的」。
    *
    * v2.23：多实例 —— 记录 id 带实例段，client 由 resolveClient(instanceId) 现取。
    * 支持两种调用形态：`upsert(instanceId, projectId, iid, body)`（新）与
@@ -111,43 +104,35 @@ function createMrNoteStore(deps) {
       return { ok: false, error: '实例已删除', skipped: true };
     }
 
-    const prev = await read(inst, pid, mrIid);
+    let prev;
+    try { prev = await read(inst, pid, mrIid); }
+    catch (e) { return { ok: false, error: '读取原评论记录失败：' + e.message }; }
     // 「第 N 次 · 时间」：多条提交后读者一眼知道这条是不是最新
     const n = (prev && prev.revisions ? prev.revisions + 1 : 1);
     const text = stripStamp(String(text0 || '')) + stampLine(n);
 
-    // ① 删旧的（有的话）
-    let deleted = false;
-    if (prev && prev.noteId && typeof gitlab.deleteMRNote === 'function') {
+    if (prev?.noteId) {
       try {
-        await gitlab.deleteMRNote(pid, mrIid, prev.noteId);
-        deleted = true;
-      } catch (e) {
-        // 404 = 本来就没了，等同删除成功；其它错误（权限/网络）→ 退回编辑
-        const msg = String((e && e.message) || '');
-        if (/404|Not Found/i.test(msg)) deleted = true;
-        else log('warn', `删除旧 MR 评论失败（note ${prev.noteId}），改为更新它：` + msg);
-      }
-    }
-
-    // ② 删不掉就更新旧的（退路，保证不会出现两条）
-    if (prev && prev.noteId && !deleted) {
-      try {
-        await gitlab.editMRNote(pid, mrIid, prev.noteId, text);
+        const edited = await gitlab.editMRNote(pid, mrIid, prev.noteId, text);
+        if (edited?.ok === false) return { ok: false, noteId: prev.noteId, error: edited.error || 'GitLab 未能更新原评论' };
         await write(Object.assign({}, prev, {
           id: idOf(inst, pid, mrIid), instanceId: inst,
           updatedAt: new Date().toISOString(), edits: (prev.edits || 0) + 1, revisions: n
         }));
         return { ok: true, noteId: prev.noteId, created: false, pinned: false };
       } catch (e) {
-        log('warn', `更新 MR 评论也失败了（note ${prev.noteId}），尝试新建：` + (e && e.message));
+        // An explicit note 404 is the only edit failure that permits a replacement.
+        const missing = e.upstreamStatus === 404 || /^GitLab (?:HTTP )?404\b/.test(e.message);
+        if (!missing) return { ok: false, noteId: prev.noteId, error: e.message };
       }
     }
 
-    // ③ 建新的（时间戳最新 → 排在最上面）
+    // 首次发布，或 GitLab 确认原评论已不存在。
     try {
       const posted = await gitlab.postMRNote(pid, mrIid, text);
+      if (posted?.ok === false) return { ok: false, error: posted.error || 'GitLab 未能创建评论' };
       const noteId = (posted && (posted.id || (posted.note && posted.note.id))) || null;
+      if (!noteId) return { ok: false, error: 'GitLab 未返回新评论 ID，请检查投递记录' };
       const row = {
         id: idOf(inst, pid, mrIid), instanceId: inst,
         projectId: String(pid), iid: String(mrIid),
@@ -155,7 +140,7 @@ function createMrNoteStore(deps) {
         edits: prev ? (prev.edits || 0) : 0, revisions: n
       };
       await write(row);
-      return { ok: true, noteId, created: true, pinned: deleted };
+      return { ok: true, noteId, created: true, pinned: false };
     } catch (e) {
       log('error', '创建 MR 评论失败：' + (e && e.message));
       return { ok: false, error: (e && e.message) || '创建 MR 评论失败' };

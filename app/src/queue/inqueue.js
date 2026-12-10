@@ -7,6 +7,7 @@
 // MR 身份串的唯一真源（生成/解析/匹配都不在这里手写）
 const identity = require('../gitlab/identity');
 const crypto = require('crypto');
+const { makeRunId } = require('../core/taskstate');
 
 // v2.6.30（P1-6）：progress 环形缓冲上限。此前每次 ctx.report 都重写整个 job（含 progress 全数组），
 // 128 文件 × 每文件多行的长任务会把落盘内容无限放大（写放大 + jobs 表膨胀）。
@@ -25,9 +26,34 @@ const TERMINAL_STATUSES = ['done', 'failed', 'canceled', 'abandoned'];
 // （能保住已生成的部分）；超时说明它卡在某次调用里，强制终结并释放并发槽。
 const CANCEL_GRACE_MS = 10000;
 
+function leaseExpired(j, now = Date.now()) {
+  if (!j || j.status !== 'running') return false;
+  const t = Date.parse(String(j.updatedAt || j.startedAt || j.createdAt || ''));
+  if (!Number.isFinite(t)) return false;
+  const lease = Number(process.env.CRV_JOB_LEASE_MS) > 0
+    ? Number(process.env.CRV_JOB_LEASE_MS)
+    : 30 * 60 * 1000;
+  return (now - t) > lease;
+}
+
+// 派生任务只继承展示轮次与归属，runId 仍由各引擎独立管理。
+function enqueueFollowUp(queue, parent, type, payload, label) {
+  if (parent.canceled || parent.abandoned) return null;
+  const p = parent.payload || {};
+  const child = queue.enqueue(type, {
+    ...payload, parentJobId: parent.id, jobOwner: p.jobOwner, storeRepo: p.storeRepo || identity.mrIdentityOf(p.mr),
+    ...(p.webhookEvent ? { webhookEvent: p.webhookEvent } : {}),
+    historyRound: p.historyRound || parent.id, historyStartedAt: p.historyStartedAt || parent.createdAt
+  }, label);
+  if (child?.id) queue.setPayload?.(parent.id, { followUpIds: [...(p.followUpIds || []), child.id] });
+  return child;
+}
+
 class InProcessQueue {
   constructor(metaRepo, { concurrency = 1 } = {}) {
     this.meta = metaRepo;           // MetadataRepo
+    this.pendingWrites = new Map();
+    this.persistedTerminal = new WeakSet();
     this.handlers = new Map();      // type -> async (job, ctx) => {}
     this.concurrency = Math.max(1, concurrency);
     this.active = 0;
@@ -39,11 +65,46 @@ class InProcessQueue {
 
   _load(job) { this.known.set(job.id, job); }
 
-  async _persist(job) {
+  _writeJob(job) { return this.meta.put('jobs', job); }
+
+  // Keep synchronous stores synchronous. For async stores, order writes per job so a late
+  // heartbeat cannot replace the terminal row after its publication callback.
+  _persist(job) {
+    const previous = this.pendingWrites.get(job.id);
     try {
-      const r = this.meta.put('jobs', job);
-      if (r && typeof r.then === 'function') r.catch(() => { /* 落盘失败不阻断任务本身 */ });
-    } catch (e) { /* 同步实现失败同样忽略 */ }
+      const write = previous ? previous.then(() => this._writeJob(job)) : this._writeJob(job);
+      if (!write?.then) return true;
+      const result = write.then(() => true, e => { console.error('[queue] 写任务失败：' + e.message); return false; });
+      this.pendingWrites.set(job.id, result);
+      result.then(() => { if (this.pendingWrites.get(job.id) === result) this.pendingWrites.delete(job.id); });
+      return result;
+    } catch (e) { console.error('[queue] 写任务失败：' + e.message); return false; }
+  }
+
+  terminalIsPersisted(job) {
+    const local = this.known.get(job.id);
+    return TERMINAL_STATUSES.includes(job.status) && (!local || this.persistedTerminal.has(local));
+  }
+
+  async _currentJobs() {
+    const rows = new Map((await this.listJobs()).map(job => [job.id, job]));
+    // 子任务可能还在等首次写入，旧任务的终态也可能尚未写完。
+    for (const [id, job] of this.known) rows.set(id, job);
+    return [...rows.values()];
+  }
+
+  async reviewJobsByKey(key) {
+    return (await this._currentJobs()).filter(job => job.payload?.key === key);
+  }
+
+  async _persistTerminal(job) {
+    if (!await this._persist(job)) return;
+    this.persistedTerminal.add(job);
+    if (this.onTerminal) {
+      Promise.resolve().then(() => this.onTerminal(job)).catch(e => {
+        console.error('[queue] 发布任务结果失败：' + e.message);
+      });
+    }
   }
 
   enqueue(type, payload, label) {
@@ -56,6 +117,23 @@ class InProcessQueue {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
+    const p = job.payload;
+    const mr = identity.historyIdentity(p.mr, p.storeRepo);
+    if (mr && !p.historyRound) {
+      // 同版本的互补任务可以加入当前轮。停止/被替换的任务不会接收新成员。
+      const known = [...this.known.values()].reverse();
+      const previousRounds = new Set(known.filter(j => j.type === type).map(j => j.payload?.historyRound));
+      const sibling = known.find(j => {
+        const other = j.payload || {};
+        if (previousRounds.has(other.historyRound) || j.canceled || this._isStale(j) || !['pending', 'running'].includes(j.status) || !other.historyRound) return false;
+        const m = identity.historyIdentity(other.mr, other.storeRepo);
+        return m && mr.projectId === m.projectId && mr.iid === m.iid && mr.instanceId === m.instanceId &&
+          (mr.instanceId || (p.key && p.key === other.key)) && (p.headSha || '') === (other.headSha || '');
+      });
+      p.historyRound = sibling?.payload.historyRound || makeRunId('review');
+      p.historyStartedAt = sibling?.payload.historyStartedAt || job.createdAt;
+    }
+    if (p.historyRound && !p.historyStartedAt) p.historyStartedAt = job.createdAt;
     this._load(job);
     this._persist(job);
     if (this._pushWaiting) { const w = this._pushWaiting(job.id); if (w && w.then) w.catch(() => {}); }
@@ -70,12 +148,14 @@ class InProcessQueue {
     try { return await this.meta.get('jobs', id); } catch (e) { return null; }
   }
 
+  async listJobs() { return this.meta?.list ? this.meta.list('jobs') : [...this.known.values()]; }
+
   // v2.14.2：按评审 key 列任务 —— 前端刷新后凭它把「还在跑的」进度框与停止按钮恢复出来。
   // 只读元数据集合，不改任务状态；activeOnly 时只回 pending/running。
   async listByKey(key, opts) {
     const activeOnly = !!(opts && opts.activeOnly);
     let rows = [];
-    try { rows = await this.meta.list('jobs'); } catch (e) { rows = []; }
+    try { rows = activeOnly ? await this._currentJobs() : await this.listJobs(); } catch (e) { rows = []; }
     const k = String(key || '');
     return (rows || [])
       .filter(j => j && j.payload && String(j.payload.key || '') === k)
@@ -96,13 +176,7 @@ class InProcessQueue {
 
   // 僵尸判定：只有 running 才可能过期；pending 是正常排队，不算。
   _isStale(j) {
-    if (!j || j.status !== 'running') return false;
-    const t = Date.parse(String(j.updatedAt || j.startedAt || j.createdAt || ''));
-    if (!Number.isFinite(t)) return false;
-    const lease = Number(process.env.CRV_JOB_LEASE_MS) > 0
-      ? Number(process.env.CRV_JOB_LEASE_MS)
-      : 30 * 60 * 1000;
-    return (Date.now() - t) > lease;
+    return leaseExpired(j);
   }
 
   // v2.22.7：按 **MR 身份**（gitlab-mr:<pid>!<iid>）列正在跑的任务。
@@ -118,13 +192,13 @@ class InProcessQueue {
     const id = String(mrIdentity || '');
     if (!id) return [];
     let rows = [];
-    try { rows = await this.meta.list('jobs'); } catch (e) { return []; }
+    try { rows = await this._currentJobs(); } catch (e) { return []; }
     return (rows || [])
       .filter(j => {
         if (!j || !j.id) return false;
         const p = j.payload || {};
-        const mr = p.mr || {};
-        if (!mr.projectId || mr.iid == null) return false;
+        const mr = p.mr || identity.parseRepoId(p.storeRepo);
+        if (!mr?.projectId || mr.iid == null) return false;
         if (!identity.mrMatches(id, mr)) return false;
         if (!['pending', 'running'].includes(j.status)) return false;
         if (j.canceled) return false;          // 已点停止的不算在跑
@@ -181,7 +255,7 @@ class InProcessQueue {
       job.status = 'canceled';
       job.updatedAt = new Date().toISOString();
       this.waiting = this.waiting.filter(x => x !== id);
-      this._persist(job);
+      this._persistTerminal(job);
       return true;
     }
     if (job.status === 'running') {
@@ -223,7 +297,7 @@ class InProcessQueue {
     job.updatedAt = new Date().toISOString();
     job.finishedAt = job.updatedAt;
     this.report(job, '已强制终止：任务卡在单次调用里没有响应取消，已释放并发槽（已生成的部分保留）');
-    this._persist(job);
+    this._persistTerminal(job);
     // 那条 promise 可能永远不 resolve，所以这里手工归还槽位，让队列继续干活
     this._runFinished(job.id);
     return true;
@@ -247,7 +321,7 @@ class InProcessQueue {
       job.finishedAt = job.updatedAt;
       job.abandonReason = String(reason || '').slice(0, 200);
       this.waiting = this.waiting.filter(x => x !== id);
-      this._persist(job);
+      this._persistTerminal(job);
       return true;
     }
     job.status = 'abandoned';
@@ -259,7 +333,7 @@ class InProcessQueue {
     job.finishedAt = job.updatedAt;
     job.abandonReason = String(reason || '').slice(0, 200);
     this.report(job, `已放弃：${job.abandonReason || '停止超时未退出，已由新一轮取代'}（已生成的部分保留）`);
-    this._persist(job);
+    this._persistTerminal(job);
     this._clearCancelWatchdog(id);
     this._runFinished(id);     // 手工归还槽位：那条 promise 可能永远不 resolve
     return true;
@@ -295,13 +369,13 @@ class InProcessQueue {
       this._persist(job);
       this.active++;
       this._run(job).catch(e => {
-        if (job.abandoned) return;      // 已被新任务取代：失败与否都不再影响当前版本（铁律 5、10）
+        if (job.abandoned || job.forced) return;      // 已被新任务取代：失败与否都不再影响当前版本（铁律 5、10）
         job.error = e.message || String(e);
         job.status = 'failed';
         job.canceled = false;   // v2.22.2：失败不是「用户取消」，别让标记串到下一次运行
         job.updatedAt = new Date().toISOString();
         job.finishedAt = job.updatedAt;   // v2.20（T06）：失败也有结束时刻（任务记录要显示）
-        this._persist(job);
+        return this._persistTerminal(job);
       }).finally(() => { this._runFinished(job.id); });
     }
   }
@@ -317,7 +391,7 @@ class InProcessQueue {
     await handler(job, ctx);
     // 被放弃的任务：handler 迟到返回也不得把状态改回 done/canceled ——
     // 否则「abandoned」这条结论会被迟到的那次 return 悄悄抹掉（用户看到的仍是「已完成」）。
-    if (job.abandoned) return;
+    if (job.abandoned || job.forced) return;
     if (job.canceled) job.status = 'canceled';
     else job.status = 'done';
     // v2.22.2：取消标记只属于「这一次运行」。留着它，之后任何重新入队（重启续跑 / 手动重跑）
@@ -328,7 +402,7 @@ class InProcessQueue {
     job.finishedAt = job.updatedAt;   // v2.20（T06）：任务记录显示「何时结束」
     job.done = true;
     this._clearCancelWatchdog(job.id);
-    this._persist(job);
+    await this._persistTerminal(job);
   }
 
   // 重启恢复：把磁盘上未完成的任务重新入队（断点续跑）；
@@ -376,4 +450,4 @@ function createQueue(cfg, metaRepo) {
   throw new Error('未知的队列类型：' + kind);
 }
 
-module.exports = { InProcessQueue, createQueue };
+module.exports = { enqueueFollowUp, InProcessQueue, createQueue, leaseExpired, JOB_TTL_MS, TERMINAL_STATUSES };

@@ -324,7 +324,10 @@ function makeMrPayload(fnSrc) {
         ['/api/findings/generate', '运行 AI 检查'],
         ['/api/journey/generate', '走读旅程']
       ];
+      const jobRecords = () => fs.readdirSync(path.join(inst.dir, 'data', 'meta'))
+        .filter(name => name.startsWith('jobs.') && name.endsWith('.json')).sort();
       for (const [ep, label] of cases) {
+        const before = jobRecords();
         const r = await api('POST', ep, {
           repo: 'gitlab-mr:' + A.id + ':7!3', base: 'main', target: 'feature',
           key: null, confirmCost: true, useKb: false,
@@ -334,11 +337,13 @@ function makeMrPayload(fnSrc) {
         // 注意：这三个接口经 respondTrigger 整形，响应体只有 error（没有 code 字符串，
         // trigger.bad() 的第一个参数是 HTTP 状态）。所以这里按「状态码 + 文案」判，
         // 不能按 INSTANCE_REQUIRED 这个 code 判 —— 那在 trigger 路径上根本不存在。
-        await R.checkAsync(`8.x ${label}（${ep}）多实例 + 缺 instanceId → 400 + 「请先选择实例」文案，绝不静默兜底`,
-          r.status === 400 && /请先选择要操作哪一个实例/.test(j.error || ''),
+        await R.checkAsync(`8.x ${label}（${ep}）多实例 + 缺 instanceId → 400 并指向预览认领或按实例重新导入`,
+          r.status === 400 && /未确认实例归属/.test(j.error || '') && /认领|重新导入/.test(j.error || ''),
           `status=${r.status} body=${JSON.stringify(j).slice(0, 160)}`);
+        const after = jobRecords();
         await R.checkAsync(`8.y ${label} 没有入队任何任务（不能「报错了但任务还跑起来了」）`,
-          !j.jobId, `jobId=${j.jobId}`);
+          !j.jobId && JSON.stringify(after) === JSON.stringify(before),
+          `jobId=${j.jobId} before=${before} after=${after}`);
       }
     }
   } catch (e) {

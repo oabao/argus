@@ -8,6 +8,7 @@
 
 // v2.22.1：Webhook URL 上的按仓库参数（skipDirs / skipNonCode / autoCritic / flowchart / journey / project / token / gl）
 const params = require('./webhookParams');
+const { diagnosis } = require('./diagnostics');
 // 多实例：secret 比较改恒定时间（长度不等先返回 false，否则 timingSafeEqual 会抛 → webhook 500）
 const secrets = require('./secrets');
 
@@ -38,8 +39,11 @@ function createGitlab(cfg) {
     const timer = setTimeout(() => ac.abort(), gitlabTimeoutMs);
     let res;
     try {
+      const target = new URL(baseUrl);
+      if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.search || target.hash)
+        throw Object.assign(new Error('实例根地址格式非法'), { code: 'ERR_INVALID_URL' });
       res = await fetch(baseUrl + apiPath, {
-        method: opts.method || 'GET',
+        redirect: 'manual', method: opts.method || 'GET',
         headers: {
           'PRIVATE-TOKEN': token,
           'Content-Type': 'application/json'
@@ -47,18 +51,17 @@ function createGitlab(cfg) {
         body: opts.body ? JSON.stringify(opts.body) : undefined,
         signal: ac.signal
       });
+      if (!res.ok) throw Object.assign(new Error('GitLab HTTP ' + res.status), { upstreamStatus: res.status });
+      if (res.status === 204) return null;
+      const data = await res.json();
+      if ((apiPath.startsWith('/api/v4/projects?') || apiPath.includes('/merge_requests?')) && !Array.isArray(data))
+        throw Object.assign(new Error('列表响应格式错误'), { code: 'INVALID_API_RESPONSE' });
+      return data;
     } catch (e) {
-      if (e && e.name === 'AbortError') {
-        throw new Error(`GitLab 请求超时（${Math.round(gitlabTimeoutMs / 1000)}s）：${apiPath}，请检查 GitLab 端点连通性或稍后重试`);
-      }
-      throw e;
+      const [, projectId, iid] = /\/projects\/([^/?]+)(?:\/merge_requests\/(\d+))?/.exec(apiPath) || [];
+      const details = diagnosis(e, { stage: apiPath.split('?')[0], projectId, iid, write: !!opts.method });
+      throw Object.assign(new Error(details.message), { details, upstreamStatus: details.upstreamStatus });
     } finally { clearTimeout(timer); }
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`GitLab HTTP ${res.status}：${text.slice(0, 200)}`);
-    }
-    if (res.status === 204) return null;
-    return res.json();
   }
 
   // ---- 只读 ----
@@ -139,7 +142,7 @@ function createGitlab(cfg) {
       body: { description: String(description == null ? '' : description).slice(0, 1000000) }
     });
   }
-  // v2.20.8：删掉自己那条评论（「置顶」的实现方式是删旧建新 —— GitLab 没有 sticky）
+  // GitLab notes 删除接口；评审同步使用 editMRNote。
   async function deleteMRNote(projectId, mrIid, noteId) {
     return call(`/api/v4/projects/${encodeURIComponent(projectId)}/merge_requests/${encodeURIComponent(mrIid)}/notes/${encodeURIComponent(noteId)}`, {
       method: 'DELETE'
@@ -156,20 +159,15 @@ function createGitlab(cfg) {
   // ---- webhook ----
   // 校验令牌 + 解析 merge_request 事件 → {projectId, iid, action, lastCommit, title}
   //
-  // v2.22.1：令牌可以从 URL 读（?token=...）—— 这是给「配置阶段」用的：
-  //   GitLab 的项目 Webhook 页就算填了 Secret Token，很多团队还是习惯把地址甩给人复制，
-  //   地址里带 token 能少一步。**配好之后建议把 token 从 URL 删掉**，继续用 X-Gitlab-Token 头：
-  //   URL 在 GitLab 的设置页是明文显示的，不算安全的长期方案。
-  //   两个都带时以 URL 为准（它是这条项目专属的）。
-  // 另外支持 ?project=<项目ID> 限定：一个 token 全站通用，限定后这条 webhook 只能触发它自己的项目。
+  // GitLab Secret Token 请求头优先。没有头才允许用旧 URL 的 token。
   function verifyWebhook(req, body) {
     if (!webhookSecret) return { ok: false, error: '该实例的平台 secret 为空' };
     const url = parseUrlOf(req);
     const p = params.parseWebhookParams(url.search ? url.search.slice(1) : '');
     const headerToken = String((req.headers && req.headers['x-gitlab-token']) || '');
-    const got = p.token || headerToken;
+    const got = headerToken || p.token;
     // 恒定时间比较（P0-4）。sameSecret 内部先判长度，长度不等直接 false，不会抛。
-    if (!secrets.sameSecret(got, webhookSecret)) return { ok: false, error: 'webhook 令牌不匹配' };
+    if (!secrets.sameSecret(got, webhookSecret)) return { ok: false, missingToken: !got, error: 'webhook 令牌不匹配' };
     if (body.object_kind !== 'merge_request') return { ok: false, error: null }; // 非 MR 事件：安静忽略
     const attrs = body.object_attributes || {};
     const ev = {
@@ -202,29 +200,22 @@ function createGitlab(cfg) {
   // 用 `GET /api/v4/user` 判定「地址通不通 + 令牌有没有效」：它只要 api/read_user 权限，任何角色都能调。
   // 版本号走 `/api/v4/version`：**需要 admin**，403 时不显示版本、也不判失败（A-3）。
   async function testConnection() {
-    const failOf = (e) => {
-      const msg = String((e && e.message) || e);
-      const m = /GitLab HTTP (\d{3})/.exec(msg);
-      if (m && (m[1] === '401' || m[1] === '403')) {
-        return { ok: false, state: 'token_invalid', message: `令牌无效或权限不足：GitLab 返回 ${m[1]}。请检查访问令牌是否有 api 权限、是否过期。` };
-      }
-      return { ok: false, state: 'unreachable', message: `地址不通：连不上 ${baseUrl || '（空地址）'}（${msg}）。请检查地址与网络。` };
-    };
-    if (!configured()) {
-      return { ok: false, state: 'unreachable', message: `地址不通：连不上 ${baseUrl || '（空地址）'}（地址或访问令牌为空）。请检查地址与网络。` };
-    }
+    if (!configured()) return { ok: false, state: 'unreachable', message: '请先填写实例地址和访问令牌。' };
     try {
       const me = await call('/api/v4/user');
-      let version = '';
+      if (!me?.username) throw Object.assign(new Error('身份端点响应不完整'), { code: 'INVALID_API_RESPONSE' });
+      let version = '', versionWarning = '';
       try {
         const v = await call('/api/v4/version');
         version = String((v && v.version) || '');
+        if (!version) versionWarning = '版本未知：版本端点未返回版本号，请检查代理路径。';
       } catch (e) {
-        // silent-ok: 非 admin 拿不到版本号（403）属正常，不判失败、只是不显示
+        /* silent-ok: 版本端点失败只影响版本号展示，连通性仍以 /user 成功为准 */
+        versionWarning = '版本未知：' + e.message;
       }
       return {
         ok: true,
-        state: 'ok',
+        state: 'ok', message: versionWarning && ('已认到 ' + me.username + '；' + versionWarning),
         identity: {
           username: String((me && me.username) || ''),
           name: String((me && me.name) || ''),
@@ -232,7 +223,8 @@ function createGitlab(cfg) {
         }
       };
     } catch (e) {
-      return failOf(e);
+      const details = e.details || diagnosis(e, { stage: 'API 身份' });
+      return { ok: false, state: details.reason === 'token_invalid' ? 'token_invalid' : 'unreachable', ...details };
     }
   }
 

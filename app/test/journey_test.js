@@ -11,7 +11,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const {
-  createJourney, classifyKind, normalizeJourney, gapInfo, validateOrder, moduleOf, sortByPath,
+  createJourney, classifyKind, normalizeJourney, gapInfo, validateOrder, missingJourneyStages, moduleOf, sortByPath,
   // v2.15.36 输出容错（模型/agent 的 JSON 被截断、键名被改写时的兜底）
   pickIds, salvageOrder, resolveHunkKey, normalizeNodesPayload
 } = require('../src/engine/journey');
@@ -386,6 +386,67 @@ function knowledgeModel(opts) {
 
   // ---------- 5. 无模型确定性降级（QA 端到端就用这条） ----------
   const repo = makeRepo();
+  await ok('missing 在同一任务修复所需阶段，正常导语、模块、人工顺序与历史保留', async () => {
+    const payload = { key: 'repair-missing', repo, base: 'main', target: 'feature', stage: 'missing' };
+    const ctx = { report() {}, touch() {}, isCanceled: () => false };
+    const knowledge = [{ t: '接口', short: '调用约定' }];
+    const fake = fakeModel({ patchKnowledge: knowledge });
+    const art = memArtifacts(null);
+    const engine = createJourney({ artifacts: art, llm: fake.llm });
+    const ids = engine.collectHunks(payload, ctx).map(h => h.id);
+    assert.deepStrictEqual(missingJourneyStages(null, ids), ['full']);
+    await engine.handler({ payload }, ctx);
+    assert.ok(fake.state.single && fake.state.meat, '无旅程应完成初次生成');
+    const base = art.current().journey;
+    base.knowledge = knowledge;
+    base.manual = { order: [...ids].reverse(), at: 'manual time' };
+    base.manualHistory = [{ order: ids }];
+    base.stages.moduleCluster.status = 'success';
+    base.stats.degradedKinds = [];
+    assert.deepStrictEqual(missingJourneyStages(base, ids), []);
+    const counts = () => [fake.state.single, fake.state.patch, fake.state.meat];
+    async function repair(change, want, countsWanted) {
+      const j = JSON.parse(JSON.stringify(base));
+      change(j);
+      await art.saveReview(payload.key, { journey: j });
+      assert.deepStrictEqual(missingJourneyStages(j, ids), want);
+      const before = counts();
+      const start = fake.state.prompts.length;
+      await engine.handler({ payload }, ctx);
+      assert.deepStrictEqual(counts().map((v, i) => v - before[i]), countsWanted);
+      const out = art.current().journey;
+      assert.deepStrictEqual(out.manual, base.manual);
+      assert.deepStrictEqual(out.manualHistory, base.manualHistory);
+      assert.deepStrictEqual(out.nodes[ids[0]], base.nodes[ids[0]]);
+      assert.deepStrictEqual(missingJourneyStages(out, ids), []);
+      return { out, prompts: fake.state.prompts.slice(start) };
+    }
+    await repair(() => {}, [], [0, 0, 0]);
+    await repair(j => { delete j.order; }, ['file-order'], [1, 0, 0]);
+    await repair(j => { j.stats.degraded = 'order-by-path'; }, ['file-order'], [1, 0, 0]);
+    await repair(j => { j.knowledge = []; }, ['module'], [0, 1, 0]);
+    const moduleModel = fake.llm.llmChat;
+    fake.llm.llmChat = async msgs => {
+      const raw = await moduleModel(msgs);
+      if (msgs.at(-1).content.includes('只补「基础知识」')) return JSON.stringify({ modules: base.modules, knowledge });
+      return raw;
+    };
+    await repair(j => { j.modules = []; }, ['module'], [0, 1, 0]);
+    const node = await repair(j => { j.nodes[ids[1]].why = ' '; }, ['node-text'], [0, 0, 1]);
+    assert.ok(!node.prompts[0].includes(ids[0]) && node.prompts[0].includes(ids[1]));
+    assert.deepStrictEqual(node.out.order, base.order);
+    const outsideBatch = { ...base, stats: { ...base.stats, degraded: 'partial-order', failedBatchHunks: [ids[1]] } };
+    assert.deepStrictEqual(missingJourneyStages(outsideBatch, [ids[0]], new Set([ids[1]])), []);
+    const batch = await repair(j => {
+      j.stats.degraded = 'partial-order';
+      j.stats.failedBatchHunks = [ids[1]];
+      j.stats.batches = { total: 2, ok: 1, failed: 1 };
+      j.knowledge = [];
+      j.nodes[ids[1]].why = '';
+    }, ['batch', 'module', 'node-text'], [1, 1, 1]);
+    assert.ok(!batch.prompts[0].includes(ids[0]) && !batch.prompts[2].includes(ids[0]));
+  });
+
   await ok('降级：llm 无 apiKey 且 agent 未开启 → 按路径排序，coversAll、degraded=no-llm', async () => {
     const art = memArtifacts(null);
     let handler = null;
@@ -1006,6 +1067,23 @@ function knowledgeModel(opts) {
     });
     assert.strictEqual(again.status, 200);
     assert.ok(again.json().jobId, '无 manual 时第二次也应直接入队：' + again.body);
+    const missingBody = { repo: repo2, base: 'main', target: 'feature', stage: 'missing' };
+    const engine = createJourney({ artifacts: store, llm });
+    const hunks = engine.collectHunks(missingBody);
+    const ids = hunks.map(h => h.id);
+    const retryKey = store.storeKey(repo2, 'main', 'feature');
+    const complete = normalizeJourney({ order: ids, nodes: Object.fromEntries(ids.map(id => [id, { m: 'src', why: '已有导语' }])),
+      modules: [{ n: 'src', summary: '模块说明' }], knowledge: [{ t: '概念', short: '背景' }] }, hunks);
+    complete.manual = { order: ids.slice().reverse() };
+    await store.saveReview(retryKey, { repo: repo2, journey: complete });
+    const before = enqueued.length;
+    assert.equal((await call('POST', '/api/journey/generate', missingBody)).json().noTask, true);
+    assert.equal(enqueued.length, before);
+    delete complete.nodes[ids[0]].why;
+    await store.saveReview(retryKey, { repo: repo2, journey: complete });
+    assert.ok((await call('POST', '/api/journey/generate', missingBody)).json().jobId);
+    assert.equal(enqueued.at(-1).payload.stage, 'missing');
+    assert.equal(enqueued.at(-1).payload.overwriteManual, false);
     fs.rmSync(repo2, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   });

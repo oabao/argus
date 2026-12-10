@@ -130,7 +130,7 @@ async function startInstance(opts) {
     if (o.config) fs.appendFileSync(path.join(dir, 'config.yaml'), '\n' + o.config + '\n');
     // o.env：给实例注入环境变量（v2.15.35 起用于验证 CRV_HOST=0.0.0.0 的监听范围）
     const child = spawn(NODE, ['server.js', String(port)], {
-      cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],
+      cwd: dir, stdio: o.ipc ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
       env: Object.assign({}, process.env, o.env || {})
     });
     let log = '';
@@ -144,7 +144,7 @@ async function startInstance(opts) {
       await sleep(250);
     }
     const inst = {
-      port, url, dir, log: () => log,
+      port, url, dir, log: () => log, ...(o.ipc ? { child } : {}),
       stop: () => { try { child.kill('SIGKILL'); } catch (e) {} try { fs.rmSync(base, { recursive: true, force: true }); } catch (e) {} },
       api: (method, p, body) => httpJson(port, method, p, body)
     };

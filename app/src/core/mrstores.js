@@ -12,13 +12,8 @@
 //   ① 传入 base/target 方向精确命中 → ② 反方向命中 → ③ 按 repo 反查全部产物后消歧（见 pickMrStore）。
 // 任何情况下都不把 `.v<ts>` 归档版本当成「当前产物」。
 //
-// v2.23（多 GitLab 实例）：身份串新增实例段（gitlab-mr:<instanceId>:<pid>!<iid>），生成与解析
-// 全部委托 gitlab/identity.js（唯一真源）。旧串（无实例段）永久可解析，但**只有在
-// 「当前启用实例恰好 1 个且 id 相同」时才允许回落到旧产物**（legacyFallbackAllowed，设计 §4.4-①）：
-//   · 写宽了 → 多实例下把别人的历史评审当成自己的（P0-9 不过）
-//   · 写严了 → 升级后同一 MR 的评论会变两条（用户看到重复结论）
-// 命中旧产物后的动作只有一件：**幂等补写 store.mr.instanceId**（原值为空才写），
-// 不搬 key、不改 store.repo、不复制文件 —— 用户看到的是同一份评审。
+// 多实例身份由 gitlab/identity.js 解析。定位器只读，未归属旧产物只能按旧身份读取；
+// 显式认领后可按 store.mr.instanceId 找到原 key，绝不按启用实例数量猜归属或补写。
 'use strict';
 const identity = require('../gitlab/identity');
 
@@ -27,16 +22,11 @@ const identity = require('../gitlab/identity');
  * @param {object} deps 依赖
  * @param {object} deps.artifacts 产物存储（需实现 loadReview / listReviews / storeKey）
  * @param {object} [deps.gitlab] GitLab 客户端（仅消歧时用 getMR 取「MR 当前分支」，可缺省）
- * @param {Function} [deps.legacyFallbackAllowed] (instanceId) => boolean
- *   旧产物回落判定（实例存储的 legacyFallbackAllowed；缺省 = 永不回落，安全方向）
  * @returns {{mrRepoId: Function, mrBranchesOf: Function, findMrEntry: Function, findMrStore: Function, pickMrStore: Function}}
  */
 function createMrStoreLocator(deps) {
   const artifacts = (deps && deps.artifacts) || {};
   const gitlab = (deps && deps.gitlab) || null;
-  const allowsLegacy = typeof (deps && deps.legacyFallbackAllowed) === 'function'
-    ? deps.legacyFallbackAllowed
-    : () => false;
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
   const loadStore = (key) => artifacts.loadReview(key);
 
@@ -68,8 +58,8 @@ function createMrStoreLocator(deps) {
    *    当前分支当裁判；拿不到再取最新的一份（重新导入只会产生更新的产物）。
    */
   async function pickMrStore(cand, b, t) {
-    const current = cand.filter(c => !/\.v\d/.test(String(c.key || '')));   // 归档版本不是当前产物
-    const pool = current.length ? current : cand;
+    const pool = cand.filter(c => !/\.v\d/.test(String(c.key || '')));
+    if (!pool.length) return null;
     if (b && t) {
       const direct = pool.find(({ store: s }) => { const x = mrBranchesOf(s); return x.base === b && x.target === t; });
       if (direct) return direct;
@@ -83,8 +73,9 @@ function createMrStoreLocator(deps) {
       if (pairs.size > 1) {
         const anyMr = pool[0].store.mr || {};
         try {
-          if (gitlab && typeof gitlab.getMR === 'function') {
-            const live = await gitlab.getMR(anyMr.projectId, anyMr.iid);
+          const client = anyMr.instanceId && gitlab?.forInstance ? gitlab.forInstance(anyMr.instanceId) : null;
+          if (client && typeof client.getMR === 'function') {
+            const live = await client.getMR(anyMr.projectId, anyMr.iid);
             const liveBase = String((live && live.target_branch) || '');
             const liveTarget = String((live && live.source_branch) || '');
             const hit = pool.find(({ store: s }) => {
@@ -110,50 +101,22 @@ function createMrStoreLocator(deps) {
    */
   async function findMrEntry(repo, base, target) {
     const repoId = String(repo || '');
-    const parsed = identity.parseRepoId(repoId);
-    if (!parsed) return null;
-    const hit = await findExact(repoId, base, target);
-    if (hit) return hit;
-    // 旧串本身没有实例段 → 没有「更旧的一层」，到此为止
-    if (parsed.legacy) return null;
-    if (!(await allowsLegacy(parsed.instanceId))) return null;
-    const legacyRepo = identity.mrRepoIdLegacy(parsed.projectId, parsed.iid);
-    const old = await findExact(legacyRepo, base, target);
-    if (!old) return null;
-    // 命中旧产物：幂等补写实例归属（唯一权威来源 store.mr.instanceId，回写评论靠它选令牌）
-    backfillInstance(old, parsed.instanceId);
-    return old;
-  }
-
-  /**
-   * 命中旧产物后补写 store.mr.instanceId（幂等：原值为空才写）。
-   * 只改这一个字段：不搬 key、不改 store.repo、不复制文件 —— 用户看到的还是同一份评审。
-   */
-  function backfillInstance(hit, instanceId) {
-    try {
-      const store = hit && hit.store;
-      if (!store || !store.mr || !hit.key) return;
-      if (String(store.mr.instanceId || '')) return;
-      store.mr = Object.assign({}, store.mr, { instanceId: String(instanceId) });
-      if (artifacts && typeof artifacts.saveReview === 'function') artifacts.saveReview(hit.key, store);
-    } catch (e) { /* silent-ok: 补写失败不影响本次读取（下次命中还会再试一次） */ }
-  }
-
-  /** 按给定 repo 串做三级查找（原 findMrEntry 的实体，抽出来给「新串 + 旧串」各调一次）。 */
-  async function findExact(repoId, base, target) {
+    const requested = identity.parseRepoId(repoId);
+    if (!requested) return null;
     const b = String(base || ''), t = String(target || '');
+    const matches = store => identity.artifactMatches(requested, store);
     if (b && t) {
       const sameKey = storeKey(repoId, b, t);
       const same = await loadStore(sameKey);
-      if (same && same.mr) return { key: sameKey, store: same };
+      if (matches(same)) return { key: sameKey, store: same };
       const revKey = storeKey(repoId, t, b);
       const reversed = await loadStore(revKey);
-      if (reversed && reversed.mr) return { key: revKey, store: reversed };
+      if (matches(reversed)) return { key: revKey, store: reversed };
     }
     // 必须 await：本地 JSON store 的 listReviews 是同步的，但 S3/MinIO 实现是 async（s3store.js:149），
     // 漏 await 会在 S3 下拿到 Promise → all.filter is not a function（本地形态测不出来）
     const all = await artifacts.listReviews();
-    const cand = (Array.isArray(all) ? all : []).filter(({ store: s }) => s && s.mr && String(s.repo) === repoId);
+    const cand = (Array.isArray(all) ? all : []).filter(({ store }) => matches(store));
     if (!cand.length) return null;
     return (await pickMrStore(cand, b, t)) || null;
   }

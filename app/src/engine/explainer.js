@@ -2,6 +2,7 @@
 // 断点续跑：payload.remaining 记录未完成文件路径，服务重启后 queue.resume() 重新入队，
 // handler 只处理 remaining 里的文件，已完成的说明不重跑（省时省钱）。
 'use strict';
+const { enqueueFollowUp } = require('../queue/inqueue');
 const path = require('path');
 const { runGit, isSafeRef } = require('../core/git');
 const { parseUnifiedDiff, decorateHunks, hunkIdsOf, fingerprintOf } = require('../core/diffparse');
@@ -350,6 +351,11 @@ function toVersionedFindings(prevList, nextList) {
   const V = require('../core/versions');
   return V.mergeFindingList(prevList || [], nextList || [], { via: 'agent', at: new Date().toISOString() });
 }
+// 老产物读出时会临时补一条带当前时间的版本。比较的是当前可复核内容与处置状态。
+function verificationSnapshot(finding) {
+  return JSON.stringify({ ...finding, versions: undefined });
+}
+
 async function mergeSave(artifacts, key, patch, metaPatch) {
   const k = String(key || '');
   const prev = mergeLocks.get(k) || Promise.resolve();
@@ -391,7 +397,7 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
   if (!latest.flowcharts) latest.flowcharts = {}; // ensureStoreShape 只兜底 v2 契约字段，flowcharts 在此补
   // v2.26（增量重生成 §1.4）：产物「过时状态」的维护点都在这里 ——
   //   · clearStale：本轮真的重新检查过的锚点，清掉「过时/正在重新检查」标记；
-  //   · findingStates：检查结果的四态（fresh / reused-unchanged / reused-no-dependency / pending）。
+  //   · findingStates：保留每处的检查、复用、失败和降级状态。
   // 放在 mergeSave 里（而不是各调用方自己抢着写），是因为产物写入本来就串行在这一层。
   if (p.clearStale) {
     if (latest.stale) for (const id of p.clearStale) delete latest.stale[id];
@@ -399,6 +405,16 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
   }
   if (p.findingStates && typeof p.findingStates === 'object') {
     latest.findingStates = Object.assign(latest.findingStates || {}, p.findingStates);
+  }
+  // 重试失败时保留旧正文，另外记录这次确实没产出的锚点。
+  for (const id of p.explainFailedIds || []) (latest.explainFailed ||= {})[id] = true;
+  if (latest.explainFailed) {
+    if (p.explainFailedIds) {
+      for (const [id, note] of Object.entries(p.hunks || {})) {
+        if (note?.body?.trim()) delete latest.explainFailed[id];
+      }
+    }
+    for (const id of p.removeHunkIds || []) delete latest.explainFailed[id];
   }
   // 有意删除（如「清理已消失锚点」的删除语义）：先删，再叠加本次产出
   for (const id of p.removeHunkIds || []) { delete latest.hunks[id]; delete latest.contexts[id]; }
@@ -408,6 +424,8 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
   // v2.15.31：说明改为追加版本（生成/重新生成都留历史），发现按标题续链
   for (const [id, h] of Object.entries(p.hunks || {})) {
     latest.hunks[id] = toVersionedHunk(latest.hunks[id], h);
+    // 老路径重新生成时，浅合并不能把上一版的勾选信息带进本版。
+    if (p.clearExplainGenerators) delete latest.hunks[id].explainGenerators;
   }
   // v2.27（任务状态管理规范 5.1 / 铁律 9）：产物必须携带来源版本标识。
   // 在这里统一盖章（而不是每个产出口各自写一遍）：漏盖一处，抢占之后就再也无法判定
@@ -429,6 +447,17 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
       }
     }
   }
+  // 调用 CLI 期间可能发生人工处置或重查。仅对仍是原内容的那一条写回复核字段。
+  if (p.verifications) {
+    let applied = false;
+    for (const change of p.verifications) {
+      const current = latest.findings[change.hid]?.[change.index];
+      if (!current || verificationSnapshot(current) !== change.before) continue;
+      Object.assign(current, change.fields);
+      applied = true;
+    }
+    if (!applied) return latest;
+  }
   // v2.9.5：审稿意见按 hunkId 合并（并发写保护与其它字段一致：读最新再叠加）
   if (p.critic) {
     if (!latest.critic) latest.critic = {};
@@ -436,6 +465,7 @@ async function _mergeSave(artifacts, key, patch, metaPatch) {
   }
   // meta：浅合并（meta 不存在时先铺 metaDefaults，等价于原「store.meta = store.meta || 默认」）
   latest.meta = Object.assign(latest.meta || p.metaDefaults || {}, metaPatch || {});
+  if (p.clearExplainGenerators && metaPatch) delete latest.meta.explainGenerators;
   if (typeof p.md === 'function') latest.md = p.md(latest.hunks, latest.meta);
   else if (typeof p.md === 'string') latest.md = p.md;
   await artifacts.saveReview(key, latest);
@@ -481,15 +511,9 @@ function createExplainer(deps) {
   // ---- v2.17：本次调用勾选的生成器 ----
   // 返回 null = 没勾选（完全沿用旧默认：按 viaAgent 决定走本地 agent 还是模型直连）；
   // 返回数组 = 按用户勾选的顺序（1 个 → 单生成器；≥2 → 逐处择优）。
-  // 已停用/已删除的 id 静默丢弃：入队到真正执行之间用户可能改过设置，这里不该让整个任务失败
-  // （api 层在入队前已经做过一次 400 校验，正常路径走不到丢失）。
   function resolveExplainGenerators(payload) {
-    const raw = payload && payload.tools && payload.tools.explain;
-    if (!Array.isArray(raw) || !raw.length) return null;
-    const models = (llm && typeof llm.modelToolEntries === 'function') ? llm.modelToolEntries() : [];
-    const agents = (agent && typeof agent.agentToolEntries === 'function') ? agent.agentToolEntries() : [];
-    const picked = engineTools.pickByIds(models.concat(agents), raw).picked;
-    if (!picked.length) return null;
+    const picked = engineTools.selectedTools(payload.tools && payload.tools.explain, llm, agent);
+    if (!picked) return null;
     // 统一成 {id, kind, cfg, label}
     return picked.map(e => ({
       id: e.id,
@@ -908,6 +932,7 @@ function createExplainer(deps) {
     const ev = {};
     const wantIds = new Set(f.hunks.map(h => h.id));
     if (gen.kind === 'agent') {
+      const via = {};
       if (!agent || typeof agent.agentExplainWith !== 'function') throw new Error('本地 agent 模块不可用');
       // v2.33：本文件改动够多（≥SURVEY_MIN_HUNKS）时先勘察一次，把结论作为**线索**复用给
       // 「被覆盖到的那几处」。勘察失败返回 null（surveyFileContext 内部已播报）—— 不抛出，
@@ -951,13 +976,18 @@ function createExplainer(deps) {
           });
           const got = parseHunkSectionsFull(r.answer);
           for (const [id, sec] of Object.entries(got)) {
-            if (!wantIds.has(id)) continue;
+            if (id !== batch[0].id) continue;
+            via[id] = r.via === 'model' ? 'model' : 'agent';
             bodies[id] = sec.body;
             ev[id] = sec;
           }
           if (!bodies[batch[0].id] && batch.length === 1) {
             const sec = fallbackSection(r.answer);
-            if (sec) { bodies[batch[0].id] = sec.body; ev[batch[0].id] = sec; }
+            if (sec) {
+              const id = batch[0].id;
+              bodies[id] = sec.body; ev[id] = sec;
+              via[id] = r.via === 'model' ? 'model' : 'agent';
+            }
           }
         } catch (e) {
           // 如实播报「哪一处失败了、为什么」，而不是让整侧静默消失
@@ -976,12 +1006,7 @@ function createExplainer(deps) {
         report(`  ⚠ ${f.path} 有 ${hunkFails}/${f.hunks.length} 处 agent 调用失败，` +
           `已改用其他生成器补上这 ${hunkFails} 处（不影响其余 ${f.hunks.length - hunkFails} 处）`);
       }
-      // v2.22.8：如实记下「这个文件的说明确实由本地 agent 产出」。
-      // 收尾的 allAgent/mixed 原来只看「整窗 viaAgent」，择优路径下 viaAgent 恒为 false，
-      // 于是一份 agent 深读出来的说明被标成「模型直连」—— 来源标注失真（INV-7）。
-      // v2.33.2：只有**真的产出了正文**才算（部分失败时失败的那几处不是 agent 写的）。
-      if (Object.keys(bodies).length && env.onAgentOk) env.onAgentOk();
-      return { bodies, ev };
+      return { bodies, ev, via };
     }
     // 模型生成器
     const prompt = [`文件路径：${f.path}`];
@@ -1035,7 +1060,7 @@ function createExplainer(deps) {
         const r = await generateWith(gen, f, env);
         const n = Object.keys(r.bodies).length;
         if (!n) throw new Error('没有返回可解析的说明');
-        genResult[idx] = { bodies: r.bodies, ev: r.ev || {}, n };
+        genResult[idx] = { bodies: r.bodies, ev: r.ev || {}, via: r.via, n };
       } catch (e) {
         genResult[idx] = { error: String(e.message || e).slice(0, 120) };
       }
@@ -1060,18 +1085,12 @@ function createExplainer(deps) {
       for (const h of f.hunks) {
         if (!r0.bodies[h.id]) continue;
         const list = cands.get(h.id) || [];
-        list.push({ id: gen.id, kind: gen.kind, body: r0.bodies[h.id], ev: (r0.ev && r0.ev[h.id]) || null });
+        list.push({ id: gen.id, kind: r0.via?.[h.id] || gen.kind, body: r0.bodies[h.id], ev: (r0.ev && r0.ev[h.id]) || null });
         cands.set(h.id, list);
       }
       if (gens.length > 1) ctx.report(`  · 生成器 ${gen.id}：${r0.n}/${f.hunks.length} 处`);
     }
     if (!okGens) return null;
-    // v2.22.8：agent 生成器真的产出了内容才能算「本文件有 agent 参与」
-    // （只在 runOne 成功后才记，失败/取消的不算 —— 来源标注必须真实）。
-    if (env.onAgentOk && gens.some((g, i) => g.kind === 'agent' && genResult[i] && genResult[i].bodies)) {
-      env.onAgentOk();
-    }
-
     // 事实核查方 = 主模型（temperature 0 求确定性）。主模型没配 / 核查失败时
     // scoreCandidate 会给 0 分，同分按生成器顺序取先 —— 等于退回「第一个生成器」，不会随机偏袒。
     const finder = async (prompt) => llm.llmChat([{ role: 'user', content: prompt }], { temperature: 0 });
@@ -1207,7 +1226,7 @@ function createExplainer(deps) {
   // v2.6：勾选流程图时，对本文件的非测试 hunk 调一次 agent（深读仓库），按 hunk 渲染独立 HTML。
   // 返回 {hunkId: {html, agent, at}}；失败返回 {} 且不影响说明本身。
   // v2.6.2：fcDocsOn 由 handler 传入（同一轮生成只读一次设置）；false 时文档文件跳过
-  async function genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key, sessionReuse) {
+  async function genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key, sessionReuse, cfg) {
     if (isTestPath(f.path)) { ctx.report(`  ↷ ${f.path} 是测试/规格文件，跳过流程图`); return {}; }
     // 纯文档文件的流程图（描述其指向的代码链路）默认生成，可在设置里关掉
     if (isDocPath(f.path) && fcDocsOn === false) {
@@ -1231,7 +1250,7 @@ function createExplainer(deps) {
         // v2.19（T02）：流程图也走同一份组合的复用开关
         // （不带 sessionKey：这条链路历史上就没有复用键，不在这里引入新的会话共享）
         sessionReuse: sessionReuse === true
-      });
+      }, cfg);
       let r = null, parsed = null;
       try {
         r = await ask();
@@ -1287,7 +1306,7 @@ function createExplainer(deps) {
   // agentRepo：本地 agent 实际去读代码的目录。可能等于 repo（工作区就是目标提交），
   // 也可能是为目标提交建的临时检出（见 core/worktree.js）。与 repo 分开传，是为了让
   // 知识库、取 diff、meta 仍然指向用户仓库本体。
-  async function runHandler(job, ctx, agentRepo) {
+  async function runHandler(job, ctx, agentRepo, gens) {
     const payload = job.payload;
     const { repo, base, target, key, useKb, viaAgent } = payload;
     // v2.27（任务状态管理规范 5.1/5.2）：本轮的「身份三件套」随每次落盘一起带上 ——
@@ -1297,7 +1316,8 @@ function createExplainer(deps) {
     const snapPatch = {
       runId: String(payload.runId || ''),
       runKind: 'generate',
-      sourceHeadSha: String(payload.headSha || '')
+      sourceHeadSha: String(payload.headSha || ''),
+      clearExplainGenerators: !gens
     };
     const t0 = Date.now(); // v2.8.1：生成耗时/成本估算记入 meta（评测台对比报告展示用）
     // v2.15.0：知识库 git 来源的同步结果（成功 / 用快照降级 / 本次不使用）—— 由 API 层预检+实拉后带进来
@@ -1339,19 +1359,10 @@ function createExplainer(deps) {
     const flowcharts = {}; // 本轮产出的流程图登记（v2.6：hunkId -> {file, at, agent}，HTML 存独立文件）
     let kbUsedTotal = 0;
     let agentNameUsed = '';
-    let agentFiles = 0; // 实际由 agent 成功产出的文件数（退回直连的不算）
     let fcTotal = 0;    // 本轮新产出的流程图数
     let failCount = 0;  // P1-5：真实失败的文件数（异常或整文件零产出）
-    // v2.17：本次勾选的生成器（null = 未勾选，走旧默认）
-    const gens = resolveExplainGenerators(payload);
-    // v2.22.8（用户报障：URL 带 flowchart=1 却没有一张流程图）：前置条件从「payload.viaAgent」
-    // 改成「本次真的有本地 agent 在产出说明」。viaAgent 只是「生成方式」开关，而说明侧一旦
-    // 勾了 ≥2 个生成器（默认组合 = main-model + main-agent 就是两个），走的是「逐处择优」，
-    // agent 明明参与了 —— 前端界面判的也是「组合里有 agent 就能开流程图」。两套判据不一致，
-    // 用户按界面打开了，引擎却静默不画，还只在进度里留一行没人看的字。
-    // 现在与界面同源：勾选里有 agent（或老路径的 viaAgent）即可。
-    const agentInGens = !!(gens && gens.some(g => g.kind === 'agent'));
-    const fcAllowed = !!(agentInGens || viaAgent);
+    const selectedAgent = gens && gens.find(g => g.kind === 'agent');
+    const fcAllowed = gens ? !!selectedAgent : !!viaAgent;
     // 存储不支持时静默跳过
     const wantFc = !!(payload.flowchart && fcAllowed && agent && typeof artifacts.saveFlowchartHtml === 'function');
     const fcDocsOn = wantFc ? llm.loadSettings().flowchartForDocs !== false : true; // v2.6.2：文档改动默认生成，可关
@@ -1374,11 +1385,13 @@ function createExplainer(deps) {
     // 单生成器也按勾选生效（用户只勾了一个副模型/副 agent，就该用它）：
     // 但**代码路径不变** —— 模型仍走整文件 llmChat 系，agent 仍走逐处 agentExplainWith。
     const singleGen = (gens && gens.length === 1) ? gens[0] : null;
+    const useSingleAgent = singleGen ? singleGen.kind === 'agent' : !gens && viaAgent;
     const askAgentWith = singleGen && singleGen.kind === 'agent' && singleGen.cfg
       ? (p) => agent.agentExplainWith(singleGen.cfg, p)
       : (p) => agent.agentExplain(p);
-    const askModelWith = singleGen && singleGen.kind === 'model' && singleGen.cfg && singleGen.id !== engineTools.MAIN_MODEL_ID
-      ? (m) => llm.llmChatWith(singleGen.cfg, m)
+    const selectedModel = gens && gens.find(g => g.kind === 'model');
+    const askModelWith = selectedModel && selectedModel.cfg
+      ? (m) => llm.llmChatWith(selectedModel.cfg, m)
       : (m) => llm.llmChat(m);
     // 择优的落盘/记账（体积控制：meta 里只记前 40 处，其余只记计数）
     const PICK_META_LIMIT = 40;
@@ -1405,7 +1418,11 @@ function createExplainer(deps) {
         ctx.report(String(payload.incremental.summary || summarize(payload.incremental)));
       } catch (e) { /* silent-ok: 文案拼不出来不影响生成 */ }
     }
-    const files = deriveFiles(payload, ctx);
+    let files = deriveFiles(payload, ctx);
+    if (payload.missingOnly && files.length) {
+      const { filterRetryFiles } = require('../../public/retry-scope');
+      files = filterRetryFiles(files, await artifacts.loadReview(key), 'explain', payload.expectedAgent ?? (gens ? !!selectedAgent : viaAgent));
+    }
     if (!files.length) {
       // v2.6.32：全是二进制/纯模式变更时，说「已经不存在了」会误导用户
       ctx.report(files.skippedCount
@@ -1440,7 +1457,7 @@ function createExplainer(deps) {
         return;
       }
       const tFile = Date.now();
-      ctx.report(`(${i + 1}/${files.length}) 解读 ${f.path} …${multi ? `（多生成器择优：${gens.length} 个）` : (viaAgent ? '（本地 agent 深读仓库）' : '')}`);
+      ctx.report(`(${i + 1}/${files.length}) 解读 ${f.path} …${multi ? `（多生成器择优：${gens.length} 个）` : (useSingleAgent ? '（本地 agent 深读仓库）' : '')}`);
       const diffAll = f.hunks.map(h => h.diffText).join('\n');
       // v2.10.0：知识库检索也带上意图 —— 让「需求/设计」相关的片段更容易被召回
       // v2.15.0：带上本次的「来源→分支」映射，git 知识库只取与评审分支对齐的那批文档
@@ -1458,7 +1475,6 @@ function createExplainer(deps) {
           ctx, key, repo, base, target, agentRepo, sysPrompt, agentExtra,
           kbBlock: kbRes.block, sessionKey: repo + '|' + (target || base || ''),
           sessionReuse: payload.sessionReuse === true,
-          onAgentOk: () => { agentFiles++; },     // v2.22.8：来源标注要真实（见 generateWith）
           conc,                                    // v2.20（T06）：入口读定的并发度
           // v2.33：文件级勘察。放在 generateWith 里统一调用 → 择优（多生成器）路径与
           // viaAgent 旧路径共用同一份实现，不重复写两份（两份口径必然漂移）。
@@ -1489,7 +1505,7 @@ function createExplainer(deps) {
           ctx.report('  ⚠ 所有生成器都失败，该文件改用默认路径（不影响其他文件）');
         }
       }
-      if (!done && viaAgent) {
+      if (!done && useSingleAgent) {
         try {
           const gotIds = new Set();
           // v2.33：与择优路径同一份勘察实现（surveyFileContext），只是这里要自己造一个
@@ -1519,17 +1535,18 @@ function createExplainer(deps) {
               ...(fcLegacy ? { fileContext: fcLegacy } : {})
             });
             agentNameUsed = r.agent || agentNameUsed;
+            const via = r.via === 'model' ? 'model' : 'agent';
             const got = parseHunkSectionsFull(r.answer);
             let n = 0;
             for (const [id, sec] of Object.entries(got)) {
               if (batch.some(h => h.id === id)) {
-                hunks[id] = noteOf(f.path, sec, 'agent'); gotIds.add(id); n++;
+                hunks[id] = noteOf(f.path, sec, via); gotIds.add(id); n++;
               }
             }
             // 兜底：单 hunk 且没有任何标题 → 整段正文视为该处说明
             if (!n && batch.length === 1) {
               const sec = fallbackSection(r.answer);
-              if (sec) { hunks[batch[0].id] = noteOf(f.path, sec, 'agent'); gotIds.add(batch[0].id); n = 1; }
+              if (sec) { hunks[batch[0].id] = noteOf(f.path, sec, via); gotIds.add(batch[0].id); n = 1; }
             }
             const batchTag = batches.length > 1 ? ` · 第 ${bi + 1}/${batches.length} 批` : '';
             ctx.report(`  ✓ 本地 agent（${r.agent || 'agent'}，${(r.ms / 1000).toFixed(0)}s）返回 ${n}/${batch.length} 处${batchTag}`);
@@ -1551,7 +1568,7 @@ function createExplainer(deps) {
                 const g1 = parseHunkSectionsFull(r1.answer);
                 const sec1 = g1[h.id] || fallbackSection(r1.answer);
                 if (sec1 && sec1.body) {
-                  hunks[h.id] = noteOf(f.path, sec1, 'agent');
+                  hunks[h.id] = noteOf(f.path, sec1, r1.via === 'model' ? 'model' : 'agent');
                   gotIds.add(h.id);
                   ctx.report(`    ↻ 单点补回 ${h.id}`);
                 }
@@ -1576,7 +1593,6 @@ function createExplainer(deps) {
               if (fixed) ctx.report(`  • 剩余 ${fixed} 处由模型直连补齐（来源如实标注为模型）`);
             } catch (e) { /* 补齐失败只影响这几处 */ }
           }
-          agentFiles++;
           done = true;
         } catch (e) {
           // v2.6.20：截断放宽到 400 字 —— 此前 160 字会把桥接附在末尾的排查提示整段吃掉
@@ -1667,6 +1683,8 @@ function createExplainer(deps) {
       for (const h of f.hunks) {
         const n = hunks[h.id];
         if (!n) continue;
+        if (gens) n.explainGenerators = gens.map(g => g.id);
+        n.sourcePresetId = payload.preset?.id || '';
         if (!n.evidenceCheck) {
           attachCheck(n, evidenceCheck.check(
             Object.assign({ body: n.body }, evOf(n)),
@@ -1691,7 +1709,7 @@ function createExplainer(deps) {
           // 此时流程图还没写出来，按钮自然不显示。这不是 bug，但**进度没说清**，
           // 所以在这里显式报一句「正在生成」，让等待有解释。
           ctx.report(`  正在生成流程图（${f.hunks.length} 处，agent 深读仓库，通常 20~45 秒）…`);
-          const fc = await genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key, payload.sessionReuse === true);
+          const fc = await genFlowchartsForFile(f, agentRepo, ctx, fcDocsOn, key, payload.sessionReuse === true, selectedAgent && selectedAgent.cfg);
           // 先落盘 HTML，再登记 flowcharts —— 顺序反了会出现「登记了但取不到 HTML」
           let fcSaved = 0;
           for (const [id, item] of Object.entries(fc)) {
@@ -1738,6 +1756,7 @@ function createExplainer(deps) {
           repo: path.resolve(repo), base, target,
           storeRepo: payload.storeRepo, mr: payload.mr,   // MR 产物身份（新建时也要挂对，见 _mergeSave）
           hunks, contexts, flowcharts,
+          explainFailedIds: f.hunks.filter(h => !hunks[h.id]?.body?.trim()).map(h => h.id),
           removeFlowchartIds: docSkipRemove
         }, snapPatch));
       }
@@ -1757,12 +1776,15 @@ function createExplainer(deps) {
 
     // 当前完整 diff 指纹：下次打开时判断「生成之后代码有没有变」
     let allIds = [];
+    let journeyIds = [];
     try {
       // 安全：同样先过 ref 校验（防选项注入）；失败走 catch 里的兜底（不误删已生成的说明）
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) throw new Error('分支不存在或 ref 不合法：' + ref);
       }
-      allIds = hunkIdsOf(decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`]))));
+      const diffFiles = decorateHunks(parseUnifiedDiff(runGit(repo, ['diff', `${base}...${target}`])));
+      allIds = hunkIdsOf(diffFiles);
+      if (payload.journey && payload.missingOnly) journeyIds = hunkIdsOf(filterFiles(diffFiles, payload).files);
     } catch (e) {
       // 取不到 diff 时不能把已有说明误判为「锚点已消失」——本轮产出 + 最新已存的全算活着
       const latestIds = Object.keys(((await artifacts.loadReview(key)) || {}).hunks || {});
@@ -1772,7 +1794,7 @@ function createExplainer(deps) {
     // 清理已消失锚点：以「最新 store ∪ 本轮产出」为准（合并式落盘下 latest 可能含本轮之外的写入）。
     // 这是有意删除（v2.6 起的既有语义，予以保留），以 removeHunkIds 传给 mergeSave 表达。
     const latestNow = ensureStoreShape((await artifacts.loadReview(key)) || {});
-    const knownHunkIds = new Set([...Object.keys(latestNow.hunks), ...Object.keys(hunks), ...Object.keys(contexts)]);
+    const knownHunkIds = new Set([...Object.keys(latestNow.hunks), ...Object.keys(latestNow.explainFailed || {}), ...Object.keys(hunks), ...Object.keys(contexts)]);
     const deadHunkIds = [...knownHunkIds].filter(id => !alive.has(id));
     for (const id of deadHunkIds) { delete hunks[id]; delete contexts[id]; }
     // v2.6：已消失改动的流程图同步清理（产物随改动消失，防止陈旧流程图错位）
@@ -1786,30 +1808,15 @@ function createExplainer(deps) {
     let modelLabel = '';
     try { modelLabel = llm.resolveLLM().model; } catch (e) { modelLabel = '（未配置直连模型）'; }
 
-    // v2.22.8：判据从「整窗 viaAgent」改成「实际有 agent 产出」。
-    // 择优路径下 viaAgent 被置 false，但 agentFiles 会如实计数 —— 以前一份 agent 深读的
-    // 说明被标成「模型直连」，流程图也据此不画。现在两个结论都以真实产出为准。
-    const agentTouched = !!(viaAgent || agentFiles > 0);
-    const allAgent = agentTouched && agentFiles === files.length;
-    const mixed = agentTouched && agentFiles > 0 && agentFiles < files.length;
-    const agentTag = agentNameUsed ? `本地 agent（${agentNameUsed}）` : '本地 agent';
-
-    // v2.17：勾选生成器时的来源标注（INV-7：来源必须真实）
-    //   · 全部由 agent 产出 → local-agent；全部由模型产出 → model；两者都有 → mixed
-    //   · 多生成器时把「择优」写进 model 文案，一眼能看出这份产物是比出来的
-    const pickTag = `多生成器择优（${(gens || []).map(g => g.id).join(' + ')}）`;
-    const pickGenerator = pickAgentWins && !pickModelWins ? 'local-agent'
-      : (pickModelWins && !pickAgentWins ? 'model' : 'mixed');
+    const sources = new Set([...knownHunkIds].filter(id => alive.has(id))
+      .map(id => (hunks[id] || latestNow.hunks[id] || {}).via).filter(Boolean));
+    const finalGenerator = sources.size > 1 ? 'mixed' : (sources.has('agent') ? 'local-agent' : 'model');
+    const agentTag = '本地 agent（' + (agentNameUsed || (selectedAgent && selectedAgent.label) || 'agent') + '）';
+    const modelTag = singleGen && singleGen.kind === 'model' && singleGen.id !== 'main-model'
+      ? singleGen.label + '（' + singleGen.id + '）' : modelLabel;
     const finalModel = multi
-      ? (pickTag + (pickAgentWins && pickModelWins ? `：agent 胜出 ${pickAgentWins} 处 / 模型胜出 ${pickModelWins} 处` : ''))
-      : (singleGen
-        ? (singleGen.kind === 'agent'
-          ? `本地 agent（${singleGen.label}）`
-          : (singleGen.id === engineTools.MAIN_MODEL_ID ? modelLabel : `${singleGen.label}（${singleGen.id}）`))
-        : (allAgent ? agentTag : (mixed ? `${agentTag} + ${modelLabel}（部分文件 agent 失败退回直连）` : modelLabel)));
-    const finalGenerator = multi ? pickGenerator
-      : (singleGen ? (singleGen.kind === 'agent' ? 'local-agent' : 'model')
-        : (allAgent ? 'local-agent' : (mixed ? 'mixed' : 'model')));
+      ? `多生成器择优（${gens.map(g => g.id).join(' + ')}）：agent 胜出 ${pickAgentWins} 处 / 模型胜出 ${pickModelWins} 处`
+      : (finalGenerator === 'mixed' ? agentTag + ' + ' + modelTag : (finalGenerator === 'local-agent' ? agentTag : modelTag));
 
     // 合并后的统计口径：本轮产出 ∪ 最新已存 − 已消失锚点
     const totalHunks = [...knownHunkIds].filter(id => alive.has(id)).length;
@@ -1874,10 +1881,11 @@ function createExplainer(deps) {
     // 用户口径：人看到的第一版就该是准确的，不该「先生成、再手动点审稿、再手动点修正」。
     // 链路：generate → critic（判 weak）→ criticfix（只有分数严格提高才写回原文）。
     // 放**在 journey 之前**入队：说明一出来就先去审，用户更早看到改好的版本。
-    if (payload.autoCritic && !job.error) {
+    const criticIds = payload.missingOnly ? Object.keys(hunks) : null;
+    if (payload.autoCritic && criticIds?.length !== 0 && !job.error && !ctx.isCanceled()) {
       try {
-        queue.enqueue('critic', {
-          key, hunkIds: null, force: false, autoFix: true,
+        enqueueFollowUp(queue, job, 'critic', {
+          key, hunkIds: criticIds, force: false, autoFix: true,
           sessionReuse: payload.sessionReuse === true   // v2.19（T02）：审稿跟随本轮组合的复用开关
         }, '审稿：检查说明是否人看得懂');
         ctx.report('已入队「审稿」：说明完成后自动执行；判「建议改进」的会按意见重写（更好才写回）');
@@ -1887,11 +1895,17 @@ function createExplainer(deps) {
     }
     // v2.14.0：勾选「代码走读旅程」时，说明任务收尾自动串行入队同 key 的 journey 任务
     // （队列并发默认 1，天然串行；payload 带同一套过滤口径，保证旅程分母 === 说明覆盖面）
-    if (payload.journey && !job.error) {
+    const journeyIdSet = new Set(journeyIds);
+    const needJourney = payload.journey && (!payload.missingOnly ||
+      require('./journey').missingJourneyStages(finalStore.journey, journeyIds, new Set(allIds.filter(id => !journeyIdSet.has(id)))).length > 0);
+    if (needJourney && !job.error && !ctx.isCanceled()) {
       try {
-        queue.enqueue('journey', {
+        enqueueFollowUp(queue, job, 'journey', {
+          ...(gens ? { sourceToolId: (selectedAgent || gens[0]).id } : {}),
           repo, base, target, key,
-          paths: payload.paths || null, hunkIds: payload.hunkIds || null,
+          ...(payload.missingOnly
+            ? { stage: 'missing', paths: null, hunkIds: null }
+            : { paths: payload.paths || null, hunkIds: payload.hunkIds || null }),
           skipDirs: payload.skipDirs || [], skipNonCode: !!payload.skipNonCode,
           intent, overwriteManual: false,
           // v2.25：MR 评审要把 MR 身份一起带下去 —— 旅程任务据此把 agent 指向该 MR source 提交的
@@ -1922,7 +1936,7 @@ function createExplainer(deps) {
     // 用 resolveExplainGenerators 判定（而不是猜 id 前缀），用户自填 id 也能正确识别 kind。
     const gensForGate = resolveExplainGenerators(payload);
     const agentGenSelected = !!(gensForGate && gensForGate.some(g => g.kind === 'agent'));
-    if ((!viaAgent && !agentGenSelected) || !agent || !isLocalRepo) return runHandler(job, ctx, repo);
+    if (!(gensForGate ? agentGenSelected : viaAgent) || !agent || !isLocalRepo) return runHandler(job, ctx, repo, gensForGate);
     const ws = await worktree.prepareAgentWorkspace({ repo, ref: target || base || 'HEAD', key });
     if (ws.warning) ctx.report(`⚠ ${ws.warning}`);
     else if (ws.mode === 'worktree') ctx.report(`✓ 已把 ${target || 'HEAD'} 检出到临时目录给 agent 读（不会动你的工作区）`);
@@ -1945,7 +1959,7 @@ function createExplainer(deps) {
           if (parts.length) ctx.report(`已把 ${parts.join(' 与 ')} 放到 .argus/ 供 agent 按需读取（不会进 prompt 撑爆上下文）`);
         }
       }
-      return await runHandler(job, ctx, ws.dir);
+      return await runHandler(job, ctx, ws.dir, gensForGate);
     } finally {
       // v2.27：**清理不能拖住任务终态**。
       // 实测踩到：说明已经跑完（进度里已打「完成：共 N 处说明，已保存」），
@@ -1985,7 +1999,7 @@ function createExplainer(deps) {
 }
 
 module.exports = {
-  createExplainer, mergeSave, parseHunkSections, parseHunkSectionsFull, hunkBlock, SYSTEM_PROMPT,
+  createExplainer, mergeSave, verificationSnapshot, parseHunkSections, parseHunkSectionsFull, hunkBlock, SYSTEM_PROMPT,
   splitHunkBatches, cleanAgentTrace, fallbackBody, fallbackSection, noteOf, evOf, attachCheck,
   // v2.33.3：进度文案取名（组合名）单点实现，用例直接断言它，不必绕一大圈造 handler
   presetLabelOf

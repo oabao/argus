@@ -11,7 +11,7 @@
 //      再点第 k+2 个 → 跟着变（不许有一步的错位）；且目标行真的滚进可视区
 //   6. 文件树点某文件 → 该行 active + 右侧该文件的标题与第一处改动进入可视区
 //   7. 成本预估弹窗「文件数 / 改动处」== /api/diff 统计（全部重算）
-//      以及「仅生成缺失」口径 == 仍有未覆盖改动的文件数与其改动处数（file 粒度，产品既有口径）
+//      以及「仅生成缺失」口径 == 待补的文件数与实际待补的 hunk 数
 //   8. 进度框里的 (i/N) 单调不减、最终 i == N，且 N == 本次参与文件数；(i/N) 最终点亮全部 hunk
 //
 // 关于「进度条宽度百分比」：本产品的进度框是**文字日志**（.progress-lines，服务端拼 (i/N) 文案），
@@ -75,6 +75,7 @@ const CHANGE_FILES = {
 
 // ---------- 假模型（只为「真跑一次生成」，让进度框真的报 (i/N)） ----------
 function startFakeModel(delayMs) {
+  const explainCalls = [];
   const srv = http.createServer((req, res) => {
     let raw = '';
     req.on('data', d => { raw += d; });
@@ -83,6 +84,7 @@ function startFakeModel(delayMs) {
       try { b = JSON.parse(raw || '{}'); } catch (e) { b = {}; }
       const text = (b.messages || []).map(m => m.content || '').join('\n');
       const ids = [...new Set([...text.matchAll(/\[HUNK_ID\]\s*([0-9a-f]{8})/g)].map(m => m[1]))];
+      if (b.messages?.at(-1)?.content.startsWith('文件路径：')) explainCalls.push(...ids);
       await sleep(delayMs);      // 慢一点，让「(i/N) 逐步增长」有机会被采样到
       const content = ids.map(id => [
         '### ' + id + ' stub @@ stub',
@@ -96,7 +98,7 @@ function startFakeModel(delayMs) {
       res.end(payload);
     });
   });
-  return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port })));
+  return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, explainCalls, port: srv.address().port })));
 }
 
 (async () => {
@@ -110,6 +112,10 @@ function startFakeModel(delayMs) {
       provider: 'custom', baseUrl: 'http://127.0.0.1:' + fake.port, apiKey: 'k', model: 'stub-model',
       reviewModels: [], reviewAgents: []
     }, null, 2), 'utf8');
+    const preset = await inst.api('POST', '/api/presets/save', {
+      name: '准确性用例模型', scope: 'personal', models: ['main-model'], agents: []
+    });
+    if (!preset.json?.preset?.id) throw new Error('无法建立模型组合：' + preset.status);
     repo = H.makeRepo(BASE_FILES, { change: { files: CHANGE_FILES } });
 
     // ---------- 接口真值 ----------
@@ -557,7 +563,7 @@ function startFakeModel(delayMs) {
         await page.evaluate(() => document.getElementById('moreMenu').setAttribute('open', ''));
         await page.click('#btnRegen');           // 全部重算 → 范围固定 all
       } else {
-        await page.click('#btnGenerate');        // 生成 AI 说明 → 默认「仅生成暂无说明的部分」
+        await page.click('#btnGenerate');        // 生成 AI 说明 → 默认「仅生成缺失部分」
       }
       const text = await readCost();
       const scope = await page.evaluate(() => (document.querySelector('input[name="genScope"]:checked') || {}).value);
@@ -573,25 +579,34 @@ function startFakeModel(delayMs) {
     await page.click('#btnCostCancel');
     await page.waitForTimeout(300);
 
+    const estimated = [];
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === '/api/estimate') estimated.push(request.postDataJSON());
+    });
     const costMissing = await openCostVia('generate');
-    // 「仅生成缺失」是 file 粒度：还会重新生成「有任一未覆盖改动」的整个文件
+    // 同文件里已完成的改动从估算和提交范围同时扣除。
     const filesWithMissing = Object.entries(apiHunksByPath).filter(([, ids]) => ids.some(id => coveredIds.indexOf(id) < 0));
     const expectMissingFiles = filesWithMissing.length;
-    const expectMissingHunks = filesWithMissing.reduce((s, [, ids]) => s + ids.length, 0);
+    const expectMissingIds = order.filter(id => !coveredIds.includes(id));
+    const expectMissingHunks = expectMissingIds.length;
     const mFiles = Number((costMissing.text.match(/文件数：\s*(\d+)/) || [])[1]);
     const mHunks = Number((costMissing.text.match(/改动处：\s*(\d+)/) || [])[1]);
     R.check('成本弹窗（仅补缺失）「文件数」== 仍有未覆盖改动的文件数（' + expectMissingFiles + '）', mFiles === expectMissingFiles,
       '界面「' + costMissing.text + '」scope=' + costMissing.scope);
-    R.check('成本弹窗（仅补缺失）「改动处」== 这些文件的改动处之和（' + expectMissingHunks + '，file 粒度口径）',
+    R.check('成本弹窗（仅补缺失）「改动处」== 需要补齐的改动数（' + expectMissingHunks + ' 处）',
       mHunks === expectMissingHunks, '界面「' + costMissing.text + '」scope=' + costMissing.scope);
 
     // ---------- 8. 真跑一次生成：进度 (i/N) 单调不减 + 最终 i == N ----------
     // 上一次弹窗还开着（generate 那条路径），直接确认生成
+    await page.fill('#genIntent', '验证缺失说明的实际调用范围');
+    await page.uncheck('#chkJourney');
+    await page.uncheck('#chkAutoCritic');
+    const genRequest = page.waitForRequest(r => new URL(r.url()).pathname === '/api/generate');
     await page.evaluate(() => document.getElementById('btnCostGo').click());
-    await sleep(300);
-    if (await page.evaluate(() => !document.getElementById('intentWarnMask').classList.contains('hidden'))) {
-      await page.click('#btnIntentWarnGo');     // 不填改动背景也能跑
-    }
+    const genBody = (await genRequest).postDataJSON();
+    R.check('真实说明请求与缺失估算使用同一组 hunkIds',
+      JSON.stringify(genBody.hunkIds) === JSON.stringify(expectMissingIds) &&
+      JSON.stringify(estimated.filter(e => e.kind === 'explain' && e.hunkIds).at(-1)?.hunkIds) === JSON.stringify(expectMissingIds));
     const started = await page.waitForFunction(() => !!document.querySelector('#jobBar .progress'), null, { timeout: 15000 }).catch(() => null);
     R.check('生成任务已开始（进度框出现）', !!started);
 
@@ -700,6 +715,66 @@ function startFakeModel(delayMs) {
       after.counts.every(c => String(c).split('/')[0] === String(c).split('/')[1]),
       JSON.stringify(after));
 
+    R.check('模型只收到待补的说明，原有正常正文的 hunk 调用次数为零',
+      expectMissingIds.every(id => fake.explainCalls.includes(id)) && fake.explainCalls.every(id => expectMissingIds.includes(id)),
+      JSON.stringify(fake.explainCalls));
+    await page.click('#btnGenerate');
+    await page.waitForFunction(() => document.getElementById('costBody').textContent.includes('没有需要补生成的说明'));
+    R.check('说明全正常时显示空范围并禁用生成', await page.isDisabled('#btnCostGo'));
+    await page.click('#btnCostCancel');
+
+    // 拦下检查请求，只观察确认窗真正发出的 JSON，避免消耗评审额度。
+    const artifactPath = path.join(inst.dir, 'data', 'reviews', key + '.json');
+    const current = JSON.parse(fs.readFileSync(artifactPath, 'utf8'));
+    current.findingStates = Object.fromEntries(order.map(id => [id, 'fresh']));
+    current.findingStates[order[2]] = 'pending';
+    current.findingStates[order[3]] = 'degraded';
+    delete current.findingStates[order[4]];
+    // 上一轮只留下文件级失败摘要，同文件里已有正常 hunk。
+    current.meta.findingsFailures = { total: apiFiles.length, failed: 1, files: [{ path: fileOfHunk[order[2]] }] };
+    fs.writeFileSync(artifactPath, JSON.stringify(current));
+    const findingsRequests = [];
+    await page.route('**/api/findings/generate', route => {
+      findingsRequests.push(route.request().postDataJSON());
+      return route.fulfill({ json: { noTask: true, message: '已记录检查范围' } });
+    });
+    await page.click('#btnFindings');
+    await page.waitForSelector('#fndGoMask:not(.hidden)');
+    R.check('检查默认为全部', !await page.isChecked('#fndMissing'));
+    await page.check('#fndMissing');
+    await page.waitForFunction(() => !document.getElementById('btnFndGo').disabled);
+    await page.fill('#fndIntent', '验证缺失范围');
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/findings/generate');
+    await page.click('#btnFndGo');
+    await response;
+    const checkIds = order.slice(2, 5);
+    R.check('已检查且无问题的改动跳过，检查估算与提交只含待补三处',
+      JSON.stringify(estimated.filter(e => e.kind === 'findings').at(-1)?.hunkIds) === JSON.stringify(checkIds) &&
+      JSON.stringify(findingsRequests[0]?.hunkIds) === JSON.stringify(checkIds));
+    current.findingStates = Object.fromEntries(order.map(id => [id, 'fresh']));
+    current.meta.findingsFailures = { failed: 0, files: [] };
+    fs.writeFileSync(artifactPath, JSON.stringify(current));
+    await page.click('#btnFindings');
+    await page.waitForSelector('#fndGoMask:not(.hidden)');
+    await page.check('#fndMissing');
+    await page.waitForFunction(() => document.getElementById('fndGoBody').textContent.includes('0 处'));
+    R.check('无缺失时清楚提示且没有第二次入队',
+      await page.isDisabled('#btnFndGo') && findingsRequests.length === 1);
+    await page.click('#btnFndCancel');
+    const journeyRequests = [];
+    await page.route('**/api/journey/generate', route => {
+      const request = route.request().postDataJSON();
+      journeyRequests.push(request);
+      return route.fulfill({ json: request.confirmCost
+        ? { noTask: true, message: '旅程已完整' } : { needConfirm: true, estimate: { fileCount: 1, totalHunks: 1 } } });
+    });
+    if (!await page.isVisible('#jrDrawer')) await page.click('#jrTab');
+    await page.click('#jrMissing');
+    const confirmedJourney = page.waitForResponse(r => new URL(r.url()).pathname === '/api/journey/generate' && !!r.request().postDataJSON()?.confirmCost);
+    await page.click('#jrCostYes');
+    await confirmedJourney;
+    R.check('旅程成本确认后仍只补缺失并保留人工顺序', journeyRequests.length === 2 &&
+      journeyRequests.every(r => r.stage === 'missing' && !r.overwriteManual) && journeyRequests[1].confirmCost);
     R.check('无前端脚本错误', errs.length === 0, errs.slice(0, 3).join(' | '));
   } catch (e) {
     // 把出错位置也带出来：只写「1 失败」的异常没法定位，等于白跑一次

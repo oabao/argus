@@ -145,7 +145,8 @@ const GIT_FAIL_TEXT = Object.freeze({
   network: '网络不可达：请检查 GitLab 地址与网络连通性；若你的网络需要代理，' +
     '请在服务进程的环境变量里配置 HTTPS_PROXY（内网 GitLab 记得放进 NO_PROXY），' +
     '或在 config.yaml 的 gitlab.pullProxy 里显式指定',
-  tls: '证书验证失败：请检查 GitLab 的 HTTPS 证书（或改用受信任的地址）',
+  dns: '无法解析 GitLab 主机名，请在 Argus 服务所在环境检查 DNS 配置',
+  tls: '证书验证失败：请检查 GitLab 的 HTTPS 证书的主机名、有效期与完整证书链，并为运行 Git 的服务配置受信 CA（http.sslCAInfo）',
   timeout: '拉取超时：请检查网络与仓库大小后重试',
   notfound: '仓库不存在或无权访问：请确认项目地址与账号权限',
   // 认证模式专用：地址连主机都解析不出来。必须和 auth 区分开 ——
@@ -168,7 +169,9 @@ function classifyGitFailure(text) {
   if (/SSL certificate|certificate verify|self.signed certificate|SSL_ERROR|unable to get local issuer|unknown ca/i.test(s)) return 'tls';
   if (/Authentication failed|could not read (Username|Password)|terminal prompts disabled|HTTP Basic: Access denied|invalid credentials|requested URL returned error: 40[13]|403 Forbidden|401 Unauthorized|Permission denied|access denied/i.test(s)) return 'auth';
   if (/not found|does not appear to be a git repository|repository .* not found|requested URL returned error: 404|404 Not Found/i.test(s)) return 'notfound';
-  if (/Could not resolve host|Name or service not known|nodename nor servname|Connection refused|Connection timed out|Failed to connect|Network is unreachable|No route to host|Connection reset|early EOF|The remote end hung up|Operation timed out/i.test(s)) return 'network';
+  if (/Could not resolve host|Name or service not known|nodename nor servname/i.test(s)) return 'dns';
+  if (/Connection timed out|Operation timed out/i.test(s)) return 'timeout';
+  if (/Connection refused|Failed to connect|Network is unreachable|No route to host|Connection reset|early EOF|The remote end hung up|Operation timed out/i.test(s)) return 'network';
   return 'unknown';
 }
 
@@ -392,7 +395,13 @@ function runAuthGit(spec) {
     }, timeoutMs);
     child.on('close', code => {
       if (code === 0) return finish(resolve, { stdout });
-      finish(reject, gitAuthError(classifyGitFailure(tail.text)));
+      const error = gitAuthError(classifyGitFailure(tail.text));
+      const status = /(?:requested URL returned error:\s*|HTTP(?:\/\d(?:\.\d)?)?\s+)([345]\d\d)\b/i.exec(tail.text);
+      if (status) {
+        error.upstreamStatus = Number(status[1]);
+        error.message = 'GitLab HTTP ' + status[1] + '：' + error.message;
+      }
+      finish(reject, error);
     });
   });
 }

@@ -6,7 +6,7 @@
 //   ③ A 的 secret 打 B 的地址 → 401 且文案带 B 的实例名（P0-4，用户才发现地址贴错）
 //   ④ 关掉自动评审的实例 → 200 + ignored（P1-4，GitLab 页面不能变红）
 //   ⑤ 管理面：新增 / 令牌留空不改 / 显示 secret（唯一明文的出口）/ 个人组合被拒（P0-11 / P0-6）
-//   ⑥ 旧产物回落：恰好一个启用实例且 id 相同 → 仍能打开老产物，并幂等补写 instanceId
+//   ⑥ 旧产物回落：即使仅一个启用实例也不猜归属，旧产物仍可按旧身份读取
 //
 // 造数方式：真 HTTP 隔离实例 + 两个假 GitLab（不同端口 = 不同 baseUrl/令牌）。
 'use strict';
@@ -365,13 +365,13 @@ const MR_EVENT = (commit) => ({
       const res = await api('POST', '/api/files', {
         repo: `gitlab-mr:${A.id}:7!9`, base: 'main', target: 'feature', paths: ['old.js']
       });
-      await R.checkAsync('旧产物回落：新身份串找不到时，恰好一个启用实例且 id 相同 → 打开旧产物',
-        res.status === 200 && !!((res.json || {}).files || {})['old.js'],
+      await R.checkAsync('未认领旧产物不得按唯一实例的新身份找到',
+        res.status === 404,
         `status=${res.status} body=${JSON.stringify(res.json || {}).slice(0, 200)}`);
 
       const after = JSON.parse(fs.readFileSync(path.join(dataDir, 'reviews', lkey + '.json'), 'utf8'));
-      await R.checkAsync('旧产物回落：幂等补写 store.mr.instanceId（不搬 key / 不改 repo / 不复制文件）',
-        after.mr && after.mr.instanceId === A.id && after.repo === legacyRepo &&
+      await R.checkAsync('旧产物保持未归属、不搬 key、不复制文件',
+        after.mr && !after.mr.instanceId && after.repo === legacyRepo &&
         !fs.existsSync(path.join(dataDir, 'reviews', storeKey(`gitlab-mr:${A.id}:7!9`, 'main', 'feature') + '.json')),
         `instanceId=${after.mr && after.mr.instanceId} repo=${after.repo}`);
     }
@@ -434,8 +434,8 @@ const MR_EVENT = (commit) => ({
       const notesBefore = fakeA.notes.length;
       const wh = await httpJsonAs(P, 'POST', `/api/webhook/gitlab?gl=${A.id}&token=${secretA}`, MR_EVENT('legacy-personal-1'));
       const j = wh.json || {};
-      await R.checkAsync('T16 personal 组合 → 200 + ok:false + code INSTANCE_PRESET_NOT_TEAM（明确拒绝，不静默）',
-        wh.status === 200 && j.ok === false && j.code === 'INSTANCE_PRESET_NOT_TEAM',
+      await R.checkAsync('T16 personal 组合 → 409 + ok:false + code INSTANCE_PRESET_NOT_TEAM（明确拒绝，不静默）',
+        wh.status === 409 && j.ok === false && j.code === 'INSTANCE_PRESET_NOT_TEAM',
         `status=${wh.status} body=${JSON.stringify(j).slice(0, 240)}`);
       await R.checkAsync('T16 没有入队任何任务（不回落 mode 跑一遍）',
         !j.jobId && !(j.jobs || []).length, JSON.stringify(j).slice(0, 200));

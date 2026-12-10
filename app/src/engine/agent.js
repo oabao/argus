@@ -19,6 +19,8 @@ const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790';
 let agentGate = null;
 function setAgentGate(g) { agentGate = g; }
 
+const LOGIN_DIAGNOSTIC = /^(?:Not logged in(?:[ \t]{0,3}[·.][ \t]{0,3}Please run \/login)?|Please run \/login|Invalid API key|(?:401 )?Unauthorized|凭证已失效，请重新登录)[.!。]?$/i;
+
 function createAgent(deps) {
   const { llm, config, runlog } = deps;
   let dataDir = deps.dataDir; // v2.5：可变（站点工作目录热切换）
@@ -98,7 +100,7 @@ function createAgent(deps) {
     const s = llm.loadSettings();
     const id = String(s.defaultAgentId || '');
     const list = Array.isArray(s.reviewAgents) ? s.reviewAgents : [];
-    const e = list.find(x => x && String(x.id || '') === id && x.enabled !== false);
+    const e = id && list.find(x => x && String(x.id || '') === id && x.enabled !== false);
     if (!e) {
       // 未启用：返回与启用时同形的一份（调用方按 cfg.enabled 判断，不需要额外分支）
       return {
@@ -119,27 +121,12 @@ function createAgent(deps) {
       configPath: e.configPath || s.agentConfigPath || '',
       options: {
         agent: e.agent || 'auto',
-        // v2.22.2：条目没显式选预设时**不要下发空 preset** —— 桥接会把「空」当成「用本机 CLI 自己的登录态」，
-        // 于是 claude 直接回「Not logged in · Please run /login」（实测：说明/旅程全是这句话）。
-        // 这里是「用哪家模型端点」的默认值来源：桥接配置文件里该 agent 的 provider（如 deepseek-anthropic）。
-        // 显式写了就尊重用户选择（含 'none'）。
-        preset: e.preset || defaultPresetOf(e.agent),
+        preset: e.preset || '',
         model: e.model || '',
         envText: e.env || '',
         timeoutMs: Number(e.timeoutMs) || 0
       }
     };
-  }
-
-  // 桥接预设在本地 CLI 生态里是「端点 + 模型」的打包（deepseek-anthropic / cs-deepseek …）。
-  // 平台侧没有这个概念，所以按 agent 类型给一个稳妥默认：
-  //   · claude / costrict：Anthropic 兼容端点（DeepSeek 提供）—— 这两者都认 ANTHROPIC_* 变量
-  //   · 其它 agent：不下发（桥接自会用它自己的默认）
-  // 用户在图层面选的预设（组合里的 agents.preset）优先级更高，这里只是「没选时的兜底」。
-  function defaultPresetOf(agentName) {
-    const a = String(agentName || '').toLowerCase();
-    if (a === 'claude' || a === 'costrict') return 'deepseek-anthropic';
-    return '';
   }
 
   function bridgeTarget(cfg) {
@@ -159,7 +146,7 @@ function createAgent(deps) {
         headers: cfg.token ? { 'x-gde-token': cfg.token } : {}
       });
       clearTimeout(t);
-      return res.ok;
+      return res.ok || res.status === 401;  // 桥接已响应，带 token 的正式请求会给出对应诊断
     } catch (e) { return false; }
   }
 
@@ -245,8 +232,8 @@ function createAgent(deps) {
     try {
       const res = await bridgeFetch(merged, '/status', { project: repo || '', agentOptions: merged.options }, 15000);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) return { ok: false, bridgeUrl: merged.bridgeUrl, script, error: data.error || ('HTTP ' + res.status) };
-      return Object.assign({ ok: true, bridgeUrl: merged.bridgeUrl, enabled: cfg.enabled, autoStarted: boot.started, script }, data);
+      if (!res.ok) return { ok: false, bridgeUrl: merged.bridgeUrl, script, error: res.status === 401 ? 'HTTP 401：请检查桥接口令' : data.error || ('HTTP ' + res.status) };
+      return Object.assign({ ok: true, bridgeUrl: merged.bridgeUrl, enabled: merged.enabled, autoStarted: boot.started, script }, data);
     } catch (e) {
       return { ok: false, bridgeUrl: merged.bridgeUrl, script, error: '桥接请求失败：' + (e.message || e) };
     }
@@ -313,6 +300,7 @@ function createAgent(deps) {
   //   只包 bridgeFetch 是不够的：bridgeFetch 只拿到响应头就返回，真正的时长在「把流读完」这段，
   //   提前放槽等于没限流。一次 agent 调用 = 一个槽，且槽一直持有到回答拼完。
   async function agentExplainWith(cfg, payload) {
+    if (!cfg || cfg.enabled === false) throw new Error('本地 Agent 已停用');
     const run = () => agentExplainRun(cfg, payload);
     return agentGate ? agentGate.run(run) : run();
   }
@@ -339,7 +327,7 @@ function createAgent(deps) {
     const callKind = (payload && payload.kind) || 'explain';
     // 成功路径也从 st 取值（含成功日志），避免「成功一套口径、失败另一套」两处漂移。
     const st = {
-      // bridge-boot | payload-check | bridge-http | timeout | sse-read | sse-failure | empty-text | auth-hint | unknown
+      // bridge-boot | bridge-http | timeout | sse-read | sse-failure | empty-text | auth-hint | unknown
       stage: 'bridge-boot',
       agent: '', model: '', repo: '', steps: 0, resChars: 0,
       stderrTail: '', sessionId: '', reuseId: null,
@@ -352,7 +340,7 @@ function createAgent(deps) {
       // 桥接侧的超时会以 SSE error 落地，平台侧的超时只会表现为 AbortError）。
       if (e && e.name === 'AbortError') st.stage = 'timeout';
       safeAgentLog({
-        ok: false, level: 'warn', callKind,
+        ok: false, level: 'warn', callKind, toolId: cfg.id,
         agent: st.agent, model: st.model, repo: st.repo,
         promptChars: st.promptChars, resChars: st.resChars, steps: st.steps,
         ms: Date.now() - started, stage: st.stage, reuse: !!st.reuseId,
@@ -372,7 +360,8 @@ function createAgent(deps) {
     // v2.12.0：会话复用（默认关；payload.sessionKey 由引擎给：repo|base...target）
     // v2.19（T02）：复用开关由 payload 决定（组合级），见 sessionReuseOf
     const reuseOn = sessionReuseOf(payload);
-    const skey = reuseOn ? String(payload.sessionKey || payload.repoPath || payload.repo || '') : '';
+    const baseKey = reuseOn ? String(payload.sessionKey || payload.repoPath || payload.repo || '') : '';
+    const skey = baseKey && cfg.id && cfg.id !== engineTools.MAIN_AGENT_ID ? baseKey + '|' + cfg.id : baseKey;
     const reuseId = skey ? pickSession(skey) : null;
     if (skey) sessionLocks.set(skey, true);
     // v2.31.3：payload.noTools 优先 —— 让调用方按任务类型决定「给不给 agent 工具」。
@@ -382,19 +371,7 @@ function createAgent(deps) {
       reuseId ? { sessionId: reuseId } : {},
       payload && payload.noTools ? { noTools: true } : {});
     let res;
-    // 预检阶段（不是桥接的问题，是配置问题）：失败要能和「桥接挂了」区分开
-    st.stage = 'payload-check';
     try {
-      // v2.22.2：预设生效但没带 API Key 时，桥接发出的请求没有 Authorization ——
-      // CLI 会回一句「Not logged in · Please run /login」，那句话会被当成「模型回答」写进说明。
-      // 这里提前拦住并给出可行动的话（去设置里填 Key），比让用户对着 Not logged in 猜要好。
-      const optPreset = String((opts && opts.preset) || '');
-      const hasEnv = !!(opts && (opts.env && Object.keys(opts.env).length || String(opts.envText || '').trim()));
-      const hasKey = !!(cfg && (cfg.apiKey || (cfg.options && cfg.options.apiKey)));
-      if (optPreset && optPreset !== 'none' && !hasEnv && !hasKey) {
-        throw new Error('本地 agent 的模型端点没配密钥：请到「设置 → 本地 agent」填 API Key，' +
-          '或把该 Agent 的预设改成「不使用预设」（改用本机 CLI 已登录的账号）');
-      }
       st.stage = 'bridge-http';   // 请求已发出 → 之后的错都属于「桥接/传输」段
       res = await bridgeFetch(cfg, '/explain', Object.assign({}, payload, {
         // v2.22.2：必须传**本地绝对路径**。payload.repo 在 MR 模式是本地 clone 路径
@@ -414,6 +391,7 @@ function createAgent(deps) {
       let msg = t;
       try { msg = JSON.parse(t).error || t; } catch (e) { /* 原样保留 */ }
       if (skey) sessionLocks.delete(skey);
+      if (res.status === 401) throw new Error('桥接拒绝请求 HTTP 401：请检查桥接口令与配置文件中的 token 是否一致');
       throw new Error('桥接拒绝请求 HTTP ' + res.status + '：' + String(msg).slice(0, 300));
     }
     if (!res.body) { if (skey) sessionLocks.delete(skey); throw new Error('桥接未返回流式内容'); }
@@ -473,9 +451,15 @@ function createAgent(deps) {
           }
         }
         else if (ev === 'session') { if (data.sessionId) sessionId = data.sessionId; }
-        else if (ev === 'done') { if (data && data.sessionId) sessionId = data.sessionId; }
+        else if (ev === 'done') { if (data.agent) agent = data.agent; if (data.sessionId) sessionId = data.sessionId; }
         else if (ev === 'error') {
-          failure = data.message || 'agent 失败';
+          const err = data.error || {};
+          const code = String(data.code || err.code || err.type || '').toLowerCase();
+          const message = data.message || err.message || 'agent 失败';
+          const auth = ['authentication_error', 'authentication_failed', 'invalid_api_key', 'missing_credential', 'unauthorized'].includes(code) ||
+            Number(data.status || data.statusCode || err.status || err.statusCode || err.data?.statusCode) === 401 ||
+            LOGIN_DIAGNOSTIC.test(String(message).trim());
+          failure = auth ? '客户端认证失败，请检查 CLI 登录状态或端点 API Key' : failure || message;
           // 桥接回传的 stderr 尾部（可能含路径/片段）**只进日志**，不进 UI —— 见 local-agent/server.js
           if (data && data.stderrTail) st.stderrTail = String(data.stderrTail);
         }
@@ -513,17 +497,11 @@ function createAgent(deps) {
         st.stage = 'empty-text';
         throw new Error('本地 agent 没有返回内容');
       }
-      // v2.28：**必须检查返回内容，不能只看配置**。
-      // 实测事故：claude CLI 没登录时，749ms 就回一句「Not logged in · Please run /login」，
-      // 上面的配置检查（preset 没配密钥）不看这种情形（当时 preset=none），于是这句话被
-      // 当成「模型的正常回答」收下 → 复核解析 JSON 失败 → 界面显示「模型输出不是合法 JSON」
-      // → 用户完全不知道真正原因是"没登录"。这比直接报错更糟：它伪装成了别的问题。
-      // 契约要求：能力问题必须报可行动的错，不能把 CLI 的报错文本当回答入库。
-      const cliAuthHint = /^(?:\s*)(?:Not logged in|Please run \/login|Invalid API key|unauthorized|401 unauthorized)/i;
-      if (cliAuthHint.test(text.trim()) || /Please run \/login/i.test(text)) {
+      // 老 CLI 偶尔把登录诊断作为唯一正文返回。只有完整短诊断可替代结构化错误。
+      if (LOGIN_DIAGNOSTIC.test(text.trim())) {
         st.stage = 'auth-hint';
-        throw new Error('本地 agent 未登录或凭证失效（CLI 原话：' + text.trim().slice(0, 80) + '）。' +
-          '请在终端执行 `claude` 后运行 `/login` 完成登录，或在「设置 → 本地 agent」里为它配置 API Key / 预设');
+        throw new Error('本地 agent 未登录或凭证失效：' + text.trim() +
+          '。请检查所选 CLI 的登录状态或在设置中更新端点 API Key');
       }
       // 已知失败点全部通过：之后若还抛（极少），stage=unknown 才说明是我们没预想到的路径
       st.stage = 'unknown';
@@ -534,7 +512,7 @@ function createAgent(deps) {
       // v2.33.2：改走 safeAgentLog / st 取值 —— 成功与失败共用一套字段口径（callKind/stage/promptChars…），
       // 排查时不必再分辨「这条日志是老格式还是新格式」。
       safeAgentLog({
-        ok: true, callKind: (payload && payload.kind) || 'explain', agent, model, repo,
+        ok: true, callKind: (payload && payload.kind) || 'explain', toolId: cfg.id, agent, model, repo,
         promptChars: st.promptChars, resChars: text.length, steps,
         ms: Date.now() - started, reuse: !!reuseId, stage: 'done', raw: text
       });
@@ -562,11 +540,12 @@ function createAgent(deps) {
   // v2.2：多本地 agent 并行评审 —— 把 settings.reviewAgents 的一项解析为可执行配置
   // v2.17：带稳定 id（按指纹补算，用户自带 id 时保留），供「每次调用勾选工具」按 id 映射
   function agentRunnerOf(a) {
+    const id = (a && a.id) || engineTools.agentIdOf(a);
     return {
-      id: (a && a.id) || engineTools.agentIdOf(a),
+      id,
       label: a.name || a.agent || 'agent',
       cfg: {
-        enabled: true,
+        id, enabled: a.enabled !== false,
         bridgeUrl: String(a.bridgeUrl || 'http://127.0.0.1:8790').replace(/\/+$/, ''),
         token: a.token || '',
         configPath: a.configPath || '',
@@ -621,7 +600,7 @@ function createAgent(deps) {
 
   // 开了 agent 就走 agent，失败自动退回模型直连（INV-7：来源标记必须真实）
   // v2.34.4：第二参数 cfgOverride 可指定用哪条 agent 配置；不传则用全局主 agent。
-  async function aiAnswer({ agentPayload, messages }, cfgOverride) {
+  async function aiAnswer({ agentPayload, messages, agentOnly }, cfgOverride) {
     // v2.34.4：cfgOverride 允许调用方指定具体哪条 agent 配置（复核按组合勾选的那条）。
     // 不传时仍走 agentConfig()，行为与改前一致。
     const cfg = cfgOverride || agentConfig();
@@ -633,11 +612,13 @@ function createAgent(deps) {
         // v2.15.28：失败也要落日志 —— 用户界面上只有一句「已退回模型直连」，原因（桥接没起 / 超时 / 解析）
         // 必须能在后台日志里查到，否则又是一次「只能截图猜」。
         // v2.33.2：走 safeAgentLog（日志自身出错不影响退回模型）；err 保留给既有读取方，新增 error 字段与线上口径一致。
-        safeAgentLog({ ok: false, level: 'warn', callKind: 'explain', stage: 'fallback-to-model', err: (e && e.message) || String(e), error: (e && e.message) || String(e) });
+        if (agentOnly) throw e;
+        safeAgentLog({ ok: false, level: 'warn', callKind: agentPayload?.kind || 'explain', toolId: cfg.id, stage: 'fallback-to-model', err: (e && e.message) || String(e), error: (e && e.message) || String(e) });
         const answer = await llm.llmChat(messages);
         return { answer, via: 'model', warning: '本地 agent 失败，已退回模型直连：' + e.message };
       }
     }
+    if (agentOnly) throw new Error('本地 Agent 已停用');
     return { answer: await llm.llmChat(messages), via: 'model' };
   }
 

@@ -90,10 +90,11 @@ curl -s -X POST http://127.0.0.1:8799/api/auth/login \
 | `force` | boolean | 否 | 已有产物且未传 paths/hunkIds 时，默认直接 `reused`；`force:true` 强制重跑 |
 | `paths` | string[] | 否 | 只评审这些文件（相对仓库根的路径） |
 | `hunkIds` | string[] | 否 | 只评审这些 hunk |
+| `missingOnly` | boolean | 否 | 确认窗勾选仅补缺失时随本次估算过的 `hunkIds` 提交。全部已完成返回 `noTask`。普通提交的范围变化返回 `scopeChanged` 并要求重新估算，已确认的替换见 `replaceActive` |
 | `useKb` | boolean | 否 | 是否检索知识库（默认 false） |
 | `confirmCost` | boolean | 否 | 高成本是否已确认（见 §3.3 成本确认） |
-| `viaAgent` | boolean | 否 | 是否用本地 code agent 深读（默认模型直连） |
-| `flowchart` | boolean | 否 | 生成调用链/流程图（需 `viaAgent`） |
+| `viaAgent` | boolean | 否 | 旧请求未指定工具时，是否使用默认 Agent 深读 |
+| `flowchart` | boolean | 否 | 生成调用链/流程图，使用所选工具中的第一条 Agent。未指定工具的旧请求需设置 `viaAgent:true` |
 | `journey` | boolean | 否 | 生成代码走读旅程 |
 | `autoCritic` | boolean | 否 | 完成后自动审稿 + 改写 |
 | `intent` | string | 否 | 本次改动背景（文本） |
@@ -103,7 +104,7 @@ curl -s -X POST http://127.0.0.1:8799/api/auth/login \
 | `skipNonCode` | boolean | 否 | 跳过非代码文档（不传回落全局设置） |
 | `kbBranchPlan` | object | 否 | git 知识库「来源 → 分支」映射 |
 | `mr` | object | 否 | `{projectId, iid}`，MR 模式（见 §3.4） |
-| `replaceActive` | boolean | 否 | 已有任务在跑时是否取消重跑 |
+| `replaceActive` | boolean | 否 | 取消同类旧任务，等其进入终态再入队。已确认费用且仅补缺失时，只接手确认范围内仍缺的改动，全部补齐返回 `noTask` |
 | `idem` | string | 否 | 幂等键（≤128 字符，见 §7.3） |
 
 **响应**（几种形态）：
@@ -152,6 +153,11 @@ curl -s -X POST http://127.0.0.1:8799/api/generate \
 
 ### 3.2 触发「运行 AI 检查」— `POST /api/findings/generate`
 
+确认窗默认全量检查。「仅检查缺失部分」使用与估算一致的 `hunkIds` 和 `missingOnly: true`。产物的 `findingStates` 保存每处结果，`failed` 表示没有有效结论，`degraded` 表示预期有 Agent 参与、实际只有模型完成。合法的空发现数组同样算完成。说明侧用稀疏的 `explainFailed` 记录本轮失败的锚点，成功后清除。
+
+旅程接口 `POST /api/journey/generate` 接受 `stage: "missing"`，由服务端判断需要的阶段。已有完整结果时返回 `noTask: true` 和可读的 `message`。
+
+
 **权限**：`reviewer`
 
 **请求体字段**（与说明同构，差异点列出）：
@@ -160,7 +166,7 @@ curl -s -X POST http://127.0.0.1:8799/api/generate \
 |---|---|---|
 | `mode` | `single`/`parallel`/`agent` | 评审模式：单模型 / 多评审器并行 / 仅本地 agent（默认 single） |
 | `tools.check` | string[] | 指定检查工具（模型/agent）id 清单，勾选就是勾选 |
-| `autoVerify` | boolean | 检查完自动复核「证据不足」的发现 |
+| `autoVerify` | boolean | 控制本次检查是否自动复核证据不足的发现。直接调用此接口时省略即关闭。GitLab Webhook 自动检查从所属实例的 `autoReview.autoVerify` 取值，默认开启。 |
 
 其余字段（`repo`/`base`/`target`/`useKb`/`intent`/`intentFile`/`skipDirs`/`skipNonCode`/`mr`/`idem`/`replaceActive`/`confirmCost`/`paths`）同 §3.1。
 

@@ -22,6 +22,90 @@ const EXE = process.env.CHROME_PATH
 const R = createRunner('u15 按 agent 渲染环境变量字段');
 R.begin();
 
+async function checkDefaultClient(inst, page) {
+  const writes = [];
+  await page.route('**/api/findings/verify/capability*', route => route.fulfill({
+    json: { capability: 'connected', title: '桥接已连通', detail: '取证以执行记录为准', canCollectEvidence: false }
+  }));
+  page.on('request', r => {
+    const url = new URL(r.url());
+    if (url.pathname === '/api/settings' && r.method() === 'POST') writes.push(r.postDataJSON());
+  });
+  await page.goto(inst.url);
+  const open = async () => { await page.click('#btnSettings'); await page.waitForSelector('#settingsMask:not(.hidden)'); };
+  const save = async () => {
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/settings' && r.request().method() === 'POST');
+    await page.click('#btnSettingsSave');
+    const r = await response;
+    if (!r.ok()) throw new Error(await r.text());
+    await page.waitForSelector('#settingsMask.hidden', { state: 'attached' });
+    return (await inst.api('GET', '/api/settings')).json;
+  };
+  await open();
+  R.check('空池保留普通添加和配置默认客户端两个动作', await page.isVisible('#btnDefaultClient') &&
+    await page.isVisible('#btnAddAgent') && await page.locator('#toolsList .tool-row').count() === 0);
+  await page.click('#btnDefaultClient');
+  await page.selectOption('#toolAgent', 'costrict');
+  await page.click('#btnToolCancelEdit');
+  R.check('取消配置不创建条目、不提交', !writes.length && await page.locator('#toolsList .tool-row').count() === 0);
+  await page.click('#btnDefaultClient');
+  await page.selectOption('#toolAgent', 'claude');
+  await page.click('#btnToolAdd');
+  await page.selectOption('#setVerifier', 'agent:main-agent');
+  const refreshed = page.waitForResponse(r => new URL(r.url()).pathname === '/api/findings/verify/capability');
+  let settings = await save();
+  await refreshed;
+  R.check('同一请求配置并启用 main-agent', writes.length === 1 && settings.defaultAgentId === 'main-agent' &&
+    writes[0].defaultAgentId === 'main-agent' && writes[0].reviewAgents.some(a => a.id === 'main-agent' && a.enabled) &&
+    settings.poolAgents.length === 1 && settings.poolAgents[0].agent === 'claude' && !settings.poolAgents[0].preset);
+  await open();
+  R.check('复核选择回显，保存后已刷新能力探测', await page.inputValue('#setVerifier') === 'agent:main-agent' && await page.textContent('#fdCapBadge') === '桥接已连通');
+  await page.click('#btnDefaultClient');
+  R.check('编辑带回原 CLI，明确影响引用它的组合', await page.inputValue('#toolAgent') === 'claude' &&
+    (await page.textContent('#toolEditNote')).includes('修改会影响所有引用 main-agent 的组合'));
+  await page.selectOption('#toolAgent', 'costrict');
+  await page.click('#btnToolAdd');
+  await page.click('#btnSettingsCancel');
+  await open();
+  await page.click('#btnDefaultClient');
+  R.check('取消整份设置还原已编辑草稿', await page.inputValue('#toolAgent') === 'claude' && writes.length === 1);
+  await page.selectOption('#toolAgent', 'costrict');
+  settings = await save(); // 选好 CLI 后可以直接保存整份设置
+  R.check('替换默认客户端保留原 ID 和复核引用', settings.poolAgents.length === 1 &&
+    settings.poolAgents[0].id === 'main-agent' && settings.poolAgents[0].agent === 'costrict' &&
+    settings.verify.verifier.agent === 'main-agent');
+  await open();
+  await page.click('#btnAddAgent');
+  await page.selectOption('#toolAgent', 'codex');
+  await page.click('#btnToolAdd');
+  const id = await page.locator('#setVerifier option').evaluateAll(opts => opts.find(o => o.textContent === 'codex').value);
+  await page.selectOption('#setVerifier', id);
+  await page.uncheck('[data-tool-en="agent:0"]');
+  settings = await save();
+  R.check('普通添加可独立作复核方，默认关闭仍可保存', id.startsWith('agent:a_') && !settings.defaultAgentId &&
+    settings.verify.verifier.agent === id.slice(6) && settings.poolAgents.length === 2);
+  await open();
+  R.check('重开显示稳定 ID，已关闭的 main-agent 不在复核候选中', await page.inputValue('#setVerifier') === id &&
+    !await page.locator('#setVerifier option[value="agent:main-agent"]').count());
+  // 升级实例可能只有默认指针关闭，池行自身仍是 enabled。
+  await page.click('#btnSettingsCancel');
+  const published = (await inst.api('POST', '/api/presets/save', {
+    name: '独立客户端组合', scope: 'team', agents: [id.slice(6)], models: []
+  })).json.preset;
+  await inst.api('POST', '/api/settings', { reviewAgents: settings.poolAgents.map(a => ({ ...a, enabled: true })), defaultAgentId: '' });
+  await open();
+  settings = await save();
+  R.check('保存其它设置不会接管升级实例的空指针', !settings.defaultAgentId && settings.poolAgents[0].enabled);
+  await open();
+  await page.click('#btnDefaultClient');
+  await page.selectOption('#toolAgent', 'claude');
+  settings = await save();
+  const presets = (await inst.api('GET', '/api/presets')).json.presets;
+  const kept = presets.find(p => p.id === published.id);
+  R.check('显式配置默认客户端不改写已发布的普通 Agent 引用', kept && kept.agents.join() === id.slice(6) &&
+    settings.poolAgents.some(a => a.id === id.slice(6) && a.agent === 'codex') && settings.defaultAgentId === 'main-agent');
+}
+
 (async () => {
   const inst = await startInstance({ config: 'auth:\n  enabled: false' });
   let browser = null;
@@ -170,6 +254,7 @@ R.begin();
     const toolTa = await page.inputValue('#toolAgentEnv');
     R.check('添加工具里的字段也写回它自己的 textarea', /^DEEPSEEK_API_KEY=sk-tool-9$/m.test(toolTa), JSON.stringify(toolTa));
 
+    await checkDefaultClient(inst, page);
     R.check('页面无 JS 异常', errs.length === 0, errs.join(' | '));
   } catch (e) {
     R.check('用例执行未抛异常', false, (e && e.message) || String(e));

@@ -14,6 +14,7 @@ const { createRunner, startInstance, httpJsonAs, login } = require('../lib/harne
 
 const R = createRunner('c34 设置垫片（T01 统一工具池）');
 R.begin();
+const { SCHEMA_VERSION } = require('../../app/src/engine/llm');
 const PWD = 'qa-pass-123456';
 
 function readDiskSettings(inst) {
@@ -42,7 +43,7 @@ function readDiskSettings(inst) {
       JSON.stringify(main1 || {}).slice(0, 200));
     R.checkAsync('SHIM-01 逐项超时落在条目上（timeoutMs 从 llmTimeoutMs 继承）', !!main1 && main1.timeoutMs === 30000, String(main1 && main1.timeoutMs));
     R.checkAsync('SHIM-01 默认模型指针指向 main-model', disk1.defaultModelId === 'main-model', String(disk1.defaultModelId));
-    R.checkAsync('SHIM-01 迁移标记 schemaVersion=2（幂等快路径）', disk1.schemaVersion === 2, String(disk1.schemaVersion));
+    R.checkAsync('SHIM-01 迁移标记 已写入当前迁移版本（幂等快路径）', disk1.schemaVersion === SCHEMA_VERSION, String(disk1.schemaVersion));
 
     // 改一次模型 → 顶层快照不跟着改（顶层从此「保留但停止读取」，回滚安全）
     const post2 = await httpJsonAs(inst.port, 'POST', '/api/settings', { model: 'shim-model-2', baseUrl: 'http://127.0.0.1:9/v2' }, ck);

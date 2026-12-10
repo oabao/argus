@@ -269,9 +269,9 @@ async function okAsync(name, fn) {
     assert.strictEqual(atLeast('admin', routePerm('POST', '/api/rules/delete')), true, 'admin 可以删规则');
     // 写操作不能落在缺省 viewer 上（读操作 /api/repo、/api/files 保持 viewer）
     assert.strictEqual(routePerm('POST', '/api/gitlab/import'), 'developer');
-    assert.strictEqual(routePerm('POST', '/api/gitlab/open'), 'developer');
     assert.strictEqual(routePerm('POST', '/api/gitlab/push'), 'reviewer');
     assert.strictEqual(routePerm('POST', '/api/job/cancel'), 'developer');
+    assert.strictEqual(routePerm('POST', '/api/gitlab/open'), 'viewer', '只读打开已导入的 MR');
     assert.strictEqual(routePerm('POST', '/api/repo'), 'viewer', '加载仓库是读操作');
     assert.strictEqual(routePerm('POST', '/api/files'), 'viewer', '取文件内容是读操作');
     assert.strictEqual(atLeast('viewer', routePerm('POST', '/api/gitlab/import')), false, 'viewer 不能导入 MR');

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.34.4">
+<link rel="stylesheet" href="/styles.css?v=2.35.0">
 </head>
 <body>
 <header>
@@ -157,6 +157,8 @@
       <div class="more-body">
         <div id="moreMrWrap" class="hidden">
           <div class="more-sec">回写</div>
+          <span id="mrPublicationState" role="status"></span>
+          <button id="btnGitlabRetry" class="ghost hidden">重试失败的回写</button>
           <button id="btnGitlabPush" class="ghost" title="把评审结论回写为 MR 评论（采纳的发现 / 待处置草稿），不触碰合并状态">回写 MR 评论</button>
         </div>
         <div class="more-sec">重算</div>
@@ -209,6 +211,7 @@
             <button id="jrRestorePrev" class="mini hidden" type="button" title="回到上一次手动调整前的顺序（可反复来回）">恢复上一次人工顺序</button>
             <!-- v2.21.2（旅程优化 §7.5.1）：总览/主链路/地图必须用独立大画布，抽屉只做导航 -->
             <button id="jrOpenFull" class="mini" type="button" title="在独立页面查看完整总览：改动思路、主链路、模块地图">完整总览</button>
+            <button id="jrMissing" class="mini" type="button" title="补齐顺序、模块、知识点和节点导语，保留人工顺序">仅生成缺失部分</button>
             <button id="jrRegen" class="mini" type="button" title="重新生成走读旅程（已有人工顺序时会先问是否覆盖）">重新生成</button>
             <button id="jrClose" class="mini" type="button" title="收起抽屉（Esc）">收起</button>
           </span>
@@ -456,6 +459,7 @@
     <h3>任务记录</h3>
     <p class="hint">上半是<b>正在跑</b>与<b>排队中</b>的任务（含谁触发的、跑到第几步），下半是<b>已完成</b>的走读 —— 同一个仓库 + 同一对分支算一条，按最近打开时间排序。点一条已完成的即可恢复当时的仓库、分支与说明；如果代码在那之后有更新，会提示你只重建有差异的部分。</p>
     <!-- v2.20：网关繁忙度（只在真排队时才显示，平时不占地方） -->
+    <label id="histInstanceFilter" class="hidden">GitLab 实例 <select id="histInstance"><option value="">全部实例</option></select></label>
     <div id="histGate" class="hist-gate hidden"></div>
     <div id="histList" class="hist-list"></div>
     <div class="modal-actions">
@@ -490,6 +494,7 @@
       <p class="hint">每一项都是一个<b>独立的完整配置</b>：自己的服务商、自己的 Key、自己的超时。没有「主 / 副」之分，也不共用任何凭证。</p>
       <div class="pool-acts">
         <button id="btnAddModel" class="ghost" type="button">+ 添加模型</button>
+        <button id="btnDefaultClient" class="ghost" type="button">配置默认客户端</button>
         <button id="btnAddAgent" class="ghost" type="button">+ 添加 Agent</button>
       </div>
     </div>
@@ -570,6 +575,12 @@
         <button id="btnToolAdd" type="button" class="ghost pool-add-btn">添加</button>
       </div>
       <div id="toolProbeDiag" class="llm-test-diag hidden"></div>
+    </div>
+
+    <div class="agent-sec">
+      <label for="setVerifier">发现复核方</label>
+      <select id="setVerifier"></select>
+      <p class="hint">模型直连用于手动逻辑审阅，自动补证会跳过。普通 Agent 启用后即可独立选择。main-agent 还需启用默认客户端。</p>
     </div>
 
     <!-- ============ ② 评审组合（与工具池同构：一行一条 + 状态 + 编辑/删除） ============ -->
@@ -805,7 +816,7 @@
     </div>
     <div class="scope-row" id="scopeGroup">
       <label class="hint">生成范围</label>
-      <label><input type="radio" name="genScope" value="missing" checked> 仅生成暂无说明的部分（省钱）</label>
+      <label><input type="radio" name="genScope" value="missing" checked> 仅生成缺失部分</label>
       <label><input type="radio" name="genScope" value="all"> 全部重新生成（现有说明也会被覆盖）</label>
     </div>
     <!-- v2.18：评审组合（替代原「生成器」多选）。组合是唯一入口 —— 零散勾选移到「评审组合」管理页，
@@ -904,6 +915,7 @@
 <div id="fndGoMask" class="mask hidden">
   <div class="modal">
     <h3>运行 AI 检查</h3>
+    <label class="scope-row"><input type="checkbox" id="fndMissing"> 仅检查缺失部分</label>
     <div id="fndGoBody" class="cost-body"></div>
     <!-- v2.10.0：本次改动背景 —— 检查会判断「是否达成目标 / 是否偏离需求」 -->
     <div class="scope-row" style="display:block">
@@ -1005,8 +1017,8 @@
       <div id="presetToolsHint" class="hint"></div>
 
       <div class="sec-title preset-head">说明侧行为（不影响 AI 检查）</div>
-      <label class="agent-switch" id="lblChkViaAgent" title="用本地 agent 深读仓库后撰写说明；同时才能生成流程图">
-        <input type="checkbox" id="chkViaAgent"><span>用本地 agent <b class="b">深读</b>（可同时出流程图）</span>
+      <label class="agent-switch" id="lblChkViaAgent" title="供兼容旧客户端使用；当前说明按组合所选工具执行">
+        <input type="checkbox" id="chkViaAgent"><span>旧客户端使用本地 agent <b class="b">深读</b></span>
       </label>
       <div id="presetViaAgentHint" class="hint"></div>
 
@@ -1289,7 +1301,7 @@
         <span id="glInstCount" class="hint"></span>
         <button id="btnGlInstAdd" class="mini primary" type="button" title="新增一套 GitLab 接入（地址 + 访问令牌）">＋ 新增 GitLab</button>
       </div>
-      <div id="glInstRoNote" class="gl-inst-ro hidden">需要开发者及以上权限才能修改</div>
+      <div id="glInstRoNote" class="gl-inst-ro hidden">只有所有者（owner）可以修改 GitLab 实例配置</div>
       <div id="glInstErr" class="msg hidden"></div>
       <div id="glInstLegacyNote" class="hint hidden"></div>
       <div id="glInstList" class="gl-inst-list"></div>
@@ -1362,7 +1374,8 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.34.4"></script>
-<script src="/app.js?v=2.34.4"></script>
+<script src="/preview.js?v=2.35.0"></script>
+<script src="/retry-scope.js"></script>
+<script src="/app.js?v=2.35.0"></script>
 </body>
 </html>

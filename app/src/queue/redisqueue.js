@@ -9,7 +9,7 @@
 //       prefix: crv                    # 键前缀（多实例共用 Redis 时隔离）
 'use strict';
 const net = require('net');
-const { InProcessQueue } = require('./inqueue');
+const { InProcessQueue, JOB_TTL_MS, TERMINAL_STATUSES } = require('./inqueue');
 
 // ---- 最小 RESP 客户端 ----
 class RedisClient {
@@ -21,7 +21,7 @@ class RedisClient {
     this.sock = null;
     this.queue = [];        // 待发命令
     this.pending = [];      // {resolve, reject}
-    this.buf = '';
+    this.buf = Buffer.alloc(0);
     this.connecting = null;
   }
   _connect() {
@@ -42,8 +42,8 @@ class RedisClient {
       sock.once('error', onErr);
       sock.once('connect', () => {
         this.sock = sock;
-        this.buf = '';
-        sock.on('data', d => { this.buf += d.toString('utf8'); this._parse(); });
+        this.buf = Buffer.alloc(0);
+        sock.on('data', d => { this.buf = Buffer.concat([this.buf, d]); this._parse(); });
         sock.once('close', () => { this.sock = null; this.connecting = null; });
         this.connecting = null;
         resolve();
@@ -63,68 +63,37 @@ class RedisClient {
   }
   // 极简应答解析器：支持 + - : $ *
   _parse() {
-    while (true) {
-      const idx = this.buf.indexOf('\r\n');
-      if (idx < 0) return;
-      const line = this.buf.slice(0, idx);
-      const type = line[0];
-      const val = line.slice(1);
-      if (type === '+' || type === '-') {
-        this.buf = this.buf.slice(idx + 2);
-        const p = this.pending.shift();
-        if (!p) continue;
-        type === '+' ? p.resolve(val) : p.reject(new Error('Redis：' + val));
-      } else if (type === ':') {
-        this.buf = this.buf.slice(idx + 2);
-        const p = this.pending.shift();
-        if (p) p.resolve(Number(val));
-      } else if (type === '$') {
-        const len = Number(val);
-        if (len < 0) {
-          this.buf = this.buf.slice(idx + 2);
-          const p = this.pending.shift();
-          if (p) p.resolve(null);
-          continue;
-        }
-        if (this.buf.length < idx + 4 + len) return; // 数据未到齐
-        const data = this.buf.slice(idx + 2, idx + 2 + len);
-        this.buf = this.buf.slice(idx + 4 + len);
-        const p = this.pending.shift();
-        if (p) p.resolve(data);
-      } else if (type === '*') {
-        // 只用于 SCAN/LRANGE 之外的场景不出现；本实现不依赖数组应答（LRANGE 用 *，见下）
-        const n = Number(val);
-        if (n <= 0) {
-          this.buf = this.buf.slice(idx + 2);
-          const p = this.pending.shift();
-          if (p) p.resolve([]);
-          continue;
-        }
-        if (!this._arrayJobs) this._arrayJobs = [];
-        if (!this._arrayCur) this._arrayCur = { n, items: [], p: this.pending.shift() };
-        // 逐元素复用 $/解析逻辑太绕，这里单独处理：把剩余行交给通用循环
-        this.buf = this.buf.slice(idx + 2);
-        const job = this._arrayCur;
-        while (job.items.length < job.n) {
-          const i2 = this.buf.indexOf('\r\n');
-          if (i2 < 0) { this._arrayCur = job; return; }
-          const l2 = this.buf.slice(0, i2);
-          if (l2[0] === '$') {
-            const l = Number(l2.slice(1));
-            if (l < 0) { job.items.push(null); this.buf = this.buf.slice(i2 + 2); continue; }
-            if (this.buf.length < i2 + 4 + l) { this._arrayCur = job; return; }
-            job.items.push(this.buf.slice(i2 + 2, i2 + 2 + l));
-            this.buf = this.buf.slice(i2 + 4 + l);
-          } else { // 数值 / 简单串（防御）
-            job.items.push(l2.slice(1));
-            this.buf = this.buf.slice(i2 + 2);
-          }
-        }
-        this._arrayCur = null;
-        if (job.p) job.p.resolve(job.items);
-      } else {
-        this.buf = this.buf.slice(idx + 2); // 未知行跳过
+    // RESP 的长度按字节计。列表或中文日志跨 TCP 分片时，只消费完整应答。
+    const read = offset => {
+      const end = this.buf.indexOf('\r\n', offset);
+      if (end < 0) return null;
+      const type = String.fromCharCode(this.buf[offset]);
+      const value = this.buf.toString('utf8', offset + 1, end);
+      let next = end + 2;
+      if (type === '$' && Number(value) >= 0) {
+        const stop = next + Number(value);
+        if (this.buf.length < stop + 2) return null;
+        return { value: this.buf.toString('utf8', next, stop), next: stop + 2 };
       }
+      if (type === '*') {
+        const items = [];
+        for (let i = 0; i < Number(value); i++) {
+          const item = read(next);
+          if (!item) return null;
+          items.push(item.value);
+          next = item.next;
+        }
+        return { value: items, next };
+      }
+      return { value: type === '$' ? null : type === ':' ? Number(value) : value, error: type === '-', next };
+    };
+    while (this.pending.length) {
+      const reply = read(0);
+      if (!reply) break;
+      this.buf = this.buf.subarray(reply.next);
+      const request = this.pending.shift();
+      if (reply.error) request.reject(new Error('Redis：' + reply.value));
+      else request.resolve(reply.value);
     }
   }
   async cmd(...args) {
@@ -161,12 +130,9 @@ class RedisQueue extends InProcessQueue {
   _jobKey(id) { return this.rprefix + 'job:' + id; }
   _waitKey() { return this.rprefix + 'jobs:waiting'; }
 
-  async _persist(job) {
-    try {
-      await this.ready;
-      await this.redis.cmd('SET', this._jobKey(job.id), JSON.stringify(job));
-    } catch (e) { /* 持久化失败不阻断任务本身，日志见 stderr */ 
-      console.error('[redis-queue] 持久化失败：' + e.message); }
+  async _writeJob(job) {
+    await this.ready;
+    await this.redis.cmd('SET', this._jobKey(job.id), JSON.stringify(job));
   }
   async _pushWaiting(id) {
     try { await this.ready; await this.redis.cmd('RPUSH', this._waitKey(), id); } catch (e) { /* 忽略 */ }
@@ -178,22 +144,40 @@ class RedisQueue extends InProcessQueue {
       await this.ready;
       const raw = await this.redis.cmd('GET', this._jobKey(id));
       const job = raw ? JSON.parse(raw) : null;
-      if (job) this.known.set(id, job);
       return job;
     } catch (e) { return null; }
+  }
+  async listJobs() {
+    await this.ready;
+    const ids = [...new Set(await this.redis.cmd('LRANGE', this._waitKey(), '0', '-1'))];
+    const rows = new Map();
+    for (let i = 0; i < ids.length; i += 128) {
+      const values = await this.redis.cmd('MGET', ...ids.slice(i, i + 128).map(id => this._jobKey(id)));
+      for (const raw of values) {
+        if (!raw) continue;
+        const job = JSON.parse(raw);
+        rows.set(job.id, job);
+      }
+    }
+    // enqueue 同步返回，首次 SET 可能还在路上。
+    for (const [id, job] of this.known) rows.set(id, job);
+    return [...rows.values()];
   }
   async resume() {
     await this.ready;
     let resumed = 0;
     try {
-      const ids = await this.redis.cmd('LRANGE', this._waitKey(), '0', '-1') || [];
-      for (const id of ids) {
-        const raw = await this.redis.cmd('GET', this._jobKey(id));
-        if (!raw) continue;
-        const job = JSON.parse(raw);
+      for (const job of await this.listJobs()) {
+        if (TERMINAL_STATUSES.includes(job.status) && Date.now() - Date.parse(job.updatedAt || job.createdAt) > JOB_TTL_MS) {
+          await this.redis.cmd('LREM', this._waitKey(), 0, job.id);
+          await this.redis.cmd('DEL', this._jobKey(job.id));
+          this.known.delete(job.id);
+          continue;
+        }
         if (job.status !== 'pending' && job.status !== 'running') continue;
         this._load(job);
         job.status = 'pending';
+        job.canceled = false;
         this.report(job, '服务重启，任务续跑');
         this.waiting.push(job.id);
         resumed++;

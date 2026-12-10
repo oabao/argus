@@ -116,12 +116,16 @@
     fresh: '本次重新检查',
     'reused-unchanged': '内容未变复用',
     'reused-no-dependency': '未发现依赖变化暂复用',
+    degraded: '已降级为模型直连',
+    failed: '检查失败',
     pending: '尚未重新验证'
   };
   const FSTATE_TIP = {
     fresh: '这处在本轮任务里真的重新检查过',
     'reused-unchanged': '这处改动内容没有变，沿用了上一轮的检查结论',
     'reused-no-dependency': '这处改动内容没有变，引用扫描也没发现依赖变化，暂时沿用上一轮结论',
+    degraded: '这处只有模型返回有效结论，所选 Agent 未完成检查',
+    failed: '本次检查没有返回有效结论，保留的旧发现尚未通过重新验证',
     pending: '这处可能受本次提交影响，还没重新检查完 —— 旧的结论不算数'
   };
 
@@ -220,7 +224,7 @@
       // v2.4：保留服务端错误码与原始载荷（如 409 EXISTS / 400 NO_WORKSPACE），调用方据此分支处理
       let msg = data.error || ('HTTP ' + res.status);
       // v2.7.0：403 统一补一句「怎么办」，否则用户只看到「需要 reviewer 权限」不知道找谁
-      if (res.status === 403 && !/管理员/.test(msg)) msg += '；请让管理员调整角色';
+      if (res.status === 403 && !data.upstreamStatus && !/管理员/.test(msg)) msg += '；请让管理员调整角色';
       const err = new Error(msg);
       err.status = res.status; err.code = data.code || null; err.data = data;
       // v2.18：评审组合的错误体带 reason / field / missing —— 调用方据此定位到具体输入框，
@@ -455,8 +459,9 @@
 
   // ---------- 仓库与分支 ----------
   // v2.4：统一打开仓库的入口（加载按钮 / 刷新恢复 / 历史恢复 / 「本地已有」分支都复用它）
-  async function openRepoAt(p) {
+  async function openRepoAt(p, valid = () => true) {
     const r = await api('/api/repo', { repo: p });
+    if (!valid()) return;
     applyRepo(r);
     $('repoPath').value = r.repo;
     saveState();
@@ -651,39 +656,27 @@
   // 遮罩空白处关闭 / ESC 关闭由 v2.2 的通用弹窗逻辑统一处理（见 hideMask / topVisibleMask）
 
   // ---------- v2.4：克隆 / 拉取进度 ----------
-  // 专用版本，不复用 pollJob：克隆阶段还没有 state.key，pollJob 完成时会去 refreshStore/render
-  // v2.5：可选 onDone —— 历史恢复拉取完远端后，继续回填 base/target 并 loadDiff()
   function pollClone(jobId, targetPath, name, doneText, onDone) {
-    $('cfgMsg').textContent = '';
-    let box = document.getElementById('cloneProgress');
-    if (!box) {
-      box = document.createElement('div');
-      box.id = 'cloneProgress'; box.className = 'progress';
-      box.setAttribute('role', 'status');       // v2.6.30：克隆 / 拉取进度同样对读屏可感知
-      box.setAttribute('aria-live', 'polite');
-      const msg = $('cfgMsg');
-      msg.parentNode.insertBefore(box, msg.nextSibling);
+    const generation = reviewGeneration;
+    const valid = () => generation === reviewGeneration;
+    const msg = $('cfgMsg');
+    msg.textContent = '';
+    let host = $('cloneProgress');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'cloneProgress';
+      msg.after(host);
     }
-    box.innerHTML = '<div>正在拉取 ' + esc(name || '仓库') + '…</div>';
-    const timer = setInterval(async () => {
-      try {
-        const j = await api('/api/job?id=' + encodeURIComponent(jobId));
-        box.innerHTML = (j.progress || []).map(p => '<div>' + esc(p) + '</div>').join('');
-        box.scrollTop = box.scrollHeight;
-        if (!j.done) return;
-        clearInterval(timer);
-        box.remove();
-        if (j.error) { cfgError('拉取失败：' + j.error); return; }
-        await openRepoAt(targetPath);
-        cfgMsgHtml(doneText ||
-          '已拉取到 <code>' + esc(targetPath) + '</code>，请选择 base / target 分支后点「查看差异」。');
-        if (typeof onDone === 'function') await onDone();
-      } catch (e) {
-        clearInterval(timer);
-        box.remove();
-        cfgError('拉取失败：' + (e.message || String(e)));
+    pollJob(jobId, '拉取 ' + (name || '仓库'), '', { host, valid, onTerminal: async j => {
+      if (j.status !== 'done' || j.error) {
+        cfgError('拉取失败：' + (j.error || j.abandonReason || histTaskState(j)?.text || j.status));
+        return;
       }
-    }, 1200);
+      await openRepoAt(targetPath, valid);
+      if (!valid()) return;
+      cfgMsgHtml(doneText || '已拉取到 <code>' + esc(targetPath) + '</code>，请选择 base / target 分支后点「查看差异」。');
+      if (onDone) await onDone();
+    } });
   }
 
   // 已加载仓库后：拉远端最新并刷新分支（只 fetch 元数据，不碰工作区——与「绝不覆盖本地目录」一致）
@@ -798,13 +791,21 @@
     finally { btn.disabled = false; btn.textContent = origText; }
   });
 
-  async function loadDiff() {
+  let navigationRequest = 0, reviewGeneration = 0;
+  let reviewGroup = null;
+
+  async function loadDiff({ resume = true, valid = () => true } = {}) {
     const base = $('baseBranch').value, target = $('targetBranch').value;
     if (!base || !target) return;
     if (base === target) { cfgError('基准分支与目标分支不能相同'); return; }
     $('cfgMsg').textContent = '';
     // v2.5：把来源信息一起交给后端持久化，历史记录据此展示来源并在恢复时先更新代码
+    const request = ++navigationRequest;
     const r = await api('/api/diff', { repo: state.repo, base, target, source: currentSource() });
+    if (request !== navigationRequest || !valid()) return false;
+    reviewGeneration++;
+    reviewGroup = null;
+    if (parseDeepLink()?.key !== r.key && parseDeepLink()) history.replaceState(null, '', location.pathname + location.search);
     state.base = base; state.target = target;
     state.key = r.key; state.files = r.files; state.mr = r.mr || null;
     clearForeignJobBoxes();     // v2.15.2：换了评审就先把上一个评审的进度框收掉
@@ -831,24 +832,42 @@
     // v2.19（T03b）：先把这个仓库的「本次偏好」拉进内存，再渲染 —— 否则首屏会按兜底值
     // 画一遍再跳成服务端的值（排除目录的文件会先出现再消失，看着像抖动）。
     await ensurePrefs(state.repo);
+    if (request !== navigationRequest || !valid()) return false;
     // v2.6.30：没有差异不再只闪一条 toast —— renderDiff 会在差异区渲染完整空状态与「换个 base/target」入口
     await refreshStore();
+    if (request !== navigationRequest || !valid()) return false;
     renderAll();
     updateReviewBar(r);
     refreshEstimate();
     saveState();
     maybePromptStale(r.stale);
     autoFoldConfig();   // 差异出来后把配置区收起来，把版面让给 diff
-    resumeJobs();       // v2.14.2：刷新/切换评审后把仍在跑的任务进度框接回来
+    if (resume) resumeJobs();       // v2.14.2：刷新/切换评审后把仍在跑的任务进度框接回来
     if (r.hasReview) toast(`已复用已有产物（${Object.keys(state.store.hunks).length} 处说明）`);
+    return true;
   }
 
   // GitLab MR 打开（复用同一渲染链路）：r 形状与 /api/diff 一致
-  async function loadMr(key) {
+  async function loadMr(key, valid = () => true, instanceId) {
     $('cfgMsg').textContent = '';
-    const r = await api('/api/gitlab/open', { key });
+    const request = ++navigationRequest;
+    const r = await api('/api/gitlab/open', { key, ...(instanceId ? { instanceId } : {}) });
+    if (request !== navigationRequest || !valid()) return false;
+    reviewGeneration++;
+    reviewGroup = null;
+    state.coveredIds = null;
     state.repo = r.repo; state.base = r.base; state.target = r.target;
-    state.key = r.key; state.files = r.files; state.mr = r.mr;
+    state.key = r.key; state.files = r.files;
+    state.mr = {
+      ...r.mr,
+      instanceId: r.instanceId || r.mr.instanceId || '',
+      instanceMissing: r.instanceMissing, instanceLookupError: r.instanceLookupError, currentDefault: r.currentDefault,
+      readOnly: r.readOnly, publication: r.publication, roundPresets: r.roundPresets,
+      // 实例已删除时，open 的 instanceName 只有「（已删除）」标记，名称仍可从产物读取。
+      instanceName: (!r.instanceMissing && r.instanceName) || r.mr.instanceName
+    };
+    // The opened artifact and the cached picker can have been read at different times.
+    if (!r.readOnly && r.instanceId) state.glInstancesLoaded = false;
     // v2.20.6：把 MR 的仓库 / 分支回填到配置区。
     // 此前 loadMr 只写 state，不回填输入框 —— 用户一旦展开配置区就看到三个空框（截图），
     // 还会以为「仓库没加载」。MR 模式下这些框是只读展示（分支由 MR 决定，不能改）。
@@ -911,11 +930,24 @@
       for (const k of keys) state.openFolders.add(k);
     }
     await ensurePrefs(state.repo);
+    if (request !== navigationRequest || !valid()) return false;
     await refreshStore();
+    if (request !== navigationRequest || !valid()) return false;
+    // 只读打开时差异已包含在刚读取的产物内，按 key 使用缓存即可展示匿名深链正文。
+    if (r.readOnly && state.store) {
+      for (const f of r.files) {
+        const hunks = f.hunks.map(h => {
+          const text = state.store.contexts?.[h.id]?.diffText;
+          return { ...h, lines: text ? text.split('\n') : [] };
+        });
+        state.fileCache.set(f.path, hunks);
+      }
+    }
     renderAll();
     updateReviewBar(r);
     autoFoldConfig();
     toast(`已打开 MR !${state.mr.iid}：${state.mr.title || ''}`);
+    return valid();
   }
 
   // 页面状态落盘：刷新 / 下次打开能回到同一个仓库与分支
@@ -1035,12 +1067,14 @@
   let histTimer = null;
   let histLast = null;                 // 最近一次 /api/history 的响应（行点击按 key 定位，不用下标）
   function stopHistPoll() {
-    if (histTimer) { clearInterval(histTimer); histTimer = null; }
+    if (histTimer) { clearTimeout(histTimer); histTimer = null; }
   }
   // 任务状态徽章：5 态。**「未开始」不显示**（pending 但队列里没位置 = 刚入队的一瞬，闪一下反而吓人）。
   // 排队行**不给时间预估** —— 「约 3 分钟」会被反复打脸，只写「等前面的任务跑完就自动开始」。
   function histTaskState(job) {
-    const st = String((job && job.status) || '');
+    const st = job?.state || job?.status;
+    const labels = { stopping: '停止中', stale: '进度失联，等待恢复', partial: '部分失败', abandoned: '已被取代', artifact: '历史产物', lastDone: '最近任务已完成' };
+    if (labels[st]) return { cls: st, text: labels[st] };
     if (st === 'queued' || st === 'pending') {
       const pos = job && job.position ? ` · 第 ${job.position} 位` : '';
       return { cls: 'queued', text: '排队中' + pos };
@@ -1076,10 +1110,15 @@
     if (v === 'local') return '本地';
     return v;
   }
+  function taskInstanceLabel(mr) {
+    return [mr.instanceName || mr.instanceId || '实例未确定', mr.instanceHost].filter(Boolean).join(' · ');
+  }
+  function rowSnapshot(row) {
+    return taskInstanceLabel(row.mr) + ' · 本轮快照：' + (row.roundPresets?.join(' / ') || '未记录');
+  }
   function taskItemHtml(t) {
-    const name = t.repo ? String(t.repo).split(/[/\\]/).filter(Boolean).pop() : '(未知仓库)';
-    const isMr = /^gitlab-mr:/.test(String(t.key || ''));
-    const pct = histProgressPct(t.progress, t.status !== 'queued');
+    const name = t.mr ? 'MR !' + t.mr.iid + ' · ' + (t.mr.title || t.mr.instanceId || '实例未确定') : t.repo ? String(t.repo).split(/[/\\]/).filter(Boolean).pop() : '(未知仓库)';
+    const pct = t.mr ? null : histProgressPct(t.progress, t.status !== 'queued');
     const st = histTaskState(Object.assign({}, t, { pct: pct }));
     const time = t.status === 'running'
       ? (t.startedAt ? '开始于 ' + esc(fmtTime(t.startedAt)) : '')
@@ -1089,16 +1128,29 @@
     const sub = t.status === 'queued'
       ? '等前面的任务跑完就自动开始'
       : (lastLine || '正在处理…');
-    return '<div class="task-item ' + st.cls + '" data-job="' + esc(t.jobId) + '">' +
+    const counts = t.counts;
+    const detail = counts ? '运行 ' + counts.running + '、排队 ' + counts.queued +
+      '、已结束 ' + (counts.done + counts.failed + counts.partial + counts.canceled + counts.abandoned) +
+      '/' + Object.values(counts).reduce((n, x) => n + x, 0) : '';
+    const stop = roleAllows('POST /api/job/cancel') && (t.cancelableJobIds?.length ?? (t.cancelable !== false));
+    const notes = [t.mr && rowSnapshot(t), detail, sub, ...(t.jobs || []).map(j =>
+      j.label + ' · ' + (j.previousRound ? '上一轮 ' : '') + histTaskState(j).text +
+      (j.state === 'stale' && j.updatedAt ? ' · 最后更新 ' + fmtTime(j.updatedAt) : '') + (j.error ? ' · ' + j.error : ''))];
+    const failedStop = histFailures.get(t.rowId);
+    if (failedStop) notes.push(failedStop.text);
+    if (t.artifactPrevious) notes.push('可打开上轮产物');
+    if (t.mr && !t.mr.instanceId) notes.push('实例未确定');
+    return '<div class="task-item ' + st.cls + '" role="button" tabindex="0" data-job="' + esc(t.jobId) + '">' +
       '<div class="task-top">' +
         '<span class="task-state ' + st.cls + '">' + esc(st.text) + '</span>' +
         '<span class="task-repo" title="' + esc(t.repo) + '">' + esc(name) + '</span>' +
         '<span class="task-branch">' + esc(t.base) + ' → ' + esc(t.target) + '</span>' +
         (histByText(t.by) ? '<span class="task-by">' + esc(histByText(t.by)) + '</span>' : '') +
         '<span class="task-time">' + time + '</span>' +
-        '<button class="mini task-stop" type="button" title="停止这个任务（运行中的会在当前文件处理完后停下）">停止</button>' +
+        (failedStop ? '<button class="mini task-retry-stop" type="button">重试停止</button>' : '') +
+        (stop ? '<button class="mini task-stop" type="button">停止</button>' : '') +
       '</div>' +
-      '<div class="task-sub">' + esc(String(sub).slice(0, 160)) + (isMr ? ' · MR 产物' : '') + '</div>' +
+      '<div class="task-sub">' + esc(notes.filter(Boolean).join(' · ')) + '</div>' +
       (t.status === 'running' && pct != null
         ? '<div class="task-bar"><span style="width:' + pct + '%"></span></div>'
         : '') +
@@ -1113,7 +1165,7 @@
     // BugFix：MR 触发产物的 repo 是「逻辑标识」而不是磁盘路径（格式 gitlab-mr:<projectId>!<iid>，
     // 见服务端 mrRepoId），所以既不能当「本地」展示，也不能参与「路径是否存在」的判定 ——
     // /api/history 的 repoExists 是 fs.existsSync(repo)，对这种伪路径必然 false（误报「仓库路径不存在」）。
-    const isMrRepo = /^gitlab-mr:/.test(String(it.repo || ''));
+    const isMrRepo = !!it.mr || /^gitlab-mr:/.test(String(it.repo || ''));
     // v2.5：来源徽章 —— git 显示「Git · 仓库名（或 gitUrl 简写）」，本地显示「本地」，MR 显示「MR !iid」
     const gitLabel = (name && name !== '(未知仓库)') ? name : (gitUrlShort(it.source && it.source.gitUrl) || '仓库');
     const mrIid = (it.mr && it.mr.iid) ? String(it.mr.iid) : '';
@@ -1124,7 +1176,7 @@
         : '<span class="src-badge local">本地</span>');
     // git 来源即使目录被删了也能按原地址重新克隆，所以不算 disabled；本地来源则必须路径还在；
     // MR 产物没有本地路径，恢复时走 /api/gitlab/open（按产物 key 重新拉 diff），永远可点
-    const canRestore = isMrRepo || !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
+    const canRestore = it.jobs?.length || isMrRepo || !!it.repoExists || (src === 'git' && !!(it.source && it.source.gitUrl));
     // T02：MR 触发任务在历史里展示 MR 标题 / 负责人 / 打开链接；悬停展示注入背景
     const mr = it.mr || null;
     const isMr = !!(mr && (mr.title || mr.webUrl));
@@ -1144,10 +1196,10 @@
     // 那里第一个 .hist-badge 必须是覆盖率，u3-history 按这个口径断言）
     // 已完成小节里只标「失败 / 已停止」——「运行中 / 排队中」在上面那一节已经说过了，
     // 这里再标一遍会让同一条比对在两处各出现一次（用户会以为有两条）。
-    const jst = histTaskState(it.job);
-    const stateBadge = jst && (jst.cls === 'failed' || jst.cls === 'canceled')
+    const jst = histTaskState(it.state ? it : it.job);
+    const stateBadge = jst && (it.state || jst.cls === 'failed' || jst.cls === 'canceled')
       ? `<span class="task-state ${jst.cls}">${esc(jst.text)}</span>` : '';
-    const failWhy = it.job && it.job.status === 'failed' && it.job.error ? String(it.job.error) : '';
+    const failWhy = it.error || (it.job && it.job.status === 'failed' && it.job.error ? String(it.job.error) : '');
     // v2.15.52：data-key 供删除定位；行尾给一个「删除」入口（用户实测：历史只能增不能删）
     return '<div class="hist-item' + (canRestore ? '' : ' disabled') + '" data-idx="' + i + '" data-key="' + esc(it.key || '') + '"' +
       (isMr && hoverBg ? ` title="${esc(hoverBg)}"` : '') + '>' +
@@ -1158,15 +1210,18 @@
         `<span class="hist-repo" title="${esc(it.repo)}">${esc(name)}</span>` +
         `<span class="hist-branch">${esc(it.base)} → ${esc(it.target)}</span>` +
         `<span class="hist-time">${esc(fmtTime(it.openedAt) || '')}</span>` +
-        '<button class="mini hist-del" type="button" title="删除这条历史（含说明、检查发现、评论与流程图），不影响其它历史">删除</button>' +
+        (it.key ? '<button class="mini hist-del" type="button" title="删除这条历史（含说明、检查发现、评论与流程图），不影响其它历史">删除</button>' : '') +
       '</div>' +
       '<div class="hist-sub">' +
         `<span class="hist-badge ${badge}">${esc(cover)}</span>` +
+        (it.mr ? '<span>' + esc(rowSnapshot(it)) + '</span>' : '') +
+        (!it.key ? '<span>本轮未生成产物</span>' : it.artifactPrevious ? '<span>上轮产物</span>' : '') +
+        (it.jobs?.length ? '<span>' + esc(it.jobs.map(j => j.label + ' · ' + histTaskState(j).text).join('、')) + '</span>' : '') +
         (it.generatedAt ? `<span>生成于 ${esc(fmtTime(it.generatedAt))}</span>` : '<span>尚未生成说明</span>') +
         (it.files !== null && it.files !== undefined ? `<span>${it.files} 个文件</span>` : '') +
-        (failWhy ? `<span class="hist-badge warn">上次失败：${esc(failWhy.slice(0, 120))}</span>` : '') +
+        (failWhy ? `<span class="hist-badge warn">${it.mr ? '原因' : '上次失败'}：${esc(failWhy.slice(0, 120))}</span>` : '') +
         // MR 产物的 repo 不是磁盘路径，任何「路径不存在」的提示对它都是误报 → 一律不显示
-        (it.repoExists || isMrRepo ? '' : (src === 'git'
+        (!it.key || it.repoExists || isMrRepo ? '' : (src === 'git'
           ? '<span class="hist-badge warn">仓库目录已不存在，将重新拉取</span>'
           : '<span class="hist-badge warn">仓库路径不存在</span>')) +
       '</div></div>';
@@ -1189,11 +1244,200 @@
     el.innerHTML = '⚠ 系统正忙 —— ' + parts.join('；') +
       '。排队是正常的，不会丢任务；等太久可以先去处理别的事。';
   }
+  // 缓存页面可能连到只返回逐 job 行的旧服务端。只在 repo 明示 MR 或产物 key 精确命中时合并。
+  function historyRows(response) {
+    const active = [], groups = new Map(), artifacts = new Map();
+    const oldId = (repo, key) => {
+      const m = /^gitlab-mr:(?:(gli_[0-9a-f]{8}):)?(\d+)!(\d+)$/.exec(repo || '');
+      if (!m) return null;
+      const projectId = m[2].replace(/^0+(?=\d)/, ''), iid = m[3].replace(/^0+(?=\d)/, '');
+      return { rowId: 'gitlab-mr:' + (m[1] ? m[1] + ':' : '') + projectId + '!' + iid + (m[1] ? '' : '@' + key),
+        mr: { instanceId: m[1] || '', projectId, iid } };
+    };
+    const items = [...(response.items || []), ...(response.taskItems || [])].map(it => {
+      if (it.rowId) return it;
+      const id = oldId(it.repo, it.key);
+      return id ? { ...it, ...id, mr: { ...it.mr, ...id.mr } } : it;
+    });
+    for (const it of items) if (it.key) artifacts.set(it.key, it);
+    for (const j of response.active || []) {
+      if (j.rowId) { active.push(j); continue; }
+      const exact = artifacts.get(j.key);
+      const id = oldId(j.repo, j.key || j.jobId) || oldId(exact?.repo, j.key || j.jobId);
+      if (!id) {
+        active.push({ ...j, rowId: 'job-' + j.jobId, jobs: [j], jobIds: [j.jobId], activeJobIds: [j.jobId],
+          cancelableJobIds: j.cancelable === false ? [] : [j.jobId] });
+        continue;
+      }
+      let row = groups.get(id.rowId);
+      if (!row) {
+        const it = exact?.rowId === id.rowId ? exact : items.find(it => it.rowId === id.rowId);
+        row = { ...j, ...id, key: it?.key || (!exact ? j.key : null), mr: { ...it?.mr, ...id.mr },
+          jobs: [], jobIds: [], activeJobIds: [], cancelableJobIds: [] };
+        groups.set(id.rowId, row);
+        active.push(row);
+      }
+      row.jobs.push(j);
+      row.jobIds.push(j.jobId);
+      row.activeJobIds.push(j.jobId);
+      if (j.cancelable !== false) row.cancelableJobIds.push(j.jobId);
+    }
+    const shown = new Set(active.filter(j => j.mr).map(j => j.rowId));
+    items.sort((a, b) => String(b.openedAt || '').localeCompare(String(a.openedAt || '')) ||
+      String(a.rowId || a.key).localeCompare(String(b.rowId || b.key)));
+    return { ...response, active, items: items.filter(it => {
+      if (!it.mr || !it.rowId) return true;
+      if (shown.has(it.rowId)) return false;
+      shown.add(it.rowId);
+      return true;
+    }) };
+  }
+
+  let histGeneration = 0, histRequest = 0;
+  const histFailures = new Map();
+  const histOpen = generation => generation === histGeneration && !$('histMask').classList.contains('hidden');
+  const findRow = (r, id) => [...r.active, ...r.items].find(t => t.rowId === id);
+  function endHistoryView() {
+    histGeneration++;
+    stopHistPoll();
+    $('histList').querySelectorAll('.progress').forEach(box => {
+      const previous = jobWatches.get(box.dataset.jobId)?.displaced;
+      removeJobBox(box);
+      if (previous && previous.generation === reviewGeneration && (!previous.options.valid || previous.options.valid())) {
+        pollJob(box.dataset.jobId, previous.label, previous.key, previous.options);
+      }
+    });
+  }
+  function startRowJobs(row, host, valid, onFinished, ids = row.activeJobIds || []) {
+    for (const id of new Set(ids)) {
+      const job = row.jobs?.find(j => j.jobId === id) || row;
+      pollJob(id, job.label || JOB_TYPE_LABEL[job.type] || '任务', host ? row.rowId : state.key,
+        { host, valid, onFinished, job });
+    }
+  }
+  function bindReviewGroup(row) {
+    const generation = reviewGeneration;
+    reviewGroup = row;
+    const valid = () => generation === reviewGeneration && reviewGroup === row;
+    const follow = async () => {
+      const next = findRow(historyRows(await api('/api/history')), row.rowId);
+      if (!valid() || !next) return;
+      const ids = (next.activeJobIds || []).filter(id => !row.roundId || next.jobs.some(j => j.jobId === id && j.round === row.roundId));
+      startRowJobs(next, null, valid, follow, ids);
+    };
+    startRowJobs(row, null, valid, follow);
+    if (row.activeJobIds?.length) jobBarHost().scrollIntoView({ block: 'nearest' });
+  }
+  async function openTaskRow(row) {
+    endHistoryView();
+    const gen = histGeneration, valid = () => histOpen(gen);
+    const list = $('histList');
+    const showDetails = (reason, allowLogs) => {
+      if (!valid()) return;
+      list.innerHTML = '<div class="hist-detail"><strong></strong><p></p>' +
+        '<button class="mini hist-retry">重试打开评审</button> <button class="mini hist-back">返回任务记录</button>' +
+        '<div class="hist-jobs"></div></div>';
+      list.querySelector('strong').textContent = row.mr ? 'MR !' + row.mr.iid + ' · ' + rowSnapshot(row) : row.label || '任务详情';
+      list.querySelector('p').textContent = reason;
+      list.querySelector('.hist-back').onclick = openHistory;
+      list.querySelector('.hist-retry').onclick = async () => {
+        try {
+          const latest = findRow(historyRows(await api('/api/history')), row.rowId);
+          if (valid()) await openTaskRow(latest || row);
+        } catch (e) { if (valid()) list.querySelector('p').textContent = e.message + '，可重试连接'; }
+      };
+      if (!allowLogs) return;
+      const host = list.querySelector('.hist-jobs');
+      const follow = async () => {
+        const next = findRow(historyRows(await api('/api/history')), row.rowId);
+        if (!valid() || !next) return;
+        startRowJobs(next, host, valid, follow, next.activeJobIds.filter(id =>
+          !row.roundId || next.jobs.some(j => j.jobId === id && j.round === row.roundId)));
+      };
+      startRowJobs(row, host, valid, follow, row.jobIds || [row.jobId]);
+    };
+    if (!row.key) { showDetails('评审产物尚不可用', true); return; }
+    try {
+      if (row.mr) {
+        if (!await loadMr(row.key, valid)) return;
+      } else {
+        const artifact = histLast?.items.find(it => it.key === row.key);
+        if (!artifact?.repoExists) { showDetails('评审产物尚不可用', true); return; }
+        await openRepoAt(artifact.repo, valid);
+        if (!valid()) return;
+        if (!await finishRestoreFromHistory(artifact, { resume: false, valid })) return;
+      }
+      if (!valid()) return;
+      closeModal($('histMask'));
+      const qs = new URLSearchParams({ jobs: (row.activeJobIds || []).join(','), row: row.rowId });
+      if (row.roundId) qs.set('round', row.roundId);
+      history.replaceState(null, '', '#/review/' + row.key + '?' + qs);
+      bindReviewGroup(row);
+    } catch (e) {
+      showDetails(e.status === 404 ? '评审产物尚不可用' : e.message, e.status !== 403);
+    }
+  }
+
+  async function stopTaskRow(row, btn, retry) {
+    const saved = retry && histFailures.get(row.rowId);
+    const gen = histGeneration, attempted = new Set(), failures = new Map(), missing = new Set();
+    const alreadyAttempted = id => attempted.has(id) || saved?.attempted.has(id);
+    btn.disabled = true;
+    stopHistPoll();
+    histRequest++;
+    const cancelable = row.cancelableJobIds || [row.jobId];
+    const rounds = saved?.rounds || new Set((row.jobs || [])
+      .filter(j => cancelable.includes(j.jobId) && j.round).map(j => j.round));
+    let ids = saved ? cancelable.filter(id => saved.ids.has(id)) : cancelable;
+    let refreshError = '';
+    try {
+      for (;;) {
+        for (const id of new Set(ids)) {
+          if (attempted.has(id)) continue;
+          attempted.add(id);
+          try { await api('/api/job/cancel', { id }); }
+          catch (e) {
+            if (e.status === 404) missing.add(id);
+            else failures.set(id, e.message);
+          }
+        }
+        const latest = historyRows(await api('/api/history'));
+        const next = latest.active.find(j => j.rowId === row.rowId);
+        for (const id of missing) {
+          if (next?.cancelableJobIds?.includes(id)) failures.set(id, '任务仍在进行，停止未受理');
+        }
+        const jobs = new Map((next?.jobs || []).map(j => [j.jobId, j]));
+        ids = (next?.cancelableJobIds || []).filter(id => {
+          if (alreadyAttempted(id)) return false;
+          const job = jobs.get(id);
+          // 旧服务端只有轮次；新协议能区分真正的后继和同轮迟到的独立任务。
+          return Array.isArray(job?.ancestorJobIds) ? job.ancestorJobIds.some(alreadyAttempted) : rounds.has(job?.round);
+        });
+        if (!ids.length) break;
+      }
+    } catch (e) { refreshError = e.message; }
+    if (failures.size || refreshError) {
+      const messages = [...failures].map(([id, why]) => id + ' · ' + why);
+      if (refreshError) messages.push(refreshError);
+      histFailures.set(row.rowId, { text: '未受理或未确认：' + messages.join('、'), rounds,
+        attempted: new Set([...(saved?.attempted || []), ...attempted]), ids: new Set(failures.keys()) });
+    } else histFailures.delete(row.rowId);
+    toast(histFailures.get(row.rowId)?.text || '已请求停止');
+    if (histOpen(gen)) await refreshHistory();
+  }
   function renderHistoryModal(r) {
     histLast = r || null;
     const list = $('histList');
-    const items = (r && r.items) || [];
-    const active = (r && r.active) || [];
+    const filter = $('histInstance'), selected = filter.value;
+    const choices = new Map([...r.items, ...r.active].filter(it => it.mr?.instanceId)
+      .map(it => [it.mr.instanceId, taskInstanceLabel(it.mr)]));
+    filter.innerHTML = '<option value="">全部实例</option>' + [...choices].map(([id, name]) =>
+      `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+    filter.value = choices.has(selected) ? selected : '';
+    $('histInstanceFilter').classList.toggle('hidden', choices.size < 2 && !filter.value);
+    filter.onchange = () => renderHistoryModal(r);
+    const matches = it => !filter.value || it.mr?.instanceId === filter.value;
+    const items = r.items.filter(matches), active = r.active.filter(matches);
     renderHistGate(r && r.gate);
     if (!items.length && !active.length) {
       list.innerHTML = '<div class="empty">还没有任务记录。加载仓库并查看差异后，这里会自动出现。</div>';
@@ -1213,23 +1457,18 @@
     }
     list.innerHTML = html.join('');
     // 停止任务：走既有的 /api/job/cancel（运行中的会在文件间优雅停下，不留半截产物）
-    list.querySelectorAll('.task-stop').forEach(btn => {
-      btn.addEventListener('click', async (ev) => {
-        ev.stopPropagation();
-        const item = btn.closest('.task-item');
-        const jobId = item ? item.getAttribute('data-job') : '';
-        if (!jobId) return;
-        btn.disabled = true;
-        try {
-          // 契约是 {id}（不是 jobId）—— 照 /api/job/cancel 的既有形状发，别自造字段
-          await api('/api/job/cancel', { id: jobId });
-          toast('已请求停止：在当前文件处理完后停下（已生成的部分保留）');
-          await refreshHistory();
-        } catch (e) {
-          btn.disabled = false;
-          toast('停止失败：' + (e.message || e));
-        }
-      });
+    list.querySelectorAll('.task-item').forEach((el, i) => {
+      const row = active[i];
+      el.onclick = () => openTaskRow(row);
+      el.onkeydown = ev => {
+        if (ev.target !== el || ev.key !== 'Enter') return;
+        ev.preventDefault();
+        openTaskRow(row);
+      };
+      const stop = el.querySelector('.task-stop');
+      if (stop) stop.onclick = ev => { ev.stopPropagation(); stopTaskRow(row, stop); };
+      const retry = el.querySelector('.task-retry-stop');
+      if (retry) retry.onclick = ev => { ev.stopPropagation(); stopTaskRow(row, retry, true); };
     });
     // v2.15.52：删除一条历史 —— 先问一句（说清删什么），再调既有 /api/store/clear
     list.querySelectorAll('.hist-del').forEach(btn => {
@@ -1263,6 +1502,7 @@
     list.querySelectorAll('.hist-item').forEach(el => {
       el.addEventListener('click', () => {
         const it = items[+el.dataset.idx];
+        if (it && (it.mr || (!it.key && it.jobs))) { openTaskRow(it.rowId ? it : { ...it, rowId: it.key }); return; }
         const src = (it && it.source && it.source.src === 'git') ? 'git' : 'local';
         // BugFix：MR 产物没有本地 repo 路径，不能只看 repoExists（恒 false 会让整行永远不可点）
         const isMrRepo = /^gitlab-mr:/.test(String((it && it.repo) || ''));
@@ -1276,31 +1516,33 @@
   }
   async function refreshHistory() {
     const list = $('histList');
+    const gen = histGeneration, request = ++histRequest;
     let r;
-    try { r = await api('/api/history'); }
-    catch (e) { list.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`; return; }
+    try { r = historyRows(await api('/api/history')); }
+    catch (e) {
+      if (!histOpen(gen) || request !== histRequest) return;
+      stopHistPoll();
+      list.innerHTML = '<div class="empty">读取失败：' + esc(e.message) + ' <button class="mini">重新连接</button></div>';
+      list.querySelector('button').onclick = refreshHistory;
+      return;
+    }
+    if (!histOpen(gen) || request !== histRequest) return;
     renderHistoryModal(r);
     // 有任务在跑/排队时每 3 秒刷一次：进度与排队位置要能自己往前走（用户不该反复重开窗口）
     const busy = ((r && r.active) || []).length > 0;
-    if (busy && !histTimer) {
-      histTimer = setInterval(() => {
-        if ($('histMask').classList.contains('hidden')) { stopHistPoll(); return; }
-        refreshHistory();
-      }, 3000);
-    } else if (!busy) {
-      stopHistPoll();
-    }
+    stopHistPoll();
+    if (busy) histTimer = setTimeout(refreshHistory, 3000);
   }
   async function openHistory() {
     const list = $('histList');
-    stopHistPoll();
+    endHistoryView();
     list.innerHTML = '<div class="empty">读取中…</div>';
-    openModal($('histMask'));
+    if ($('histMask').classList.contains('hidden')) openModal($('histMask'));
     await refreshHistory();
   }
 
   // 分支下拉回填 + 重新看差异（历史恢复的最后一步，git/local 共用）
-  async function finishRestoreFromHistory(it) {
+  async function finishRestoreFromHistory(it, options) {
     const baseEl = $('baseBranch'), targetEl = $('targetBranch');
     // v2.9.5 起分支控件是 input + datalist（不再是 select）。原先这里用 sel.options 判断
     // 「分支是否存在」，对 input 来说 options 恒为 undefined → 条件永远不成立 → 分支停在
@@ -1328,10 +1570,11 @@
       cfgError('这条历史记录的基准分支与目标分支相同，没有可恢复的差异');
       return;
     }
-    await loadDiff();
+    if (!await loadDiff(options)) return false;
     toast(missing.length
       ? `已恢复到 ${it.base} → ${it.target}（注意：${missing.join(' / ')} 已不在当前仓库分支里）`
       : `已恢复到 ${it.base} → ${it.target}`);
+    return true;
   }
 
   // v2.5：从历史恢复 —— git 来源先更新代码（目录还在就 fetch，被删了就按原地址重新克隆），再看差异
@@ -1406,11 +1649,15 @@
   }
 
   async function refreshStore() {
+    const generation = reviewGeneration;
     try {
-      state.store = await api('/api/store?key=' + state.key);
+      const store = await api('/api/store?key=' + state.key);
+      if (generation !== reviewGeneration) return;
+      state.store = store;
       state.storeError = null;             // 读取成功：清掉上次的失败标记
     } catch (e) {
       // v2.6.30：失败要留痕（reviewMeta 显示「产物读取失败，点击重试」），不能伪装成「没有产物」
+      if (generation !== reviewGeneration) return;
       state.store = null;
       state.storeError = e;
     }
@@ -1452,7 +1699,9 @@
     if (!force && now - liveCovAt < 800) return 0;
     liveCovAt = now;
     let r;
+    const generation = reviewGeneration;
     try { r = await api('/api/store/covered?key=' + state.key); } catch (e) { return 0; }
+    if (generation !== reviewGeneration) return 0;
     const ids = (r && r.ids) || [];
     const before = coveredHunkIds().size;
     state.coveredIds = new Set(ids);
@@ -1972,17 +2221,21 @@
       }
       if (!paths.length) continue;
       inflight++;
-      api('/api/files', { repo: state.repo, base: state.base, target: state.target, paths })
+      const generation = reviewGeneration;
+      api('/api/files', { repo: state.repo, base: state.base, target: state.target, paths, ...(state.mr ? { key: state.key } : {}) })
         .then(r => {
+          if (generation !== reviewGeneration) return;
           for (const [p, v] of Object.entries((r && r.files) || {})) state.fileCache.set(p, v.hunks);
         })
         .catch(e => {
           // v2.7.0：失败要落到占位块上（可点重试），不能只闪一条 toast 就让它永远停在「加载中…」
+          if (generation !== reviewGeneration) return;
           toast('加载差异失败：' + e.message);
           for (const p of paths) state.loadErrors.add(p);
         })
         .finally(() => {
           inflight--;
+          if (generation !== reviewGeneration) { if (pendingLoads.size) flushLoads(); return; }
           for (const p of paths) state.fileLoading.delete(p);
           for (const i of picked) {
             const f = state.files[i];
@@ -2035,20 +2288,17 @@
       // 所以「选择实例」按钮不能只放在评审条上 —— 那样恰好是最需要它的场景看不见。
       const mrCur = state.mr || null;
       const mrNoInst = !!mrCur && !String(mrCur.instanceId || '').trim();
-      const enabledN = (state.glInstances || []).filter(x => x.enabled).length;
-      if (mrNoInst && (enabledN >= 2 || !state.glInstancesLoaded)) {
+      if (mrNoInst) {
         box.innerHTML =
           '<div class="de-icon">?</div>' +
           '<div class="de-title">这份 MR 评审还没记录所属的 GitLab 实例</div>' +
-          '<div class="hint">它创建于旧版本（当时还没有「多实例」）。现在接了多套 GitLab，'
+          '<div class="hint">它创建于旧版本，未记录实例归属。'
           + '平台无法安全地猜它属于哪一套，所以没有去拉取差异。<br>'
-          + '选一下它属于哪个实例，平台会先确认该实例上确实有这个 MR，再把差异拉回来。</div>' +
-          '<button class="ghost" id="btnEmptyPickInst">选择实例</button>';
-        box.querySelector('#btnEmptyPickInst').addEventListener('click', () => { pickMrInstance(); });
+          + '有写权限的用户可预览原 MR URL 与候选 URL，确认归属；无法辨认时保持未归属。</div>' +
+          (roleAllows('POST /api/gitlab/import') ? '<button class="ghost" id="btnEmptyPickInst">选择实例</button>' : '');
+        box.querySelector('#btnEmptyPickInst')?.addEventListener('click', () => { pickMrInstance(); });
         view.appendChild(box);
         updateLoadStat();
-        // 实例表还没加载时补一次，否则 enabledN 恒为 0 会让按钮的显隐判断失真
-        if (!state.glInstancesLoaded) loadInstances().then(() => renderDiff()).catch(() => { /* silent-ok: 读不到实例表就保持这条说明，不阻断页面 */ });
         return;
       }
       box.innerHTML =
@@ -3516,7 +3766,7 @@
     // v2.15.24：引用快照 —— 界面显示原问题 + 「引用第 x 行」，发给模型的 question 带上代码片段。
     // 引用只在「这一次提问」里有效，发完就清，避免下一问莫名其妙带着上一段的代码。
     const refSnap = arguments.length ? (presetRef || null)
-      : (cardRef ? { kind: cardRef.kind, lines: cardRef.lines, text: cardRef.text } : null);
+      : (cardRef ? { kind: cardRef.kind, lines: cardRef.lines, text: cardRef.text, findingIndex: cardRef.findingIndex } : null);
     // v2.15.48：拼装收敛到 buildAskQuestion（原来内联在这里，且把说明/发现正文套了代码围栏）
     const question = buildAskQuestion(q, refSnap);
     const entry = { q, a: '', pending: true, ref: refSnap ? { kind: refSnap.kind, lines: refSnap.lines } : null };
@@ -3525,7 +3775,8 @@
     if (!arguments.length) clearCardRef();
     try {
       // v2.34.1：同步等 agent / 模型出结果（后端 /api/ask 是同步返回的），用设置里的超时。
-      const r = await api('/api/ask', { key: state.key, hunkId: id, question, useKb: state.useKb, repo: state.repo },
+      const r = await api('/api/ask', { key: state.key, hunkId: id, question, useKb: state.useKb, repo: state.repo,
+        ...(refSnap?.kind === 'finding' ? { sourceKind: 'findings', findingIndex: refSnap.findingIndex } : {}) },
         longTaskTimeoutMs(1));
       entry.a = r.answer;
       entry.via = r.via;
@@ -3700,7 +3951,7 @@
       id: 'sel:' + fnv([filePath, lines, code].join('|')),
       file: filePath,
       lines,
-      hunkHeader: hunkHeadOf(firstRow),
+      hunkId, hunkHeader: hunkHeadOf(firstRow),
       code,
       hunkContext,
       // v2.15.30：把「该处改动共多少行 / 实际给了多少行」一并上报，服务端才能如实告诉模型有没有截断
@@ -3864,7 +4115,7 @@
       // v2.34.1：同步等 agent / 模型出结果（后端 /api/sel-explain 是同步返回的），用设置里的超时。
       const r = await api('/api/sel-explain', {
         key: state.key, selId: ctx.id, file: ctx.file, lines: ctx.lines,
-        hunkHeader: ctx.hunkHeader, code: ctx.code, hunkContext: ctx.hunkContext,
+        hunkId: ctx.hunkId, hunkHeader: ctx.hunkHeader, code: ctx.code, hunkContext: ctx.hunkContext,
         hunkTruncated: ctx.hunkTruncated || 0, hunkShown: ctx.hunkShown || 0,
         useKb: state.useKb, repo: state.repo
       }, longTaskTimeoutMs(1));
@@ -4013,7 +4264,7 @@
   // ---------- 产物管理 ----------
   function updateReviewBar(info) {
     const bar = $('reviewBar');
-    if (!state.files.length) { bar.classList.add('hidden'); return; }
+    if (!state.files.length && !state.mr) { bar.classList.add('hidden'); return; }
     bar.classList.remove('hidden');
     refreshRepoCtx();                 // v2.7.0：状态行首位是「repo 名 · base → target」，点一下展开配置区
     const metaEl = $('reviewMeta');
@@ -4062,6 +4313,7 @@
     }
     // v2.23（P1-2）：这个 MR 来自哪套 GitLab + 用的是哪个组合（点击直达该实例配置）
     renderMrInstanceChip();
+    renderPublication();
     // 「更多」菜单里的「回写」小节只对 MR 评审显示（整段一起显隐，避免留下空标题）
     const pushWrap = $('moreMrWrap');
     if (pushWrap) pushWrap.classList.toggle('hidden', !state.mr);
@@ -4245,7 +4497,7 @@
   }
   function genPrefs() {
     const viaAgent = !!state.agentEnabled;
-    return { viaAgent, flowchart: viaAgent && fcDefaultOn() };
+    return { viaAgent, flowchart: (state.genPresetId ? hasAgentPick() : viaAgent) && fcDefaultOn() };
   }
 
   async function generateForPaths(paths) {
@@ -4371,8 +4623,13 @@
     setMrParityHint('genMrPresetHint', 'genPresetHint', text);
   }
 
-  function openCostModal(defaultScope, fixedPaths, fixedEst, fixedHunks, viaAgent) {
+  async function openCostModal(defaultScope, fixedPaths, fixedEst, fixedHunks, viaAgent) {
     if (!state.key) return;
+    if (!fixedPaths && !fixedHunks) {
+      const generation = reviewGeneration;
+      await refreshStore();
+      if (generation !== reviewGeneration) return;
+    }
     const scopeAll = defaultScope === 'all';
     openModal($('costMask'));
     // v2.15.46：自动审稿的勾选**记住上次选择**（用户关过一次就别每次都帮他勾回来）。
@@ -4463,20 +4720,7 @@
     syncScopeNote();
     // v2.15.0：有 git 知识库来源时提示「会先同步到目标分支」（异步补上，不阻塞确认窗打开）
     syncKbGitHint();
-    // 估算
-    const render = (est, err) => {
-      if (err) { paintCost(null, err); return; }
-      const e = est || state.estimate;
-      $('costBody').innerHTML = e && e.fileCount ? (
-        `<div>文件数：<b>${e.fileCount}</b> · 改动处：<b>${e.totalHunks}</b></div>` +
-        `<div>预估输入：<b>${fmtTok(e.totalIn)}</b> token · 预估输出：<b>${fmtTok(e.totalOut)}</b> token</div>` +
-        `<div>预估费用：<b>≈ ¥${e.estCost}</b>${state.useKb ? '（已含知识库检索片段）' : ''}</div>`
-      ) : '<div>暂无差异，无法估算。</div>';
-      lastPriceNote = e ? e.priceNote : '';
-      $('costNote').textContent = costNoteText();
-    };
-    if (fixedEst) { render(fixedEst); return; }
-    refreshCostEstimate(render);
+    if (fixedEst) paintCost(fixedEst);
   }
 
   // v2.9.0：本次生成的文件过滤（从确认窗控件收集；skipGroup 隐藏时不过滤）
@@ -4558,7 +4802,11 @@
   }
 
   // 按当前「范围 + 方式」拉一次估算（切换范围时也用它重算）
-  function refreshCostEstimate(render) {
+  let costEstSeq = 0;
+  let explainMissingIds = null;
+  function refreshCostEstimate() {
+    const seq = ++costEstSeq;
+    explainMissingIds = null;
     // 组合已经判定失效 / 没选组合时，不必再发一次注定 400 的估价请求：
     // 一是省一次往返，二是别让 console 里出现一条「用户看不懂、开发以为有 bug」的 400。
     // （判定口径与服务端同源：issues 来自 GET /api/presets 的 DTO）
@@ -4566,7 +4814,8 @@
     if (blocked) {
       const err = new Error(blocked);
       err.data = { reason: state.genPresetId ? 'PRESET_STALE' : 'PRESET_EMPTY' };
-      (render || paintCost)(null, err);
+      syncCostGoState();
+      paintCost(null, err);
       return;
     }
     const rawP = $('costMask').dataset.fixedPaths;
@@ -4584,7 +4833,24 @@
     const mrParm = mrP ? { mr: mrP } : {};
     // B1②：估算失败**不能**复用「暂无差异」这句话 —— 那会把「组合坏了」说成「没有改动」，
     // 用户会以为自己选错了范围。这里把错误码翻成人话，并按 reason 给下一步动作。
-    const draw = render || ((est, err) => paintCost(est, err));
+    const missingScope = !fixedHunks && !fixed && scope === 'missing';
+    if (missingScope) explainMissingIds = missingHunkIds('explain', skip);
+    lastCostBrief = null;
+    syncCostGoLabel();
+    syncCostGoState();
+    const draw = (est, err) => {
+      if (seq !== costEstSeq) return;
+      if (missingScope && est && !est.totalHunks) {
+        explainMissingIds = [];
+        syncCostGoLabel();
+        syncCostGoState();
+        $('costBody').textContent = '当前范围没有需要补生成的说明。';
+        $('costNote').textContent = '';
+        $('skipNote').textContent = est.skipNote || '';
+        return;
+      }
+      paintCost(est, err);
+    };
 
     if (fixedHunks && fixedHunks.length) {
       api('/api/estimate', {
@@ -4605,29 +4871,35 @@
         .then(draw).catch(err => draw(null, err));
       return;
     }
-    const missing = filesMissingCoverage();
-    if (!missing.length) {
-      $('costBody').innerHTML = '<div>所有改动都已有 AI 说明。</div>';
-      $('costNote').textContent = '想重做可以选「全部重新生成」，或只重建某几处。';
+    if (!explainMissingIds.length) {
+      $('costBody').textContent = missingScopeMessage('当前范围没有需要补生成的说明。');
+      $('costNote').textContent = '';
+      $('skipNote').textContent = '';
       return;
     }
     api('/api/estimate', {
       repo: state.repo, base: state.base, target: state.target, useKb: state.useKb, kind: 'explain',
-      paths: missing, ...skip, ...presetP, ...mrParm
+      hunkIds: explainMissingIds, ...skip, ...presetP, ...mrParm
     }).then(draw).catch(err => draw(null, err));
   }
 
-  function filesMissingCoverage() {
-    const covered = coveredHunkIds();
-    return state.files.filter(f => !f.hunks.every(h => covered.has(h.id))).map(f => f.path);
+  function missingScopeMessage(emptyMessage) {
+    return state.storeError && state.storeError.status !== 404
+      ? '无法读取上次的生成结果，请刷新评审后重试。' : emptyMessage;
+  }
+
+  function missingHunkIds(kind, skip) {
+    if (state.storeError && state.storeError.status !== 404) return [];
+    const jobFailure = kind === 'findings' ? state.fndFail : null;
+    return retryHunkIds(scopeFilesAfterSkip(skip), state.store, kind, hasAgentPick(), jobFailure);
   }
 
   $('btnCostCancel').addEventListener('click', () => closeModal($('costMask')));
 
   const SCOPE_NOTES = {
-    'missing|model': '仅对尚未有说明的文件调用模型，费用最低。',
+    'missing|model': '按改动补齐空正文、上次失败和生成来源不符的说明。组合含 Agent 时，模型直连的结果也会重试。',
     'all|model': '清空现有说明并全部重做，费用最高，适合大改后。',
-    'missing|agent': '由本地 agent 逐文件深读仓库，只为还没有说明的文件撰写；慢（每文件约 30~60 秒），费用按本地 CLI 计费，上方估算仅供参考。',
+    'missing|agent': '由本地 Agent 补齐空正文、上次失败和由模型直连完成的改动。费用按本地 CLI 计费。',
     'all|agent': '由本地 agent 逐文件深读仓库，把现有说明全部重做（覆盖旧说明）；慢（每文件约 30~60 秒），费用按本地 CLI 计费，上方估算仅供参考。',
     'fixed|model': '只处理所选范围，走模型直连。',
     'fixed|agent': '只处理所选范围，由本地 agent 深读仓库后撰写（慢，费用按本地 CLI 计费）。'
@@ -4700,20 +4972,20 @@
     const rawH = $('costMask').dataset.fixedHunks;
     const fixed = rawP && rawP !== 'undefined' && rawP !== '' ? JSON.parse(rawP) : null;
     const fixedHunks = rawH && rawH !== 'undefined' && rawH !== '' ? JSON.parse(rawH) : null;
-    let paths;
-    if (fixedHunks && fixedHunks.length) paths = fixed && fixed.length ? fixed : state.files.map(f => f.path);
-    else if (fixed && fixed.length) paths = fixed;
-    else {
-      const scopeEl = document.querySelector('input[name="genScope"]:checked');
-      const scope = $('scopeGroup').classList.contains('hidden') ? 'fixed' : (scopeEl ? scopeEl.value : 'missing');
-      paths = scope === 'all' ? state.files.map(f => f.path) : filesMissingCoverage();
-    }
-    const want = new Set(paths);
-    const skip = costSkipParams(); // v2.9.0：流程图预估与生成过滤同口径
-    const dirs = String(skip.skipDirs || '').split(/[,;\s\n]+/).map(d => d.replace(/^\/+|\/+$/g, '')).filter(Boolean);
+    const missing = !fixed && !fixedHunks && document.querySelector('input[name="genScope"]:checked')?.value === 'missing';
+    const skip = costSkipParams();
+    const ids = missing ? missingHunkIds('explain', skip) : fixedHunks;
+    const want = ids && new Set(ids);
+    return scopeFilesAfterSkip(skip).filter(f => (!fixed || fixed.includes(f.path)) &&
+      !FC_TEST_RE.test(f.path) && (fcDocsOn() || !FC_DOC_RE.test(f.path)))
+      .map(f => want ? { ...f, hunks: f.hunks.filter(h => want.has(h.id)) } : f)
+      .filter(f => f.hunks.length);
+  }
+
+  function scopeFilesAfterSkip(skip) {
+    const dirs = parseDirText(skip.skipDirs).filter(d => d !== '.' && d.length <= 200 && !d.split('/').includes('..'));
     const NC_RE = /\.(md|mdx|markdown|mkd|rst|adoc|asciidoc|txt|text|pdf|docx?|pptx?|xlsx?|csv|tsv|png|jpe?g|gif|svg|webp|ico|bmp|tiff?|mp[34]|mov|avi|mkv|webm|wav|flac|ogg|zip|tar|gz|tgz|rar|7z|bz2|xz|jar|war|apk|ipa|exe|dll|so|dylib|woff2?|ttf|otf|eot)$/i;
-    return state.files.filter(f => want.has(f.path) && !FC_TEST_RE.test(f.path) && (fcDocsOn() || !FC_DOC_RE.test(f.path)) &&
-      !dirs.some(d => f.path === d || f.path.startsWith(d + '/')) &&
+    return state.files.filter(f => !dirs.some(d => f.path === d || f.path.startsWith(d + '/')) &&
       !(skip.skipNonCode && NC_RE.test(f.path)));
   }
   function updateFcNote() {
@@ -4811,9 +5083,8 @@
         return;
       }
       if (scope === 'all') { doGenerate(null, true, null, viaAgent, wantFc, skip, intent); return; }
-      const missing = filesMissingCoverage();
-      if (!missing.length) { toast('所有改动都已有 AI 说明，想重做请选「全部重新生成」'); return; }
-      doGenerate(missing, true, null, viaAgent, wantFc, skip, intent);
+      if (!explainMissingIds?.length) { toast(missingScopeMessage('当前范围没有需要补生成的说明。')); return; }
+      doGenerate(null, true, explainMissingIds, viaAgent, wantFc, skip, intent, true);
     });
   });
 
@@ -4848,17 +5119,19 @@
   // intent：v2.10.0 本次改动背景（缺省 = 取上次存下的）
   // preset：v2.18 本次使用的评审组合（名字或 id）。传了即接管 tools / viaAgent / mode / arbitrator，
   //        因此请求体里**不再出现** tools / viaAgent / arbitrator（同时传会被服务端 400 拒绝）。
-  async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart, skip, intent) {
+  async function doGenerate(paths, confirmCost, hunkIds, viaAgent, flowchart, skip, intent, missingOnly) {
+    const generation = reviewGeneration;
     const intentText = (intent != null ? String(intent) : currentIntent()).trim();
     const mr = mrPayload();
     const body = {
       repo: state.repo, base: state.base, target: state.target, key: state.key,
+      ...(missingOnly ? { missingOnly: true } : {}),
       force: true, paths, hunkIds: hunkIds || null, useKb: state.useKb, confirmCost,
       // MR 模式：必须带 mr（后端据此拉源码），repo 仍是 MR 逻辑标识（后端以 mr 解析结果为准），
       // key 是当前这份 MR 产物的 key —— 生成结果写回用户眼前这份产物，不再另起一份空产物。
       ...(mr ? { mr } : {}),
       // v2.18：有组合时 viaAgent 由组合决定，**必须不再发这个键**（同时传会被服务端 400 拒绝）；
-      // 流程图仍是本次参数，但前置条件是「组合里真的会走 agent 深读」（viaAgent 开 且 agent 在前 3 位）
+      // 有组合时，流程图由勾选的第一条 Agent 生成。
       ...(state.genPresetId ? {} : { viaAgent: !!viaAgent }),
       flowchart: !!(flowchart && (state.genPresetId ? hasAgentPick() : viaAgent)),
       // v2.19（T03b）：文档改动要不要生成流程图，现在是**这一次**的选择（原来读 settings 全局值）。
@@ -4879,6 +5152,13 @@
         const payload = Object.assign({}, body,
           kbBranchPlan ? { kbBranchPlan } : {}, extra || {});
         const r = await api('/api/generate', payload);
+        if (generation !== reviewGeneration) return;
+        if (r.noTask) { toast(r.message); return; }
+        if (r.scopeChanged) {
+          toast(r.message);
+          openCostModal('missing');
+          return;
+        }
         // v2.15.4：这份评审已有任务在跑 → 让用户决定，别叠着跑
         if (r && r.activeJob) {
           openBusyModal(r.activeJob, { replace: () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })) });
@@ -4916,13 +5196,13 @@
   }
 
   // 轮询断网 / 超时：进度框头部换成「连接中断」+「重新连接」，不再一声不响地把进度条删掉
-  function renderJobDisconnected(box, what, jobId, err) {
+  function renderJobDisconnected(box, what, jobId, err, reconnect) {
     const head = box.querySelector('.progress-head');
     if (!head) return;
-    head.innerHTML = '<span class="ph-what">连接中断，任务可能仍在服务端运行</span>' +
+    head.innerHTML = '<span class="ph-what">' + esc(err?.status === 403 ? err.message : '连接中断，任务可能仍在服务端运行') + '</span>' +
       '<button class="mini" type="button" title="重新开始轮询这个任务">重新连接</button>';
     const btn = head.querySelector('button');
-    if (btn) btn.addEventListener('click', () => pollJob(jobId, what));
+    if (btn) btn.addEventListener('click', reconnect);
     if (err && err.message) box.title = err.message;
   }
 
@@ -4973,8 +5253,8 @@
     // 有了它，当场（不刷新）也能说准「还有 N 个没检查到」；老实例没有这个键 → 0 → 退成
     // 「其余文件可能还没检查到」（不编数字）。注意别拿 total - failed 顶替：那会把已成功的文件也算进去。
     const unchecked = Math.max(0, Number(fs.unchecked) || 0);
-    state.fndLast = { failed, total, canceled, unchecked };
-    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled, unchecked } : null;
+    state.fndLast = { failed, total, canceled, unchecked, at: j.updatedAt };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled, unchecked, at: j.updatedAt, hunkIds: fs.hunkIds } : null;
     renderFindingsFailurePanel();
     return true;
   }
@@ -4991,11 +5271,11 @@
   // 服务端每轮检查都会写它（成功时 failed:0），形状与 job.failureSummary 对齐，另带每文件原因：
   //   meta.findingsFailures = { at, total, failed, reasons:[{code,text,count,runners}], files:[{path, reasons:[text]}] }
   // 没有它的话，刷新之后面板和空态又退回「还没有 AI 检查」，用户会以为上次没事 —— 正是这次投诉的翻版。
-  // 本页已经拿到更鲜的 job 结果时不覆盖（fndLast 非空即跳过）。
+  // 比较任务与持久化摘要的时间，跨标签页重试后使用最近的一轮。
   function hydrateFindingsFailureFromMeta() {
-    if (state.fndLast) return false;
     const m = (state.store && state.store.meta && state.store.meta.findingsFailures) || null;
     if (!m || typeof m !== 'object') return false;
+    if (state.fndLast && !(new Date(m.at).getTime() > new Date(state.fndLast.at).getTime())) return false;
     const total = Math.max(0, Number(m.total) || 0);
     if (!total) return false;
     const failed = Math.max(0, Number(m.failed) || 0);
@@ -5007,8 +5287,8 @@
     // 老实例/历史记录没有这两个字段 → undefined → 按「非取消」处理（行为与之前一致，不猜）。
     const canceled = !!(m.canceled || m.stopped);
     const unchecked = Math.max(0, Number(m.unchecked) || 0);
-    state.fndLast = { failed, total, canceled, unchecked };
-    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled, unchecked } : null;
+    state.fndLast = { failed, total, canceled, unchecked, at: m.at };
+    state.fndFail = failed > 0 ? { failed, total, reasons, paths, canceled, unchecked, at: m.at, hunkIds: m.hunkIds } : null;
     if (state.fndFail) renderFindingsFailurePanel();
     else { const el = $('fndFailPanel'); if (el) el.remove(); }
     return true;
@@ -5113,98 +5393,130 @@
   }
 
   // scopeKey：这个进度框属于哪一次评审（= state.key）。切换仓库/分支后要按它收掉别人的框。
-  function pollJob(jobId, label, scopeKey) {
-    const boxId = jobBoxId(jobId);
-    let box = document.getElementById(boxId);
-    if (!box) {
-      // v2.14.2：新一轮任务开始前，先把上一轮「已结束」的进度框清掉 ——
-      // 否则「停止后重跑」会同时挂两个框，旧的一直赖在页面上。
-      document.querySelectorAll('#jobBar .progress[data-finished="1"]').forEach(el => el.remove());
-      box = document.createElement('div'); box.id = boxId;
-      box.className = 'progress';
-      box.dataset.jobId = String(jobId);
-      box.dataset.key = String(scopeKey || state.key || '');   // v2.15.2：归属哪次评审
-      box.setAttribute('role', 'status');        // v2.6.30：进度区对读屏可感知（礼貌级播报）
-      box.setAttribute('aria-live', 'polite');
-      jobBarHost().appendChild(box);
+  const jobWatches = new Map();
+
+  function removeJobBox(box) {
+    const watch = jobWatches.get(box.dataset.jobId);
+    if (watch?.box === box) {
+      clearInterval(watch.timer);
+      jobWatches.delete(box.dataset.jobId);
     }
+    box.remove();
+  }
+
+  function pollJob(jobId, label, scopeKey, options = {}) {
+    if (!jobId) return;
+    jobId = String(jobId);
+    const host = options.host || jobBarHost();
+    const key = String(scopeKey || state.key || '');
+    const generation = reviewGeneration;
+    const previous = jobWatches.get(jobId);
+    if (previous && previous.box.parentNode === host && previous.generation === generation && previous.valid()) {
+      // 人工入口的已有框可以被历史组接管，后继查询随新的可见范围走。
+      if (options.onFinished) previous.options = options;
+      return;
+    }
+    const displaced = previous?.valid() && options.host && $('histList').contains(options.host) &&
+      !$('histList').contains(previous.box) ? previous : null;
+    if (previous) removeJobBox(previous.box);
+    const old = document.getElementById(jobBoxId(jobId));
+    if (old) removeJobBox(old);
+    if (!options.host) host.querySelectorAll('.progress[data-finished="1"]').forEach(removeJobBox);
+    const box = document.createElement('div');
+    box.id = jobBoxId(jobId);
+    box.className = 'progress';
+    box.dataset.jobId = jobId;
+    box.dataset.key = key;
+    box.setAttribute('role', 'status');
+    box.setAttribute('aria-live', 'polite');
+    host.appendChild(box);
     const what = label || '生成';
-    // v2.6.14：进度条头部加「停止」按钮（服务端在文件间检查取消标记，优雅停 + 已完成部分保留）
-    box.innerHTML =
-      `<div class="progress-head"><span class="ph-what">${esc(what)}中…</span>` +
-      `<button class="mini danger" title="当前文件跑完后停止，已生成的部分会保留">停止</button></div>` +
+    box.innerHTML = '<div class="progress-head"><span class="ph-what"></span><button class="mini danger">停止</button></div>' +
       '<div class="progress-lines"></div>';
-    box.title = '';
-    const linesEl = box.querySelector('.progress-lines');
-    const stopBtn = box.querySelector('.progress-head button');
-    // 只读角色不该看到「停止」：点了必然 403，徒增困惑（v2.14.2）
-    if (stopBtn && typeof roleAllows === 'function' && !roleAllows('POST /api/job/cancel')) stopBtn.remove();
-    let stopRequested = false;
-    stopBtn.addEventListener('click', async () => {
-      if (stopRequested) return;
-      stopRequested = true;
-      stopBtn.disabled = true;
-      stopBtn.textContent = '停止中…';
-      try {
-        await api('/api/job/cancel', { id: jobId });
-        toast('已请求停止：当前文件跑完后即停，已生成的部分会保留');
-      } catch (e) {
-        // 任务已经结束（服务端 404「任务不存在或已结束」）→ 这个框没有存在的意义，直接收掉
-        if (/不存在|已结束/.test(e.message || '')) { box.remove(); toast('该任务已结束'); return; }
-        stopRequested = false; stopBtn.disabled = false; stopBtn.textContent = '停止';
-        toast(e.message);
+    const head = box.querySelector('.ph-what'), stop = box.querySelector('button'), lines = box.querySelector('.progress-lines');
+    head.textContent = what + (options.job ? ' · ' + (histTaskState(options.job)?.text || '读取进度中') : '中…');
+    lines.innerHTML = (options.job?.progress || []).map(progressLineHTML).join('');
+    const watch = { box, options, generation, key, label, displaced, timer: null, busy: false, valid: () => box.isConnected &&
+      jobWatches.get(jobId) === watch && (watch.options.host || (generation === reviewGeneration && state.key === key)) &&
+      (!watch.options.valid || watch.options.valid()) };
+    jobWatches.set(jobId, watch);
+    if (!roleAllows('POST /api/job/cancel') || options.job?.cancelable === false) stop.hidden = true;
+    stop.onclick = async () => {
+      stop.disabled = true;
+      try { await api('/api/job/cancel', { id: jobId }); if (watch.valid()) stop.textContent = '停止中…'; }
+      catch (e) {
+        if (!watch.valid()) return;
+        if (e.status !== 404) { stop.disabled = false; toast(e.message); }
       }
-    });
-    const timer = setInterval(async () => {
-      // 框已被移出文档（切评审 / 手动关闭）→ 停掉轮询，别继续打服务端
-      if (box.dataset.dead === '1' || !box.isConnected) { clearInterval(timer); return; }
+    };
+    const children = new Set();
+    const tick = async () => {
+      if (!watch.valid()) { removeJobBox(box); return; }
+      if (watch.busy) return;
+      watch.busy = true;
       try {
-        const j = await api('/api/job?id=' + jobId);
-        // v2.16.0：按行首状态符分级着色（✗ 失败 / ⚠ 警告 / ✓ 成功），文案本身不动
-        linesEl.innerHTML = j.progress.map(p => progressLineHTML(p)).join('');
+        const j = await api('/api/job?id=' + encodeURIComponent(jobId));
+        if (!watch.valid()) return;
+        lines.innerHTML = (j.progress || []).map(progressLineHTML).join('');
         box.scrollTop = box.scrollHeight;
-        // v2.15.3：任务还在跑 → 顺手把「已经落盘的那部分说明」点亮（只拉 id 列表，几 KB）
-        if (!j.done) syncLiveCoverage();
-        // 任务被（本页或其他客户端）取消：状态为 canceled，或运行中已打取消标记
-        const isCanceled = j.status === 'canceled' || !!j.canceled;
-        if (j.canceled && !stopRequested) { stopBtn.disabled = true; stopBtn.textContent = '停止中…'; }
-        if (j.done) {
-          clearInterval(timer);
-          stopBtn.disabled = true;
-          // v2.16.0：检查类任务收尾时先收下失败账目（哪些文件没查成功、为什么）——
-          // 必须在 refreshStore / 发现面板重渲染之前，空态才能据此说「未成功」而不是「没问题」。
-          // 服务端没给 failureSummary 时这里什么都不做（不推断、不粉饰）。
-          handleJobFailureSummary(j);
-          if (j.error) {
-            // 任务整体失败时产物不会更新，但发现面板若正开着，空态文案仍要按最新账目重算
-            // （否则「面板一直开着」的用户会继续看到上一轮的「没有发现问题」）
-            renderFindingsPanelIfOpen();
-            toast(esc(what) + '失败：' + j.error);
-          }
-          else {
-            state.coveredIds = null;      // 收尾：以完整产物为准（覆盖集合由 store 决定）
-            await refreshStore();
-            state.stale = null;
-            updateCoverage(); renderFileList(); updateReviewBar({});
-            renderFindingsPanelIfOpen();
-            // 卡片开着时同步刷新审稿块（审稿任务完成后能立刻看到意见）
-            if (state.currentHunkId) renderCritic(state.currentHunkId);
-            refreshEstimate();
-            toast(isCanceled
-              ? esc(what) + '已停止：已生成的部分已保留，可用「只补缺失」继续'
-              : esc(what) + '完成并已保存');
-          }
-          box.dataset.finished = '1';
-          setTimeout(() => box.remove(), isCanceled ? 1500 : 5000);
-          // v2.15.7：接手后续被自动入队的任务（走读旅程就是这种），否则它的结果没人刷新
-          pickUpFollowUpJobs();
+        for (const child of j.followUps || []) {
+          if (children.has(child.id)) continue;
+          children.add(child.id);
+          pollJob(child.id, child.label || JOB_TYPE_LABEL[child.type], key, { ...watch.options, job: null });
         }
+        const done = j.done || ['abandoned', 'done', 'canceled', 'failed'].includes(j.status);
+        const jobState = done ? (j.status === 'done' && j.error ? 'failed' : j.status === 'done' && j.partial?.failed ? 'partial' : j.status)
+          : j.canceled ? 'stopping' : j.stale ? 'stale' : j.status;
+        head.textContent = what + ' · ' + (histTaskState({ status: jobState })?.text || jobState) +
+          (j.stale && j.updatedAt ? ' · 最后更新 ' + fmtTime(j.updatedAt) : '') +
+          (j.error || j.abandonReason ? ' · ' + (j.error || j.abandonReason) : '');
+        if (j.canceled) { stop.disabled = true; stop.textContent = '停止中…'; }
+        if (!done) {
+          if (!watch.options.host && !j.stale) syncLiveCoverage();
+          return;
+        }
+        clearInterval(watch.timer);
+        box.dataset.finished = '1';
+        stop.hidden = true;
+        if (!watch.options.host) {
+          handleJobFailureSummary(j);
+          if (j.error) renderFindingsPanelIfOpen();
+          else {
+            await refreshStore();
+            if (!watch.valid()) return;
+            // 刷新成功后以产物里的覆盖、发现与审稿结果为准。
+            clearLiveReviewProgress();
+          }
+          toast(head.textContent);
+        }
+        const follow = watch.options.onFinished;
+        if (watch.options.onTerminal) {
+          await watch.options.onTerminal(j);
+          removeJobBox(box);
+        } else if (follow) await follow();
+        else if (!watch.options.host) await pickUpFollowUpJobs();
+        if (!watch.options.host) setTimeout(() => removeJobBox(box), j.canceled ? 1500 : 5000);
       } catch (e) {
-        // v2.7.0：断网 / 超时不许静默：保留进度框，告诉用户任务可能还在跑，并给重连入口
-        clearInterval(timer);
-        renderJobDisconnected(box, what, jobId, e);
-      }
-    }, 1200);
+        if (!watch.valid()) return;
+        clearInterval(watch.timer);
+        renderJobDisconnected(box, what, jobId, e, () => {
+          if (!watch.valid()) return;
+          const saved = watch.options;
+          removeJobBox(box);
+          pollJob(jobId, what, key, saved);
+        });
+      } finally { watch.busy = false; }
+    };
+    watch.timer = setInterval(tick, 1200);
+    tick();
+  }
+
+  function clearLiveReviewProgress() {
+    state.coveredIds = null; state.stale = null;
+    updateCoverage(); renderFileList(); updateReviewBar({});
+    renderFindingsPanelIfOpen();
+    if (state.currentHunkId) renderCritic(state.currentHunkId);
+    refreshEstimate();
   }
 
   // v2.15.2：进度框只属于「它所属的那次评审」。
@@ -5216,9 +5528,8 @@
     const cur = String(state.key || '');
     let n = 0;
     [...bar.querySelectorAll('.progress')].forEach(box => {
-      if (String(box.dataset.key || '') === cur) return;
-      box.dataset.dead = '1';     // 让它的轮询下一拍自己停
-      box.remove();
+      if (box.dataset.key === cur && jobWatches.get(box.dataset.jobId)?.valid()) return;
+      removeJobBox(box);
       n++;
     });
     if (n) toast('已切换到另一个评审：上一个任务的进度框已收起（任务仍在后台跑，切回去还能看到）');
@@ -5230,13 +5541,15 @@
   // 也没有「停止 / 重跑」的入口，只能重启服务。现在按 key 拉一次 pending/running 的任务重建。
   const JOB_TYPE_LABEL = { generate: 'AI 说明', findings: 'AI 检查', journey: '走读旅程', critic: '审稿' };
   async function resumeJobs(opts) {
-    if (!state.key) return 0;
+    if (!state.key || reviewGroup) return 0;
+    const key = state.key, generation = reviewGeneration;
     let r;
-    try { r = await api('/api/jobs?key=' + encodeURIComponent(state.key) + '&active=1'); }
+    try { r = await api('/api/jobs?key=' + encodeURIComponent(key) + '&active=1'); }
     catch (e) { return 0; }        // 旧版服务端没有该接口 → 静默跳过，不影响主流程
-    const jobs = (r && r.jobs) || [];
+    if (generation !== reviewGeneration || reviewGroup) return 0;
+    const jobs = ((r && r.jobs) || []).filter(j => j.progressReadable !== false);
     // 已经在轮询的别重复建框（同一个 jobId 会复用同一个 DOM）
-    jobs.forEach(j => pollJob(j.id, JOB_TYPE_LABEL[j.type] || j.label || '任务', state.key));
+    jobs.forEach(j => pollJob(j.id, JOB_TYPE_LABEL[j.type] || j.label || '任务', key, { job: j }));
     if (jobs.length && !(opts && opts.silent)) toast(`已恢复 ${jobs.length} 个进行中的任务（可继续看进度或停止）`);
     return jobs.length;
   }
@@ -5254,8 +5567,8 @@
     const tab = $('jrTab');
     if (tab) tab.title = on ? '走读旅程（排队中：等当前任务跑完）' : '展开/收起走读旅程';
   }
-  function jrSetQueue(jobType) {
-    jrQueue = { key: state.key, jobType: jobType || '' };
+  function jrSetQueue(jobType, stage) {
+    jrQueue = { key: state.key, stage, jobType: jobType || '' };
     jrRenderQueueBar();
   }
   function jrClearQueue(reason) {
@@ -5272,14 +5585,17 @@
   // 页面也不知道：抽屉一直显示「还没有旅程」，用户以为没生成（刷新后才出现）。
   // 这里在任务收尾时接一把：有后继任务就交给它的进度框收尾；没有就刷一次产物兜底（防它跑得太快）。
   async function pickUpFollowUpJobs() {
+    const generation = reviewGeneration;
     const n = await resumeJobs({ silent: true });
-    if (n > 0) return n;
+    if (n > 0 || generation !== reviewGeneration || reviewGroup) return n;
     await new Promise(r => setTimeout(r, 800));
+    if (generation !== reviewGeneration || reviewGroup) return 0;
     const again = await resumeJobs({ silent: true });
-    if (again > 0) return again;
+    if (again > 0 || generation !== reviewGeneration || reviewGroup) return again;
     try {
       state.coveredIds = null;
       await refreshStore();
+      if (generation !== reviewGeneration || reviewGroup) return 0;
       updateCoverage(); renderFileList(); updateReviewBar({});
     } catch (e) { /* 忽略：下一轮交互还会再刷 */ }
     // v2.15.9：整条链空闲了 → 兑现「排队生成旅程」的承诺（只触发一次；已取消则不动）
@@ -5287,8 +5603,7 @@
       const q = jrQueue;
       jrQueue = null;
       jrRenderQueueBar();
-      try { jrGenerate({ force: true }); } catch (e) { toast('自动生成旅程失败：' + e.message); }
-      void q;
+      try { jrGenerate({ force: true, stage: q.stage }); } catch (e) { toast('自动生成旅程失败：' + e.message); }
     }
     return 0;
   }
@@ -5783,7 +6098,7 @@
       // 迁移：只把「确实记过东西」的仓库补到服务端，避免给每个打开过的仓库建空文件
       const hasSomething = !!(legacy.skipDirs || legacy.flowchart || legacy.presetExplain
         || legacy.presetCheck || legacy.flowchartForDocs === false);
-      if (prefsState.reached && hasSomething) postPrefs(legacy);
+      if (prefsState.reached && hasSomething && !state.mr?.readOnly) postPrefs(legacy);
       return legacy;
     })();
     return prefsState.ready;
@@ -6285,8 +6600,8 @@
     const list = presets && presets.length ? presets : AGENT_PRESET_FALLBACK;
     sel.innerHTML = '<option value="">跟随桥接配置文件</option>' +
       list.map(p => `<option value="${esc(p.name)}">${esc(p.label || p.name)}${p.model ? '（默认 ' + esc(p.model) + '）' : ''}</option>`).join('');
+    if (keep && !Array.from(sel.options).some(o => o.value === keep)) sel.add(new Option(keep, keep));
     sel.value = keep || '';
-    if (sel.value !== keep) sel.value = '';
   }
 
   // v2.19（T03b）：原「主 Agent」区的 syncAgentBox / 环境变量字段 / agentFormOptions 全删了。
@@ -6386,6 +6701,9 @@
     if (formProbeMsg) { formProbeMsg.textContent = ''; formProbeMsg.className = 'hint'; }
     if ($('toolProbeDiag')) { $('toolProbeDiag').classList.add('hidden'); $('toolProbeDiag').innerHTML = ''; }
     // ① 工具池：整池视图（含默认那条），每一条都是完整独立配置
+    const verifier = (s.verify && s.verify.verifier) || {};
+    draftVerifier = verifier.type === 'agent' ? 'agent:' + (verifier.agent || '') : 'model';
+    draftDefaultAgentId = s.defaultAgentId || '';
     loadToolDrafts(s.poolModels || [], s.poolAgents || []);
     $('setBenchOn').checked = !!s.benchEnabled; // v2.8.0：评测台开关（仅 owner 可见该行）
     // v2.15.28：后台运行日志（仅 owner）—— 默认关闭；保留天数默认 1 天
@@ -6474,6 +6792,10 @@
   });
 
   $('btnSettingsSave').addEventListener('click', async () => {
+    if (toolEdit?.defaultClient) {
+      $('btnToolAdd').click();
+      if (toolEdit) return; // 编辑卡已显示校验错误，本次不提交草稿
+    }
     // v2.15.40：保存前先在本地查一遍重复（后端仍会 400 兜底，它的 error 下面原样显示）。
     // 前端查重为了「当场告诉你是哪两行」，不用等服务端往返；指纹算法与后端一致（含密钥摘要）。
     toolDupKeys = new Set();
@@ -6490,18 +6812,16 @@
     $('toolsDupMsg').textContent = '';
     // v2.19（T03b）：这里**不再提交**顶层 provider / apiKey / model / baseUrl / agent* ——
     // 它们的权威落点已经是池里那一条（服务端 applyDerivedSettings 会反向镜像到顶层）。
-    // 仍然提交 llmTimeoutMs / agentTimeoutMs / agentEnabled：它们是「默认值」与「默认 Agent 开不开」，
+    // 仍然提交 llmTimeoutMs / agentTimeoutMs 和默认 Agent 指针，
     // 服务端会把它们翻译到 main-model / main-agent 那一条上。⚠ 只在池里确实有那条时才提交 ——
     // 否则服务端会顺手种出一条空配置的 main-model / main-agent。
     const hasMainModel = reviewModelsDraft.some(m => m && String(m.id || '') === 'main-model');
     const hasMainAgent = reviewAgentsDraft.some(a => a && String(a.id || '') === 'main-agent');
-    const mainAgentOn = hasMainAgent && (() => {
-      const a = reviewAgentsDraft.find(x => x && String(x.id || '') === 'main-agent');
-      return a.enabled !== false;
-    })();
     const body = {
       reviewModels: collectReviewModels(),
       reviewAgents: collectReviewAgents(),
+      verify: { verifier: draftVerifier === 'model' ? { type: 'model', agent: '' }
+        : { type: 'agent', agent: draftVerifier.slice(6) } },
       concurrency: (() => {
         // v2.26：去掉了 10/4/10 的硬夹取（分布式部署时单机上限是错的约束），只保下限 1
         const pos = (id, dv) => { const n = Math.round(Number($(id).value)); return Number.isFinite(n) && n >= 1 ? n : dv; };
@@ -6527,7 +6847,7 @@
       // main-agent 那一条上。池里**没有** main-agent 时绝不能提交 —— 否则会顺手种出一条
       // 空配置的「本地 Agent」（用户在工具池里会莫名其妙多一行）。
       body.agentBridgeUrl = $('setAgentUrl').value.trim() || 'http://127.0.0.1:8790';
-      body.agentEnabled = mainAgentOn;   // true/false → 服务端把 defaultAgentId 指向 / 清空 main-agent
+      body.defaultAgentId = draftDefaultAgentId;
       body.agentTimeoutMs = Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || Math.round(TIMEOUT_DEFAULT_MS.agentTimeoutMs / 1000))) * 1000;
     }
     try {
@@ -6549,6 +6869,7 @@
       closeModal($('settingsMask'));
       // 术语统一后不再有「解读交给本地 agent」这种全局说法：谁来评审由组合决定
       toast('设置已保存');
+      fdLoadCapability(true);
       refreshAgentBadge();
       refreshModelCount();
       refreshEstimate();
@@ -6775,13 +7096,13 @@
       env: '', token: ''
     };
   }
-  function poolAgentInfo(a, i) {
+  function poolAgentInfo(a, i, defaultId = draftDefaultAgentId) {
     const it = a || {};
     const id = String(it.id || ('a_local_' + i));
     return {
       id, kind: 'agent', main: !!it.main || id === 'main-agent',
       probeKey: String(it.__probeKey || id),
-      enabled: it.enabled !== false,
+      enabled: it.enabled !== false && (id !== 'main-agent' || defaultId === id),
       name: it.name || it.agent || 'Agent',
       // 空 bridgeUrl = 跟随「③ 高级」里的全局桥接（数据上仍支持每条自己的地址）
       bridgeUrl: it.bridgeUrl || '',
@@ -6828,14 +7149,14 @@
     let agents = [];
     if (hasPool) {
       models = (s.poolModels || []).map((m, i) => poolModelInfo(m, i));
-      agents = (s.poolAgents || []).map((a, i) => poolAgentInfo(a, i));
+      agents = (s.poolAgents || []).map((a, i) => poolAgentInfo(a, i, s.defaultAgentId));
     } else {
       // silent-ok: 老响应体的降级路径；只要 GET 成功就一定会带 poolModels / poolAgents
       models = [{ id: 'main-model', main: true, enabled: true, name: s.model || '模型', provider: s.provider || 'custom', model: s.model || '', baseUrl: s.baseUrl || '', apiKey: s.apiKey || '', timeoutMs: Number(s.llmTimeoutMs) || 0 }]
         .map((m, i) => poolModelInfo(m, i))
         .concat((s.reviewModels || []).map((m, i) => poolModelInfo(m, i)));
       agents = [{ id: 'main-agent', main: true, enabled: !!s.agentEnabled, name: s.agentName || 'Agent', bridgeUrl: s.agentBridgeUrl || '', agent: s.agentName || 'auto', preset: s.agentPreset || '', model: s.agentModel || '', env: s.agentEnv || '', token: s.agentToken || '', timeoutMs: Number(s.agentTimeoutMs) || 0 }]
-        .map((a, i) => poolAgentInfo(a, i));
+        .map((a, i) => poolAgentInfo(a, i, s.agentEnabled ? 'main-agent' : ''));
     }
     // 后端 modelToolEntries() 把「默认模型」在候选清单里恒定叫 main-model（组合按这个 id 引用）。
     // 池里还没有那条单例时（全新安装：用户加的第一个模型是 m_xxx），默认就是池里第一条启用项 ——
@@ -6875,6 +7196,24 @@
   // ---------- 设置弹窗里的清单（增删改 + 保存前查重） ----------
   let reviewModelsDraft = [];
   let reviewAgentsDraft = [];
+  let draftDefaultAgentId = '';
+  let draftVerifier = 'model';
+  $('setVerifier').addEventListener('change', e => { draftVerifier = e.target.value; });
+
+  function renderVerifierOptions() {
+    const select = $('setVerifier');
+    const options = [new Option('模型直连', 'model'), new Option('第一条可用 Agent', 'agent:')];
+    for (const a of reviewAgentsDraft) {
+      if (!a.id || a.enabled === false || (a.id === 'main-agent' && draftDefaultAgentId !== a.id)) continue;
+      options.push(new Option(a.name || a.agent || a.id, 'agent:' + a.id));
+    }
+    if (!options.some(o => o.value === draftVerifier)) {
+      options.push(new Option('已失效 · ' + draftVerifier.slice(6), draftVerifier));
+    }
+    select.replaceChildren(...options);
+    select.value = draftVerifier;
+  }
+
   let toolFormKind = 'model';        // 编辑卡当前展示哪一类字段（模型 / Agent）
   let toolEdit = null;               // { kind, idx } —— idx 为 null 表示「添加」，否则是草稿下标
   let toolDupKeys = new Set();
@@ -7391,6 +7730,7 @@
   }
 
   function renderToolsList(extraDupKeys) {
+    renderVerifierOptions();
     const el = $('toolsList');
     if (!el) return;
     const dup = findToolDuplicates();
@@ -7466,7 +7806,7 @@
     // 切换类型时把「填法说明」一起换掉：只把输入框藏起来，用户不知道这一段现在要填什么
     $('toolAddHint').textContent = isModel
       ? '模型：服务商 + 模型名 + Key；Base URL 留空就用服务商默认地址；超时按这一行单独设（留空用「高级」里的默认值）。'
-      : 'Agent：选 CLI 与端点预设；模型名留空跟随预设；环境变量已展开，按需填 KEY=VALUE；桥接默认跟随全局；超时按这一行单独设（留空用 240 秒）。';
+      : '选择已安装的 CLI 即可试跑。端点预设留空跟随桥接配置文件；需要覆盖客户端配置时再填端点、模型或环境变量。';
     // v2.20：检测按钮是**同一个**按钮、两种口径 —— 成本必须先说清楚（用户最恨「点一下悄悄扣钱」）
     $('btnToolProbe').textContent = isModel ? '检测连接' : '检测桥接';
     $('btnToolProbe').title = isModel
@@ -7485,10 +7825,10 @@
     $('toolBridgeUrlLabel').textContent = custom ? '桥接地址' : '桥接地址（跟随全局）';
   }
   // 打开卡片。idx 为 null → 添加；否则编辑草稿里的那一行（值全部回填，含掩码 Key / 环境变量）。
-  function openToolForm(kind, idx) {
+  function openToolForm(kind, idx, defaultClient = false) {
     const list = kind === 'agent' ? reviewAgentsDraft : reviewModelsDraft;
     const it = (idx == null ? null : list[idx]) || null;
-    toolEdit = it ? { kind, idx } : { kind, idx: null };
+    toolEdit = { kind, idx, defaultClient };
     toolFormKind = kind;
     $('toolEditCard').classList.remove('hidden');
     // 默认值：模型超时 / Agent 超时取「高级」里的默认值（这样用户看到的就是将要存下的数）
@@ -7504,12 +7844,16 @@
     } else {
       $('toolAgentName').value = it ? String(it.name || '') : '';
       $('toolAgent').value = (it && it.agent) || 'auto';
-      $('toolAgentPreset').value = (it && it.preset) || '';
+      const preset = (it && it.preset) || '';
+      if (preset && !Array.from($('toolAgentPreset').options).some(o => o.value === preset)) {
+        $('toolAgentPreset').add(new Option(preset, preset));
+      }
+      $('toolAgentPreset').value = preset;
       $('toolAgentModel').value = it ? String(it.model || '') : '';
       $('toolAgentTimeout').value = (it && Number(it.timeoutMs) > 0) ? Math.round(Number(it.timeoutMs) / 1000) : agSec;
       // 默认 Agent 的桥接地址**只从「③ 高级」改**（服务端把它翻译成那一条的 bridgeUrl）；
       // 这里若也允许改，保存时会被高级里的值覆盖 —— 两个入口改同一字段，界面必须只有一个能动手。
-      const isMainAgent = !!(it && String(it.id || '') === 'main-agent');
+      const isMainAgent = defaultClient || !!(it && String(it.id || '') === 'main-agent');
       $('toolBridgeMode').disabled = false;   // 上一次可能编辑的是默认 Agent（被禁用过）→ 先复位
       const customBridge = !isMainAgent && !!(it && String(it.bridgeUrl || '').trim());
       $('toolBridgeMode').value = customBridge ? 'custom' : '';
@@ -7524,10 +7868,14 @@
     $('toolEditNote').textContent = it
       ? 'id ' + (it.id || '（保存后由服务端分配）') + ' · 保存后这一行变回摘要'
       : '保存后这一行才会出现在上面的清单里';
-    $('btnToolAdd').textContent = it ? '保存修改' : '添加';
-    $('btnToolCancelEdit').classList.toggle('hidden', !it);
+    if (defaultClient || (it && it.id === 'main-agent')) $('toolEditNote').textContent = it
+      ? '修改会影响所有引用 main-agent 的组合。' + (defaultClient ? '保存后启用默认客户端。' : '')
+      : '选择 CLI 后添加并保存，即可启用默认客户端。';
+    $('btnToolAdd').textContent = defaultClient ? '使用此客户端' : (it ? '保存修改' : '添加');
+    $('btnToolCancelEdit').classList.toggle('hidden', !it && !defaultClient);
     $('setMsg').textContent = '';
     setToolFormKind(kind);
+    if (defaultClient) $('toolEditTitle').textContent = '配置默认客户端';
     renderToolsList();   // 让被编辑的那一行显示 .editing 高亮
     try { $('toolEditCard').scrollIntoView({ block: 'nearest' }); } catch (e) { /* silent-ok: 老浏览器不支持 scrollIntoView 参数，不影响编辑 */ }
   }
@@ -7547,6 +7895,10 @@
   });
   $('toolBridgeMode').addEventListener('change', refreshBridgeUrlState);
   $('btnAddModel').addEventListener('click', () => startAddTool('model'));
+  $('btnDefaultClient').addEventListener('click', () => {
+    const idx = reviewAgentsDraft.findIndex(a => a.id === 'main-agent');
+    openToolForm('agent', idx < 0 ? null : idx, true);
+  });
   $('btnAddAgent').addEventListener('click', () => startAddTool('agent'));
   $('btnToolCancelEdit').addEventListener('click', () => {
     closeToolForm();
@@ -7638,6 +7990,7 @@
     const list = kind === 'model' ? reviewModelsDraft : reviewAgentsDraft;
     if (!list[idx]) return;
     list[idx].enabled = chk.checked;
+    if (kind === 'agent' && list[idx].id === 'main-agent') draftDefaultAgentId = chk.checked ? 'main-agent' : '';
     renderToolsList();
   });
   // 添加 / 保存修改：两件事共用一套校验（同一份数据不该有两套规则）
@@ -7704,17 +8057,18 @@
       if (editing) {
         const old = reviewAgentsDraft[toolEdit.idx] || {};
         const next = Object.assign({}, old, row, { id: old.id || '', main: !!old.main });
-        if (old.enabled === false) next.enabled = false;
+        if (old.enabled === false && !toolEdit.defaultClient) next.enabled = false;
         // token 掩码原样带回去（服务端按 *** 还原旧值；漏掉这个字段就等于把 token 清空）
         if (old.token !== undefined && next.token === undefined) next.token = old.token;
         reviewAgentsDraft[toolEdit.idx] = next;
         adoptFormProbe('agent', next.__probeKey || String(next.id || ''));
       } else {
-        row.id = '';
+        row.id = toolEdit.defaultClient ? 'main-agent' : 'a_' + keyDigest(agentFingerprint(row));
         Object.defineProperty(row, '__probeKey', { value: probeLocalKey('agent'), enumerable: false });
         reviewAgentsDraft.push(row);
         adoptFormProbe('agent', row.__probeKey);
       }
+      if (toolEdit.defaultClient) draftDefaultAgentId = 'main-agent';
     }
     invalidateFormProbe(kind);
     $('setMsg').textContent = '';
@@ -8078,8 +8432,8 @@
     } else if (el.dataset.presetOrigTitle !== undefined) {
       el.title = el.dataset.presetOrigTitle;
       delete el.dataset.presetOrigTitle;
-      el.disabled = false;
     }
+    el.disabled = !!why || explainMissingIds?.length === 0;
   }
 
   // v2.19（T05）：确认按钮上直接写「多少钱 · 多少次请求」—— 用户点之前就能看到代价，
@@ -8088,10 +8442,11 @@
   function syncCostGoLabel() {
     const el = $('btnCostGo');
     if (!el) return;
-    if (!lastCostBrief) { el.textContent = '确认生成'; return; }
+    const label = explainMissingIds ? '生成缺失部分（' + explainMissingIds.length + ' 处）' : '确认生成';
+    if (!lastCostBrief) { el.textContent = label; return; }
     const bits = [`≈ ¥${lastCostBrief.cost}`];
     if (lastCostBrief.calls) bits.push(`${lastCostBrief.calls} 次请求`);
-    el.textContent = `确认生成（${bits.join(' · ')}）`;
+    el.textContent = `${label}（${bits.join(' · ')}）`;
   }
 
   // 主按钮的可用性：没有可用组合 / 选中的组合失效 → 置灰（原因写在徽章上，见 syncActionAvailability）
@@ -8122,7 +8477,7 @@
       const p = presetById(opts.focusId);
       if (p) { renderPresetForm(p); return; }
     }
-    if (opts.create) { renderPresetForm(null); return; }
+    if (opts.create) { renderPresetForm(null, opts.team ? 'team' : 'personal'); return; }
     renderPresetList();
   }
   function renderPresetList() {
@@ -8202,14 +8557,14 @@
   }
 
   // 编辑视图的草稿 → 打开时留一份快照用于 dirty 判定
-  function renderPresetForm(p) {
+  function renderPresetForm(p, scope = 'personal') {
     $('presetTitle').textContent = p ? '编辑组合' : '新建组合';
     $('presetListView').classList.add('hidden');
     $('presetEditView').classList.remove('hidden');
     state.presetForm = {
       id: p ? p.id : '',
       name: p ? p.name : '',
-      scope: p ? p.scope : 'personal',
+      scope: p ? p.scope : scope,
       models: p ? presetModels(p).slice() : [],
       agents: p ? presetAgents(p) : [].slice(),
       viaAgent: p ? !!p.viaAgent : !!(settingsCache && settingsCache.viaAgent),
@@ -8374,14 +8729,9 @@
     $('presetArbHint').textContent = arbAllowed
       ? (f.arbitrator ? '并行多模型时，近似重复的发现会由组合里指定的工具终审合并。' : '')
       : '勾选 2 个及以上模型后可启用仲裁。';
-    // 深读：勾了 agent 但没开深读 → 提示后果（不阻断）
-    // v2.19（T05）：删掉「agent 不在前 3 顺位」这条 —— 说明侧不再截断，勾了就一定参与。
-    const hasAgent = f.agents.length > 0;
-    let viaHint = '';
-    // v2.22.8：不再说「流程图不可用」—— 勾了 agent 就能画流程图（择优路径同样逐处深读）。
-    if (hasAgent && !f.viaAgent) viaHint = '未开启深读：说明整体走模型直连，仅流程图仍由本地 agent 逐处深读生成。';
-    else if (f.viaAgent && !hasAgent) viaHint = '没有选本地 agent：深读不会生效。';
-    $('presetViaAgentHint').textContent = viaHint;
+    $('presetViaAgentHint').textContent = f.agents.length
+      ? '选中的 Agent 参与撰写说明。勾选流程图时，由选中的第一条 Agent 生成。'
+      : '要生成流程图，请给组合添加一个本地 Agent。';
     $('presetTeamChip').classList.toggle('hidden', f.scope !== 'team');
   }
 
@@ -8605,8 +8955,11 @@
   // 多选是连点的：每次勾选都会重估算，早发的请求可能后到 —— 用序号丢弃过期结果，
   // 否则取消勾选后数字可能被上一次（勾着时）的响应又盖回去。
   let fndEstSeq = 0;
+  let fndMissingIds = null;
   async function refreshFndEstimate() {
     const seq = ++fndEstSeq;
+    const skip = fndSkipParams();
+    fndMissingIds = $('fndMissing').checked ? missingHunkIds('findings', skip) : null;
     const mode = currentFindingsMode();
     const mrParam = mrPayload();
     // 组合失效 / 没选组合时不发估算（服务端会 400 PRESET_STALE；这里先给出同一句原因）
@@ -8618,10 +8971,20 @@
       syncFndGoEnabled();
       return;
     }
+    if (fndMissingIds?.length === 0) {
+      $('fndGoBody').textContent = missingScopeMessage('当前范围有 0 处需要补检查。');
+      $('fndSkipNote').textContent = '';
+      state.fndHasFiles = false;
+      syncFndGoEnabled();
+      return;
+    }
+    state.fndHasFiles = false;
+    syncFndGoEnabled();
     try {
       const est = await api('/api/estimate', {
         repo: state.repo, base: state.base, target: state.target,
-        useKb: state.useKb, kind: 'findings', mr: mrParam, ...fndSkipParams(), ...fndPresetParam()
+        useKb: state.useKb, kind: 'findings', mr: mrParam, ...skip, ...fndPresetParam(),
+        ...(fndMissingIds ? { hunkIds: fndMissingIds } : {})
       });
       if (seq !== fndEstSeq) return;
       const who = mode === 'agent'
@@ -8643,6 +9006,7 @@
     }
     syncFndGoEnabled();
   }
+  $('fndMissing').addEventListener('change', refreshFndEstimate);
   $('chkFndSkipNonCode').addEventListener('change', () => {
     if (prefsState.repo) postPrefs({ skipNonCode: !!$('chkFndSkipNonCode').checked });
     refreshFndEstimate();
@@ -8675,11 +9039,19 @@
   // body 里已经带 confirmCost（成本已在确认窗或用户点重试时确认过）；
   // 分支缺失（needKbBranch）与已有任务占用（activeJob）都由这里统一接住。
   async function submitFindingsRun(body, mode) {
+    const generation = reviewGeneration;
     const submit = async (kbBranchPlan, extra) => {
       try {
         const payload = Object.assign({}, body,
           kbBranchPlan ? { kbBranchPlan } : {}, extra || {});
         const r = await api('/api/findings/generate', payload);
+        if (generation !== reviewGeneration) return;
+        if (r.noTask) { toast(r.message); return; }
+        if (r.scopeChanged) {
+          toast(r.message);
+          await doFindings(true);
+          return;
+        }
         // v2.15.4：这份评审已有任务在跑 → 让用户决定
         if (r && r.activeJob) {
           openBusyModal(r.activeJob, { replace: () => submit(kbBranchPlan, Object.assign({}, extra, { replaceActive: true })) });
@@ -8709,12 +9081,20 @@
       // v2.18：记住这次选的组合（检查侧独立记忆；写失败不阻断检查）
       if ($('chkFndRemember').checked && state.fndPresetId) presetMemWrite('check', state.fndPresetId);
       closeModal($('fndGoMask'));
-      await submitFindingsRun(findingsRunBody({ intent }), mode);
+      if (fndMissingIds?.length === 0) { toast(missingScopeMessage('当前范围有 0 处需要补检查。')); return; }
+      await submitFindingsRun(findingsRunBody({ intent, ...(fndMissingIds ? {
+        hunkIds: fndMissingIds, missingOnly: true,
+        ...(state.fndFail ? { failedPaths: state.fndFail.paths, failureAt: state.fndFail.at, failedHunkIds: state.fndFail.hunkIds } : {})
+      } : {}) }), mode);
     });
   });
 
-  async function doFindings() {
+  async function doFindings(missing) {
     if (!state.key) return;
+    const generation = reviewGeneration;
+    await refreshStore();
+    if (generation !== reviewGeneration) return;
+    $('fndMissing').checked = missing === true;
     // 预填设置默认，再拉估算开确认窗（过滤控件变更会实时重估）
     // v2.19（T03b）：与生成侧同一份「本仓库偏好」（服务端 prefs）
     $('chkFndSkipNonCode').checked = fcPrefsBool('skipNonCode');
@@ -8756,8 +9136,10 @@
   // v2.28：复核能力预检 —— 让「这次能取证还是只有逻辑推断」在点复核之前就说清楚。
   // 打开详情时自动探测一次（结果缓存 60 秒，不给服务端添麻烦），也可手动点「测试能力」重测。
   let fdCapAt = 0;
+  let fdCapRequest = 0;
+  let fdCapRepo = null;
   const FD_CAP_TEXT = {
-    evidence: '可取证',
+    connected: '桥接已连通',
     degraded: '将降级·无法取证',
     logic_only: '仅逻辑审阅',
     unknown: '未探测'
@@ -8765,30 +9147,39 @@
   async function fdLoadCapability(force) {
     const badge = $('fdCapBadge');
     if (!badge) return;
-    if (!force && Date.now() - fdCapAt < 60000) return;   // 60 秒内不重复探
+    const repo = state.repo || '';
+    if (!force && fdCapRepo === repo && Date.now() - fdCapAt < 60000) return;   // 60 秒内不重复探
+    fdCapRepo = repo;
+    const request = ++fdCapRequest;
     fdCapAt = Date.now();
     badge.dataset.cap = 'unknown';
     badge.textContent = '探测中…';
     badge.title = '正在检查当前复核方是否可用';
     let r = null;
     try {
-      r = await api('/api/findings/verify/capability?repo=' + encodeURIComponent(state.repo || ''));
+      r = await api('/api/findings/verify/capability?repo=' + encodeURIComponent(repo));
     } catch (e) {
+      if (request !== fdCapRequest) return;
       badge.dataset.cap = 'unknown';
       badge.textContent = '探测失败';
       badge.title = '探测请求失败：' + String((e && e.message) || e);
       return;
     }
+    if (request !== fdCapRequest) return;
     const cap = (r && r.capability) || 'unknown';
     badge.dataset.cap = cap;
     badge.textContent = FD_CAP_TEXT[cap] || '未知';
     // 悬停看完整口径（为什么不取证 / 卡在哪）
-    badge.title = ((r && r.title) || '') + '\n' + ((r && r.detail) || '') +
+    const who = r?.verifier;
+    badge.title = (who ? who.label + '（' + who.id + '）\n' : '') + ((r && r.title) || '') + '\n' + ((r && r.detail) || '') +
       (r && r.probeError ? '\n探测错误：' + r.probeError : '');
     // 「将降级」要在面板里说出来，不能只靠悬停 —— 这是最容易让人误判的一种
+    const warning = '⚠ 本地 agent 不可用，复核会降级为模型直连（只给逻辑审阅，不读仓库）';
     if (cap === 'degraded') {
       const msg = $('fdMsg');
-      if (msg) msg.textContent = '⚠ 本地 agent 不可用，复核会降级为模型直连（只给逻辑审阅，不读仓库）';
+      if (msg && !msg.textContent) msg.textContent = warning;
+    } else if ($('fdMsg')?.textContent === warning) {
+      $('fdMsg').textContent = '';
     }
   }
   const fdProbeBtn = $('fdVerifyProbe');
@@ -8807,7 +9198,7 @@
         fdProbeBtn.textContent = old;
         const badge = $('fdCapBadge');
         const cap = badge && badge.dataset.cap;
-        const done = { evidence: '✓ 可取证', degraded: '⚠ 会降级为模型直连（无法取证）', logic_only: '仅逻辑审阅（不取证）', unknown: '未探测到结果' };
+        const done = { connected: '桥接已连通，取证以执行记录为准', degraded: '⚠ 会降级为模型直连（无法取证）', logic_only: '仅逻辑审阅（不取证）', unknown: '未探测到结果' };
         if ($('fdMsg')) {
           $('fdMsg').textContent = '能力检查完成（' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + '）：' +
             (done[cap] || '结果未知');
@@ -8817,7 +9208,8 @@
   }
   // 面板里四个动作都需要「当前有一条发现」；缺了就明说，不要静默 return
   function fdNeedFinding() {
-    const f = allFindings()[fdCur];
+    const f = fdVerCur && allFindings({ includeSuppressed: true }).find(item =>
+      item._hid === fdVerCur._hid && item._li === fdVerCur._li);
     if (!f) $('fdMsg').textContent = '先从「发现清单」点一条发现打开详情，再操作这条按钮';
     return f || null;
   }
@@ -8874,21 +9266,25 @@
   });
   $('btnFixCancel').addEventListener('click', () => closeModal($('fixMask')));
   $('btnFixGo').addEventListener('click', async () => {
+    const generation = reviewGeneration;
     const el = document.querySelector('input[name="fixBy"]:checked');
     const judgeType = el ? el.value : 'model';
     const rounds = Number($('fixRounds').value) || 1;
     closeModal($('fixMask'));
     try {
       const r = await api('/api/critic/fix', { key: state.key, judgeType, rounds });
+      if (generation !== reviewGeneration) return;
       toast(`开始修正 ${r.count} 处（${r.by === 'agent' ? '本地 agent' : '模型'}）`);
       pollJob(r.jobId, '修正说明');
     } catch (e) { toast(e.message); }
   });
   $('btnCritic').addEventListener('click', async () => {
+    const generation = reviewGeneration;
     if (!state.key) return;
     if (!state.store || !Object.keys(state.store.hunks || {}).length) { toast('先「生成 AI 说明」，再来审稿'); return; }
     try {
       const r = await api('/api/critic/run', { key: state.key });
+      if (generation !== reviewGeneration) return;
       toast('已开始审稿：逐处检查是否机械复述、空话、歧义或漏关键信息');
       pollJob(r.jobId, '审稿');
     } catch (e) { toast(e.message); }
@@ -9242,10 +9638,10 @@
   // v2.15.46：从说明卡里点一条发现 → 直接开详情弹窗。
   // allFindings() 的索引会随排序变化，所以用 (hunkId, 该 hunk 内的下标) 定位，比按 id 稳
   // （findings 存储在 store.findings[hunkId] 数组里，同一个 id 未必全局唯一）。
-  async function openFindingAt(hid, li) {
+  async function openFindingAt(hid, li, message = '') {
     const idx = allFindings({ includeSuppressed: true }).findIndex(x => x._hid === hid && x._li === Number(li));
     if (idx < 0) { toast('这条发现已不存在，请刷新'); return; }
-    return openFindingDetail(idx, { includeSuppressed: true });
+    return openFindingDetail(idx, { includeSuppressed: true, message });
   }
 
   // 把一条发现的**完整**内容拼进追问框（解决画词/截断导致的信息缺失：
@@ -9270,7 +9666,7 @@
     const sevTxt = (SEV_LABEL[f.severity] || f.severity);
     const catTxt = (CAT_LABEL[f.category] || f.category);
     setCardRef({
-      kind: 'finding', lines: '',
+      kind: 'finding', lines: '', findingIndex: Number(li),
       text: lines.join('\n'),
       label: '【' + sevTxt + ' · ' + catTxt + '】' + (f.title || '') + (file ? ' · ' + file : '')
     });
@@ -9424,15 +9820,15 @@
     $('fdAdopt').style.display = f.status === 'draft' ? '' : 'none';
     $('fdDismiss').style.display = f.status === 'draft' ? '' : 'none';
     $('fdReopen').style.display = f.status === 'draft' ? 'none' : '';
-    $('fdMsg').textContent = '';
+    $('fdMsg').textContent = opts?.message || '';
     // 相关代码：按该发现的锚点取窗口（失败只影响这一块，不影响其余证据）
     const box = main.querySelector('#fd-code-box');
     const line = fdAnchorLine(f);
     let r = null;
     try { r = await fdCode(file, line, 40); }
     catch (e) { r = { error: (e && e.message) || String(e) }; }
-    if (!document.body.contains(box)) { /* 面板已被关掉，不再写 */ }
-    else if (!r) box.innerHTML = '<div class="fd-empty">取不到该文件（可能已不在当前分支）</div>';
+    if (!box.isConnected) return;
+    if (!r) box.innerHTML = '<div class="fd-empty">取不到该文件（可能已不在当前分支）</div>';
     else if (r.error) box.innerHTML = `<div class="fd-empty">取代码失败：${esc(r.error)}</div>`;
     else {
       box.className = '';
@@ -9456,12 +9852,6 @@
       });
     });
     main.querySelectorAll('[data-fd-copy]').forEach(btn => btn.addEventListener('click', () => fdCopy(btn.dataset.fdCopy)));
-    // 操作按钮状态
-    $('fdAdopt').style.display = f.status === 'draft' ? '' : 'none';
-    $('fdDismiss').style.display = f.status === 'draft' ? '' : 'none';
-    $('fdReopen').style.display = f.status === 'draft' ? 'none' : '';
-    $('fdMsg').textContent = '';
-    openModal($('fdMask'));
   }
   function fdCopy(p) {
     const done = () => toast('已复制：' + p);
@@ -9475,24 +9865,41 @@
     const f = fdNeedFinding();
     if (!f) return;
     const btn = $('fdVerify');
-    btn.disabled = true; $('fdMsg').textContent = '复核中：请复核方去仓库取证（可能要几十秒）…';
+    const label = btn.textContent;
+    const msg = $('fdMsg');
+    const key = state.key;
+    const viewingFinding = () => state.key === key && !$('fdMask').classList.contains('hidden') &&
+      fdVerCur?._hid === f._hid && fdVerCur._li === f._li;
+    btn.disabled = true;
+    btn.textContent = '复核中…';
+    msg.textContent = '正在等待复核结果…';
     try {
       // v2.34.1：这条必须显式放宽超时。后端 /api/findings/verify 是**同步等结果**的
       // （内部调本地 agent 去仓库 Grep/Read 取证，再让仲裁模型判一次），天然会超过默认 120 秒；
       // 上限按设置里的「Agent 执行超时 + 模型请求超时」算，条数按本次提交的条数放大。
       const verifyIds = [f._hid + '#' + f._li];
-      const r = await api('/api/findings/verify', { key: state.key, findingIds: verifyIds, scope: 'all' },
+      const r = await api('/api/findings/verify', { key, findingIds: verifyIds, scope: 'all' },
         longTaskTimeoutMs(verifyIds.length));
-      const it = (r && r.items && r.items[0]) || null;
-      if (r && r.warnings && r.warnings.length) $('fdMsg').textContent = r.warnings.join('；');
-      await refreshStore();          // 拉回带 verification 的产物
+      const it = r.items?.[0];
+      const warnings = (r.warnings || []).join('；');
+      let summary = r.note || '';
+      if (it) {
+        summary = it.error ? '未能完成复核：' + it.error : '复核完成：' + (FD_ST[it.status] || it.status) +
+          (it.from !== it.to ? '（' + it.from + ' → ' + it.to + '）' : '（维持原级别）') + (it.rule ? ' · ' + it.rule : '');
+      }
+      const message = [summary, warnings].filter(Boolean).join('；') || '未取得复核结果，请刷新发现清单后重试';
+      if (viewingFinding()) msg.textContent = message;
+      if (state.key !== key) return;
+      await refreshStore();
+      if (state.key !== key) return;
       renderFindingsPanelIfOpen(); renderRiskBadges();
-      await openFindingDetail(fdCur);
-      if (it) $('fdMsg').textContent = '复核完成：' + (FD_ST[it.status] || it.status) +
-        (it.from !== it.to ? '（' + it.from + ' → ' + it.to + '）' : '（维持原级别）') + (it.rule ? ' · ' + it.rule : '');
+      if (viewingFinding()) await openFindingAt(f._hid, f._li, message);
     } catch (e) {
-      $('fdMsg').textContent = '复核失败：' + (e.message || e);
-    } finally { btn.disabled = false; }
+      if (viewingFinding()) msg.textContent = '复核失败：' + (e.message || e);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   }
 
   function renderFindingsPanelIfOpen() {
@@ -9555,6 +9962,9 @@
       return `<div class="empty err">${last.failed}/${last.total} 个文件未检查成功（原因见进度框）；` +
         '已检查过的文件里没有发现问题。点进度框下方的重试按钮可以只补这些文件。</div>';
     }
+    if (Object.keys(state.store?.stale || {}).length) {
+      return '<div class="empty">过时的改动尚无本轮检查结论。</div>';
+    }
     // ② 全跑完且零发现。注意这里**不说**「都检查过了」：刷新后取消了也分不出来（见上面的注释）
     if (last && last.total > 0 && last.failed === 0) {
       return `<div class="empty">本次没有发现问题（共 ${last.total} 个文件）。点评审栏的「运行 AI 检查」可以再查一次。</div>`;
@@ -9566,8 +9976,15 @@
     const all = allFindings();
     const head = $('findingsHead');
     const list = $('findingsList');
+    const states = state.store?.findingStates || {};
+    const staleIds = Object.keys(state.store?.stale || {});
+    const failed = staleIds.filter(id => states[id] === 'failed').length;
+    const pending = staleIds.length - failed;
+    const pendingLabel = state.fndLast?.canceled ? '尚未重新验证' : '重新检查中';
+    const staleBadges = (pending ? `<span class="risk-chip none" title="旧结论尚未重新验证">${pendingLabel} <b>${pending}</b> 处</span>` : '') +
+      (failed ? `<span class="risk-chip none" title="旧发现已保留，旧结论仍然过时">检查失败 <b>${failed}</b> 处</span>` : '');
     if (!all.length) {
-      head.innerHTML = '';
+      head.innerHTML = staleBadges;
       list.innerHTML = findingsEmptyHTML();
       return;
     }
@@ -9584,10 +10001,7 @@
         ? `<span class="risk-chip none sev-clear" title="清除筛选，显示全部等级">✕ 只看「${SEV_LABEL[state.sevFilter]}」· 清除筛选</span>`
         : '') +
       (open.length < all.length ? `<span class="risk-chip none">已处置 ${all.length - open.length}</span>` : '') +
-      // v2.26（§1.4）：影响集里还没重新检查完的处数 —— 在跑完之前，这些处的旧结论不算数
-      ((state.store && (state.store.staleIds || []).length)
-        ? `<span class="risk-chip none" title="这些改动可能受本次提交影响，正在重新检查；跑完之前旧结论不算数">重新检查中 <b>${state.store.staleIds.length}</b> 处</span>`
-        : '');
+      staleBadges;
     head.querySelectorAll('.sev-chip:not(.off)').forEach(chip => {
       chip.addEventListener('click', () => {
         state.sevFilter = (state.sevFilter === chip.dataset.sev) ? null : chip.dataset.sev;
@@ -9611,9 +10025,9 @@
           `<span class="conf-tag">置信 ${esc(f.confidence)}</span>` +
           // v2.26（§1.4）：结论来源（本次重新检查 / 内容未变复用 / 尚未重新验证）
           (() => {
-            const fst = ((state.store && state.store.findingStates) || {})[f._hid];
+            const fst = states[f._hid];
             if (!fst || fst === 'fresh' || !FSTATE_LABEL[fst]) return '';
-            return `<span class="st-tag ${fst === 'pending' ? 'draft' : 'adopted'}" title="${esc(FSTATE_TIP[fst] || '')}">${esc(FSTATE_LABEL[fst])}</span>`;
+            return `<span class="st-tag ${fst.startsWith('reused-') ? 'adopted' : 'draft'}" title="${esc(FSTATE_TIP[fst] || '')}">${esc(FSTATE_LABEL[fst])}</span>`;
           })() +
           `<span class="st-tag ${f.status}">${esc(ST_LABEL[f.status] || f.status)}</span>` +
         '</div>' +
@@ -9693,7 +10107,10 @@
 
   async function actFinding(hunkId, index, action) {
     try {
-      const r = await api('/api/findings/act', { key: state.key, hunkId, index, action });
+      const key = state.key, mr = state.mr;
+      const r = await api('/api/findings/act', { key, hunkId, index, action });
+      if (state.key !== key || state.mr !== mr) return;
+      if (mr && r.noteSync?.publication) { mr.publication = r.noteSync; renderPublication(); }
       const list = ((state.store && state.store.findings) || {})[hunkId] || [];
       if (list[index]) list[index] = r.finding;
       updateCoverage(); renderFindingsPanel(); updateReviewBar({});
@@ -9812,7 +10229,7 @@
     'POST /api/ask': 'developer', 'POST /api/explain': 'developer',
     'POST /api/sel-explain': 'developer', 'POST /api/sel-ask': 'developer',
     'POST /api/comments/add': 'developer',
-    'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'developer',
+    'POST /api/gitlab/import': 'developer', 'POST /api/gitlab/open': 'viewer',
     // v2.23：GitLab 实例管理（与服务端 core/auth.js 的 ROUTE_PERMS 同源 —— 两边必须一起改）
     // v2.34 安全修复：这几个写接口提到 owner（能改 baseUrl / 触发带凭据的出网请求 = 能让平台
     // 把实例令牌发到别人的服务器）。只读列表与 Webhook 地址仍对 viewer 开放。
@@ -10466,6 +10883,7 @@
   function closeModal(mask) {
     const m = mask || (modalStack.length ? modalStack[modalStack.length - 1].mask : null);
     if (!m) return;
+    if (m.id === 'histMask') endHistoryView();
     m.classList.add('hidden');
     const idx = modalStack.findIndex(x => x.mask === m);
     const prevFocus = idx >= 0 ? modalStack[idx].prevFocus : null;
@@ -11178,7 +11596,7 @@
     if (!m) return null;
     const qs = new URLSearchParams(m[2] || '');
     // v2.28：新增 hunk 参数 —— 总览页「点击定位到 Diff」靠它把用户带到具体那一处改动
-    return { key: m[1], jobs: qs.get('jobs') || '', hunk: qs.get('hunk') || '' };
+    return { key: m[1], jobs: qs.get('jobs') || '', row: qs.get('row'), round: qs.get('round'), hunk: qs.get('hunk') || '' };
   }
 
   async function openDeepLink(link) {
@@ -11190,8 +11608,7 @@
       // 现在：先判断产物类型；MR 走 loadMr，本地仓库回到「填仓库+分支 → 加载差异」的既有路径。
       let opened = false;
       try {
-        await loadMr(link.key);
-        opened = true;
+        opened = await loadMr(link.key);
       } catch (e1) {
         // 不是 MR（或 MR 已不可用）：尝试按本地仓库恢复
         const st = await api('/api/store?key=' + encodeURIComponent(link.key)).catch(() => null);
@@ -11207,12 +11624,16 @@
         if ($('targetBranch')) $('targetBranch').value = target;
         state.repo = repo;
         try { if (typeof setSrc === 'function') setSrc('local', { persist: false }); } catch (e) { /* 忽略 */ }
-        await loadDiff();
-        opened = true;
+        opened = await loadDiff({ resume: !link.row });
       }
       if (!opened) return false;
       // 任务进度框按 key 自己会接回来（resumeJobs）；这里只负责把「那次任务」滚到可见处
-      if (link.jobs) resumeJobs();
+      if (link.row && (state.user || state.authEnabled === false)) {
+        const generation = reviewGeneration;
+        const row = findRow(historyRows(await api('/api/history')), link.row);
+        if (generation !== reviewGeneration) return false;
+        if (row && row.key === state.key && (!link.round || link.round === row.roundId)) bindReviewGroup(row);
+      } else if (link.jobs) resumeJobs();
       // v2.28：带 hunk 就滚到那一处并短暂高亮 —— 总览页的「走读步骤」靠这个落地。
       // 放在 diff 渲染之后：那时候才有可定位的 DOM。
       if (link.hunk) focusHunkFromDeepLink(link.hunk);
@@ -11251,9 +11672,11 @@
     const box = $('glBacklinkBody');
     if (!box) return;
     let t = null;
+    const epoch = glBrowseEpoch;
     const instId = state.glActiveInstanceId || ((state.glInstances || []).find(x => x.enabled) || {}).id || '';
     try { t = await api('/api/gitlab/badge-template' + (instId ? '?instanceId=' + encodeURIComponent(instId) : '')); }
-    catch (e) { box.textContent = '读取回链配置失败：' + e.message; return; }
+    catch (e) { if (epoch === glBrowseEpoch) box.textContent = '读取回链配置失败：' + e.message; return; }
+    if (epoch !== glBrowseEpoch) return;
     const rows = (t.fields || []).map(f =>
       `<div class="bl-row"><span class="bl-k">${esc(f.label)}</span>` +
       `<code class="bl-v">${esc(f.value || '（未配置）')}</code>` +
@@ -11305,7 +11728,7 @@
     const base = gl ? baseNoQ + '?gl=' + encodeURIComponent(gl) : baseNoQ;
     return `<div class="wh-box" id="whBox" data-base="${esc(base)}" data-gl="${esc(gl)}">
       <h5>Webhook 地址生成器（按仓库配置，不影响别的项目）</h5>
-      <div class="hint">勾选/填写后，把下面这条地址填进 GitLab 项目 → 设置 → Webhook，并勾选 Merge request events。</div>
+      <div class="hint">复制地址到 GitLab 项目 → 设置 → Webhook。回到本实例卡片点 Secret 的「显示」，填入 GitLab 的 Secret Token，勾选 Merge request events。发送一次测试投递，在 Recent events 查看状态与响应。</div>
       ${webhookInstPickerHtml()}
       ${gl ? `<div class="wh-gl"><span class="lab">实例标识（只读，不可删）</span>` +
         `<code>gl=${esc(gl)}</code><span class="wh-note">实例标识，请勿删除 —— 删掉后事件不知道该归哪套 GitLab。</span></div>` : ''}
@@ -11322,15 +11745,13 @@
         <label class="wh-chk"><input type="checkbox" id="whFlowchart"> 需要评审组合里有本地 agent（本机 agent 可用），否则不生成</label>
         <label>走读旅程</label>
         <label class="wh-chk"><input type="checkbox" id="whJourney"> 说明跑完自动接「代码走读旅程」</label>
-        <label>带上令牌</label>
-        <label class="wh-chk"><input type="checkbox" id="whToken"> 地址里带 token（配置阶段方便；配好建议删掉改用 Secret Token）</label>
       </div>
       <div class="wh-url" id="whUrl"></div>
       <div class="wh-box-acts row">
         <button class="mini primary" type="button" id="whCopy">复制地址</button>
         <span class="wh-note" id="whNote"></span>
       </div>
-      <div class="wh-warn">地址会在 GitLab 设置页明文显示：配好之后建议把 token 从地址里删掉，继续用 Secret Token 那一路。</div>
+      <div class="wh-warn">此 URL 用 gl 选择实例，认证使用 Secret Token 请求头。旧版 URL token 仅在没有请求头时使用，建议移除并改填 Secret Token。</div>
     </div>`;
   }
 
@@ -11353,7 +11774,6 @@
       const q = [];
       const pid = val('whProject');
       if (pid) q.push('project=' + encodeURIComponent(pid));
-      if (chk('whToken')) q.push('token=' + encodeURIComponent('（填你的 webhookSecret）'));
       const dirs = val('whSkipDirs');
       if (dirs) q.push('skipDirs=' + encodeURIComponent(dirs.replace(/\s*,\s*/g, ',')));
       if (chk('whSkipNonCode')) q.push('skipNonCode=1');
@@ -11385,7 +11805,8 @@
     const instSel = box.querySelector('#whInst');
     if (instSel) {
       instSel.addEventListener('change', async () => {
-        state.glActiveInstanceId = instSel.value;
+        selectGitlabInstance(instSel.value);
+        searchProjects($('glSearch').value.trim());
         await renderBacklinkPanel();
       });
     }
@@ -11413,9 +11834,7 @@
   //      服务端也按「空串 = 不修改」处理 —— 两边口径必须一致，否则一次改名就把令牌清空。
   //   ③ 只读（viewer）不靠「点了才 403」：所有输入与按钮 disabled + title 写明原因。
   // =========================================================================
-  // v2.34：写权限收到 owner 后，这里要说明「为什么」。保留原句作为子串 ——
-  // 老口径并没有说错（developer 确实改不了别处），只是本面板更严。
-  const GL_INST_RO_TITLE = '需要所有者（owner）权限才能修改（原为「需要开发者及以上权限才能修改」：GitLab 接入配置决定凭据被发往哪台服务器）';
+  const GL_INST_RO_TITLE = '只有所有者（owner）可以修改 GitLab 实例配置';
   const GL_SECRET_MS = 30000;          // 与后端 secrets.SECRET_REVEAL_MS 同值（两处必须一致）
 
   function glCanWrite() { return roleAllows('POST /api/gitlab/instances/save'); }
@@ -11428,9 +11847,9 @@
     const st = (one && one.status) || {};
     const ver = (st.identity && st.identity.version) ? ' · GitLab ' + st.identity.version : '';
     const who = (st.identity && st.identity.username) ? '认到 ' + st.identity.username + ver : '';
-    if (st.state === 'ok') return who || '正常';
-    if (st.state === 'token_invalid') return '令牌无效或权限不足：请更新访问令牌' + (st.message ? '（' + st.message + '）' : '');
-    if (st.state === 'unreachable') return '地址不通：检查 GitLab 地址与网络' + (st.message ? '（' + st.message + '）' : '');
+    if (st.state === 'ok') return [who || '正常', st.message].filter(Boolean).join(' · ');
+    if (st.state === 'token_invalid') return st.message || '访问令牌无效或已过期，请更新 PAT';
+    if (st.state === 'unreachable') return st.message || '请检查 GitLab 地址与网络';
     return '未测试';
   }
   // ---------- v2.34：拉代码凭据的展示口径 ----------
@@ -11456,24 +11875,37 @@
       `<option value="${v}"${v === cur ? ' selected' : ''}>${GL_GIT_AUTH_LABEL[v]}${v === 'apiToken' ? '（推荐）' : ''}</option>`
     ).join('');
   }
+  let glBrowseEpoch = 0, glProjectRequest = 0, glMrRequest = 0, glInstanceRequest = 0;
   function glInstanceById(id) { return (state.glInstances || []).find(x => x.id === id) || null; }
   function glTeamPresets() { return (state.presets || []).filter(p => p.scope === 'team'); }
   function glMyPersonalPresets() { return (state.presets || []).filter(p => p.scope !== 'team'); }
 
   // ---------- 读取 ----------
   // 失败**绝不**静默成空列表：面板顶部一条红条 + 空态里说明，否则用户会以为「实例被删了」。
+  async function retryGitlabInstances() {
+    await loadInstances(true);
+    renderInstancePanel();
+    renderMrInstanceChip();
+  }
   async function loadInstances(force) {
     if (!force && state.glInstancesLoaded) return state.glInstances;
+    const request = ++glInstanceRequest;
     try {
       const r = await api('/api/gitlab/instances');
-      state.glInstances = Array.isArray(r && r.instances) ? r.instances : [];
+      if (request !== glInstanceRequest) return state.glInstances;
+      if (!Array.isArray(r?.instances)) throw new Error('实例列表响应不完整');
+      state.glInstances = r.instances;
       state.glInstancesError = null;
       state.glLegacyAllowed = !!(r && r.legacyAddressAllowed);
     } catch (e) {
-      state.glInstances = [];
+      if (request !== glInstanceRequest) return state.glInstances;
       state.glInstancesError = (e && e.message) || String(e);
     }
     state.glInstancesLoaded = true;
+    const selected = glInstanceById(state.glActiveInstanceId);
+    if (state.glActiveInstanceId && (!selected?.enabled || state.glBrowseBaseUrl !== selected.baseUrl)) {
+      selectGitlabInstance(selected?.enabled ? selected.id : (state.glInstances.find(x => x.enabled)?.id || ''));
+    }
     return state.glInstances;
   }
 
@@ -11487,7 +11919,7 @@
     const curMissing = curId && !team.some(p => p.id === curId);
     const head = [];
     if (!team.length) {
-      head.push('<option value="">当前没有团队组合</option>');
+      head.push('<option value="">（不指定：按模式跑）</option>');
     } else {
       head.push('<option value="">（不指定：按模式跑）</option>');
       for (const p of team) {
@@ -11510,32 +11942,22 @@
     if (glTeamPresets().length) return '';
     const ro = readonly ? ` disabled title="${esc(GL_INST_RO_TITLE)}"` : '';
     const mine = glMyPersonalPresets();
-    if (mine.length) {
-      const names = mine.slice(0, 3).map(p => `「${esc(p.name)}」`).join('、');
-      return `<div class="gl-inst-hintbad">
-        当前没有团队组合。你的组合${names}是个人组合，团队模式下不能用于自动评审 ——
-        请到「评审组合」把它改为团队可见。
-        <button class="mini" type="button" data-gl-inst-gopreset="1"${ro}>去「评审组合」</button>
-      </div>`;
-    }
-    return `<div class="gl-inst-hintbad">
-      还没有团队组合：自动评审需要一个团队组合（个人组合在 GitLab 自动触发时用不了）。
-      <button class="mini" type="button" data-gl-inst-gopreset="1"${ro}>去「评审组合」新建团队组合</button>
-    </div>`;
+    const actions = mine.length ? mine.map(p =>
+      `<button class="mini" type="button" data-gl-inst-gopreset="${esc(p.id)}"${ro}>编辑「${esc(p.name)}」</button>`).join(' ')
+      : `<button class="mini" type="button" data-gl-inst-gopreset="new"${ro}>新建团队组合</button>`;
+    return `<div class="gl-inst-hintbad">当前没有团队组合。留空即可按模式跑；要固定评审工具，请新建团队评审组合或把自己的个人组合改为团队可见。 ${actions}</div>`;
   }
 
   // ---------- 失效 / 状态红条（写在卡片上，不弹 toast）----------
   function presetInvalidBanner(one, readonly) {
-    const bad = String((one && one.presetInvalid) || '');
+    const status = one.presetStatus || {};
+    const bad = one.presetInvalid || (status.ok === false && status.state);
     if (!bad) return '';
-    const ro = readonly ? ` disabled title="${esc(GL_INST_RO_TITLE)}"` : '';
-    if (bad === 'personal') {
-      return `<div class="gl-inst-banner bad">该组合是个人组合，团队模式下不可用，请改选团队组合
-        <button class="mini" type="button" data-gl-inst-expand="${esc(one.id)}"${ro}>选组合</button></div>`;
-    }
-    const st = (one && one.presetStatus) || {};
-    return `<div class="gl-inst-banner bad">评审组合已失效${st.error ? '：' + esc(st.error) : ''}
-      <button class="mini" type="button" data-gl-inst-gopreset="1"${ro}>去修复</button></div>`;
+    const ro = readonly ? ' disabled' : '';
+    const fix = status.state === 'stale' && one.autoReview?.preset
+      ? `<button class="mini" type="button" data-gl-inst-gopreset="${esc(one.autoReview.preset)}"${ro}>修复组合引用</button>` : '';
+    return `<div class="gl-inst-banner bad">${esc(status.error || (bad === 'personal' ? '个人组合无法用于自动评审' : '评审组合不可用'))}。可改选团队组合，或清空后按模式跑。
+      ${fix}<button class="mini" type="button" data-gl-inst-replace="${esc(one.id)}"${ro}>选择替换组合</button></div>`;
   }
 
   // ---------- 卡片 ----------
@@ -11546,6 +11968,7 @@
     const dis = readonly ? ' disabled' : '';
     const roTitle = readonly ? ` title="${esc(GL_INST_RO_TITLE)}"` : '';
     const idq = esc(one.id);
+    if (one._draft) return `<div class="gl-inst" data-gl-inst-card="${idq}"><b>新增 GitLab</b>${instanceExpandedHtml(one, readonly)}</div>`;
     const secretNow = (state.glSecret && state.glSecret.id === one.id && Date.now() < state.glSecret.until)
       ? String(state.glSecret.value || '') : '';
     const secretCell = secretNow
@@ -11591,8 +12014,8 @@
   ${presetInvalidBanner(one, readonly)}
   ${expanded ? instanceExpandedHtml(one, readonly) : ''}
   <div class="gl-inst-acts">
-    <button class="mini" type="button" data-gl-inst-test="${idq}"${dis}${roTitle}>测试连接</button>
-    <button class="mini" type="button" data-gl-inst-testgit="${idq}" title="拿一个项目的源码地址，用该实例的凭据跑一次 git ls-remote（只读，不改任何东西）"${dis}${roTitle}>测试拉代码</button>
+    ${expanded && !readonly ? '' : `<button class="mini" type="button" data-gl-inst-test="${idq}"${dis}${roTitle}>测试连接</button>
+    <button class="mini" type="button" data-gl-inst-testgit="${idq}" title="拿一个项目的源码地址，用该实例的凭据跑一次 git ls-remote（只读，不改任何东西）"${dis}${roTitle}>测试拉代码</button>`}
     <button class="mini" type="button" data-gl-inst-copy="${idq}" title="跳到下面的「Webhook 地址生成器」，并按这个实例生成"${dis}${roTitle}>生成 Webhook 地址 ↓</button>
     <button class="mini" type="button" data-gl-inst-expand="${idq}"${dis}${roTitle}>${expanded ? '收起' : '展开编辑'}</button>
     <button class="mini danger" type="button" data-gl-inst-delete="${idq}"${dis}${roTitle}>删除</button>
@@ -11622,11 +12045,16 @@
     <label>回链基址</label>
     <input type="text" data-gl-f="publicBaseUrl" value="${esc(one.publicBaseUrl || '')}" placeholder="留空则用请求地址（同事浏览器能打开的地址）"${dis}${roTitle}>
   </div>
+  <div class="gl-inst-field"><span class="k">自动评审</span>
+    <label class="gl-inst-switch"><input type="checkbox" data-gl-f="autoVerify" aria-describedby="gl-verify-hint-${idq}"${one.autoReview?.autoVerify !== false ? ' checked' : ''}${dis}${roTitle}> 复核证据不足（自动补证）</label>
+  </div>
+  <div class="hint" id="gl-verify-hint-${idq}">开启后，Webhook 自动检查完成时，复核方会到仓库为证据不足的发现补证。没有可用复核方时会跳过补证，并在任务进度中写明原因。</div>
   <div class="hint">令牌只写不读：界面只显示掩码，留空保存不会改动已有令牌。</div>
-  <div class="hint">拉代码凭据：默认「复用访问令牌」，多数 GitLab 用它就能后台拉代码；只有拉不动时才需要填账号密码。
+  <div class="hint">拉代码凭据默认复用访问令牌。实例要求使用账号密码拉取仓库时，选择「账号密码」。
     密码只写不读（保存后只显示「已配置」），留空保存不会改动已有密码。</div>
   <div class="gl-inst-edit-acts">
-    <button class="mini primary" type="button" data-gl-inst-save="${idq}"${dis}${roTitle}>保存</button>
+    <button class="mini primary" type="button" data-gl-inst-savetest="${idq}"${dis}${roTitle}>保存并测试</button>
+    <button class="mini" type="button" data-gl-inst-save="${idq}"${dis}${roTitle}>保存</button>
     ${glGitAuthHasSecret(one) ? `<button class="mini danger" type="button" data-gl-inst-clearcred="${idq}" title="删除已保存的拉代码密码（不可恢复）"${dis}${roTitle}>清除拉代码密码</button>` : ''}
     <button class="mini" type="button" data-gl-inst-cancel="${idq}"${dis}${roTitle}>取消</button>
     <span class="msg" data-gl-inst-msg="${idq}"></span>
@@ -11643,7 +12071,9 @@
     const err = $('glInstErr');
     if (err) {
       err.classList.toggle('hidden', !state.glInstancesError);
-      err.textContent = state.glInstancesError ? ('读取 GitLab 实例失败：' + state.glInstancesError + '（点「＋ 新增 GitLab」可重试）') : '';
+      err.innerHTML = state.glInstancesError ? '读取 GitLab 实例失败：' + esc(state.glInstancesError) + ' <button type="button" class="mini">重试读取</button>' : '';
+      const retry = err.querySelector('button');
+      if (retry) retry.onclick = retryGitlabInstances;
     }
     if ($('glInstCount')) {
       const en = list.filter(x => x.enabled).length;
@@ -11666,15 +12096,20 @@
     }
     const box = $('glInstList');
     if (box) {
-      box.innerHTML = list.map(one => instanceCardHtml(one, {
+      const editing = state.glInstanceEditing;
+      const selector = editing && `[data-gl-inst-card="${editing}"] .gl-inst-edit`;
+      const form = !readonly && selector && box.querySelector(selector);
+      const draft = editing === '__draft__' ? [{ id: editing, _draft: true }] : [];
+      box.innerHTML = draft.concat(list).map(one => instanceCardHtml(one, {
         // 只读（viewer）时**默认展开**：按钮虽然禁用，字段值仍要能看（否则他连地址都核对不了）
         readonly, expanded: readonly || state.glInstanceEditing === one.id
       })).join('');
+      if (form) box.querySelector(selector)?.replaceWith(form);
     }
     // 空态三件套：标题 + 主按钮 + 「没有 GitLab 也能用个人模式评审」
     const empty = $('glInstEmpty');
     if (empty) {
-      const show = !list.length && !state.glInstancesError;
+      const show = !list.length && !state.glInstancesError && state.glInstanceEditing !== '__draft__';
       empty.classList.toggle('hidden', !show);
       if (show) {
         empty.innerHTML = `<div class="gl-inst-empty-t">还没有接入 GitLab</div>
@@ -11728,7 +12163,12 @@
       const t = ev.target.closest('button, [data-gl-inst-gopreset]');
       if (!t) return;
       const d = t.dataset || {};
-      if (d.glInstGopreset) { openPresetManager({ view: 'list' }); return; }
+      if (d.glInstGopreset) {
+        openPresetManager(d.glInstGopreset === 'new' ? { create: true, team: true } : { view: 'edit', focusId: d.glInstGopreset });
+        return;
+      }
+      if (d.glInstReplace) { t.closest('[data-gl-inst-card]').querySelector('[data-gl-inst-preset]').focus(); return; }
+      if (d.glInstSavetest) return saveInstance(d.glInstSavetest, true);
       if (d.glInstExpand) {
         const id = d.glInstExpand;
         state.glInstanceEditing = (state.glInstanceEditing === id) ? '' : id;
@@ -11759,31 +12199,14 @@
   // ---------- 写操作 ----------
   async function startAddInstance() {
     if (!glCanWrite()) { toast(GL_INST_RO_TITLE); return; }
-    // 新增用一个临时空壳卡片（不落盘）：保存成功才有 id
-    state.glInstances = (state.glInstances || []).concat([{
-      id: '', name: '', baseUrl: '', tokenConfigured: false, tokenMasked: '',
-      // v2.34：默认「复用访问令牌」—— 用户新增实例时什么都不用额外填
-      gitAuth: { mode: 'apiToken', username: '', secretConfigured: false, secretMasked: '', secretUpdatedAt: null },
-      secretConfigured: false, secretMasked: '', publicBaseUrl: '',
-      autoReview: { preset: '', mode: 'single', explain: true, onActions: ['open', 'update', 'reopen'] },
-      presetStatus: { state: 'none', ok: true, name: '', scope: '', issues: [], error: '' },
-      presetInvalid: '', enabled: true, status: { state: 'untested', message: '', at: null },
-      webhookUrl: '', _draft: true
-    }]);
     state.glInstanceEditing = '__draft__';
-    const list = $('glInstList');
-    const draft = instanceCardHtml(Object.assign({}, state.glInstances[state.glInstances.length - 1], {
-      id: '__draft__', name: '（新实例）'
-    }), { readonly: false, expanded: true });
-    if (list) {
-      list.insertAdjacentHTML('afterbegin', draft.replace('data-gl-secret-left="__draft__"', ''));
-      list.firstElementChild.scrollIntoView({ block: 'nearest' });
-    }
+    renderInstancePanel();
+    document.querySelector('[data-gl-inst-card="__draft__"] [data-gl-f="name"]')?.focus();
   }
 
-  async function saveInstance(id) {
+  async function saveInstance(id, testAfterSave) {
     const card = document.querySelector(`[data-gl-inst-card="${id}"]`);
-    if (!card) return;
+    if (!card || card.dataset.saving) return;
     const val = (f) => {
       const el = card.querySelector(`[data-gl-f="${f}"]`);
       return el ? String(el.value || '').trim() : '';
@@ -11813,14 +12236,29 @@
       return el ? String(el.value || '').trim() : '';
     })();
     const draft = String(id) === '__draft__';
-    if (!draft) body.id = id;
+    if (!draft) {
+      body.id = id;
+      const old = glInstanceById(id);
+      if (old && body.baseUrl.replace(/\/+$/, '') !== old.baseUrl.replace(/\/+$/, '')) {
+        const answer = prompt('GitLab 地址变化：\n原地址：' + old.baseUrl + '\n新地址：' + body.baseUrl
+          + '\n\n请输入：迁址（同一服务，保留历史身份并轮换 secret）或 新服务（创建新身份）', '');
+        if (answer === '迁址') body.addressChange = { kind: 'same-service', previousBaseUrl: old.baseUrl };
+        else if (answer === '新服务') delete body.id;
+        else return;
+      }
+    }
+    const autoVerify = card.querySelector('[data-gl-f="autoVerify"]');
+    if (autoVerify && (!body.id || autoVerify.checked !== autoVerify.defaultChecked)) {
+      body.autoReview = { autoVerify: autoVerify.checked };
+    }
+    card.dataset.saving = '1';
+    card.querySelectorAll('[data-gl-f].bad').forEach(el => el.classList.remove('bad'));
     if (msg) msg.textContent = '保存中…';
     try {
       const r = await api('/api/gitlab/instances/save', body);
       const inst = (r && r.instance) || null;
       state.glInstanceEditing = '';
-      // 草稿保存成功 → 把临时卡片换成真实实例
-      if (draft) state.glInstances = (state.glInstances || []).filter(x => !x._draft);
+      if (inst?.id) state.glInstances = (state.glInstances || []).filter(x => x.id !== inst.id).concat(inst);
       await loadInstances(true);
       renderInstancePanel();
       toast('已保存');
@@ -11829,7 +12267,7 @@
         const el = document.querySelector('#gitlabMsg');
         if (el) el.textContent = warns.join('；');
       }
-      if (inst && inst.id) state.glInstanceEditing = '';
+      if (testAfterSave && inst?.id) await testInstance(inst.id);
     } catch (e) {
       // 按 code 定位到字段（前端不预先弹错，直接显示接口文案 + 高亮对应输入框）
       if (msg) msg.textContent = '';
@@ -11848,7 +12286,7 @@
         INSTANCE_PRESET_NOT_TEAM: 'preset',
         INSTANCE_PRESET_NOT_FOUND: 'preset'
       };
-      const target = CODE_FIELD[code] || '';
+      const target = e.data?.field === 'publicBaseUrl' ? 'publicBaseUrl' : CODE_FIELD[code] || '';
       if (msg) msg.textContent = (e && e.message) || '保存失败';
       if (target === 'preset') {
         const sel = card.querySelector('[data-gl-inst-preset]');
@@ -11864,7 +12302,7 @@
       // 令牌框仍留空即可（服务端按「空 = 不修改」处理，草稿本来也没提交成功）。
       if (msg) msg.classList.add('bad');
       toast('保存失败：' + ((e && e.message) || '请检查填写内容'));
-    }
+    } finally { delete card.dataset.saving; }
   }
 
   async function toggleInstanceEnabled(id, on) {
@@ -11911,15 +12349,13 @@
       const idt = (r && r.identity) || {};
       await loadInstances(true);
       renderInstancePanel();
-      if (idt.username) toast(`连得上：认到 ${idt.username}${idt.version ? ' · GitLab ' + idt.version : ''}`);
+      if (r.message) toast(r.message);
+      else if (idt.username) toast(`连得上：认到 ${idt.username}${idt.version ? ' · GitLab ' + idt.version : ''}`);
       else toast('连得上');
     } catch (e) {
       await loadInstances(true);
       renderInstancePanel();
-      const st = (e && e.data && e.data.state) || '';
-      // 三选一结论的文案由后端给（它才知道 401 还是连不上），这里只补一句「该改哪个字段」
-      const hint = st === 'token_invalid' ? '请更新访问令牌' : (st === 'unreachable' ? '请检查地址与网络' : '');
-      toast((e.message || '测试失败') + (hint && !new RegExp(hint.slice(2)).test(e.message || '') ? '（' + hint + '）' : ''));
+      toast(e.message || '测试失败');
     }
   }
 
@@ -11939,11 +12375,7 @@
       const apiSide = (e && e.data && e.data.api) || {};
       // 分别说清「API 通不通」与「git 能不能拉」：用户报障的实例常常是前者通、后者不通
       const head = apiSide.ok === false ? 'API 侧就没通：' : '拉代码失败：';
-      // 「复用访问令牌」拉不动是最常见的下一步：直接告诉他换成账号密码，别让他自己猜
-      const next = (g.mode === 'apiToken' && apiSide.ok !== false)
-        ? '（这个 GitLab 可能不允许用访问令牌拉代码：请把「拉代码凭据」改成「账号密码」并填写一次密码）'
-        : '';
-      toast(head + String(g.message || (e && e.message) || '未知原因') + next);
+      toast(head + String(apiSide.ok === false ? (apiSide.message || e.message) : (g.message || e.message)));
     }
   }
 
@@ -11965,23 +12397,16 @@
     } catch (e) { toast('清除失败：' + String((e && e.message) || '')); }
   }
 
-  // 重新生成 secret：三段确认（旧地址立即失效 / 去 GitLab 换地址 / 过渡期会被拒）
+  // 重新生成 secret：三段确认（旧 Secret Token 立即失效 / 更新所有项目的 Secret Token / 核对投递）
   async function confirmRegenerate(id) {
-    const one = glInstanceById(id) || {};
-    const ok = confirm(
-      '重新生成这个实例的平台 secret？\n\n' +
-      '① 旧地址立即失效；\n' +
-      '② 需要去 GitLab 项目 → 设置 → Webhook 换成新地址；\n' +
-      '③ 换之前这段时间的 MR 事件会被拒绝（自动评审不会跑）。'
-    );
+    const ok = confirm('重新生成这个实例的 webhook secret？旧 Secret Token 立即失效。请更新该实例所有项目 Webhook 的 Secret Token，更新前的投递会返回 401。仅带 gl 的 URL 保持有效；使用旧 URL token 的项目请移除 token 并改用请求头。');
     if (!ok) return;
     try {
-      const r = await api('/api/gitlab/instances/regenerate-secret', { id });
+      await api('/api/gitlab/instances/regenerate-secret', { id });
+      if (state.glSecret?.id === id) clearSecret();
       await loadInstances(true);
       renderInstancePanel();
-      const url = (r && (r.webhookUrl || (r.instance || {}).webhookUrl)) || '';
-      toast('新的 Webhook 地址已生效，请尽快贴到 GitLab' + (url ? '' : '（地址在卡片上）'));
-      void one;
+      toast('已轮换。请显示本实例的新 secret，更新该实例所有项目的 Secret Token，并查看一次测试投递。');
     } catch (e) { toast('重新生成失败：' + (e.message || '')); }
   }
 
@@ -12004,7 +12429,8 @@
   async function copyInstanceWebhook(id) {
     const one = glInstanceById(id);
     if (!one) { toast('找不到这个实例'); return; }
-    state.glActiveInstanceId = id;
+    selectGitlabInstance(id);
+    searchProjects($('glSearch').value.trim());
     // 生成器所在的回链区默认是折叠的 —— 先展开，再滚过去
     const det = $('glBacklink');
     if (det && det.tagName === 'DETAILS') det.open = true;
@@ -12042,14 +12468,13 @@
   }
 
   // ---------- MR 工具条：这个 MR 来自哪套 GitLab + 用的是哪个组合（P1-2）----------
-  // v2.34.2：「选择实例」按钮的显隐。**只在「归属为空 + 启用实例 ≥2」时出现** ——
-  // 恰好 1 个启用实例时后端会自动认领（adoptInstanceForLegacy），让用户选纯属多余动作。
+  // 未归属旧产物：即使只有一个实例，也必须由有写权限的人预览并确认。
   function syncMrInstancePick(mr) {
     const btn = $('mrInstancePick');
     if (!btn) return;
     const empty = !!mr && !String(mr.instanceId || '').trim();
     const enabledN = (state.glInstances || []).filter(x => x.enabled).length;
-    btn.classList.toggle('hidden', !(empty && enabledN >= 2));
+    btn.classList.toggle('hidden', !(empty && enabledN >= 1 && roleAllows('POST /api/gitlab/import')));
   }
 
   function renderMrInstanceChip() {
@@ -12058,8 +12483,19 @@
     const mr = state.mr || null;
     if (!mr) { chip.classList.add('hidden'); chip.textContent = ''; syncMrInstancePick(null); return; }
     const instId = String(mr.instanceId || '');
+    const snapshot = ' · 本轮快照：' + (mr.roundPresets?.join(' / ') || '未记录');
+    if (mr.readOnly) {
+      chip.textContent = '实例：' + (mr.instanceName || (instId ? (mr.instanceMissing ? '已删除' : instId) : '旧产物（未记录）'));
+      if (instId && mr.instanceMissing && mr.instanceName) chip.textContent += '（已删除）';
+      chip.textContent += snapshot + ' · 当前默认：' + (mr.instanceLookupError ? '读取失败（点击重试）' : mr.currentDefault || '未读取');
+      chip.title = '正在阅读已保存的 MR 产物';
+      delete chip.dataset.instId;
+      chip.classList.remove('hidden');
+      syncMrInstancePick(null);
+      return;
+    }
     // 深链直接进评审时面板还没打开过 → 先给一句占位，再拉一次实例表把名称/组合补上
-    if (instId && !state.glInstancesLoaded) {
+    if (instId && !mr.instanceMissing && !state.glInstancesLoaded) {
       chip.textContent = '实例：读取中…';
       chip.classList.remove('hidden');
       syncMrInstancePick(mr);
@@ -12091,30 +12527,32 @@
       chip.title = '这份评审创建于旧版本，未记录所属 GitLab 实例';
       // 上一次渲染可能留过 instId：不清掉的话，点徽章会打开「另一个实例」的配置
       delete chip.dataset.instId;
-    } else if (!one) {
+    } else if (state.glInstancesError) {
+      delete chip.dataset.instId;
+      chip.textContent = `实例：${instName} · 当前默认：读取失败（点击重试）`;
+      chip.title = state.glInstancesError;
+    } else if (mr.instanceMissing || !one) {
+      delete chip.dataset.instId;
       chip.textContent = `实例：${instName}（已删除）`;
       chip.title = '这个 GitLab 实例已被删除：评审仍可查看，但不会再用它回写评论';
     } else {
-      chip.textContent = `实例：${instName} · 组合：${presetName}`;
+      chip.textContent = `实例：${gitlabRowLabel(instId)} · 当前默认：${presetName}`;
       chip.title = '点击打开这个实例的配置（地址、令牌、组合、自动评审开关）';
       chip.dataset.instId = instId;
     }
+    chip.textContent += snapshot;
     chip.classList.remove('hidden');
     syncMrInstancePick(mr);
   }
 
-  /**
-   * v2.34.2：让用户说出「这份旧产物属于哪套 GitLab」，然后由服务端校验 + 落盘。
-   *
-   * 为什么用 prompt 而不是自建下拉：这个入口只在「升级前创建 + 多实例」时出现，
-   * 但一出现就必须**绝对可靠**（自建下拉要处理遮罩层级/键盘/移动端/滚动，收益远小于风险）。
-   * 校验不在这里做：服务端会用**该实例的令牌**去查 projectId+iid 是否存在，
-   * 查不到就 400 —— 前端就算选错也给不出「绑到不存在的 MR」这种结果。
-   */
+  // 先展示归属证据，再确认；没有 URL 证据就保持未归属。
   async function pickMrInstance() {
     const mr = state.mr || null;
     if (!mr) { toast('当前没有打开的 MR 评审'); return; }
-    if (!state.glInstancesLoaded) { try { await loadInstances(); } catch (e) { /* 下面按空表兜底并给出可操作提示 */ } }
+    if (!roleAllows('POST /api/gitlab/import')) { toast('只读身份不能认领实例'); return; }
+    const key = state.key;
+    if (!state.glInstancesLoaded) await loadInstances();
+    if (state.key !== key) return;
     const list = (state.glInstances || []).filter(x => x.enabled);
     if (!list.length) {
       toast((state.glInstancesError ? ('读不到实例表：' + state.glInstancesError) : '还没有启用任何 GitLab 实例')
@@ -12123,46 +12561,24 @@
     }
     const cur = String(mr.instanceId || '');
     const lines = list.map((x, i) => `${i + 1}. ${x.name || x.id}（${x.baseUrl || ''}）${x.id === cur ? '  ← 当前' : ''}`).join('\n');
-    // 恰好 1 个启用实例时后端会自动认领，不必打断用户 —— 直接用它
-    const ans = list.length === 1 ? '1' : prompt(
-      '这份评审创建于旧版本，没有记录它属于哪套 GitLab。\n'
-      + '选一个实例，平台会先用它的令牌确认这个 MR 确实存在，再记下归属：\n\n'
-      + lines + '\n\n请输入序号：', '1');
-    if (ans === null) return;    // 用户按了取消
+    const ans = prompt('请选择候选实例；无法辨认请取消，产物将保持未归属。\n原 MR URL：'
+      + (mr.webUrl || '未记录') + '\n\n' + lines + '\n\n请输入序号：', '');
+    if (ans === null || !String(ans).trim()) return;
     const idx = Number(String(ans).trim()) - 1;
-    if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) { toast(`请输入 1~${list.length} 之间的序号`); return; }
+    if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) { toast('请选择有效序号'); return; }
     const target = list[idx];
-    const payload = { key: state.key, instanceId: target.id };
-    const send = (force) => api('/api/gitlab/instances/adopt',
-      force ? Object.assign({}, payload, { force: true }) : payload);
+    const payload = { key, instanceId: target.id };
     try {
-      let r = null;
-      try {
-        r = await send(false);
-      } catch (e) {
-        // 已有归属（用户当初选错了）→ 明确问一句再改绑，绝不静默覆盖
-        if (e && e.code === 'INSTANCE_ALREADY_ADOPTED') {
-          if (!confirm((e.message || '这份产物已经有归属。') + '\n\n仍然改绑到「' + (target.name || target.id) + '」吗？')) return;
-          r = await send(true);
-        } else { throw e; }
-      }
-      // 归属写回本地 state：徽章与之后的 mr 请求（/api/estimate、/api/generate）都读它
-      state.mr = Object.assign({}, state.mr, { instanceId: r.instanceId });
-      if (state.store && state.store.mr) {
-        state.store.mr = Object.assign({}, state.store.mr, { instanceId: r.instanceId });
-      }
-      renderMrInstanceChip();
-      const warn = Array.isArray(r.warnings) && r.warnings.length ? ('（注意：' + r.warnings.join('；') + '）') : '';
-      toast('已认领到「' + (r.instanceName || target.id) + '」' + warn);
-      // 刚才挡住用户的那句 400 现在可以消掉了：清掉错误痕迹并重算一次估价
-      state.estimateError = null;
-      // 认领前如果连 diff 都没拉到（评审条整条是隐藏的），认领后必须**重新打开一次**：
-      // 否则用户选完了还是空白页 —— 那和没修一样
-      if (!state.files.length && state.key) {
-        try { await loadMr(state.key); } catch (e) { toast('已认领，但重新拉取差异失败：' + ((e && e.message) || e)); }
-      }
-      if ($('costMask') && !$('costMask').classList.contains('hidden')) refreshCostEstimate();
-      refreshEstimate();
+      const r = await api('/api/gitlab/instances/adopt', { ...payload, preview: true });
+      const p = r.preview;
+      const message = '实例：' + (target.name || target.id) + ' · ' + target.baseUrl
+        + '\n原 MR URL：' + (p.originalUrl || '未记录') + '\n候选 URL：' + (p.candidateUrl || '未记录')
+        + (r.warnings?.length ? '\n' + r.warnings.join('\n') : '');
+      if (!p.canAdopt) { alert(message + '\n\n无法证明归属，保持未归属。请在明确的实例下重新导入。'); return; }
+      if (state.key !== key || !confirm(message + '\n\n确认属于同一 MR 并认领？')) return;
+      await api('/api/gitlab/instances/adopt', { ...payload, confirmation: p.confirmation });
+      if (state.key === key) await loadMr(key);
+      toast('已确认实例归属');
     } catch (e) { toast('认领失败：' + ((e && e.message) || e)); }
   }
 
@@ -12170,6 +12586,10 @@
     const chip = $('mrInstanceChip');
     if (!chip) return;
     chip.addEventListener('click', () => {
+      if (state.mr?.readOnly && state.mr.instanceLookupError) {
+        loadMr(state.key).catch(e => toast(e.message)); return;
+      }
+      if (state.glInstancesError && !state.mr?.readOnly) { retryGitlabInstances(); return; }
       const id = chip.dataset.instId || '';
       if (!id) { toast('这份评审没有记录所属实例（旧产物或实例已删除）'); return; }
       openGitlab(id);
@@ -12193,8 +12613,8 @@
   async function openGitlab(focusInstanceId) {
     // v2.23：面板独立于「有没有配置」—— 没接入任何实例时也要能打开（空态里新增）
     $('gitlabStatus').textContent = '';
-    $('glProjects').innerHTML = '';
-    $('glMrsWrap').classList.add('hidden');
+    selectGitlabInstance('');
+    const epoch = glBrowseEpoch;
     $('gitlabMsg').textContent = '';
     openModal($('gitlabMask'));
     if (focusInstanceId) state.glInstanceEditing = String(focusInstanceId);
@@ -12202,8 +12622,9 @@
     await loadInstances(true);
     // 组合表要最新：下拉里「哪些是团队组合」直接决定用户能不能配组合
     try { await loadPresets(); } catch (e) { /* silent-ok: 组合读不到时下拉落空态，面板其余部分照常可用 */ }
-    state.glActiveInstanceId = String(focusInstanceId || '')
-      || ((state.glInstances || []).find(x => x.enabled) || {}).id || '';
+    if (epoch !== glBrowseEpoch) return;
+    selectGitlabInstance(String(focusInstanceId || '')
+      || ((state.glInstances || []).find(x => x.enabled) || {}).id || '');
     renderInstancePanel();
     renderMrInstanceChip();
     if (focusInstanceId) {
@@ -12214,69 +12635,132 @@
     if ((state.glInstances || []).some(x => x.enabled)) await searchProjects('');
     renderBacklinkPanel();   // 回链说明（不依赖是否配置了 token，用户可能先想看怎么配）
   }
-  async function searchProjects(text) {
-    const el = $('glProjects');
-    el.innerHTML = '<div class="empty">读取中…</div>';
-    try {
-      const instId = state.glActiveInstanceId || ((state.glInstances || []).find(x => x.enabled) || {}).id || '';
-      const r = await api('/api/gitlab/projects?search=' + encodeURIComponent(text)
-        + (instId ? '&instanceId=' + encodeURIComponent(instId) : ''));
-      el.innerHTML = (r.projects || []).slice(0, 20).map(p =>
-        `<div class="gl-item"><b>${esc(p.name_with_namespace || p.name)}</b>` +
-          `<span class="hint">${esc(p.web_url || '')}</span>` +
-          `<button class="mini primary" data-gl-proj="${p.id}">查看 MR</button></div>`).join('') ||
-        '<div class="empty">没有找到项目</div>';
-      el.querySelectorAll('button[data-gl-proj]').forEach(btn => {
-        btn.addEventListener('click', () => listMRs(btn.dataset.glProj));
-      });
-    } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  // 行绑定实例与地址快照；序号同时隔离 A→B→A 和同实例重复搜索的迟到响应。
+  function selectGitlabInstance(id) {
+    const one = glInstanceById(id);
+    state.glActiveInstanceId = one?.enabled ? id : '';
+    state.glBrowseBaseUrl = one?.enabled ? one.baseUrl : '';
+    glBrowseEpoch++; glProjectRequest++; glMrRequest++;
+    if ($('glBacklinkBody')) $('glBacklinkBody').textContent = '实例已切换，请重新读取回链配置';
+    $('glProjects').innerHTML = '';
+    $('glMrs').innerHTML = '';
+    $('glMrsWrap').classList.add('hidden');
   }
-  $('btnGlSearch').addEventListener('click', () => searchProjects($('glSearch').value.trim()));
-  $('glSearch').addEventListener('keydown', e => { if (e.key === 'Enter') searchProjects($('glSearch').value.trim()); });
+  function gitlabRowCurrent(id, baseUrl, epoch) {
+    const one = glInstanceById(id);
+    return epoch === glBrowseEpoch && state.glActiveInstanceId === id && one?.enabled && one.baseUrl === baseUrl;
+  }
+  function gitlabRowLabel(id) {
+    const one = glInstanceById(id);
+    if (!one) return id;
+    const url = new URL(one.baseUrl);
+    const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    return (one.name || id) + ' · ' + url.hostname + ':' + port;
+  }
+  async function searchProjects(text, manual = false) {
+    const instId = state.glActiveInstanceId;
+    const baseUrl = glInstanceById(instId)?.baseUrl;
+    const epoch = glBrowseEpoch, request = ++glProjectRequest;
+    glMrRequest++;
+    const el = $('glProjects');
+    $('glMrs').innerHTML = '';
+    $('glMrsWrap').classList.add('hidden');
+    if (!gitlabRowCurrent(instId, baseUrl, epoch)) {
+      el.innerHTML = '';
+      if (manual) toast('请先选择已启用的 GitLab 实例');
+      return;
+    }
+    if (manual && !text) toast('未输入项目名，正在列出该实例的项目');
+    el.innerHTML = '<div class="empty">读取中…</div>';
+    const current = () => request === glProjectRequest && gitlabRowCurrent(instId, baseUrl, epoch);
+    try {
+      const r = await api('/api/gitlab/projects?search=' + encodeURIComponent(text) + '&instanceId=' + encodeURIComponent(instId));
+      if (!current() || r.instanceId !== instId) return;
+      el.innerHTML = (r.projects || []).slice(0, 20).map(p =>
+        `<div class="gl-item" data-instance-id="${esc(instId)}"><b>${esc(p.name_with_namespace || p.name)}</b>` +
+        `<span class="hint">${esc(gitlabRowLabel(instId))} · ${esc(p.web_url || '')}</span>` +
+        `<button class="mini primary" data-gl-proj="${p.id}" data-instance-id="${esc(instId)}">查看 MR</button></div>`).join('') || '<div class="empty">没有找到项目</div>';
+      el.querySelectorAll('button[data-gl-proj]').forEach(btn => {
+        btn.addEventListener('click', () => { if (current()) return listMRs(btn.dataset.glProj, btn.dataset.instanceId, baseUrl, epoch); });
+      });
+    } catch (e) { if (current()) el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  }
+  const submitProjectSearch = () => searchProjects($('glSearch').value.trim(), true);
+  $('btnGlSearch').addEventListener('click', submitProjectSearch);
+  $('glSearch').addEventListener('keydown', e => { if (e.key === 'Enter') submitProjectSearch(); });
 
-  async function listMRs(projectId) {
-    // v2.23：多实例下必须指明「看哪套 GitLab 的 MR」（后端不猜实例）
-    const _mrInstId = state.glActiveInstanceId || ((state.glInstances || []).find(x => x.enabled) || {}).id || '';
+  async function listMRs(projectId, instId, baseUrl, epoch) {
+    if (!gitlabRowCurrent(instId, baseUrl, epoch)) return;
+    const request = ++glMrRequest;
+    const current = () => request === glMrRequest && gitlabRowCurrent(instId, baseUrl, epoch);
     const el = $('glMrs');
     el.innerHTML = '<div class="empty">读取中…</div>';
     $('glMrsWrap').classList.remove('hidden');
     try {
-      const r = await api('/api/gitlab/mrs?projectId=' + encodeURIComponent(projectId)
-        + (_mrInstId ? '&instanceId=' + encodeURIComponent(_mrInstId) : ''));
-      $('glMrsTitle').textContent = `打开的 Merge Request（${(r.mrs || []).length}）`;
+      const r = await api('/api/gitlab/mrs?projectId=' + encodeURIComponent(projectId) + '&instanceId=' + encodeURIComponent(instId));
+      if (!current() || r.instanceId !== instId) return;
+      $('glMrsTitle').textContent = gitlabRowLabel(instId) + ` · 打开的 Merge Request（${(r.mrs || []).length}）`;
       el.innerHTML = (r.mrs || []).map(m =>
-        `<div class="gl-item">` +
-          `<div><b>!${m.iid} ${esc(m.title)}</b>` +
-            `<span class="hint">${esc(m.author ? m.author.username : '')} · ${esc(m.source_branch)} → ${esc(m.target_branch)} · 更新于 ${fmtTime(m.updated_at)}</span></div>` +
-          `<button class="mini primary" data-gl-import="${m.project_id}" data-iid="${m.iid}">导入评审</button>` +
-        '</div>').join('') || '<div class="empty">该分支没有打开的 MR</div>';
+        `<div class="gl-item" data-instance-id="${esc(instId)}"><div><b>!${m.iid} ${esc(m.title)}</b>` +
+        `<span class="hint">${esc(gitlabRowLabel(instId))} · ${esc(m.source_branch)} → ${esc(m.target_branch)}</span></div>` +
+        `<button class="mini primary" data-gl-import="${projectId}" data-iid="${m.iid}" data-instance-id="${esc(instId)}">导入评审</button></div>`).join('') || '<div class="empty">该分支没有打开的 MR</div>';
       el.querySelectorAll('button[data-gl-import]').forEach(btn => {
         btn.addEventListener('click', async () => {
+          if (!current()) return;
+          const rowId = btn.dataset.instanceId;
+          if (!confirm('导入实例：' + gitlabRowLabel(rowId) + '\n地址：' + baseUrl + '\nMR：' + projectId + '!' + btn.dataset.iid + '\n后续差异与回写使用此实例。')) return;
           btn.disabled = true;
           try {
-            const r = await api('/api/gitlab/import', {
-              projectId: btn.dataset.glImport, iid: btn.dataset.iid,
-              ...(_mrInstId ? { instanceId: _mrInstId } : {})
-            });
+            const imported = await api('/api/gitlab/import', { projectId: btn.dataset.glImport, iid: btn.dataset.iid,
+              instanceId: rowId, instanceBaseUrl: baseUrl });
+            if (!current()) return;
             closeModal($('gitlabMask'));
-            await loadMr(r.key);
-          } catch (e) { $('gitlabMsg').textContent = e.message; btn.disabled = false; }
+            await loadMr(imported.key, current, rowId);
+          } catch (e) { if (current()) { $('gitlabMsg').textContent = e.message; btn.disabled = false; } }
         });
       });
-    } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+    } catch (e) { if (current()) el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
   }
 
   // 回写 MR 评论
-  $('btnGitlabPush').addEventListener('click', async () => {
+  function publicationText(r) {
+    if (r.unavailable) return '回写状态读取失败，请刷新后重试';
+    if (r.skipped) return r.reason;
+    const part = p => !p ? '未记录' : p.ok ? (p.reused ? '上次已成功' : '已同步') : '失败（' + (p.error || p.reason || '请重试') + '）';
+    return '讨论区：' + part(r.comment) + ' · 描述：' + part(r.desc);
+  }
+  function renderPublication() {
+    const r = state.mr?.publication;
+    $('mrPublicationState').textContent = r ? publicationText(r) : '';
+    $('btnGitlabRetry').classList.toggle('hidden', !(r?.publication === 'pending' && roleAllows('POST /api/gitlab/push')));
+  }
+  async function pushReview(retry) {
     if (!state.mr || !state.key) return;
-    const scope = prompt('回写范围：\n1 = 只回写已采纳的发现\n2 = 回写全部待处置（草稿）发现\n3 = 回写全部发现\n（AI 发现仅辅助判断，回写后由人在 MR 上继续讨论）', '1');
-    if (!scope) return;
-    const scopeVal = scope === '2' ? 'open' : (scope === '3' ? 'all' : 'adopted');
-    try {
-      const r = await api('/api/gitlab/push', { key: state.key, scope: scopeVal });
-      toast(`已回写 ${r.pushed + 1} 条评论到 MR !${state.mr.iid}`);
-    } catch (e) { toast(e.message); }
-  });
+    const pushKey = state.key, pushMr = { ...state.mr };
+    const body = { key: pushKey, instanceId: pushMr.instanceId };
+    const target = '回写实例：' + gitlabRowLabel(pushMr.instanceId) + '\nMR：' + (pushMr.webUrl || pushMr.iid);
+    if (retry) {
+      if (!pushMr.publication?.digest || !confirm(target + '\n只重试上次失败的回写？')) return;
+      body.retryPublication = pushMr.publication.digest;
+    } else {
+      const scope = prompt(target + '\n回写范围：\n1 = 只回写已采纳的发现\n2 = 回写全部待处置（草稿）发现\n3 = 回写全部发现', '1');
+      if (!scope) return;
+      body.scope = scope === '2' ? 'open' : scope === '3' ? 'all' : 'adopted';
+    }
+    let result;
+    try { result = await api('/api/gitlab/push', body); }
+    catch (e) {
+      if (!e.data?.publication) { toast(e.data?.reason || e.message); return; }
+      result = e.data;
+    }
+    if (state.key === pushKey && state.mr?.instanceId === pushMr.instanceId && result.publication) {
+      state.mr.publication = result;
+      renderPublication();
+    }
+    toast(publicationText(result) + (Number.isInteger(result.commentCount) ? ' · 本次写入 ' + result.commentCount + ' 条评论' : ''));
+  }
+  $('btnGitlabPush').addEventListener('click', () => pushReview(false));
+  $('btnGitlabRetry').addEventListener('click', () => pushReview(true));
 
   // =========================================================================
   // v2.18：评审组合 —— 三处入口与事件线
@@ -13782,6 +14266,7 @@
 
   // ---------- 生成（POST /api/journey/generate） ----------
   async function jrGenerate(opts) {
+    const generation = reviewGeneration;
     const o = opts || {};
     if (!state.key) { toast('先加载差异，再生成走读旅程'); return; }
     if (!roleAllows('POST /api/journey/generate')) { toast('需要开发者权限才能生成走读旅程'); return; }
@@ -13806,6 +14291,7 @@
     if (jrKbPlan) body.kbBranchPlan = jrKbPlan;
     try {
       const r = await api('/api/journey/generate', body);
+      if (generation !== reviewGeneration) return;
       // v2.15.4：这份评审已有任务在跑 → 让用户决定
       // v2.15.9：跑的是**别的**任务（比如正在生成说明）时，默认「排队等它跑完再生成旅程」——
       // 用户点的是「重新生成旅程」，不该因此把正在跑的说明停掉；真想立刻换，第二按钮仍可停掉。
@@ -13814,7 +14300,7 @@
         openBusyModal(r.activeJob, {
           replace: () => jrGenerate(Object.assign({}, opts, { replaceActive: true })),
           queue: other ? () => {
-            jrSetQueue(r.activeJob.type);
+            jrSetQueue(r.activeJob.type, o.stage);
             toast('已排队：' + (JOB_TYPE_LABEL[r.activeJob.type] || '当前任务') + '跑完后会自动生成走读旅程（可在抽屉里取消）');
           } : null,
           queueLabel: '等它跑完，再自动生成旅程'
@@ -13848,6 +14334,7 @@
         openModal($('jrCostMask'));
         return;
       }
+      if (r?.noTask) { jrKbPlan = null; toast(r.message); return; }
       if (r && r.jobId) {
         // 覆盖成功后服务端会清掉 manual（GET 里 journey.manual 变 undefined）：这里先摘标记，别等下一次拉取
         if (body.overwriteManual && jr.manual) { jr.manual = false; jrRenderHeader(); }
@@ -14002,6 +14489,7 @@
     // 服务端把该 MR 的源码拉到本地检出再走原有旅程流程，key 仍用这份 MR 产物的 key。
     // 之前三个入口统一 !state.mr 是「服务端没有 mr 分支、点了必吃 400」的临时禁用，现已不成立。
     setActionAvail('btnJourney', hasKey, 'POST /api/journey/generate');
+    setActionAvail('jrMissing', hasKey, 'POST /api/journey/generate');
     setActionAvail('jrRegen', hasKey, 'POST /api/journey/generate');
     const emptyGen = $('jrEmptyGen');
     if (emptyGen) setActionAvail('jrEmptyGen', hasKey, 'POST /api/journey/generate');
@@ -14038,6 +14526,7 @@
       jrSavePos();
       toast('已切到概览：每个点 = 一处改动，点一下跳过去');
     });
+    $('jrMissing').addEventListener('click', () => jrGenerate({ stage: 'missing' }));
     $('jrRegen').addEventListener('click', () => jrGenerate({}));
     $('jrBody').addEventListener('scroll', () => {
       if (Date.now() < jr.restoringUntil) return;   // 恢复位置的中间帧不记
@@ -14156,7 +14645,7 @@
       closeModal($('jrOverMask'));
       const body = jrOverflowBody || {};
       jrOverflowBody = null;
-      jrGenerate({ overwriteManual: true, force: true, confirmCost: !!body.confirmCost });
+      jrGenerate({ ...body, overwriteManual: true, force: true });
     });
     $('jrOverNo').addEventListener('click', () => {
       closeModal($('jrOverMask'));
@@ -14166,8 +14655,9 @@
     });
     $('jrCostYes').addEventListener('click', () => {
       closeModal($('jrCostMask'));
+      const body = jrCostBody || {};
       jrCostBody = null;
-      jrGenerate({ confirmCost: true, force: true });
+      jrGenerate({ ...body, confirmCost: true, force: true });
     });
     $('jrCostNo').addEventListener('click', () => {
       closeModal($('jrCostMask'));

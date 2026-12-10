@@ -3,6 +3,7 @@
 // 机械复述、空话套话、指代不明、术语未解释、漏掉为什么/影响/风险、缺少可核对的事实。
 // 输出结构化意见（issues/questions/改写建议），供人工决定是否追问或重写。
 'use strict';
+const { enqueueFollowUp } = require('../queue/inqueue');
 const { extractJson } = require('./detector');
 const { mergeSave } = require('./explainer');
 
@@ -183,7 +184,8 @@ function createCritic(deps) {
     // 只自动跑一轮：多轮留给用户手动（避免成本失控与半夜长跑）。
     if (payload.autoFix && !job.error && !ctx.isCanceled() && weak > 0) {
       try {
-        queue.enqueue('criticfix', { key, useAgent, rounds: 1, autoChain: true, sessionReuse },
+        enqueueFollowUp(queue, job, 'criticfix', { key, useAgent, rounds: 1, autoChain: true, sessionReuse,
+          ...(hunkIds?.length ? { hunkIds: todo.filter(id => results[id]?.verdict === 'weak') } : {}) },
           `按审稿意见重写 ${weak} 处说明`);
         ctx.report(`已入队「按审稿意见重写」：${weak} 处（改完自动复审，只有分数提高才写回）`);
       } catch (e) {

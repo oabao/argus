@@ -92,6 +92,8 @@ const kb = createKb(artifacts);
 // v2.15.28：后台运行日志（模型/agent/API 请求与响应）。默认关闭，设置里开启；
 // 只保留最近 N 天（默认 1 天），落盘前统一打码，路径 data/logs/run-YYYY-MM-DD.jsonl。
 const { createRunLog } = require('./src/core/runlog');
+const { createAdoptionPreview } = require('./src/gitlab/ownership');
+const { sensitivePath, apiLogEntry } = require('./src/core/logprivacy');
 const runlog = createRunLog({ dataDir: DATA_DIR, llm });
 require('./src/engine/llm').setRunLog(runlog);   // 模型调用也进运行日志（llm 模块级注入点）
 // v2.20（T06）：全局并发闸门（第 3 层，唯一硬边界）。
@@ -211,80 +213,13 @@ const mcp = createMcpServer({ trigger, appVersion: (() => {
   catch (e) { return '2.15.53'; }
 })() });
 
-const api = createApi({ artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab: gateway, instances, archive, auth, meta, site, bench, critic, runlog, trigger, presets,
+const api = createApi({ adoptionPreview: createAdoptionPreview(keyMaterial?.key),
+  artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab: gateway, instances, archive, auth, meta, site, bench, critic, runlog, trigger, presets,
   // v2.20（T06）：闸门实例注入 —— /api/version 与 /api/history 只读它们的数字（不给 endpoint/key）
   gates: { llm: llmGate, agent: agentGate } });
 
-// ---------- v2.20（回链）：webhook 触发的评审跑完后，把 GitLab 那条评论更新成结论 ----------
-// 为什么在这里包 handler：队列只会「跑 handler」，没有完成事件；装配层最清楚哪些类型属于一次 MR 评审。
-// v2.22.2：等这个 key 上**所有**任务都跑完（含 generate 派生出的 critic / criticfix / journey），
-// 再补写一次 MR 结论。为什么要单独一次：派生任务不是 MR_TYPES，pending 计数看不到它们，
-// 结果「说明完成」那一刻写下的结论里，检查还显示进行中，而之后没人再改它。
-// 做成轮询而不是订阅：派生任务是在 handler 内部 enqueue 的，订阅不到；轮询按 key 查队列最稳。
-async function settleMrNoteWhenIdle(key) {
-  if (!queue || typeof queue.listByKey !== 'function') return;
-  const IDLE_WAIT_MS = 15 * 60 * 1000;   // 上限：绝不无限等（派生任务卡死也不能挂住收尾）
-  const STEP_MS = 3000;
-  const started = Date.now();
-  let idleRounds = 0;
-  while (Date.now() - started < IDLE_WAIT_MS) {
-    let rows = [];
-    try { rows = await queue.listByKey(key) || []; } catch (e) { return; }
-    const busy = rows.filter(j => j && (j.status === 'running' || j.status === 'queued'));
-    if (!busy.length) {
-      // 连续两轮都空闲才算稳定：派生任务可能是「前一个刚 done、下一个还没 enqueue」的瞬间
-      idleRounds++;
-      if (idleRounds >= 2) break;
-    } else {
-      idleRounds = 0;
-    }
-    await new Promise(r => setTimeout(r, STEP_MS));
-  }
-  try { await api.webhookReviewDone({ key, ok: true }); } catch (e) { /* silent-ok: 回链补写失败不影响评审 */ }
-}
-
-// 包在 handler 外层（而不是改 explainer/detector 内部）对既有链路零影响：它们拿到的 job/ctx 一模一样。
-// 同一个 MR 会入队 generate + findings 两条，只在最后一条跑完时更新一次（两条都跑完才算「评审完成」）。
-(function wireBacklinkOnJobDone() {
-  const MR_TYPES = ['generate', 'findings'];
-  const pending = new Map();      // key -> 还在跑的 MR 任务数
-  const failed = new Map();       // key -> 首个失败原因
-  // 队列实现必须暴露 handlers（InProcessQueue / RedisQueue 都继承它）；没有就安静跳过，
-  // 不能因为「拿不到已注册的 handler」让服务起不来。
-  const registry = queue && queue.handlers;
-  if (!registry || typeof registry.get !== 'function') return;
-  for (const type of MR_TYPES) {
-    const inner = registry.get(type);
-    if (typeof inner !== 'function') continue;
-    queue.on(type, async (job, ctx) => {
-      const key = String((job && job.payload && job.payload.key) || '');
-      const isMr = !!(job && job.payload && job.payload.mr);
-      if (!isMr || !/^[0-9a-f]{16}$/.test(key)) return inner(job, ctx);
-      pending.set(key, (pending.get(key) || 0) + 1);
-      try {
-        return await inner(job, ctx);
-      } catch (e) {
-        if (!failed.has(key)) failed.set(key, (e && e.message) || String(e));
-        throw e;
-      } finally {
-        const left = (pending.get(key) || 1) - 1;
-        if (left > 0) { pending.set(key, left); return; }
-        pending.delete(key);
-        const reason = failed.get(key);
-        failed.delete(key);
-        // 收尾失败绝不影响任务本身（任务已经跑完了）
-        try {
-          await api.webhookReviewDone({ key, jobId: job.id, ok: !reason, reason });
-        } catch (e) { /* silent-ok: 回链更新失败只影响 GitLab 侧的评论，不影响评审产物 */ }
-        // v2.22.2：说明任务跑完会**再拉起**审稿（critic→criticfix）与走读旅程（journey）——
-        // 那几条都不是 MR_TYPES，计数里看不见，于是上面那次「结论」写的时候它们还在排队：
-        // 评论会永远停在「AI 检查：进行中」（实测：5 个任务全 done，评论仍显示进行中）。
-        // 这里在队列真正空下来后再补写一次，保证 GitLab 上的状态与平台一致。
-        try { await settleMrNoteWhenIdle(key); } catch (e) { /* silent-ok: 同上 */ }
-      }
-    });
-  }
-})();
+// 队列提交终态后通知。发布在评审处理器及并发槽之外运行。
+queue.onTerminal = job => api.settleReviewRound(job);
 
 // ---------- 静态资源 ----------
 const MIME = {
@@ -326,7 +261,7 @@ const PUBLIC_APIS = new Set([
 // 用户原话：「通过 gitlab 深链点进平台的，只能看当前项目的，不能更改，必须要登陆后才可以重新触发」。
 // 口径只有一条硬约束：**这里列的全是只读**（不落盘、不调模型、不写 GitLab）。
 //   · /api/gitlab/open 是 POST 只是为了带 body，语义是「打开这一份产物」——
-//     但它内部会 saveStore（更新 stale/stats），所以只允许访客用，且下面有额外限制：只能开 MR 产物。
+//     viewer/访客仅阅读缓存，不认领实例、不落盘；只能开 MR 产物。
 //   · 其它写接口一律不放行（401），与「登录后才能操作」对齐。
 const GUEST_READ_APIS = new Set([
   'POST /api/gitlab/open',
@@ -359,11 +294,15 @@ function authGate(req, pathname) {
   if ((PUBLIC_APIS.has(pathname) && (pathname !== '/api/site/init' || siteInitOpen)) || !pathname.startsWith('/api/')) {
     return { ok: true, user: null };
   }
-  const user = auth.userOf(req);
+  const user = auth.userOf(req, { readOnly: req.method === 'GET' || pathname === '/api/gitlab/open' ||
+    pathname === '/api/files' || pathname === '/api/gitlab/instances/adopt' });
   // v2.20.4：未登录 + 只读白名单 → 放行，但**明确标成访客**（下游据此只给 MR 产物、不给写）。
   // 不标成 viewer：viewer 在权限矩阵里是能读全站仓库的，访客只能读他手上那一条深链。
   if (!user && isGuestReadAllowed(req.method, pathname)) {
     return { ok: true, user: null, guest: true };
+  }
+  if (!user && req.method === 'POST' && pathname === '/api/gitlab/instances/adopt') {
+    return { ok: false, code: 403, error: '认领实例需要 developer 权限', needLogin: true };
   }
   if (!user) return { ok: false, code: 401, error: '未登录', needLogin: true };
   const perm = routePerm(req.method, pathname);
@@ -392,25 +331,24 @@ async function handle(req, res) {
   const u = new URL(req.url, 'http://localhost');
   // v2.15.28：一条 API 请求 = 一条运行日志（方法 / 路径 / 状态 / 耗时 / 请求体 / 响应体摘要）。
   // 只记 /api/*，且不记日志接口自身（否则打开日志页就把自己刷满）。
+  req._runlogSensitive = res._runlogSensitive = sensitivePath(u.pathname);
   const logThis = u.pathname.startsWith('/api/') && !u.pathname.startsWith('/api/logs');
   if (logThis) {
     const t0 = Date.now();
     res.on('finish', () => {
       try {
-        const r = res._runlogRes || {};
-        const resBody = r.body == null ? '' : (typeof r.body === 'string' ? r.body : JSON.stringify(r.body));
-        runlog.write({
-          kind: 'api', level: res.statusCode >= 500 ? 'error' : (res.statusCode >= 400 ? 'warn' : 'info'),
-          method: req.method, path: u.pathname, status: res.statusCode, ms: Date.now() - t0,
-          actor: req._runlogUser || '', req: req._runlogBody, res: resBody
-        });
-      } catch (e) { /* 日志失败绝不影响请求 */ }
+        if (req._readOnlyRequest) return;
+        runlog.write(apiLogEntry(req, res, u.pathname, Date.now() - t0));
+      } catch (e) { /* silent-ok: 日志失败绝不影响请求 */ }
     });
   }
   try {
     if (u.pathname.startsWith('/api/')) {
       const gate = authGate(req, u.pathname);
       if (gate.ok && gate.user) req._runlogUser = gate.user.username || '';
+      const reading = req.method === 'GET' || u.pathname === '/api/gitlab/open' || u.pathname === '/api/files';
+      req._readOnlyRequest = !!gate.guest || ((!gate.user || gate.user.role === 'viewer') && reading)
+        || (!gate.ok && u.pathname === '/api/gitlab/instances/adopt');
       if (!gate.ok) return api.json(res, gate.code, { error: gate.error, needLogin: !!gate.needLogin });
       const body = req.method === 'POST' ? await api.readBody(req) : {};
       // v2.20.4：访客标记透传给接口层（只读访问者：只能开 MR 产物、不能写）
@@ -432,8 +370,9 @@ async function handle(req, res) {
     // v2.34.3：响应头已发出（或响应已结束 / 连接已销毁）时，绝不再写第二次响应。
     // 二次 writeHead 会抛 ERR_HTTP_HEADERS_SENT，而它发生在 catch 块内部 —— 正是
     // 「一个请求失败 → 整个平台退出」那次事故的直接原因。此时只记日志并放弃兜底写响应。
+    const errorSummary = req._runlogSensitive ? '敏感接口请求失败' : runlog.redact((e && e.message) || String(e));
     if (res.headersSent || res.writableEnded || res.destroyed || (res.socket && res.socket.destroyed)) {
-      console.error('[api] 未处理异常（响应已发出，放弃兜底写响应）：' + ((e && e.message) || String(e)));
+      console.error('[api] 未处理异常（响应已发出，放弃兜底写响应）：' + errorSummary);
       return;
     }
     // v2.6.33（加固 8）：客户端输入类错误（readBody 抛出）按其携带的状态码返回
@@ -445,7 +384,7 @@ async function handle(req, res) {
       if (e.status === 413) res.on('finish', () => { try { req.destroy(); } catch (_) { /* 忽略 */ } });
       return;
     }
-    console.error('[api] 未处理异常：' + ((e && e.message) || String(e)));
+    console.error('[api] 未处理异常：' + errorSummary);
     return api.json(res, 500, { error: '服务器内部错误' });
   }
 }
@@ -454,14 +393,14 @@ const server = http.createServer((req, res) => {
   handle(req, res).catch(e => {
     // 最后一道、作用域最小的兜底：只处理「本请求」的 handle 拒绝，不注册任何全局监听。
     // 必须留日志（绝不静默），且响应头已发出时不再二次写响应。
-    const msg = (e && e.message) || String(e);
+    const msg = req._runlogSensitive ? '敏感接口请求失败' : runlog.redact((e && e.message) || String(e));
     if (res.headersSent || res.writableEnded || res.destroyed || (res.socket && res.socket.destroyed)) {
       console.error('[api] 请求处理拒绝（响应已发出，放弃兜底写响应）：' + msg);
       return;
     }
     console.error('[api] 请求处理拒绝（catch 之外）：' + msg);
     try { api.json(res, 500, { error: '服务器内部错误' }); }
-    catch (e2) { console.error('[api] 兜底写 500 也失败：' + ((e2 && e2.message) || String(e2))); }
+    catch (e2) { console.error('[api] 兜底写 500 也失败：' + (req._runlogSensitive ? '敏感接口响应失败' : runlog.redact((e2 && e2.message) || String(e2)))); }
   });
 });
 
@@ -501,6 +440,7 @@ if (process.env.CRV_NO_LISTEN === '1') {
       (HOST === '0.0.0.0' ? '（已监听 0.0.0.0，局域网可访问）' : ''));
     console.log('零依赖个人模式 · 产物存储：' + ((config.storage && config.storage.artifacts) || 'local') +
       '（' + path.join(DATA_DIR, 'reviews') + '，格式兼容 v1）');
+    api.recoverReviewRounds().catch(e => console.error('[gitlab] 恢复评审收尾失败：' + e.message));
     if (resumed) console.log(`已恢复 ${resumed} 个未完成任务（断点续跑）`);
     if (auth.enabled) {
       if (auth.needsSetup()) console.log('登录已开启（默认）：首次打开页面请「创建所有者账号」，第一个注册的账号即为所有者');

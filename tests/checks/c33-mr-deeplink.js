@@ -17,6 +17,7 @@ const { ROOT, createRunner, makeRepo } = H;
 const APP = path.join(ROOT, 'app');
 
 const { createApi } = require(path.join(APP, 'src/http/api'));
+const { parseWebhookParams } = require(path.join(APP, 'src/gitlab/webhookParams'));
 const { createArtifactStore } = require(path.join(APP, 'src/storage/artifactStore'));
 const { createLlm } = require(path.join(APP, 'src/engine/llm'));
 const { parseUnifiedDiff, decorateHunks, fingerprintOf } = require(path.join(APP, 'src/core/diffparse'));
@@ -99,6 +100,8 @@ function fakeGitlab(opts = {}) {
     _state: state,
     _postCount: 0,
     configured: () => true, baseUrl: 'http://mock',
+    getMR: async () => ({ description: state.description || '' }),
+    updateMRDescription: async (pid, iid, description) => { state.description = description; return { description }; },
     getMRDiff: async () => ({
       mr: { projectId: '7', iid: '3', title: 'Add drop', sourceBranch: 'feature', targetBranch: 'main', sourceProjectId: '7', targetProjectId: '7', webUrl: 'http://mock/g/p/-/merge_requests/3' },
       diffText: DIFF_TEXT
@@ -107,8 +110,9 @@ function fakeGitlab(opts = {}) {
     getProject: async () => ({ id: '7', httpUrlToRepo: opts.repoDir || '', sshUrlToRepo: '', defaultBranch: 'main', pathWithNamespace: 'g/p' }),
     postMRNote: async (projectId, iid, body) => { const id = 101 + (state._postCount = (state._postCount || 0) + 1) - 1; notes.push({ api: 'post', projectId, iid, noteId: id, body }); return { id }; },
     editMRNote: async (projectId, iid, noteId, body) => { notes.push({ api: 'edit', projectId, iid, noteId, body }); return { id: noteId }; },
-    verifyWebhook: () => ({
+    verifyWebhook: (req) => ({
       ok: true,
+      params: parseWebhookParams(new URL(req.url, 'http://x').search),
       event: { action: state.action, projectId: '7', iid: '3', lastCommit: state.lastCommit, title: 'Add drop', sourceBranch: 'feature', targetBranch: 'main' }
     }),
     idempotencyKey: (ev) => `mr-${ev.projectId}-${ev.iid}-${ev.lastCommit || 'na'}`
@@ -307,7 +311,7 @@ const F = [
         agent: agentInst,
         config: { gitlab: { publicBaseUrl: 'http://10.0.0.9:8799', autoReview: { preset: 'ps_ab12cd34' } } } });
       const call = callOf(built.api);
-      const r = await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+      const r = await call('POST', '/api/webhook/gitlab?flowchart=1', { object_kind: 'merge_request' });
       const jobs = built.jobs;
       const fjob = jobs.find(j => j.type === 'findings');
       const gjob = jobs.find(j => j.type === 'generate');
@@ -317,6 +321,9 @@ const F = [
       await R.checkAsync('A11a 说明任务也用了组合里的工具（不是回到主模型单跑）',
         !!gjob && !!(gjob.payload.tools && Array.isArray(gjob.payload.tools.explain) && gjob.payload.tools.explain.length >= 2),
         'tools=' + JSON.stringify(gjob && gjob.payload.tools));
+      await R.checkAsync('A11c webhook 的流程图请求随本实例组合进入说明任务',
+        gjob && gjob.payload.flowchart === true && gjob.payload.viaAgent === false &&
+        gjob.payload.tools.explain.includes('a_bbbb2222'));
       // 组合身份只记在 runConfig 快照里（payload 不带 preset —— 那是 v2.18 的既定形状，别在这里改）
       await R.checkAsync('A11b 这次 webhook 评审在任务记录里可追溯到所用组合（不是无声回落）',
         r.status === 200 && !!fjob && typeof fjob.payload.key === 'string',

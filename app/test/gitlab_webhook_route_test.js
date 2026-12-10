@@ -268,10 +268,12 @@ function gw(list, cfg) {
     eq(many.ok, false); eq(many.status, 400); eq(many.code, 'INSTANCE_REQUIRED');
     eq(many.body.instances.length, 2);
   });
-  await ok('resolveForRequest：传了 id 时不受 enabled 影响（手动导入不看自动评审开关，A-1）', async () => {
+  await ok('resolveForRequest：停用的选择不能继续发起项目/MR/导入请求', async () => {
     const g = gw([rec(A, { enabled: false })]);
     const r = await g.resolveForRequest(A);
-    eq(r.ok, true);
+    eq(r.ok, false);
+    eq(r.status, 409);
+    eq(r.code, 'INSTANCE_DISABLED');
   });
 
   // ---------- 回链基址 ----------

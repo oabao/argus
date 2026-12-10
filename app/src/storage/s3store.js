@@ -146,15 +146,16 @@ class S3ArtifactStore {
   async deleteReview(key) {
     await this.client.del(this._k('reviews/' + key + '.json'));
   }
-  async listReviews() {
+  async listReviews(options) {
     const out = [];
     const prefix = this._k('reviews/');
     for (const k of await this.client.listKeys(prefix)) {
       const key = k.slice(prefix.length).replace(/\.json$/, '');
+      if (options?.currentOnly && !/^[0-9a-f]{16}$/.test(key)) continue;
       try {
         const { body } = await this.client.get(k);
         const s = JSON.parse(body.toString('utf8'));
-        if (s && s.base && s.target) out.push({ key, store: s });
+        if (s && ((s.base && s.target) || (options?.includeIncompleteMr && s.mr))) out.push({ key, store: s });
       } catch (e) { /* 跳过坏对象 */ }
     }
     return out;

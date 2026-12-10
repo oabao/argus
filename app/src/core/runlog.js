@@ -17,6 +17,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { sensitiveKey } = require('./logprivacy');
 
 const RING_MAX = 400;             // 内存里保留最近多少条，供 /api/logs/tail 秒回
 const DEFAULT_RETENTION = 1;      // 天
@@ -71,11 +72,17 @@ function createRunLog(deps) {
   }
   function redact(v) {
     let s = String(v == null ? '' : v);
+    if (/^\s*[\[{]/.test(s)) {
+      try { return JSON.stringify(sanitize(JSON.parse(s))); }
+      catch (e) { /* silent-ok: 非 JSON 日志按下方文本规则继续脱敏 */ }
+    }
     for (const sec of secrets()) s = s.split(sec).join('***');
     return s
       .replace(/sk-[A-Za-z0-9_\-]{6,}/g, 'sk-***')
       .replace(/(Bearer\s+)[A-Za-z0-9._-]{6,}/gi, '$1***')
-      .replace(/("?(?:api[_-]?key|apiKey|accessKey|secretKey|token|password)"?\s*[:=]\s*)"[^"]*"/gi, '$1"***"');
+      .replace(/((?:authorization|proxy-authorization|cookie|set-cookie)\s*[:=]\s*)[^\r\n]*/gi, '$1***')
+      .replace(/\b((?:[\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|access[_-]?key)[\w-]*)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;&}]+)/gi, '$1***')
+      .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1***@');
   }
   function clip(v, max) {
     const s = redact(v);
@@ -117,7 +124,7 @@ function createRunLog(deps) {
     return removed;
   }
 
-  // 落盘前统一「消毒」：所有字符串字段打码 + 截断（递归，最多 4 层）。
+  // 落盘前统一脱敏：敏感字段整体屏蔽，字符串打码与截断；过深内容省略。
   // 放在 write 里而不是各调用点，是为了「不管谁传了什么都不会把 Key 写进日志」——
   // 日志是要给人看、还可能被截图贴出去的，这一层不能依赖调用方自觉。
   function sanitize(v, depth) {
@@ -125,14 +132,14 @@ function createRunLog(deps) {
     if (v == null) return v;
     if (typeof v === 'string') return clip(v);
     if (typeof v === 'number' || typeof v === 'boolean') return v;
-    if (d >= 4) return clip(JSON.stringify(v));
+    if (d >= 12) return '[嵌套内容已省略]';
     if (Array.isArray(v)) return v.slice(0, 50).map(x => sanitize(x, d + 1));
     if (typeof v === 'object') {
       const out = {};
       let n = 0;
       for (const [k, val] of Object.entries(v)) {
         if (++n > 60) { out['…'] = '字段过多已截断'; break; }
-        out[k] = sanitize(val, d + 1);
+        out[k] = sensitiveKey(k) ? '***' : sanitize(val, d + 1);
       }
       return out;
     }

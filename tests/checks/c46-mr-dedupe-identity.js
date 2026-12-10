@@ -106,8 +106,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
         /mrIdentity/.test(gen), 'generate 侧调用：' + gen);
       await R.checkAsync('Q-04f 检查侧去重也传了 MR 身份',
         /mrIdentityF/.test(fnd), 'findings 侧调用：' + fnd);
-      await R.checkAsync('Q-04g MR 场景重复触发时取消旧的（不是直接返回 activeJob）',
-        /!body\.replaceActive && !mr/.test(trg), '找不到「MR 场景取消旧的」分支');
+      const handoff = trg.match(/async function prepareReviewRun\([^)]*\) \{([\s\S]*?)\n  \}/)?.[1] || '';
+      await R.checkAsync('Q-04g 说明与检查的 MR 全量重复触发都等待旧任务退出，补缺失先由用户决定',
+        /prepareReviewRun\(body, busyG, mr,/.test(trg) && /prepareReviewRun\(body, busyF, mr,/.test(trg) &&
+        /const replace = busy && \(body\.replaceActive \|\| \(mr && !body\.missingOnly\)\)/.test(handoff) &&
+        /if \(busy && !replace\) return .*activeJob: busy/.test(handoff) &&
+        /if \(replace && !await cancelAndWait\(busy\.id,/.test(handoff),
+        'MR 全量重复触发必须进入取消并等待分支，说明和检查均须经过该判断');
     }
   } catch (e) {
     await R.checkAsync('用例未抛异常', false, (e && e.message) || String(e));
