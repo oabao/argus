@@ -1,0 +1,591 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" href="data:,">
+  <title>代码走读评级 · 智鉴 Argus 静态演示</title>
+  <script>
+    // 与平台共用同源主题偏好。演示只读取这一项，所有交互均在当前页面内完成。
+    const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+    function followPlatformTheme() {
+      let saved;
+      try { saved = localStorage.getItem('crv_theme'); } catch { /* 本地文件也可按系统配色打开 */ }
+      document.documentElement.dataset.theme = ['light', 'dark'].includes(saved)
+        ? saved : (systemTheme.matches ? 'dark' : 'light');
+    }
+    followPlatformTheme();
+    systemTheme.addEventListener('change', followPlatformTheme);
+    window.addEventListener('storage', followPlatformTheme);
+  </script>
+  <style>
+    /* 使用平台 styles.css 同名色板；内联以便只携带本文件即可阅读。 */
+    :root {
+      color-scheme: light;
+      --bg:#f8f9fa; --panel:#fff; --panel-2:#fbfbf9; --border:#e5e3dc; --border-2:#d4d0c8;
+      --text:#212529; --muted:#5f5e5a; --primary:#3b5bdb; --primary-soft:#edf2ff;
+      --ok-text:#08744d; --ok-soft:#e6fcf5; --warn:#93400f; --warn-soft:#fdeee5;
+      --bad:#c92a2a; --bad-soft:#fcebeb; --code-bg:#f6f8fa; --on-primary:#fff;
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg:#1b1d22; --panel:#24262c; --panel-2:#202228; --border:#363941; --border-2:#45484f;
+      --text:#e9ecef; --muted:#a8abb0; --primary:#91a0ff; --primary-soft:#2a2f45;
+      --ok-text:#96e0c3; --ok-soft:#1a2e28; --warn:#ffb080; --warn-soft:#3a2a20;
+      --bad:#ff8787; --bad-soft:#3a2325; --code-bg:#16181d; --on-primary:#10131c;
+    }
+    * { box-sizing:border-box }
+    body { margin:0; font:14px/1.6 -apple-system,"PingFang SC","Segoe UI","Microsoft YaHei",sans-serif; color:var(--text); background:var(--bg) }
+    button, select { font:inherit; color:inherit }
+    button, select, summary, a { cursor:pointer }
+    :focus-visible { outline:3px solid var(--primary); outline-offset:3px }
+    a { color:var(--primary); text-underline-offset:3px }
+    [hidden] { display:none !important }
+    h1,h2,h3,p { margin:0 }
+    h1 { font-size:clamp(26px,3vw,36px); letter-spacing:-.04em; line-height:1.25 }
+    h2 { font-size:21px; line-height:1.4 }
+    h3 { font-size:16px }
+    .muted, small { color:var(--muted) }
+    code, pre, .grade, .rule-id { font-family:ui-monospace,"SFMono-Regular",Consolas,monospace }
+    code { overflow-wrap:anywhere }
+    .topbar { position:sticky; top:0; z-index:2; background:#1b1d22; color:#fff; border-bottom:1px solid #404249 }
+    article[id],aside[id],.scenario-bar { scroll-margin-top:64px }
+    .top-inner { max-width:1320px; padding:11px clamp(16px,4vw,52px); margin:auto; display:flex; align-items:center; flex-wrap:wrap; gap:12px }
+    .brand { display:flex; align-items:baseline; gap:7px; font-weight:750; font-size:19px; letter-spacing:.015em }
+    .brand span { color:#b8bdca; font-size:15px; font-weight:550 }
+    .demo-flag { border:1px solid #ffd884; background:#ffdf99; color:#412b08; padding:1px 9px; border-radius:5px; font-weight:750; font-size:12px }
+    nav { display:flex; flex-wrap:wrap; gap:4px; margin-left:auto }
+    nav a { padding:4px 10px; color:#dddfe5; text-decoration:none; font-size:13px; border-radius:5px }
+    nav a[aria-current="page"], nav a:hover { background:#363941; color:white }
+    .page { max-width:1320px; margin:auto; padding:28px clamp(16px,4vw,52px) 42px }
+    .intro p { margin-top:5px; color:var(--muted) }
+    .map-title { font-size:14px; margin:20px 0 8px }
+    .entry-map { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px }
+    .entry-map a { display:flex; align-items:center; gap:10px; padding:10px; border:1px solid var(--border); border-radius:7px; color:inherit; text-decoration:none; background:var(--panel) }
+    .entry-map a:hover { border-color:var(--primary) }
+    .entry-map b,.entry-map small { display:block }
+    .entry-map small { font-size:12px }
+    .wire { position:relative; width:39px; height:29px; border-radius:4px; border:1px solid var(--border-2); background:var(--panel-2); flex:none; overflow:hidden }
+    .wire::before,.wire::after { content:""; position:absolute }
+    .wire::before { inset:0 0 auto; height:5px; background:var(--border-2) }
+    .wire::after { background:var(--primary); border-radius:1px }
+    .w-report::after { inset:8px 4px auto; height:5px }
+    .w-drawer::after { inset:7px 2px 2px auto; width:12px; border-top:3px solid var(--primary); background:var(--primary-soft) }
+    .w-standard::after { top:1px; right:6px; width:10px; height:3px }
+    .w-preview::after { inset:5px 3px auto auto; width:12px; height:10px; border:1px solid var(--primary); background:var(--primary-soft) }
+    .scenario-bar { display:flex; flex-wrap:wrap; align-items:center; gap:9px; margin:19px 0 23px }
+    .scenario-bar strong { font-size:13px }
+    .choices { display:flex; flex-wrap:wrap; gap:5px }
+    .choices label { cursor:pointer; position:relative }
+    .choices input { position:absolute; opacity:0 }
+    .choices span, select { display:inline-block; background:var(--panel); border:1px solid var(--border-2); border-radius:6px; padding:4px 10px; font-size:13px }
+    .choices input:checked + span { background:var(--primary-soft); color:var(--primary); border-color:var(--primary); font-weight:700 }
+    .choices input:focus-visible + span { outline:3px solid var(--primary); outline-offset:2px }
+    .workspace { display:grid; grid-template-columns:minmax(0,1.8fr) minmax(280px,.85fr); gap:20px; align-items:start }
+    .panel { background:var(--panel); border:1px solid var(--border); border-radius:10px; overflow:hidden; min-width:0 }
+    .panel-head,.panel-body,.standard,.preview { padding:clamp(15px,2.2vw,26px) }
+    .panel-head { border-bottom:1px solid var(--border); padding-bottom:14px }
+    .location { font-size:12px; color:var(--muted); margin:0 0 5px; font-weight:550 }
+    .hero { display:flex; align-items:center; gap:16px; margin-bottom:15px }
+    .tone-b { --tone:var(--warn); --soft:var(--warn-soft) }
+    .tone-c { --tone:var(--bad); --soft:var(--bad-soft) }
+    .tone-a { --tone:var(--ok-text); --soft:var(--ok-soft) }
+    .tone-null { --tone:var(--muted); --soft:var(--code-bg) }
+    .grade { display:grid; place-items:center; flex:none; min-width:69px; height:69px; padding:0 7px; border:1px solid currentColor; border-radius:9px; background:var(--soft); color:var(--tone); font-size:43px; font-weight:650; line-height:1 }
+    .grade.word { font:700 24px/1.2 sans-serif }
+    .hero h3 { margin:2px 0; font-size:21px }
+    .metrics { display:grid; grid-template-columns:repeat(3,1fr); margin:14px 0 10px; background:var(--panel-2); border:1px solid var(--border); border-radius:6px }
+    .metrics div { padding:8px 10px; border-left:1px solid var(--border) }
+    .metrics div:first-child { border:0 }
+    .metrics span,.metrics b { display:block }
+    .metrics span,.label { font-size:12px; color:var(--muted) }
+    .read-standard { display:inline-block; margin-top:8px; font-weight:650 }
+    .dims { border-top:1px solid var(--border); padding-top:15px; margin-top:15px }
+    .dim { border:1px solid var(--border); border-radius:6px; margin-top:8px }
+    .dim summary { display:flex; gap:10px; align-items:center; list-style:none; padding:11px 12px }
+    .dim summary::-webkit-details-marker { display:none }
+    .dim summary::after { content:"＋"; margin-left:auto; color:var(--muted) }
+    .dim[open] summary::after { content:"−" }
+    .dim[open] summary { border-bottom:1px solid var(--border) }
+    .pill,.tag { display:inline-block; border-radius:5px; padding:1px 7px; font-size:12px; font-weight:650; white-space:nowrap }
+    .pill { color:var(--tone); background:var(--soft); min-width:24px; text-align:center }
+    .tag { color:var(--primary); background:var(--primary-soft) }
+    .dim-meta { color:var(--muted); font-size:12px }
+    .detail { padding:12px; font-size:13px }
+    .detail p + p { margin-top:5px }
+    .detail ul,.brief-list { padding-left:21px; margin:8px 0 }
+    .chain { background:var(--code-bg); border-left:3px solid var(--primary); padding:8px 10px; margin-top:10px; border-radius:3px }
+    .drawer-head { background:var(--panel-2); border-bottom:1px solid var(--border); padding:16px }
+    .toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-top:10px }
+    .tool { padding:2px 6px; font-size:12px; border:1px solid var(--border); border-radius:4px; background:var(--primary-soft); color:var(--muted) }
+    .tool.new { display:inline-flex; gap:5px; align-items:center; text-decoration:none; color:var(--on-primary); background:var(--primary); font-weight:650 }
+    .tool.new small { color:inherit; border-left:1px solid currentColor; padding-left:5px }
+    .drawer-body { padding:16px }
+    .path-list { list-style:none; padding:0; margin:8px 0 14px; border-left:2px solid var(--border-2) }
+    .path-list li { padding:5px 0 5px 12px }
+    .path-list li b,.path-list li small { display:block }
+    .standard .panel-head,.preview .panel-head { padding:0 0 16px }
+    .spread { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px }
+    .standard section,.preview section { margin-top:22px }
+    .standard h3,.preview h3 { margin-bottom:6px }
+    .table-box { overflow-x:auto; margin-top:8px }
+    table { width:100%; border-collapse:collapse; font-size:13px; text-align:left }
+    th,td { padding:8px; border-bottom:1px solid var(--border); vertical-align:top; min-width:70px }
+    th { background:var(--panel-2); color:var(--muted); font-weight:600 }
+    tr.hit td { background:var(--primary-soft) }
+    tr.hit td:first-child { box-shadow:inset 3px 0 var(--primary) }
+    .rule-id { white-space:nowrap }
+    .current { margin-top:12px; padding:12px; border-radius:6px; background:var(--primary-soft) }
+    .preview-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+    pre { margin:0; padding:14px; background:var(--code-bg); border:1px solid var(--border); border-radius:6px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; line-height:1.75 }
+    .screen-reader { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+    @media (max-width:900px) {
+      .entry-map { grid-template-columns:repeat(2,minmax(0,1fr)) }
+      .workspace { grid-template-columns:minmax(0,1fr) minmax(245px,.65fr); gap:12px }
+    }
+    @media (max-width:720px) {
+      .workspace,.preview-grid { grid-template-columns:1fr }
+      .page { padding-top:20px }
+      nav { margin-left:0 }
+      .dim summary { flex-wrap:wrap; gap:6px }
+    }
+    @media (max-width:440px) {
+      article[id],aside[id],.scenario-bar { scroll-margin-top:100px }
+      .wire { display:none }
+      .metrics { grid-template-columns:1fr }
+      .metrics div,.metrics div:first-child { border:0; padding:5px 10px }
+      .metrics span,.metrics b { display:inline; margin-right:8px }
+      .entry-map a { padding:7px }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-inner">
+      <div class="brand">智鉴 <span>Argus</span></div>
+      <strong class="demo-flag">演示数据</strong>
+      <nav aria-label="演示导航">
+        <a href="#report">报告中心</a><a href="#standard">评级标准</a><a href="#preview">报告预览</a>
+      </nav>
+    </div>
+  </header>
+  <main class="page">
+    <div class="intro">
+      <h1>代码走读评级</h1>
+      <p>同一批量导入改动的五种走读结果。切换样例可对照报告、评级标准和邮件中的结论。</p>
+    </div>
+    <h2 class="map-title">入口位置总览</h2>
+    <div class="entry-map">
+      <a href="#report"><i class="wire w-report" aria-hidden="true"></i><span><b>① 报告评级区</b><small>报告中心 → 查看 → 报告顶部</small></span></a>
+      <a href="#drawer"><i class="wire w-drawer" aria-hidden="true"></i><span><b>② 走读工具条</b><small>右侧抽屉 → 重新生成旁</small></span></a>
+      <a href="#standard"><i class="wire w-standard" aria-hidden="true"></i><span><b>③ 评级标准</b><small>顶部导航 → 报告中心旁</small></span></a>
+      <a href="#preview"><i class="wire w-preview" aria-hidden="true"></i><span><b>④ 邮件与报告预览</b><small>顶栏报告菜单 → 预览页签</small></span></a>
+    </div>
+    <div class="scenario-bar">
+      <strong id="scenario-label">演示场景</strong>
+      <div class="choices" role="radiogroup" aria-labelledby="scenario-label">
+        <label><input name="scenario" type="radio" value="major" checked><span>B · major 封顶</span></label>
+        <label><input name="scenario" type="radio" value="blocker"><span>C · blocker 阻断</span></label>
+        <label><input name="scenario" type="radio" value="missing"><span>不可评级 · 关键检查失败</span></label>
+        <label><input name="scenario" type="radio" value="best"><span>A · 全优</span></label>
+        <label><input name="scenario" type="radio" value="partial"><span>B · 待补验</span></label>
+      </div>
+    </div>
+    <noscript>请启用 JavaScript 以切换内嵌样例和查看评级。</noscript>
+    <div id="workspace" class="workspace">
+      <article id="report" class="panel" tabindex="-1" aria-labelledby="report-title">
+        <div class="panel-head">
+          <p class="location">① 报告中心 / 查看 / 报告详情</p>
+          <h2 id="report-title">批量导入 · 失败记录重试</h2>
+        </div>
+        <div id="rating" class="panel-body"></div>
+      </article>
+      <aside id="drawer" class="panel" tabindex="-1" aria-labelledby="drawer-title">
+        <div class="drawer-head">
+          <p class="location">② 走读现场 / 右侧抽屉</p>
+          <h2 id="drawer-title">代码走读旅程</h2>
+          <div class="toolbar" aria-label="走读抽屉工具条的位置示意">
+            <span class="tool">恢复 AI 顺序</span><span class="tool">完整总览</span><span class="tool">仅生成缺失部分</span>
+            <span class="tool">重新生成</span><button type="button" id="drawer-action" class="tool new"><span id="action-label">查看评级</span> <small>新增入口</small></button><span class="tool">收起</span>
+          </div>
+        </div>
+        <div class="drawer-body">
+          <h3>走读顺序</h3>
+          <ol class="path-list">
+            <li><b>提交失败记录</b><small>核对重试入口的状态前提</small></li>
+            <li><b>重放写入</b><small>检查幂等保护与最终副作用</small></li>
+            <li><b>回收批次</b><small>对照中断恢复断言与运行记录</small></li>
+          </ol>
+          <label for="drawer-state">工具条示意</label>
+          <select id="drawer-state"><option value="rated">已有评级</option><option value="empty">尚未评级</option></select>
+          <p class="muted">在同一位置体验查看或生成评级。两种动作均打开所选样例。</p>
+        </div>
+      </aside>
+    </div>
+    <article id="standard" class="panel standard" tabindex="-1" aria-labelledby="std-title" hidden>
+      <div class="panel-head">
+        <p class="location">③ 顶部导航 / 评级标准 · 只读</p>
+        <div class="spread"><h2 id="std-title">代码走读评级标准</h2>
+          <label>查阅版本 <select id="version"><option value="v2">v2 · 本次报告</option><option value="v1">v1 · 历史版</option></select></label>
+        </div>
+        <p><b>本次报告使用 v2</b> · 批量导入示例项目</p>
+      </div>
+      <div id="rules"></div>
+      <a class="read-standard" href="#report">返回本次报告 ↑</a>
+    </article>
+    <article id="preview" class="panel preview" tabindex="-1" aria-labelledby="preview-title" hidden>
+      <div class="panel-head"><p class="location">④ 报告菜单 / 邮件与报告预览</p><h2 id="preview-title">邮件与报告预览</h2></div>
+      <div class="preview-grid">
+        <section><h3>v2 Markdown · 评级章节</h3><pre id="markdown"></pre></section>
+        <section><h3>邮件 · 主题与正文</h3><pre id="mail"></pre></section>
+      </div>
+      <a class="read-standard" href="#standard">查看评级标准 v2 ↗</a>
+    </article>
+    <p id="announcement" class="screen-reader" role="status"></p>
+  </main>
+  <script>
+    'use strict';
+    const byId = id => document.getElementById(id);
+    const meanings = { A:'优秀', 'B+':'充分达标', B:'基本达标', C:'不合格' };
+    const confidenceNames = ['拒绝生成', '不可评级', '低', '中', '高'];
+    const dimensions = [
+      { id:'code', name:'代码实现', definition:'核对目标实现、调用路径、目标行为与副作用。' },
+      { id:'testing', name:'测试充分度', definition:'核对目标修订上的断言、实际运行结果与可观察状态。' },
+      { id:'designDoc', name:'设计文档', definition:'独立核对有效、匹配版本、实际读取并引用的规范文档与实现。' }
+    ];
+    const criteria = {
+      code:[
+        ['CODE-1', '主路径输出和约定副作用与需求一致。'],
+        ['CODE-2', '所有适用的边界、异常均有明确分支及状态证据。'],
+        ['CODE-3', '适用的独立集成或恢复路径均有直接实证。']
+      ],
+      testing:[
+        ['TEST-1', '主路径有可复核的断言及本修订运行结果。'],
+        ['TEST-2', '适用边界、异常和风险场景均有可执行断言及结果。'],
+        ['TEST-3', '独立集成或中断恢复验证覆盖适用场景并核对最终状态。']
+      ],
+      designDoc:[
+        ['DOC-1', '现行目标、决策及实现可定位，基本契约一致。'],
+        ['DOC-2', '适用约束、失败行为和取舍有章节与实现对照。'],
+        ['DOC-3', '后果与验证方案可追溯到独立验证结果。']
+      ]
+    };
+    const gates = [
+      ['G01','已确认 blocker，有触发条件与阻塞影响','总体','C','阻断合并，变更负责人修复后复审'],
+      ['G02','已证实严重越权读写或凭据泄露等安全影响','总体','C','阻断合并，修复并复审权限边界'],
+      ['G03','已证实持久数据损坏，核对恢复链仍不可恢复','总体','C','阻断合并，修复并验证恢复'],
+      ['G04','现行消费者被破坏，已核对无兼容层和迁移路径','总体','C','阻断合并，补兼容或迁移并复审'],
+      ['G05','已确认 major，含影响、责任人及处置记录','总体及唯一归属的核心维度','B','评审人登记负责人和处置；单独命中不强制阻断'],
+      ['G06','关键文件应检清单出现失败或漏检','总体','B 或不可评级','待补验，执行人补查关键文件'],
+      ['G07','应说明 hunk 的有效说明比例低于本版阈值','总体','B 或不可评级','待补验，说明负责人补齐'],
+      ['G08','测试清单与调用路径证明适用的关键场景确实缺测','测试充分度','B','测试负责人补测，必验项待补验'],
+      ['G09','关键实现前提清单缺少已指定的有效验证','代码实现','B','实现负责人补证，必验项待补验'],
+      ['G10','必需 ADR 缺失、无效或尚未核对','合并流程','无','待补验，评审人核对设计证据']
+    ];
+    const standards = {
+      v1:{ effective:'2026-10-01 00:00 UTC', threshold:90, change:'首次发布两维取低、风险闸门及版本冻结规则；应说明覆盖阈值为 90%。' },
+      v2:{ effective:'2026-11-01 00:00 UTC', threshold:100, change:'应说明覆盖阈值由 90% 调整为 100%，每个应说明 hunk 均须有有效说明。' }
+    };
+    const proof = (note, path, outcome='满足') => ({ note, path, outcome });
+    const codeEvidence = [
+      proof('同一失败记录重试后返回原回执，已完成记录保持不变。','mock/import/retry.js:42'),
+      proof('并发重放命中同一键，非法批次在写入前返回。','mock/import/claim.js:28'),
+      proof('中断恢复演练逐条比对回执和记录，只保留一次写入。','mock/checks/recovery.log:19')
+    ];
+    const testEvidence = [
+      proof('主路径断言对比返回回执与落盘记录；目标修订已执行。','mock/tests/retry.spec.js:18'),
+      proof('并发重试与非法输入均断言最终写入次数。','mock/tests/retry.spec.js:39'),
+      proof('独立恢复用例核对最终状态；演示恢复运行记录已归档。','mock/tests/recovery.spec.js:54')
+    ];
+    const docEvidence = [
+      proof('导入约定 v1 §1 记录目标、决策和对应实现。','mock/docs/import.md:8'),
+      proof('§2 对照重复请求、异常分支及取舍。','mock/docs/import.md:21'),
+      proof('§3 链接独立恢复演练与最终记录。','mock/docs/import.md:35')
+    ];
+    const fullCode = {
+      base:'A', final:'A', strengths:'主路径、并发重放和中断恢复均能追到本修订证据。',
+      gaps:'适用代码条款均有实证。', proofs:codeEvidence
+    };
+    const fullTesting = {
+      base:'A', final:'A', strengths:'主路径和恢复用例均检查最终副作用。',
+      gaps:'适用测试断言与运行结果齐全。', proofs:testEvidence
+    };
+    const fullDoc = {
+      base:'A', final:'A', strengths:'已引用规范文档的目标、异常与演练章节。',
+      gaps:'设计与验证记录均可追溯。', proofs:docEvidence
+    };
+    const noDoc = {
+      base:null, final:null, strengths:'本次未启用设计文档评级。', gaps:'自愿文档未提供。',
+      proofs:[], reason:'自愿文档未提供，未评价'
+    };
+
+    // 五份固定演示快照。只按所选样例展示，不运行评级引擎，不生成报告标识。
+    const complete = { checked:4, files:4, keyChecked:3, keyFiles:3, explained:6, hunks:6 };
+    const reports = {
+      major:{
+        commit:'d3e0001', grade:'B', base:'B', confidence:4, disposition:'责任人处置 major',
+        summary:'重试与恢复条款均达 A。失败明细导出超过交接时限，已确认的 major 将代码与总体封顶为 B。',
+        next:'导入模块负责人分批导出并修复，授权评审人复核批量耗时。', counts:complete,
+        hits:['G05'], decision:'G05 已确认 major，代码与总体封顶 B', fact:{
+          title:'千行失败明细导出超时，可分批完成', severity:'major', origin:'人工直接验证',
+          audit:'演示实测 1,000 行用时 12 秒，交接上限 5 秒。授权评审人直接验证后采纳，问题在本修订仍适用且未解决。',
+          path:'mock/import/export.js:67', run:'mock/checks/export-timing.log:12'
+        },
+        code:{ ...fullCode, final:'B', gaps:'失败明细导出逐条读取，千行批次超过交接时限。', related:['G05'],
+          chain:'条款等级 A → G05 对代码封顶 B → 维度最终 B；与测试 A 取低得到基础 B，总体上限 B，最终 B。' },
+        testing:fullTesting,
+        designDoc:{ ...fullDoc, base:'B+', final:'B+', gaps:'已核对 §3，文档未关联独立恢复演练结果。',
+          proofs:[...docEvidence.slice(0,2), proof('§3 尚未把恢复方案关联到独立演练结果。','mock/docs/import.md:35','证实不满足')] }
+      },
+      blocker:{
+        commit:'d3e0002', grade:'C', base:'C', confidence:4, disposition:'阻断合并',
+        summary:'重试覆盖了已确认记录。恢复核对证明原值无法找回，授权评审人确认为 blocker。',
+        next:'变更负责人修复覆盖路径，完成数据恢复验证后提交复审。', counts:complete,
+        hits:['G01','G03'], decision:'CODE-1 决定基础 C。G01、G03 均要求阻断合并', fact:{
+          title:'重试覆盖原记录且无法恢复', severity:'blocker', origin:'AI 候选经人工确认',
+          audit:'授权评审人核对原记录与恢复结果后采纳，本修订仍可复核、未解决。G01 与 G03 共用此事实。',
+          path:'mock/import/recover.js:52', run:'mock/checks/recovery.log:22'
+        },
+        code:{ base:'C', final:'C', strengths:'并发重放会检查已有请求键。',
+          gaps:'主路径的“保留原记录”断言被证实违反，恢复产生永久覆盖。', related:['G01','G03'],
+          proofs:[proof('目标记录的原值被覆盖，违反保留约定。','mock/import/recover.js:52','证实不满足'),
+            codeEvidence[1],proof('独立恢复演练证实原值无法找回。','mock/checks/recovery.log:22','证实不满足')],
+          chain:'CODE-1 证实违反 → 代码 C；基础 C → 总体 C。G01 与 G03 均设总体上限 C，并独立阻断合并。' },
+        testing:{ ...fullTesting, strengths:'主路径和恢复断言均捕获数据覆盖，可复核失败值。',
+          proofs:[proof('保留原值的断言已执行，并捕获与预期不同的值。','mock/tests/retry.spec.js:18'),
+            testEvidence[1],proof('恢复后再次核对原值，已记录失败结果。','mock/tests/recovery.spec.js:54')] },
+        designDoc:noDoc
+      },
+      missing:{
+        commit:'d3e0003', grade:null, base:null, confidence:1, disposition:'待补验',
+        summary:'关键写入与恢复文件检查失败。已有测试运行记录，仍缺少判定代码最低条款所需的目标实现证据。',
+        next:'执行人补查写入与恢复文件，再由评审人核对目标实现。', counts:{ ...complete, checked:2, keyChecked:1 },
+        failed:'mock/import/retry.js、mock/import/recover.js', hits:['G06'], decision:'G06 关键检查失败。CODE-1 未知，无法给出总体字母', fact:null,
+        code:{ base:null, final:null, strengths:'已取得接口约定，可定位待查的目标文件。', gaps:'缺少写入路径的直接证据，最低条款为未知。',
+          proofs:[proof('写入检查失败，无法核对主路径副作用。','mock/checks/files.log:7','未知'),
+            proof('边界分支的检查结果尚缺。','mock/checks/files.log:8','未知'),
+            proof('目标恢复文件未检查成功。','mock/checks/files.log:9','未知')],
+          related:['G06'], chain:'CODE-1 未知 → 代码不可评级 → 总体不可评级（overall=null）；G06 要求补验。' },
+        testing:fullTesting, designDoc:noDoc
+      },
+      best:{
+        commit:'d3e0004', grade:'A', base:'A', confidence:4, disposition:'交评审人决定',
+        summary:'代码和测试的主路径、并发边界与恢复验证均有实证。两维均为 A，全部总体闸门通过。',
+        next:'评审人复核本次快照后决定是否合并。', counts:complete, hits:[], decision:'无闸门命中。代码 A、测试 A 决定基础等级', fact:null,
+        code:fullCode, testing:fullTesting, designDoc:fullDoc
+      },
+      partial:{
+        commit:'d3e0005', grade:'B', base:'A', confidence:2, disposition:'待补验',
+        summary:'关键导出文件漏检。主路径与重试恢复另有直接实证，两维仍可评为 A；G06 将总体封顶为 B。',
+        next:'执行人补查失败明细导出文件，再提交评审人复核。', counts:{ ...complete, checked:3, keyChecked:2 },
+        failed:'mock/import/export.js', hits:['G06'], decision:'G06 关键文件漏检，总体 A → B', fact:null,
+        code:{ ...fullCode, related:['G06'], gaps:'关键导出文件尚未检查，其主路径已有独立集成证据。',
+          proofs:[proof('写入和导出主路径另有独立集成记录，可复核输出及副作用。','mock/checks/integration.log:31'),...codeEvidence.slice(1)],
+          chain:'代码 A → 代码 A；与测试 A 取低得到基础 A。G06 作用于总体，A → B，可信度低。' },
+        testing:fullTesting, designDoc:noDoc
+      }
+    };
+
+    let scenario = document.querySelector('input[name="scenario"]:checked').value;
+    let page = 'report';
+    const reportVersion = 'v2';
+    const moduleTitle = '批量导入 · 失败记录重试';
+    const statement = 'AI 辅助整理，正式问题由授权人确认，最终合并决定由评审人负责。';
+    const gradeText = grade => grade ? grade + ' ' + meanings[grade] : '不可评级';
+    const letter = grade => grade || '不可评级';
+    const tone = grade => ({ A:'tone-a', 'B+':'tone-a', B:'tone-b', C:'tone-c' }[grade] || 'tone-null');
+    const evidenceRef = (report, path) => '演示 commit ' + report.commit + ' + ' + path;
+    const reportGrade = r => gradeText(r.grade) + '｜代码与测试｜可信度' + confidenceNames[r.confidence];
+    function integrity(r) {
+      const c = r.counts;
+      return '应检文件 ' + c.checked + '/' + c.files + ' 成功 · 关键文件 ' + c.keyChecked + '/' + c.keyFiles +
+        ' 成功 · 应说明 hunk ' + c.explained + '/' + c.hunks + ' 有效';
+    }
+    function dimensionCard(r, dimension) {
+      const { id, name } = dimension;
+      const d = r[id];
+      const independent = id === 'designDoc';
+      const visibleGrade = d.reason ? '未评价' : gradeText(d.final);
+      const known = d.proofs.filter(p => p.outcome !== '未知').length;
+      const confidenceLabel = d.reason ? d.reason : '总体可信度' + confidenceNames[r.confidence] +
+        (independent ? ' · 独立文档证据 ' + known + '/' + d.proofs.length + ' 已判定' : '');
+      const judgments = d.proofs.map((p, i) =>
+        '<li><b>' + criteria[id][i][0] + ' · ' + p.outcome + '</b>　' + p.note +
+        '<br><code>' + evidenceRef(r,p.path) + '</code></li>').join('');
+      const related = d.related || [];
+      const fact = related.some(gate => ['G01','G03','G05'].includes(gate)) ? r.fact : null;
+      const chain = d.chain || (d.reason ? '不适用 → 无设计文档等级，独立展示。'
+        : '条款等级 ' + d.base + ' → 维度最终 ' + d.final + (independent ? '；独立展示。' : '。'));
+      return '<details class="dim"' + (id === 'code' ? ' open' : '') + '><summary><b>' + name +
+        '</b><span class="pill ' + tone(d.final) + '">' + visibleGrade + '</span><span class="dim-meta">' + confidenceLabel +
+        '</span></summary><div class="detail"><p><b>优点</b>　' + d.strengths + '</p><p><b>不足</b>　' + d.gaps +
+        '</p><p><b>条款判定与证据</b></p>' + (judgments ? '<ul>' + judgments + '</ul>' : '<p>DOC-1–3 不适用。' + d.reason + '。</p>') +
+        '<p><b>关联的命中闸门</b>　' + (related.join('、') || '无') + '</p>' +
+        (fact ? '<p><b>' + fact.severity + ' · ' + fact.origin + '</b>　' + fact.title + '。' + fact.audit +
+          '<br><code>' + evidenceRef(r,fact.path) + '</code><br><code>' + evidenceRef(r,fact.run) + '</code></p>' : '') +
+        (related.includes('G06') ? '<p>检查清单　<code>' + evidenceRef(r,'mock/checks/files.log:7') + '</code> · ' + r.failed + '</p>' : '') +
+        '<p class="chain"><b>前后等级</b>　' + chain + '</p></div></details>';
+    }
+
+    function renderReport(r) {
+      const label = r.grade ? meanings[r.grade] : '不可评级';
+      byId('rating').innerHTML = '<div class="hero"><strong aria-hidden="true" class="grade ' + tone(r.grade) +
+        (r.grade ? '">' + r.grade : ' word">待') + '</strong><div><p class="label">代码与测试总体评级</p><h3>' +
+        (r.grade ? r.grade + ' ' : '') + label + '</h3><p class="muted">' + r.summary + '</p></div></div>' +
+        '<div class="metrics"><div><span>评级可信度</span><b>' + confidenceNames[r.confidence] +
+        '</b></div><div><span>合并处置</span><b>' + r.disposition +
+        '</b></div><div><span>正式问题 · 已去重</span><b>' + (r.fact ? '1 条 · ' + r.fact.severity : '0 条') +
+        '</b></div></div><p><b>基础 ' + letter(r.base) + ' → 总体 ' + letter(r.grade) + '</b>　' + r.decision + '</p><p class="muted">' + r.next +
+        '</p><p class="muted">' + integrity(r) + '</p><a class="read-standard" href="#standard">查看评级标准 v2 ↗</a>' +
+        '<div class="dims"><h3>维度评级</h3>' + dimensions.map(d => dimensionCard(r,d)).join('') + '</div>';
+    }
+    function renderPreviews(r) {
+      const dimensionLines = dimensions.filter(d => !r[d.id].reason)
+        .map(d => d.name + '：' + gradeText(r[d.id].final) + (d.id === 'designDoc' ? '（独立展示）' : ''));
+      const confirmed = r.fact
+        ? '1 条 · ' + r.fact.severity + ' · ' + r.fact.title + '（' + r.fact.origin + '）'
+        : '0 条';
+      const testAdvice = r.fact && r.fact.severity === 'major' ? '对千行失败明细执行导出，断言 5 秒内取得完整清单。'
+        : '中断后重试同一批次，核对原值与写入次数。';
+      const shared = ['代码与测试总体评级：' + reportGrade(r), ...dimensionLines,
+        '标准版本：' + reportVersion, '决定性条款 / 闸门：' + r.decision,
+        '合并处置：' + r.disposition + '。' + r.next, '完整性：' + integrity(r),
+        '已确认问题：' + confirmed, '待确认 0 条 · 已驳回 0 条', '测试建议：' + testAdvice];
+      byId('markdown').textContent = '## 代码走读评级（演示数据）\n\n' + shared.map(line => '- ' + line).join('\n') +
+        '\n\n### 评级依据\n' + r.summary +
+        (r.fact ? '\n- ' + r.fact.audit + '\n- ' + evidenceRef(r,r.fact.path) + '\n- ' + evidenceRef(r,r.fact.run) : '') + '\n\n' + statement;
+      byId('mail').textContent = '主题：[代码走读][' + letter(r.grade) + '] ' + moduleTitle + ' · ' +
+        r.disposition + '（演示数据）\n\n' + shared.join('\n') + '\n\n' + statement;
+    }
+
+    // 输入仅来自上方固定的演示常量。规则表与报告卡共享判定和证据索引。
+    function table(headings, rows, label) {
+      const head = headings.map(h => '<th scope="col">' + h + '</th>').join('');
+      const body = rows.map(row => '<tr' + (row.hit ? ' class="hit"' : '') + '>' +
+        row.cells.map(value => '<td>' + value + '</td>').join('') + '</tr>').join('');
+      return '<div class="table-box"><table aria-label="' + label + '"><thead><tr>' + head +
+        '</tr></thead><tbody>' + body + '</tbody></table></div>';
+    }
+    function renderStandard(r) {
+      const version = byId('version').value;
+      const profile = standards[version];
+      const current = version === reportVersion;
+      const criteriaRows = [];
+      for (const d of dimensions) {
+        criteria[d.id].forEach(([id, rule], i) => {
+          const evidence = r[d.id].proofs[i];
+          const outcome = evidence ? evidence.outcome : '不适用';
+          const cells = [d.name, '<code class="rule-id">' + id + '</code>', ['B 最低','B+ 增强','A 优秀'][i], rule];
+          if (current) cells.push(outcome);
+          const anchor = ['B','B+','A'][i] === r[d.id].base;
+          criteriaRows.push({ cells, hit:current && (anchor || outcome === '证实不满足' || (i === 0 && outcome === '未知')) });
+        });
+      }
+      const gateRows = gates.map(g => {
+        const hit = current && r.hits.includes(g[0]);
+        return { hit, cells:current ? [...g, hit ? '<b>本次命中</b>' : '—'] : g };
+      });
+      const confidenceRules = [
+        '任务运行中、指纹不符或绑定版本无效，拒绝生成新快照。',
+        '无可评核心改动、有效应检成功数为零，或任一核心维度无法判定最低档。保留已证实风险，overall=null。',
+        '核心可评，但有应检文件失败或漏检、必需上下文缺失，或有效说明低于 ' + profile.threshold + '%。命中 G06/G07 时总体最高 B。',
+        '以上均未命中，有未处置候选、开放关键提问、核心次要证据未知，或说明达标但未满。',
+        '其余：核心应检全成功、应说明全部覆盖或 N/A、适用核心证据齐全、候选已处置。'
+      ];
+      const confidenceRows = confidenceRules.map((rule,i) => {
+        const hit = current && i === r.confidence;
+        const cells = [i, rule, ['拒绝生成','unrated / 不可评级','incomplete / 低','complete / 中','complete / 高'][i]];
+        if (current) cells.push(hit ? '<b>本次命中</b>' : '—');
+        return { hit, cells };
+      });
+      const resultsCol = current ? ['报告判定'] : [];
+      byId('rules').innerHTML =
+        '<section><div class="spread"><h3>标准 ' + version + '</h3><span class="tag">' +
+        (current ? '本次使用 v2' : '历史版本 · 只读') + '</span></div><p>生效时间（演示）　' +
+        profile.effective + '　·　算法　核心维度取低 v1</p><p><b>修改记录</b>　' + profile.change + '</p>' +
+        '<div class="current"><b>' + (current ? '本次命中' : '对照历史 · 当前查阅 v1') + '</b><p>' +
+        (current ? reportGrade(r) + '。' + r.decision + '。' + integrity(r) :
+          '本次报告仍锁定 v2。下表仅展示 v1 正文，切回 v2 可复核当前样例判定。') + '</p></div></section>' +
+        '<section><h3>维度与等级</h3>' + dimensions.map(d => '<p><b>' + d.name + '</b>　' + d.definition + '</p>').join('') +
+        '<p>最低条款经证实违反为 C 不合格。最低条款全满足为 B 基本达标。再满足全部适用增强条款为 B+ 充分达标，继续满足全部适用优秀条款为 A 优秀。逐级升级，每级须有适用条款。</p>' +
+        '<p>最低条款既无证实违反又有未知，或最低条款全部不适用，该维度不可评级。两个核心维度任一不可评则 overall=null。</p>' +
+        (current ? '<p class="muted">高亮本次达到的档位条款、已证实的缺口及阻止评级的未知条款。</p>' : '') +
+        table(['维度','条款','档位','行为描述',...resultsCol],criteriaRows,'维度条款') + '</section>' +
+        '<section><h3>适用条件与实证</h3><ul class="brief-list">' +
+        '<li>行为变更或重构：核对主路径、边界或非法输入；优秀条款须有另一调用方或集成环境的直接实证。</li>' +
+        '<li>写入重试：并发重复请求只产生一次副作用；中断后再次重放，核对记录与回执。</li>' +
+        '<li>公共接口或鉴权：验证旧客户端契约、允许与拒绝两侧；用跨版本或跨权限域验证关键行为。</li>' +
+        '<li>持久化迁移：前后版本读写，验证异常路径；故障注入后核对回滚记录。</li></ul>' +
+        '<p>评审开始时冻结行为、必验项、范围和排除理由。鉴权边界、持久化迁移、对外契约不兼容变更要求 ADR；缺失或未核对走 G10。自愿文档独立展示。</p></section>' +
+        '<section><h3>聚合算法</h3><p>按 C &lt; B &lt; B+ &lt; A 排序。各维取条款等级与本维上限的最低值。' +
+        '基础 = min(代码最终等级, 测试最终等级)，总体 = min(基础, 所有总体上限)，无上限取 A。</p>' +
+        '<p class="chain">A ＋ B → B　·　A ＋ A ＋ 已确认 major → B　·　A ＋ A ＋ 已确认 blocker → C</p></section>' +
+        '<section><h3>正式问题与硬闸门</h3><p>采纳、授权人有效确认、可定位证据、目标版本仍适用、未解决、复核非 need_confirm/refuted 须同时成立。' +
+        '人工原创可直接验证；模型 confirmed 须经人工确认。同一事实共享一个问题 ID。</p>' +
+        table(['ID','触发证据','作用域','上限','流程后果',...resultsCol],gateRows,'闸门表') +
+        '<p>处置优先级：阻断合并 → 待补验 → 责任人处置 major → 交评审人决定。不可评级仍保留已确认阻断，P0 阻断项须修复复审。</p></section>' +
+        '<section><h3>可信度判定表</h3><p>按优先级从上至下首次命中。分母按冻结范围去重：应检文件、其中的关键文件、应说明 hunk。' +
+        '分子分别取目标修订的成功检查、关键成功检查、有效说明。有效说明阈值 ' + profile.threshold +
+        '%，用原始分数比对。零分母记 N/A，无有效检查则不可评级；无应说明 hunk 跳过说明门槛。</p>' +
+        table(['优先级','输入条件','状态 / 可信度',...resultsCol],confidenceRows,'可信度判定表') + '</section>';
+    }
+
+    function updateReport() {
+      const r = reports[scenario];
+      renderReport(r);
+      renderPreviews(r);
+      renderStandard(r);
+      byId('announcement').textContent = reportGrade(r) + '。' + r.disposition;
+    }
+    function showPage(destination, focus) {
+      const isReport = destination === 'report' || destination === 'drawer';
+      byId('workspace').hidden = !isReport;
+      byId('standard').hidden = destination !== 'standard';
+      byId('preview').hidden = destination !== 'preview';
+      page = destination;
+      if (page === 'standard') {
+        byId('version').value = reportVersion;
+        renderStandard(reports[scenario]);
+      }
+      for (const link of document.querySelectorAll('nav a')) {
+        if (link.hash === '#' + (isReport ? 'report' : page)) link.setAttribute('aria-current','page');
+        else link.removeAttribute('aria-current');
+      }
+      if (focus) {
+        byId(page).focus({ preventScroll:true });
+        const target = isReport ? byId(page) : document.querySelector('.scenario-bar');
+        target.scrollIntoView({ block:'start' });
+      }
+    }
+    function destination() {
+      const key = location.hash.slice(1);
+      return ['report','drawer','standard','preview'].includes(key) ? key : 'report';
+    }
+    document.querySelector('.choices').addEventListener('change', event => {
+      scenario = event.target.value;
+      updateReport();
+    });
+    byId('version').addEventListener('change', () => renderStandard(reports[scenario]));
+    const drawerState = byId('drawer-state');
+    drawerState.addEventListener('change', () => {
+      byId('action-label').textContent = drawerState.value === 'empty' ? '生成评级' : '查看评级';
+    });
+    byId('drawer-action').addEventListener('click', () => {
+      drawerState.value = 'rated';
+      byId('action-label').textContent = '查看评级';
+      if (location.hash === '#report') showPage('report',true);
+      else location.hash = 'report';
+    });
+    window.addEventListener('hashchange', () => showPage(destination(),true));
+    // 点开已经位于地址栏中的锚点也应重新定位，尤其是从历史版回本次标准。
+    document.addEventListener('click', event => {
+      const link = event.target.closest('a[href^="#"]');
+      if (link && link.hash === location.hash) showPage(destination(),true);
+    });
+    updateReport();
+    showPage(destination(),Boolean(location.hash));
+  </script>
+</body>
+</html>
