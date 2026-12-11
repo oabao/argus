@@ -450,6 +450,7 @@
       "type": "健壮性",
       "priority": "P0",
       "status": "covered",
+      "note": "nodes-missing 的降级条说明顺序已生成且导语全缺，悬停说明本节点缺导语及模型/agent 未产出逐处导语。",
       "cases": [
         "app/test/ui_journey_degrade.js"
       ]
@@ -4848,7 +4849,7 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "note": "检查 handler 在临时仓库准备 worktree，断言 /explain 请求及原 finding；覆盖缺上下文、空结果、认证失败和模型降级。",
+      "note": "断言 /explain 携带目标检出的改动，自动补证只计本轮候选，范围外缺上下文的旧发现零请求且原样保留。另覆盖空结果、认证失败和模型降级。",
       "cases": [
         "tests/checks/c66-verifier-agent-selection.js",
         "app/test/verify_state_test.js"
@@ -5051,6 +5052,106 @@
       "cases": [
         "app/test/gitlab_p1_test.js",
         "app/test/gitlab_p1_ui_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "OPT-Q1",
+      "area": "AI 评审与走读",
+      "title": "CLI 检查与仲裁提示词、空发现及普通追问",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/agent_preset_default_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "OPT-Q2",
+      "area": "AI 评审与走读",
+      "title": "有无勘察的五段说明、证据校验与择优",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c54-explain-survey.js",
+        "app/test/explainer_parse_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "OPT-Q3",
+      "area": "AI 评审与走读",
+      "title": "webhook 规划失败和单侧空计划的实际范围",
+      "type": "健壮性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/gitlab_p1_test.js",
+        "app/test/incremental_regen_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "OPT-Q4",
+      "area": "AI 评审与走读",
+      "title": "新候选字段与历史处置、复核记录",
+      "type": "兼容",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/findings_fail_test.js",
+        "app/test/agent_preset_default_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "OPT-Q5",
+      "area": "AI 评审与走读",
+      "title": "按有效导语统计阶段进度及缺失重跑",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_test.js",
+        "app/test/ui_journey_degrade.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "OPT-Q6",
+      "area": "AI 评审与走读",
+      "title": "自动复核只使用本轮新发现",
+      "type": "功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/findings_fail_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "OPT-Q7",
+      "area": "AI 评审与走读",
+      "title": "知识库分支和开关控制提示、索引与落盘",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/findings_fail_test.js"
+      ],
+      "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "OPT-Q8",
+      "area": "AI 评审与走读",
+      "title": "完整覆盖、分类保留及人工顺序恢复",
+      "type": "兼容",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "app/test/journey_test.js"
       ],
       "note": "已编写回归用例，待本机执行。"
     }

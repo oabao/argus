@@ -219,7 +219,7 @@
 | JR-01 | 生成入口：随说明一起 / 只生成旅程 | 功能 | P0 | ✅ 已覆盖 | `app/test/ui_journey_autochain.js` |  |
 | JR-02 | 严格 1:1：节点集合 = 改动集合 | 准确性 | P0 | ✅ 已覆盖 | `app/test/journey_test.js` |  |
 | JR-03 | 骨架分批：169 处也能排出逻辑顺序 | 健壮性 | P0 | ✅ 已覆盖 | `app/test/journey_test.js` | v2.15.11 事故 |
-| JR-04 | 降级三态（no-llm / order-by-path / skeleton-invalid / nodes-missing / partial） | 健壮性 | P0 | ✅ 已覆盖 | `app/test/ui_journey_degrade.js` |  |
+| JR-04 | 降级三态（no-llm / order-by-path / skeleton-invalid / nodes-missing / partial） | 健壮性 | P0 | ✅ 已覆盖 | `app/test/ui_journey_degrade.js` | nodes-missing 的降级条说明顺序已生成且导语全缺，悬停说明本节点缺导语及模型/agent 未产出逐处导语。 |
 | JR-22 | 独立总览页：GET /api/journey/view（空态 200、非法 key 400、只读访客可读、页面真的调接口） | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c40-journey-overview.js` | 旅程优化 P1（§7.5.1 独立大画布） |
 | JR-25 | MR 评审也能生成走读旅程，且 agent 读的是该 MR 源码版本、结果落回眼前这份 MR 产物 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c52-journey-mr.js`<br>`app/test/journey_mr_test.js` | v2.25 用户报障：MR 里「只生成旅程」按钮是灰的。根因＝/api/journey/generate 没有 mr 分支，拿 gitlab-mr:<pid>!<iid> 当仓库路径校验必 400「仓库无效」，前端只好禁用三个入口。修法：带 mr 时先把该 MR 源码拉到本地检出（clone/fetch/补分支，不动用户工作区），再用检出当 repo、以 base=目标分支/target=源分支走原流程；key 仍用 MR 产物 key（不落到本地检出路径的命名空间）。另修：MR 任务的 agent 必须读源分支提交的临时检出（此前读检出目录的默认分支）。验收点见 tests/acceptance/journey-mr.md |
 | JR-26 | 旅程失败恢复、分类重试和仅生成缺失部分 | 功能 | P0 | ✅ 已覆盖 | `app/test/journey_recovery_test.js`<br>`tests/checks/c51-journey-recovery.js`<br>`app/test/journey_test.js`<br>`tests/ui/u2-accuracy.js` | 一次补齐所需阶段，保留人工顺序、正常导语和已成功批次。完整旅程不入队。 |
@@ -668,7 +668,7 @@
 | VF-02 | 复核能力预检显示桥接、客户端与仓库路径的探测结果 | 准确性 | P0 | ✅ 已覆盖 | `app/test/verify_capability_test.js` | 详情徽标分别显示桥接连通、降级、仅逻辑审阅或未探测。模型直连跳过桥接，连通和找到 CLI 均不代表已经登录或完成取证。 |
 | VF-03 | 真实工具轨迹可落库可复核（agent 执行了什么、返回了什么） | 准确性 | P0 | ✅ 已覆盖 | `app/test/tool_trace_shape_test.js`<br>`app/test/agent_bridge_test.js` | 这轮端到端实跑挖出 8 层断链，任何一层断都让用户看不到过程：①agent.ask 方法不存在（复核从未走过 agent）②桥接跑旧代码 0.4.2③MR 传逻辑标识被桥接 400④不检查返回内容（Not logged in 伪装成 JSON 解析失败）⑤verifier/realToolExecution 在调用前求值（时序 bug）⑥contract.js 落库白名单把 timeline/toolTrace/六态/定级理由全丢⑦tool_result 事件硬编码 name 致参数与返回分家⑧claude 的 tool_result 包在 type:user 消息的 content 字段里（原实现只认顶层 type:tool_result，永不命中）。全链路实测通过：verifier=agent/claude，时间线 3 步，工具调用 4 次且返回有内容（Bash 90 字、Grep 969 字）。 |
 | VRF-01 | 按固定复核方解析手动复核、自动补证与能力探测 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c66-verifier-agent-selection.js`<br>`app/test/verify_capability_test.js`<br>`tests/acceptance/verifier-agent-selection.md` | 通过真实设置与复核 handler 校验 ID、字段合并与关闭默认的场景。桥接连通不能证明取证。 |
-| VRF-02 | 自动补证逐条携带目标提交的改动，只按真实 Agent 结论过滤 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c66-verifier-agent-selection.js`<br>`app/test/verify_state_test.js` | 检查 handler 在临时仓库准备 worktree，断言 /explain 请求及原 finding；覆盖缺上下文、空结果、认证失败和模型降级。 |
+| VRF-02 | 自动补证逐条携带目标提交的改动，只按真实 Agent 结论过滤 | 功能 | P0 | ✅ 已覆盖 | `tests/checks/c66-verifier-agent-selection.js`<br>`app/test/verify_state_test.js` | 断言 /explain 携带目标检出的改动，自动补证只计本轮候选，范围外缺上下文的旧发现零请求且原样保留。另覆盖空结果、认证失败和模型降级。 |
 
 ## 说明卡（1 条：✅1 ⚠️0 ❌0 🔧0）
 
@@ -786,3 +786,18 @@ node tests/coverage-report.js         # 重新生成本文件
 ### GitLab 评审 P1 05–11
 
 GL-P1-05 至 GL-P1-11 的用例分别登记在 `coverage.json`。服务端用例覆盖认证、诊断、局部补发、父子任务终态写入顺序、同一事件重投及三套实例的同号 MR。界面用例覆盖草稿输入、字段定位、组合修复入口、读取失败重试及历史快照。两份用例已接入 `run-all.js`，本轮未执行。
+
+### AI 评审与走读快赢 Q1–Q8
+
+下表用例已登记在 `coverage.json`，本轮未执行。页首汇总沿用上次生成的快照。
+
+| 编号 | 验收内容 | 本机用例 |
+| --- | --- | --- |
+| Q1 | CLI 检查与仲裁提示词、空发现及普通追问 | `app/test/agent_preset_default_test.js` |
+| Q2 | 有无勘察的五段说明、证据校验与择优 | `tests/checks/c54-explain-survey.js`、`app/test/explainer_parse_test.js` |
+| Q3 | webhook 规划失败和单侧空计划的实际范围 | `app/test/gitlab_p1_test.js`、`app/test/incremental_regen_test.js` |
+| Q4 | 新候选字段与历史处置、复核记录 | `app/test/findings_fail_test.js`、`app/test/agent_preset_default_test.js` |
+| Q5 | 按有效导语统计阶段进度及缺失重跑 | `app/test/journey_test.js`、`app/test/ui_journey_degrade.js` |
+| Q6 | 自动复核只使用本轮新发现 | `app/test/findings_fail_test.js` |
+| Q7 | 知识库分支和开关控制提示、索引与落盘 | `app/test/findings_fail_test.js` |
+| Q8 | 完整覆盖、分类保留及人工顺序恢复 | `app/test/journey_test.js` |

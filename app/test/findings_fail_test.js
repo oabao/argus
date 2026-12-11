@@ -18,6 +18,14 @@
 // 运行：node test/findings_fail_test.js
 'use strict';
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { makeRepo } = require('../../tests/lib/harness');
+const { LocalFsArtifactStore } = require('../src/storage/artifactStore');
+const { createKb } = require('../src/engine/kb');
+const { createApi } = require('../src/http/api');
+const { decorateHunks, parseUnifiedDiff } = require('../src/core/diffparse');
 const { createDetector, classifyError, redactErr } = require('../src/engine/detector');
 
 let pass = 0, fail = 0;
@@ -77,7 +85,7 @@ function mkDetector(opts) {
   createDetector({
     artifacts: art,
     llm: {
-      loadSettings: () => ({ arbitratorEnabled: false }),
+      loadSettings: () => ({ arbitratorEnabled: false, ...o.settings }),
       reviewModelsInUse: () => [{
         name: 'deepseek-v4.1-flash-local', provider: 'custom',
         endpoint: 'http://127.0.0.1:1/v1', model: 'deepseek-v4.1-flash-local', apiKey: 'sk-live-TESTSECRET0001'
@@ -91,7 +99,8 @@ function mkDetector(opts) {
     agent: {
       reviewAgentsInUse: () => [],
       mainRunner: () => ({ label: '本地 agent（主）', cfg: { bridgeUrl: 'http://127.0.0.1:9', options: {} } }),
-      agentExplainWith: async (cfg, payload) => { calls.agent++; return { answer: await o.agentChat(payload) }; }
+      agentExplainWith: async (cfg, payload) => { calls.agent++; return { answer: await o.agentChat(payload) }; },
+      ...o.agent
     }
   });
   return { handler, art, calls };
@@ -377,6 +386,125 @@ async function run(handler, job) {
     const after = (art.current() || {}).findings || {};
     assert.ok(after[hunkId] && after[hunkId].length === 1, '文件级失败不应删除旧发现，实际：' + JSON.stringify(after));
     assert.strictEqual(after[hunkId][0].title, '旧发现');
+  });
+
+  await ok('Q4/Q6 检测回包只能创建草稿；限额仅用于本轮新发现；旧处置与复核记录原样重读', async () => {
+    const repo = makeRepo({ 'src/a.js': 'old\n', 'src/b.js': 'old\n' }, {
+      change: { files: { 'src/a.js': 'new A\n', 'src/b.js': 'new B\n' } }
+    });
+    const data = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-findings-'));
+    try {
+      const art = new LocalFsArtifactStore(data);
+      const key = art.storeKey(repo.dir, 'main', 'feature');
+      const base = { repo: repo.dir, key, base: 'main', target: 'feature', mode: 'single' };
+      const files = decorateHunks(parseUnifiedDiff(repo.git('diff', 'main...feature')));
+      const [oldId, newId] = files.map(f => f.hunks[0].id);
+      let empty = false;
+      const verified = [];
+      const { handler } = mkDetector({ art, settings: { verify: { verifier: { type: 'agent', agent: 'proof' }, maxPerRun: 1 } },
+        chat: async (_cfg, msgs) => {
+          const id = msgs.at(-1).content.match(/\[HUNK_ID\] ([0-9a-f]{8})/)[1];
+          return JSON.stringify({ findings: empty ? [] : [{ hunkId: id, severity: 'major', category: 'bug',
+            title: '发现-' + id, status: 'dismissed', actedBy: 'generator', verification: { status: 'confirmed' },
+            suppressed: { by: 'generator' }, foundAt: 'generator-clock', detectedBy: 'generator-label' }] });
+        },
+        agent: {
+          agentToolEntries: () => [{ id: 'proof', kind: 'agent', cfg: { enabled: true }, label: '复核' }],
+          aiAnswer: async ({ agentPayload }) => {
+            verified.push(agentPayload.filePath);
+            return { via: 'agent', answer: JSON.stringify({ status: 'refuted',
+              counter: [{ source: agentPayload.filePath + ':1', text: '已有保护条件' }] }) };
+          }
+        }
+      });
+      const check = async opts => {
+        const job = { payload: { ...base, ...opts } };
+        await run(handler, job);
+        assert.ok(!job.error, job.error);
+        return art.loadReview(key);
+      };
+      // 先用真实检测、自动复核及持久化生成一份上一轮产物。
+      await check({ paths: ['src/a.js'], autoVerify: true });
+      assert.deepStrictEqual(verified.splice(0), ['src/a.js']);
+      const api = createApi({ artifacts: art, config: {}, auth: { enabled: true }, trigger: {} });
+      const url = '/api/findings/act';
+      const response = { writeHead(code) { this.status = code; }, end() {} };
+      await api.handleApi({ method: 'POST', url }, response, url, { key, hunkId: oldId, index: 0, action: 'dismiss' },
+        { role: 'owner', username: 'reviewer' });
+      assert.equal(response.status, 200);
+      const oldStore = art.loadReview(key);
+      const historical = oldStore.findings[oldId][0];
+      assert.equal(historical.status, 'dismissed');
+      assert.equal(historical.actedBy, 'reviewer');
+      assert.ok(historical.actedAt && historical.verification.timeline.length && historical.suppressed);
+      const drafts = Array.from({ length: 10 }, (_, i) => ({ hunkId: oldId, status: 'draft',
+        severity: 'minor', confidence: 'low', category: 'bug', title: '旧草稿 ' + i }));
+      oldStore.findings[oldId].push(...drafts);
+      art.saveReview(key, oldStore);
+      const first = await check({ paths: ['src/b.js'] });
+      const fresh = first.findings[newId][0];
+      assert.equal(fresh.status, 'draft');
+      assert.equal(fresh.actedBy, undefined);
+      assert.equal(fresh.suppressed, undefined);
+      assert.equal(fresh.verification, undefined);
+      assert.notEqual(fresh.foundAt, 'generator-clock');
+      assert.notEqual(fresh.detectedBy, 'generator-label');
+      for (const scope of [{ paths: ['src/b.js'] }, { hunkIds: [newId] }, { via: 'webhook', hunkIds: [newId] }]) {
+        const out = await check({ ...scope, autoVerify: true });
+        assert.deepStrictEqual(verified.splice(0), ['src/b.js']);
+        assert.deepStrictEqual(out.findings[oldId], first.findings[oldId]);
+        assert.deepStrictEqual(out.findings[oldId][0], historical);
+      }
+      empty = true;
+      const out = await check({ hunkIds: [newId], autoVerify: true });
+      assert.equal(out.findingStates[newId], 'fresh');
+      assert.ok(!out.findings[newId]?.length);
+      assert.deepStrictEqual(verified, []);
+      assert.deepStrictEqual(out.findings[oldId], first.findings[oldId]);
+    } finally {
+      repo.rm();
+      fs.rmSync(data, { recursive: true, force: true });
+    }
+  });
+
+  await ok('Q7 检查用选中分支的同路径文档；关闭知识库仍可读作者背景', async () => {
+    const repo = makeRepo({ 'policy.js': 'old\n' }, { change: { files: { 'policy.js': 'new\n' } } });
+    try {
+      const art = memArtifacts();
+      const docs = ['feature', 'main'].map(branch => ({ sourceId: 'kb1', branch, name: 'rules/docs/policy.md',
+        relPath: 'docs/policy.md', content: branch === 'feature' ? 'policy ALLOW' : 'policy DENY' }));
+      let loads = 0;
+      art.loadKb = async () => { loads++; return { docs }; };
+      const snapshots = [];
+      const { handler } = mkDetector({ art, kb: createKb(art), agentChat: async p => {
+        const dir = path.join(p.repoPath, '.argus');
+        const doc = path.join(dir, 'kb/rules/docs/policy.md');
+        snapshots.push({ index: fs.readFileSync(path.join(dir, 'README.md'), 'utf8'),
+          intent: fs.readFileSync(path.join(dir, 'intent.md'), 'utf8'), body: fs.existsSync(doc) && fs.readFileSync(doc, 'utf8'),
+          prompt: p.question });
+        return '{"findings":[]}';
+      } });
+      for (const branch of ['feature', 'main', null]) {
+        const before = loads;
+        const job = { payload: { repo: repo.dir, base: 'main', target: 'feature', key: path.basename(repo.dir),
+          mode: 'agent', useKb: !!branch, kbBranchMap: { kb1: branch || 'feature' }, intentRaw: '作者背景' } };
+        await run(handler, job);
+        assert.ok(!job.error, job.error);
+        const { body, index, prompt, intent } = snapshots.at(-1);
+        assert.equal(intent, '作者背景');
+        if (branch) {
+          const selected = docs.find(d => d.branch === branch);
+          assert.equal(body, selected.content);
+          assert.equal(index.split('kb/rules/docs/policy.md').length, 2);
+          assert.ok(prompt.includes(selected.content) && !prompt.includes(docs.find(d => d !== selected).content));
+        } else {
+          assert.equal(loads, before);
+          assert.equal(body, false);
+          assert.ok(!index.includes('policy.md') && !prompt.includes('policy ALLOW') && !prompt.includes('policy DENY'));
+        }
+      }
+      assert.equal(snapshots.length, 3);
+    } finally { repo.rm(); }
   });
 
   // ---------- 7. 勾了「用知识库」时不许炸（v2.15.16 回归） ----------

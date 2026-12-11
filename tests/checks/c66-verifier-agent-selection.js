@@ -3,6 +3,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { isDeepStrictEqual } = require('node:util');
 const H = require('../lib/harness');
 const { createLlm } = require('../../app/src/engine/llm');
 const { createAgent } = require('../../app/src/engine/agent');
@@ -152,14 +153,17 @@ const valid = id => ({ hunkId: id, title: '检查返回值', severity: 'major', 
     const logic = (await api('GET', '/api/findings/verify/capability')).body;
     R.check('模型直连不访问桥接', logic.capability === 'logic_only' && !posts.length);
     store = artifacts.loadReview(key);
+    const outsideFindings = store.findings[ids[1]];
     delete store.contexts[ids[1]];
     artifacts.saveReview(key, store);
     await save({ type: 'agent', agent: '' });
     store = await run({ hunkIds: [ids[0]] });
-    R.check('老发现缺上下文发出零次请求且保留；未指定时使用第一条可用 Agent',
-      posts.length === 1 && posts[0].p.filePath === store.contexts[ids[0]].file &&
-      posts[0].p.agentOptions.agent === 'claude' && !store.findings[ids[1]][0].suppressed &&
-      progress.some(l => l.includes('缺少上下文，未复核')));
+    R.check('未指定复核方时，只向第一条可用 Agent 发送一次请求，目标为本轮改动',
+      posts.length === 1 && posts[0].url === 'http://claude.invalid/explain' &&
+      posts[0].p.agentOptions.agent === 'claude' && posts[0].p.filePath === store.contexts[ids[0]].file);
+    R.check('自动复核只计本轮产出的发现，范围外缺上下文的旧发现整条保留',
+      progress.some(l => l.includes('自动复核 1/1 条')) &&
+      outsideFindings.length === 1 && isDeepStrictEqual(store.findings[ids[1]], outsideFindings));
     await save(verifier);
     const disabled = llm.loadSettings();
     disabled.reviewAgents[2].enabled = false;

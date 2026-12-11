@@ -399,8 +399,8 @@ async function httpJson(port, method, pathname, body) {
       patch: (document.getElementById('jrPatchChip') || {}).textContent || '',
       mods: (document.getElementById('jrModules') || {}).textContent || ''
     }));
-    check('场景③：降级条说明「只拿到了阅读顺序、逐处导语缺失」',
-      !ui3.degHidden && /只拿到了阅读顺序/.test(ui3.deg), ui3.deg);
+    check('场景③：降级条说明顺序已生成、逐处导语全部缺失',
+      !ui3.degHidden && ui3.deg.includes('阅读顺序已生成，逐处导语全部缺失'), ui3.deg);
     check('场景③：补齐 chip 说「全部 2 处为补齐」（不把全量补齐伪装成小瑕疵）',
       /全部 2 处为补齐/.test(ui3.patch), ui3.patch);
     check('场景③：模块区说明「本次没有模块划分」，不再显示一个叫「未归类」的模块',
@@ -415,7 +415,9 @@ async function httpJson(port, method, pathname, body) {
       if (tip3) break;
       await sleep(150);
     }
-    check('场景③：悬停说明「没有导语」并指出是模型只给了顺序', /没有「为什么现在读这里」/.test(tip3) && /只拿到了顺序/.test(tip3), tip3.slice(0, 100));
+    check('场景③：悬停说明本节点缺少导语，归因于模型/agent 未产出逐处导语',
+      tip3.includes('这一处没有「为什么现在读这里」') && tip3.includes('本次模型/agent 没有产出逐处导语') &&
+      !tip3.includes('只拿到了顺序'), tip3);
 
     // ---------- 场景②：模型给倒序 → diff 不能被重排 ----------
     await loadRepo(REPO_REV);

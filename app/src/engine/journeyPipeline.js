@@ -307,6 +307,14 @@ function createPipeline() {
    §9.3 质量指标
    ============================================================ */
 
+// ids 来自当前 diff / 批次。仅计这些节点，每个 id 只算一次。
+function nodeTextCoverage(ids, nodes) {
+  const wanted = [...new Set(ids)];
+  const missing = wanted.filter(id => typeof nodes?.[id]?.why !== 'string' || !nodes[id].why.trim());
+  const covered = wanted.length - missing.length;
+  return { covered, total: wanted.length, missing, status: !covered ? 'failed' : missing.length ? 'partial' : 'success' };
+}
+
 /**
  * 从 order + modules + stages 算质量指标（前端质量状态区直接用）。
  *
@@ -359,7 +367,9 @@ function qualityStats(order, modules, stageMap, extra) {
   const attempts = Number(fo.attempts) || 0;
   const failedBatches = Array.isArray(fo.failedUnits) ? fo.failedUnits.length : 0;
   const batchRate = attempts > 0 ? pct(Math.max(0, attempts - failedBatches), attempts) : (stageOk('fileOrder') ? 100 : 0);
-  const nodeRate = stageOk('nodeText') ? 100 : (st.nodeText && st.nodeText.status === 'partial' ? 50 : 0);
+  const text = ex.nodes && nodeTextCoverage(ids, ex.nodes);
+  const nodeRate = text ? pct(text.covered, text.total)
+    : stageOk('nodeText') ? 100 : (st.nodeText && st.nodeText.status === 'partial' ? 50 : 0);
   // JSON 首次通过率：没有「重试」记录就视为一次过（attempts<=1）
   const jsonFirstPass = (!attempts || attempts <= 1) ? 100 : pct(1, attempts);
   // ⑦ 重试成功率：本次有重试且最终成功 = 100；有重试仍失败 = 0；没重试 = null（不适用）
@@ -414,5 +424,5 @@ module.exports = {
   recoverFiles,
   autoCluster, validateModules,
   STAGE_NAMES, stageState, createPipeline,
-  qualityStats
+  qualityStats, nodeTextCoverage
 };

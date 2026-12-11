@@ -13022,7 +13022,7 @@
     // v2.15.8：模型/agent 输出里没有一个能对上的改动 id → 顺序只能靠补齐，必须如实说
     'skeleton-invalid': '顺序生成失败（模型/本地 agent 的输出里没有一个能对上的改动 id），本次按代码顺序排列、节点标题取自改动摘要，没有知识点与模块划分；点「重新生成」可再试一次。',
     // v2.15.8：顺序拿到了，但每个节点的导语都没拿到 → 悬停自然没有内容，要说明原因
-    'nodes-missing': '只拿到了阅读顺序，逐处「为什么先看这里」缺失（模型没给节点文案），所以悬停没有说明、模块也归到「未归类」；点「重新生成」可再试一次。',
+    'nodes-missing': '阅读顺序已生成，逐处导语全部缺失。点「仅生成缺失部分」可补写导语。',
     // v2.15.11：骨架分批时「部分批失败」—— 失败的批按代码顺序，成功的批仍是逻辑顺序，
     // 不能说成整份「按代码顺序」（会让人以为逻辑顺序完全没生效）
     'partial-order': '部分批次排列失败，这些改动按代码顺序（其余仍是逻辑顺序）；点「重新生成」只会重排失败的批次，不会整份重来。'
@@ -13033,7 +13033,7 @@
     'no-llm': '未配置模型，已按代码顺序生成',
     'order-by-path': '逻辑顺序失败，已按代码顺序排列',
     'skeleton-invalid': '模型输出里没有可用的改动 id，已按代码顺序排列',
-    'nodes-missing': '只拿到顺序，逐处说明缺失',
+    'nodes-missing': '阅读顺序已生成，逐处导语全部缺失',
     'partial-order': '部分批次失败，这些改动按代码顺序'
   };
 
@@ -13151,7 +13151,7 @@
     const k = JR_KINDS[node.k] ? node.k : 'biz';
     return {
       t: node.t || (ctx && ctx.hunk && ctx.hunk.header) || '（未归类改动）',
-      why: node.why || '',
+      why: typeof node.why === 'string' ? node.why.trim() : '',
       m: node.m || '未归类',
       k,
       file,
@@ -13235,11 +13235,12 @@
     jr.acked = { visited: visited.slice(), confirmed: confirmed.slice() };
     const prevCur = jr.cur;
     if (!j) { jr.order = []; jr.manual = false; jr.cur = null; return; }
-    const baseOrder = Array.isArray(j.order) ? j.order.slice() : [];
-    const manualOrder = (j.manual && Array.isArray(j.manual.order)) ? j.manual.order.slice() : null;
-    // 契约：manual.order 存在时前端优先用它渲染（且必须是同一批 id 的排列）
-    jr.order = (manualOrder && manualOrder.length === baseOrder.length) ? manualOrder : baseOrder;
-    jr.manual = !!manualOrder;
+    const baseOrder = Array.isArray(j.order) ? j.order.map(String) : [];
+    const baseIds = new Set(baseOrder);
+    const manualOrder = Array.isArray(j.manual?.order) ? j.manual.order.map(String) : [];
+    jr.manual = manualOrder.length > 0 && manualOrder.length === baseOrder.length &&
+      new Set(manualOrder).size === baseOrder.length && manualOrder.every(id => baseIds.has(id));
+    jr.order = jr.manual ? manualOrder : baseOrder;
     const ids = new Set(jr.order);
     const saved = jrReadPos();
     if (prevCur && ids.has(prevCur)) jr.cur = prevCur;
@@ -13506,7 +13507,7 @@
     'file-order-fallback': { label: '文件级顺序', retry: 'file-order', why: '模型没给出可用顺序，本次按代码顺序排列' },
     'module-fallback': { label: '模块划分', retry: 'module', why: '模型没给出可用模块，本次按目录归属划分' },
     'batch-order-fallback': { label: '部分批次', retry: 'batch', why: '部分批次排列失败，这些改动按代码顺序（其余仍是逻辑顺序）' },
-    'node-text-fallback': { label: '节点说明', retry: 'node-text', why: '部分节点没有说明，标题回退为改动摘要、悬停无内容' },
+    'node-text-fallback': { label: '节点说明', retry: 'node-text', why: '有节点缺少逐处导语，可补写缺失部分' },
     'knowledge-fallback': { label: '背景知识', retry: 'module', why: '本次没有生成基础知识，走读时缺少背景' },
     'coverage-fallback': { label: '节点覆盖', retry: 'node-text', why: '较多节点由服务端按摘要补齐，说明质量偏弱' }
   };
@@ -13898,11 +13899,11 @@
     }
     // v2.15.8：提示行别撒谎 —— 一个导语都没有时（降级/全量补齐），
     // 还在写「悬停节点看为什么现在读这里」会让用户以为悬停坏了
-    const whyN = jr.order.filter(id => String((jrMeta(id) || {}).why || '').trim()).length;
+    const hasWhy = jr.order.some(id => jrMeta(id).why);
     const tipEl = $('jrFlowTip');
     if (tipEl) {
       const kb = ' <span class="jr-kb">键盘：↑ ↓ 换步 · Enter 打开当前这一处（焦点在抽屉里时生效）· Esc 收起</span>';
-      tipEl.innerHTML = (whyN
+      tipEl.innerHTML = (hasWhy
         ? '悬停节点看「为什么现在读这里」· 拖 ⋮⋮ 调整顺序 · 点上方标签只看某一类'
         : `本次没有逐处导语（悬停只会说明原因）· 拖 ⋮⋮ 调整顺序 · 点上方标签只看某一类`) + kb;
     }
@@ -14336,8 +14337,6 @@
       }
       if (r?.noTask) { jrKbPlan = null; toast(r.message); return; }
       if (r && r.jobId) {
-        // 覆盖成功后服务端会清掉 manual（GET 里 journey.manual 变 undefined）：这里先摘标记，别等下一次拉取
-        if (body.overwriteManual && jr.manual) { jr.manual = false; jrRenderHeader(); }
         jrKbPlan = null;                      // v2.15.0：已入队，分支方案不再沿用
         toast('已提交：正在生成走读旅程（产物在右侧抽屉里看）');
         if (!jr.open) jrOpen({ silent: true });
@@ -14446,7 +14445,7 @@
       return '本次模型/agent 没有产出逐处导语（顺序也是补齐的：模型给的顺序里没有一个能对上的改动 id）' +
         (note ? `；原因：${note}` : '');
     }
-    if (code === 'nodes-missing') return '本次模型/agent 没有产出逐处导语（只拿到了顺序）';
+    if (code === 'nodes-missing') return '本次模型/agent 没有产出逐处导语';
     if (code === 'no-llm') return '本次没有配置模型（也没开本地 agent），节点按代码顺序生成，没有逐处导语';
     return '这个节点是服务端补齐的（模型漏给了它）';
   }

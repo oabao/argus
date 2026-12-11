@@ -421,6 +421,15 @@ function mkDetector(opts) {
     assert.ok(/说明重跑 2 处/.test(plan.summary) && /检查重跑 5 处/.test(plan.summary), plan.summary);
   });
 
+  await ok('Q3 建计划时分别保留显式空范围，缺省才使用 changed', () => {
+    for (const side of ['explain', 'check']) {
+      const plan = impact.buildPlan({ changed: ['a1'], [side]: [] });
+      assert.deepStrictEqual(plan[side], []);
+      assert.deepStrictEqual(plan[side === 'explain' ? 'check' : 'explain'], ['a1']);
+      assert.ok(plan.summary.includes(side === 'explain' ? '说明重跑 0 处' : '检查重跑 0 处'));
+    }
+  });
+
   await ok('E2 只是行号变动：文案说明「已认领、评论与发现没有丢」', () => {
     const plan = impact.buildPlan({ changed: ['a1'], explain: ['a1'], check: ['a1'], migrated: [{ from: 'x', to: 'y' }] });
     assert.ok(/行号变动/.test(plan.summary) && /没有丢/.test(plan.summary), plan.summary);

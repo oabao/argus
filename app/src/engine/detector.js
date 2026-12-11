@@ -21,6 +21,7 @@ const { parseUnifiedDiff, decorateHunks } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { ensureStoreShape, validateFindings, findingsSummary } = require('../core/contract');
 const { filterFiles, skipNote } = require('../core/pathfilter');
+const { runIsCurrent } = require('../core/taskstate');
 const { materializeAgentCtx } = require('./agentctx');
 const { hunkBlock, mergeSave, verificationSnapshot } = require('./explainer');
 const { poolMap } = require('../core/pool');   // v2.26（T4）：有界并发池（唯一实现）
@@ -429,7 +430,13 @@ function createDetector(deps) {
     if (Array.isArray(parsed?.findings) && parsed.findings.length === 0) {
       return { ok: true, findings: [], dropped: [] };
     }
-    return validateFindings(parsed?.findings, ids);
+    // 生成器只提供检测协议字段。处置、复核、抑制及发现时间均由平台产生。
+    const candidates = Array.isArray(parsed?.findings) ? parsed.findings.map(raw => {
+      if (!raw || typeof raw !== 'object') return null;
+      const { hunkId, severity, category, confidence, title, description, evidence, suggestion, detectedBy } = raw;
+      return { hunkId, severity, category, confidence, title, description, evidence, suggestion, detectedBy };
+    }) : [];
+    return validateFindings(candidates, ids);
   }
 
   // 评审器①：模型直连
@@ -593,7 +600,7 @@ function createDetector(deps) {
     try {
       let content = '';
       if (arb && arb.kind === 'agent' && arb.cfg && agent && typeof agent.agentExplainWith === 'function') {
-        // agent 仲裁：question 里同时给 rubric 与候选清单（桥接的「追问」模式正合适）
+        // agent 仲裁：question 里同时给 rubric 与候选清单，桥接按完整结构化任务发送
         const r = await agent.agentExplainWith(arb.cfg, {
           kind: 'arbitrate',
           repoPath: (f.agentRepo && !/^gitlab-mr:/.test(String(f.agentRepo))) ? f.agentRepo : null,
@@ -742,12 +749,14 @@ function createDetector(deps) {
     let agentCtxNote = '';
     if (agentRunners.length && state.ws && state.ws.mode === 'worktree') {
       let kbDocs = [];
-      try {
-        const k = await artifacts.loadKb(repo);
-        kbDocs = (k && k.docs) || [];
-      } catch (e) { kbDocs = []; }
-      const actx = materializeAgentCtx(state.ws.dir, { intentRaw: payload.intentRaw || intent, kbDocs });
-      if (actx.note) {
+      if (useKb) {
+        try {
+          kbDocs = kb.docsFor(await artifacts.loadKb(repo), { branchMap: payload.kbBranchMap });
+        } catch (e) { /* silent-ok: 知识库不可读时仅提供作者背景。 */ }
+      }
+      const intentRaw = payload.intentRaw || intent;
+      const actx = (intentRaw || kbDocs.length) && materializeAgentCtx(state.ws.dir, { intentRaw, kbDocs });
+      if (actx?.note) {
         agentCtxNote = actx.note;
         state.actx = actx;
         const parts = [];
@@ -1137,10 +1146,10 @@ function createDetector(deps) {
     }
 
     // v2.15.47：检查完自动复核「证据不足」的发现（只在勾了 autoVerify 且启用本地 agent 时生效）
-    if (payload.autoVerify && !job.error) {
+    if (payload.autoVerify && !job.error && runIsCurrent(finalStore.meta, snapPatch.runId, 'findings')) {
       try {
         const ar = await autoVerifyFindings({ store: finalStore, key, agentRepo, ws: state.ws, verify, snapPatch, ctx,
-          hunkIds: payload.missingOnly ? Object.keys(newFindings) : null });
+          hunkIds: Object.keys(newFindings) });
         if (ar && ar.note) ctx.report(ar.note);
       } catch (e) {
         ctx.report('⚠ 自动复核中断（不影响本次检查结果）：' + String((e && e.message) || e).slice(0, 120));
@@ -1204,10 +1213,8 @@ function createDetector(deps) {
     }
     // 候选：仍未处置、还没复核过、且证据不足
     const cands = [];
-    const scope = hunkIds && new Set(hunkIds);
-    for (const [hid, list] of Object.entries(store.findings || {})) {
-      if (scope && !scope.has(hid)) continue;
-      (list || []).forEach((f, i) => {
+    for (const hid of hunkIds) {
+      (store.findings?.[hid] || []).forEach((f, i) => {
         if (!f || f.status !== 'draft' || f.suppressed) return;
         if (f.verification && f.verification.status && f.verification.status !== 'unverified') return;
         if (!lacksEvidence(f)) return;

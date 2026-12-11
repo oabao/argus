@@ -211,6 +211,58 @@ for (const problem of ['personal', 'missing', 'stale']) {
   });
 }
 
+for (const scenario of ['failed', 'threw', 'no-explain', 'no-check', 'check-only-failed']) {
+  test('Q3 webhook 规划、过时记账与实际入队范围 ' + scenario, async () => {
+    const { decorateHunks, parseUnifiedDiff } = require('../src/core/diffparse');
+    const f = fixture();
+    f.record.autoReview.preset = 'ps_abcdef12';
+    const diff = ['one.js', 'two.js', 'three.js', 'docs/skipped.md'].map(name => diffText.replaceAll('x.js', name)).join('');
+    const fetchDiff = f.client.getMRDiff;
+    f.client.getMRDiff = async () => ({ ...await fetchDiff(), diffText: diff });
+    const ids = decorateHunks(parseUnifiedDiff(diff)).map(file => file.hunks[0].id);
+    const kept = ids.slice(0, 3);
+    const missing = [ids[2]];
+    f.seed();
+    f.artifacts.get(key).hunks = Object.fromEntries(ids.slice(0, 2).map(id => [id, { body: '已有说明' }]));
+    if (scenario === 'check-only-failed') f.record.autoReview.explain = false;
+    let plannerInput;
+    f.trigger.planIncremental = async input => {
+      plannerInput = input.hunkIds;
+      if (scenario === 'threw') throw new Error('fixture planner');
+      if (scenario.endsWith('failed')) return { ok: false, error: 'fixture planner' };
+      return { ok: true, plan: { changed: missing,
+        explain: scenario === 'no-explain' ? [] : missing,
+        check: scenario === 'no-check' ? [] : ids } };
+    };
+    for (const [type, method] of [['generate', 'triggerExplain'], ['findings', 'triggerFindings']]) {
+      f.queue.on(type, async () => {});
+      f.trigger[method] = async (body, ctx) => {
+        const job = f.queue.enqueue(type, { ...body, key, historyRound: ctx.historyRound, webhookEvent: ctx.webhookEvent });
+        return { ok: true, jobId: job.id, key };
+      };
+    }
+    const resp = await f.request('/api/webhook/gitlab?gl=' + A + '&skipDirs=docs', event);
+    assert.equal(resp.status, 200, JSON.stringify(resp.body));
+    assert.deepEqual(plannerInput, missing);
+    const explain = ['no-explain', 'check-only-failed'].includes(scenario) ? [] : scenario === 'no-check' ? missing : kept;
+    const check = scenario === 'no-check' ? [] : kept;
+    const queued = await f.queue.reviewJobsByKey(key);
+    const scopes = type => queued.filter(job => job.type === type).map(job => job.payload.hunkIds);
+    assert.deepEqual(scopes('generate'), explain.length ? [explain] : []);
+    assert.deepEqual(scopes('findings'), check.length ? [check] : []);
+    const saved = f.artifacts.get(key);
+    assert.deepEqual(saved.stats.incremental.explain, explain);
+    assert.deepEqual(saved.stats.incremental.check, check);
+    assert.deepEqual(Object.keys(saved.stale).sort(), [...check].sort());
+    for (const id of check) assert.equal(saved.findingStates[id], 'pending');
+    assert.deepEqual(f.meta.list('webhookSeen')[0].inputHunkIds.sort(), [...new Set([...explain, ...check])].sort());
+    if (scenario.endsWith('failed') || scenario === 'threw') {
+      assert.ok(resp.body.notes.includes(saved.stats.incremental.summary));
+      assert.match(saved.stats.incremental.summary, new RegExp('全量.*说明 ' + explain.length + ' 处、检查 3 处'));
+    }
+  });
+}
+
 test('相同的带参事件已处理且 diff 为空，重投不再回写', async () => {
   const f = fixture(), fetchDiff = f.client.getMRDiff;
   f.client.getMRDiff = async () => ({ ...await fetchDiff(), diffText: '' });

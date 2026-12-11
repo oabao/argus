@@ -22,6 +22,7 @@ const { ensureStoreShape } = require('../core/contract');
 // 是**孤岛** —— 写好了但没有任何地方引用，导致「按阶段重试」「按类降级」「质量指标」全都落不了地。
 // 这里把它真正接进生成流程：阶段状态旁路记录，不改变现有编排（改逻辑风险远大于收益）。
 const journeyPipeline = require('./journeyPipeline');
+const { nodeTextCoverage } = journeyPipeline;
 // v2.25：让本地 agent 读到的代码 = 这次要走读的那个提交（MR 模式下就是该 MR 的 source 提交）。
 // 依据与说明侧完全相同（core/worktree.js 头注释 / explainer.js 的 v2.6.29 修复）：
 // 取 diff 是 ref 语义，而 agent 用 cwd 读工作区 —— 不备好临时检出，agent 读到的是默认分支那份代码，
@@ -308,7 +309,7 @@ function missingJourneyStages(journey, ids, outsideIds) {
         /文件级排序失败/.test(stats.note || '')) plan.push('batch');
   }
   if (needsModuleRepair(journey) || !journey.knowledge?.length) plan.push('module');
-  if (ids.some(id => !String(journey.nodes?.[id]?.why || '').trim())) plan.push('node-text');
+  if (nodeTextCoverage(ids, journey.nodes).missing.length) plan.push('node-text');
   return plan;
 }
 
@@ -700,7 +701,7 @@ function normalizeJourney(raw, hunks, meta) {
     // 模型既没排进 order、也没给节点文案 → 这个节点是服务端补出来的，要记账
     if (!given || !orderedByModel.has(id)) patched++;
     const t = cut(given ? rn.t : '', T_MAX) || headerSummary(h, (h.lines || []).length);
-    const why = given ? cut(rn.why, WHY_MAX) : '';
+    const why = typeof rn?.why === 'string' ? cut(rn.why, WHY_MAX) : '';
     const mod = given ? cut(rn.m, MODULE_N_MAX) : '';
     nodes[id] = {
       t,
@@ -808,7 +809,7 @@ const DEGRADE_KINDS = [
   { kind: 'file-order-fallback', why: '文件级顺序用了规则排序（模型没给出可用顺序）' },
   { kind: 'module-fallback', why: '模块划分用了路径规则（模型没给出可用模块）' },
   { kind: 'batch-order-fallback', why: '部分批次排列失败，这些改动按代码顺序' },
-  { kind: 'node-text-fallback', why: '部分节点说明缺失，标题回退为改动摘要' },
+  { kind: 'node-text-fallback', why: '有节点缺少逐处导语，可补写缺失部分' },
   { kind: 'knowledge-fallback', why: '基础知识未生成，走读时没有背景知识点' },
   { kind: 'coverage-fallback', why: '服务端补齐了缺失节点（模型漏给的已按摘要补全）' }
 ];
@@ -836,14 +837,11 @@ function degradedKindsOf(stages, journey) {
   else if (got('moduleCluster') === 'partial') out.push('module-fallback');
   // ③ 批次级：骨架分批里有失败批（顺序部分降级）
   if (got('fileOrder') === 'partial') out.push('batch-order-fallback');
-  // ④ 节点文案：**只有真正缺文案才算降级**。
-  //    注意：normalizeJourney 的 stats.patched 在「模型只给部分节点写文案」时也会 +1，
-  //    那是正常的补齐行为，不是失败。判据用「一个文案都没有」或「大部分节点靠补齐」。
-  {
-    const total = (Array.isArray(j.order) ? j.order.length : 0) || 0;
-    const patched = Number(stats.patched) || 0;
-    if (got('nodeText') === 'failed') out.push('node-text-fallback');
-    else if (total > 0 && patched >= total) out.push('node-text-fallback');
+  // ④ 按节点导语阶段记录缺失。旧产物没有阶段结果时沿用全量补齐的记录。
+  const nodeStatus = got('nodeText');
+  if (['failed', 'partial'].includes(nodeStatus) ||
+      (nodeStatus === 'pending' && j.order?.length && stats.patched >= j.order.length)) {
+    out.push('node-text-fallback');
   }
   // ⑤ 知识：**只有「本该有却没有」才算降级**。
   //    模型明确返回 0 条知识点是它的正常输出（小改动确实没有可讲的背景），不是降级；
@@ -1147,7 +1145,6 @@ function normalizeNodesPayload(parsed, batchIds) {
     ? src.map(v => ['', v])
     : (src && typeof src === 'object' ? Object.entries(src) : []);
   const nodes = {};
-  let matched = 0;
   const sampleKeys = [];
   for (const [k, v] of pairs) {
     if (!v || typeof v !== 'object') continue;
@@ -1157,17 +1154,19 @@ function normalizeNodesPayload(parsed, batchIds) {
     }
     const id = k ? resolveHunkKey(k, v, set) : resolveHunkKey('', v, set);
     if (!id) continue;
-    matched++;
+    // 重复键最多贡献一处导语；后续空条目不能挤掉已收到的导语。
+    if (nodes[id]?.why) continue;
+    const why = v.why ?? v.reason;
     nodes[id] = {
       t: v.t != null ? v.t : (v.title != null ? v.title : (v.name != null ? v.name : '')),
-      why: v.why != null ? v.why : (v.reason != null ? v.reason : ''),
+      why: typeof why === 'string' ? why.trim() : '',
       m: v.m != null ? v.m : (v.module != null ? v.module : '')
     };
   }
   // 序数键兜底：键是 "0"/"1"/"node_1" 这种按位置编号、且条目数正好等于本批大小
   // → 模型显然按输入顺序逐个回，按位置对齐；只在**完全没有一条能对上**时才用。
   let positional = false;
-  if (!matched && pairs.length && pairs.length === set.size) {
+  if (!Object.keys(nodes).length && pairs.length && pairs.length === set.size) {
     const looksOrdinal = pairs.every(([k], i) => /(^|[^0-9])(0|[1-9][0-9]*)($|[^0-9])/.test(String(k)) || String(k) === '');
     const order = [...set];
     if (looksOrdinal) {
@@ -1177,12 +1176,13 @@ function normalizeNodesPayload(parsed, batchIds) {
         if (!v || typeof v !== 'object') { okAll = false; return; }
         const t = v.t != null ? v.t : (v.title != null ? v.title : (v.name != null ? v.name : ''));
         if (!t) { okAll = false; return; }
-        tmp[order[i]] = { t, why: v.why != null ? v.why : (v.reason != null ? v.reason : ''), m: v.m != null ? v.m : (v.module != null ? v.module : '') };
+        // 序数仅用于救回展示标题；导语必须能对应到合法 id。
+        tmp[order[i]] = { t, why: '', m: v.m != null ? v.m : (v.module != null ? v.module : '') };
       });
-      if (okAll) { Object.assign(nodes, tmp); matched = order.length; positional = true; }
+      if (okAll) { Object.assign(nodes, tmp); positional = true; }
     }
   }
-  return { nodes, entries: pairs.length, matched, sampleKeys, positional };
+  return { nodes, entries: pairs.length, matched: Object.keys(nodes).length, sampleKeys, positional };
 }
 
 // ---- 组件知识缓存：data/kb/<repoHash>/tech/<slug>.md（最小版：先落文件，下次生成时读回拼进提示词） ----
@@ -1851,12 +1851,8 @@ function createJourney(deps) {
       }
       agentName = agentName || (r && r.model) || '';
       const norm = nodesOf(parsed);
-      let n = 0;
-      for (const [id, node] of Object.entries(norm.nodes)) {
-        if (!batchIds.has(id) || !node || typeof node !== 'object') continue;
-        nodes[id] = { t: node.t, why: node.why, m: node.m };
-        n++;
-      }
+      Object.assign(nodes, norm.nodes);
+      const n = nodeTextCoverage(batchIds, norm.nodes).covered;
       for (const [id, text] of Object.entries((parsed && parsed.edges) || {})) {
         if (!batchIds.has(id)) {
           // edges 的键也可能被改写（和 nodes 同样的问题）
@@ -1868,10 +1864,10 @@ function createJourney(deps) {
       }
       got += n;
       if (norm.positional) {
-        ctx.report(`  · 填肉 第 ${bi + 1}/${total} 批：键名是序数，已按本批顺序对齐 ${n} 处`);
+        ctx.report(`  · 填肉 第 ${bi + 1}/${total} 批：键名是序数，已按本批顺序对齐 ${norm.matched} 个标题`);
       }
       if (ctx) {
-        if (n) ctx.report(`  ③ 填肉 第 ${bi + 1}/${total} 批：${n}/${batch.length} 处`);
+        if (n) ctx.report(`  ③ 填肉 第 ${bi + 1}/${total} 批：导语 ${n}/${batch.length} 处`);
         else {
           // v2.15.28：0 处必须说清为什么 —— 原来只有一句笼统的「逐处导语全部缺失」，
           // 用户和我们都被引到「模型没给」上，其实是解析失败（agent 回答混着工具轨迹里的花括号）。
@@ -1879,6 +1875,7 @@ function createJourney(deps) {
           const keys = (norm.sampleKeys || []).filter(Boolean).slice(0, 3).join('、');
           const why = !parsed
             ? '模型输出不是合法 JSON：' + cut(redact(r && r.raw || ''), 60)
+            : norm.matched ? '已返回节点，但缺少与本批 id 对应的非空导语'
             : ('模型给了 ' + norm.entries + ' 条 nodes，但没有一条能对上本批的 hunkId' +
               (keys ? '（它用的键是：' + keys + '…）' : '（nodes 为空）'));
           ctx.report(`  ⚠ 填肉 第 ${bi + 1}/${total} 批：0/${batch.length} 处（${why}）`);
@@ -1966,22 +1963,18 @@ function createJourney(deps) {
       hunks: {}, contexts: {}, threads: {}, md: '', meta: null
     });
     const oldJourney = fresh.journey || {};
-    if (journey.stats?.retryStage === 'missing') {
-      delete journey.manual;
-      journey.manualHistory = oldJourney.manualHistory;
-    }
-    if (oldJourney.manual && !o.overwriteManual) {
-      // 不覆盖：原样保留（含 history），并让新旅程记住「这是人工顺序」
-      journey.manual = oldJourney.manual;
-    } else if (oldJourney.manual && o.overwriteManual) {
+    // 人工顺序和历史以保存时读到的版本为准，包含分类补跑期间做的人工调整或恢复。
+    delete journey.manual;
+    const history = oldJourney.manualHistory;
+    if (oldJourney.manual && o.overwriteManual) {
       // 覆盖：旧的人工顺序进 history（只留最近 5 份，防产物膨胀）
-      const hist = Array.isArray(oldJourney.manualHistory) ? oldJourney.manualHistory.slice(0, 4) : [];
-      hist.unshift({
-        order: oldJourney.manual.order || [],
-        at: oldJourney.manual.at || '',
-        by: oldJourney.manual.by || ''
-      });
-      journey.manualHistory = hist.slice(0, 5);
+      const hist = Array.isArray(history) ? history.slice(0, 4) : [];
+      hist.unshift({ ...oldJourney.manual, order: Array.isArray(oldJourney.manual.order) ? oldJourney.manual.order.slice() : [] });
+      journey.manualHistory = hist;
+    } else {
+      if (oldJourney.manual) journey.manual = oldJourney.manual;
+      if (history) journey.manualHistory = Array.isArray(history) ? history.slice(0, 5) : history;
+      else delete journey.manualHistory;
     }
     // 把上一版 AI 顺序存下来，「恢复 AI 顺序」要用
     if (Array.isArray(oldJourney.aiOrder) && oldJourney.aiOrder.length && !o.keepAiOrder) {
@@ -2012,6 +2005,7 @@ function createJourney(deps) {
     const droppedCount = prevIds.length - keepIds.length;
     if (droppedCount) ctx.report(`注意：${droppedCount} 处改动已不存在，本次从产物里剔除`);
 
+    const ids = hunks.map(h => h.id);
     const ordered = keepIds.map(id => byId[id]);
     const prevNodes = prev.nodes || {};
     // 复用已有节点文案（只保留仍存在的 hunk）
@@ -2040,12 +2034,12 @@ function createJourney(deps) {
       const merged = Object.assign({}, reuseNodes, meat.nodes || {});
       const filledM = alignModules(merged, prev.modules, byId);
       if (filledM && ctx) ctx.report(`  · ${filledM} 个节点的模块名已归一到现有模块`);
-      const gotText = Object.values(merged).filter(n => n && (n.why || n.m || n.title)).length;
+      const text = nodeTextCoverage(ids, merged);
       pipe.markStage('nodeText', {
-        status: gotText === 0 ? 'failed' : (gotText < ordered.length ? 'partial' : 'success'),
-        source: 'model', attempts: 1,
-        reason: gotText === 0 ? 'no-node-text' : '',
-        outputHash: crypto.createHash('sha1').update(String(gotText)).digest('hex').slice(0, 12)
+        status: text.status, source: 'model', attempts: 1,
+        reason: text.missing.length ? 'missing-why' : '',
+        failedUnits: text.missing.map(id => 'hunk:' + id),
+        outputHash: crypto.createHash('sha1').update(String(text.covered)).digest('hex').slice(0, 12)
       });
       const j2 = normalizeJourney({
         order: keepIds, nodes: merged, edges: meat.edges || prev.edges || [],
@@ -2053,7 +2047,7 @@ function createJourney(deps) {
       }, hunks, { mode: prev.mode || 'model', model: meat.agentName || prev.model || '', at, note: '', batches: prev.stats && prev.stats.batches });
       j2.stages = pipe.stages;
       j2.stats.degradedKinds = degradedKindsOf(pipe.stages, j2);
-      j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages);
+      j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages, { nodes: j2.nodes });
       j2.stats.retryStage = 'node-text';
       return saveJourney(j2, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
     }
@@ -2063,7 +2057,7 @@ function createJourney(deps) {
       pipe.markStage('fileOrder', { status: 'success', source: 'model', reason: 'kept-from-previous' });
       pipe.markStage('hunkOrder', { status: 'success', source: 'model', reason: 'kept-from-previous' });
       pipe.markStage('nodeText', {
-        status: Object.keys(reuseNodes).length ? 'success' : 'fallback',
+        status: nodeTextCoverage(ids, reuseNodes).status,
         source: 'model', reason: 'kept-from-previous'
       });
       const j0 = normalizeJourney({
@@ -2083,6 +2077,7 @@ function createJourney(deps) {
         }, hunks, { mode: prev.mode || 'model', model: prev.model || '', at, note: '' });
         j2.stages = pipe.stages;
         j2.stats.degradedKinds = degradedKindsOf(pipe.stages, j2);
+        j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages, { nodes: j2.nodes });
         j2.stats.retryStage = 'module';
         return saveJourney(j2, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
       }
@@ -2094,7 +2089,7 @@ function createJourney(deps) {
       }, hunks, { mode: prev.mode || 'model', model: prev.model || '', at, note: '' });
       j2.stages = pipe.stages;
       j2.stats.degradedKinds = degradedKindsOf(pipe.stages, j2);
-      j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages);
+      j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages, { nodes: j2.nodes });
       j2.stats.retryStage = 'module';
       ctx.report(`模块/知识点已重算：${j2.modules.length} 个模块、${j2.knowledge.length} 条知识点（顺序未变）`);
       return saveJourney(j2, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
@@ -2156,7 +2151,7 @@ function createJourney(deps) {
       pipe.markStage('moduleCluster', { status: (prev.modules && prev.modules.length) ? 'success' : 'fallback', source: 'model', reason: 'kept-from-previous' });
       pipe.markStage('knowledge', { status: (prev.knowledge && prev.knowledge.length) ? 'success' : 'fallback', source: 'model', reason: 'kept-from-previous' });
       pipe.markStage('nodeText', {
-        status: Object.keys(reuseNodes).length ? 'success' : 'fallback', source: 'model', reason: 'kept-from-previous'
+        status: nodeTextCoverage(ids, reuseNodes).status, source: 'model', reason: 'kept-from-previous'
       });
       const jb = normalizeJourney({
         order: newOrder, nodes: reuseNodes, edges: prev.edges || [],
@@ -2164,7 +2159,7 @@ function createJourney(deps) {
       }, hunks, { mode: (sk.via === 'agent') ? 'agent' : 'model', model: sk.model || prev.model || '', at, note: sk.note || '' });
       jb.stages = pipe.stages;
       jb.stats.degradedKinds = degradedKindsOf(pipe.stages, jb);
-      jb.stats.quality = journeyPipeline.qualityStats(jb.order, jb.modules, pipe.stages);
+      jb.stats.quality = journeyPipeline.qualityStats(jb.order, jb.modules, pipe.stages, { nodes: jb.nodes });
       jb.stats.retryStage = 'batch';
       ctx.report(`失败批已重排：${okTargets.length}/${targets.length} 处拿到逻辑顺序`);
       return saveJourney(jb, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
@@ -2202,7 +2197,7 @@ function createJourney(deps) {
       pipe.markStage('moduleCluster', { status: (prev.modules && prev.modules.length) ? 'success' : 'fallback', source: 'model', reason: 'kept-from-previous' });
       pipe.markStage('knowledge', { status: (prev.knowledge && prev.knowledge.length) ? 'success' : 'fallback', source: 'model', reason: 'kept-from-previous' });
       pipe.markStage('nodeText', {
-        status: Object.keys(reuseNodes).length ? 'success' : 'fallback',
+        status: nodeTextCoverage(ids, reuseNodes).status,
         source: 'model', reason: 'kept-from-previous'
       });
       const j2 = normalizeJourney({
@@ -2219,7 +2214,7 @@ function createJourney(deps) {
       if (skeleton.degraded) j2.stats.degraded = skeleton.degraded;
       j2.stages = pipe.stages;
       j2.stats.degradedKinds = degradedKindsOf(pipe.stages, j2);
-      j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages);
+      j2.stats.quality = journeyPipeline.qualityStats(j2.order, j2.modules, pipe.stages, { nodes: j2.nodes });
       j2.stats.retryStage = 'file-order';
       ctx.report(`顺序已重排：${j2.order.length} 步（节点文案复用上一版）`);
       return saveJourney(j2, { key: payload.key, overwriteManual: false }); // scope-ok: payload 来自上方 o 的解构
@@ -2335,7 +2330,7 @@ function createJourney(deps) {
       }
     }
     if (stages.includes('node-text') && !ctx.isCanceled()) {
-      const targets = j.order.filter(id => !String(nodes[id].why || '').trim()).map(id => byId.get(id));
+      const targets = nodeTextCoverage(j.order, nodes).missing.map(id => byId.get(id));
       const meat = await buildMeat(targets, [], payload, ctx, j.modules);
       for (const h of targets) {
         const n = meat.nodes[h.id];
@@ -2345,9 +2340,6 @@ function createJourney(deps) {
         if (!prev.nodes?.[h.id]?.t && n.t) node.t = cut(n.t, T_MAX);
         if ((!node.m || node.m === '未归类') && n.m) node.m = cut(n.m, MODULE_N_MAX);
       }
-      stats.patched = ids.filter(id => !String(nodes[id].why || '').trim()).length;
-      stageResult('nodeText', !stats.patched, agentReady(payload) ? 'agent' : 'model', 'missing-why');
-      if (!stats.patched && stats.degraded === 'nodes-missing') stats.degraded = null;
     }
     // 过滤范围以外仍存在的节点按原位置合回，避免补一组选区时丢掉另一组的结果。
     const outside = hunks.outsideIds;
@@ -2362,6 +2354,16 @@ function createJourney(deps) {
       }
       j.order = merged.concat(j.order.slice(pos));
     }
+    if (stages.includes('node-text') && !ctx.isCanceled()) {
+      const text = nodeTextCoverage(j.order, nodes);
+      stats.patched = text.missing.length;
+      pipe.markStage('nodeText', {
+        status: text.status, source: agentReady(payload) ? 'agent' : 'model',
+        attempts: (pipe.stages.nodeText?.attempts || 0) + 1,
+        failedUnits: text.missing.map(id => 'hunk:' + id), reason: text.missing.length ? 'missing-why' : ''
+      });
+      if (text.covered && stats.degraded === 'nodes-missing') stats.degraded = null;
+    }
     if (j.modules !== prev.modules || ids.some(id => nodes[id].m !== prev.nodes?.[id]?.m)) {
       const members = new Map();
       for (const id of j.order) {
@@ -2374,7 +2376,7 @@ function createJourney(deps) {
     Object.assign(stats, { retryStage: 'missing', hunks: j.order.length, coversAll: true,
       modules: j.modules.length, knowledge: j.knowledge.length, knowledgeWhyEmpty: knowledgeWhyEmptyOf(j) });
     stats.degradedKinds = degradedKindsOf(pipe.stages, j);
-    stats.quality = journeyPipeline.qualityStats(j.order, j.modules, pipe.stages, { manual: !!j.manual });
+    stats.quality = journeyPipeline.qualityStats(j.order, j.modules, pipe.stages, { nodes, manual: !!j.manual });
     return saveJourney(j, { key: payload.key, overwriteManual: false });
   }
 
@@ -2403,7 +2405,9 @@ function createJourney(deps) {
       /* silent-ok: 完整生成按原逻辑建旅程，保存时重新读取人工顺序。 */
     }
     const prevManual = latest && latest.journey && latest.journey.manual;
-    if (prevManual && !payload.overwriteManual) {
+    const retryStage = String(payload.stage || '').trim();
+    const overwriteManual = (!retryStage || retryStage === 'full') && payload.overwriteManual === true;
+    if (prevManual && !overwriteManual) {
       ctx.report('已保留人工顺序（store.journey.manual 未被覆盖，可在前端继续拖动调整）');
     }
 
@@ -2430,7 +2434,6 @@ function createJourney(deps) {
     //   module     ：保留 order，只重算模块划分与知识点（不动顺序，§5.2）
     //   file-order ：只重排顺序（保留已写好的节点文案，按 hunkId 复用）
     // 「batch」与「full」在下面走正常全流程（batch 的失败批定位由骨架分批自然完成）。
-    const retryStage = String(payload.stage || '').trim();
     const prevJ = latest && latest.journey;
     if (retryStage === 'missing' && prevJ) return repairMissing(prevJ, hunks, payload, ctx, pipe, at);
     // v2.24：'batch' 也走局部重试 —— 只重排**失败的批**，成功批的顺序原样保留。
@@ -2596,18 +2599,15 @@ function createJourney(deps) {
         const meat = await buildMeat(ordered, pairs, payload, ctx, sk.modules);
         // 阶段⑦：逐节点说明（设计文档的 nodeText）。填肉成败要看「拿到文案的节点数」
         {
-          const gotText = Object.values((meat && meat.nodes) || {})
-            .filter(n => n && (n.why || n.m || n.title)).length;
-          const meatStatus = gotText === 0 ? 'failed'
-            : (gotText < ordered.length ? 'partial' : 'success');
+          const text = nodeTextCoverage(preOrder, meat.nodes);
           pipe.markStage('nodeText', {
-            status: meatStatus,
+            status: text.status,
             source: (skeleton.via === 'agent') ? 'agent' : 'model',
             attempts: 1,
-            failedUnits: meatStatus === 'failed' ? ordered.slice(0, 5).map(h => 'hunk:' + h.id) : [],
-            reason: meatStatus === 'failed' ? 'no-node-text' : '',
+            failedUnits: text.missing.map(id => 'hunk:' + id),
+            reason: text.missing.length ? 'missing-why' : '',
             inputHash: crypto.createHash('sha1').update(ordered.map(h => h.id).join(',')).digest('hex').slice(0, 12),
-            outputHash: crypto.createHash('sha1').update(String(gotText)).digest('hex').slice(0, 12)
+            outputHash: crypto.createHash('sha1').update(String(text.covered)).digest('hex').slice(0, 12)
           });
           // 阶段⑥：hunk 排序 = 骨架给的顺序（模型给的就是最终顺序，这里只补漏）
           pipe.markStage('hunkOrder', {
@@ -2680,9 +2680,9 @@ function createJourney(deps) {
         if (journey.stats.patched) ctx.report(`③ 校验补齐 ${journey.stats.patched} 个节点（模型漏给的按 header 摘要补全）`);
         // v2.15.8：一个节点都没拿到文案（顺序有、逐处导语全缺）→ 如实标降级，
         // 否则抽屉里 165 个节点全是「未归类 + 悬停无内容」，用户以为功能坏了
-        if (journey.order.length && journey.stats.patched === journey.order.length) {
+        if (pipe.stages.nodeText.status === 'failed') {
           if (!journey.stats.degraded) journey.stats.degraded = 'nodes-missing';
-          ctx.report('⚠ 逐处导语全部缺失（模型只给了顺序，没给每个节点的说明），本次节点标题用改动摘要兜底');
+          ctx.report('⚠ 逐处导语全部缺失，可按「仅生成缺失部分」补写');
         }
         if (journey.stats.degraded === 'partial-order') {
           ctx.report(`⚠ 顺序部分降级：${journey.stats.note || '部分批按代码顺序'}`);
@@ -2764,7 +2764,7 @@ function createJourney(deps) {
     // 是否得到一份可信、可继续使用的旅程」。
     journey.stats.quality = journeyPipeline.qualityStats(
       (journey.order || []), (journey.modules || []), pipe.stages, {
-        manual: !!journey.manual,
+        nodes: journey.nodes, manual: !!journey.manual,
         aiOrder: journey.aiOrder || journey.aiOrderPrev || null,
         skipped: journey.stats && journey.stats.skipped ? journey.stats.skipped : [],
         findingsHunkIds: (latest && latest.findings) ? Object.keys(latest.findings) : []
@@ -2777,7 +2777,7 @@ function createJourney(deps) {
     // v2.25：MR 任务带 storeRepo（gitlab-mr:<pid>!<iid>）时一并传下去 —— 它只在「产物还不存在、
     // 需要新建」时生效，作用是别把本地检出路径写成产物身份（否则 /api/files、历史记录按身份查不到它）。
     // 非 MR（payload 没有 storeRepo）的落盘口径一字不变。
-    await saveJourney(journey, payload.storeRepo ? { key, repo: payload.storeRepo } : { key });
+    await saveJourney(journey, { key, repo: payload.storeRepo, overwriteManual });
 
     const modes = { agent: '本地 agent', model: '模型直连', rule: '本地规则（无模型）' };
     // 降级时来源必须如实写「本地规则」，不能声称是模型产出的（INV-7 来源真实）

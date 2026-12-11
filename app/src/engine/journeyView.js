@@ -29,10 +29,7 @@ const ORPHAN_NAME = '未归类';
 /**
  * 人造顺序（journey.manual.order）是不是 AI 顺序的一个**合法排列**。
  *
- * 为什么要校验、而且要比 app.js 更严：
- *   抽屉（app/public/app.js 的 jrApply）只比了长度；但长度相同不足以说明「同一批 id」——
- *   一份被改坏的产物里 manual.order 完全可能是另一批 id，那样总览会渲染出一条
- *   连节点都找不到的阅读顺序（比报错更难查）。所以这里做集合级校验：
+ * 抽屉和总览都按当前节点集合检验人工顺序：
  *     · 长度必须与 AI 顺序一致（不能多、不能少）；
  *     · 自身不能有重复 id（重复 = 某个节点被排了两次，等于另一个节点被丢了）；
  *     · 元素集合必须与 AI 顺序完全相同（用 Set 比较，尺寸相等 + 全部命中 base 即等价）。
@@ -297,7 +294,7 @@ function buildModule(m) {
     const nd = nodes[id] || {};
     return !!(nd.t && String(nd.t).trim());
   }).length;
-  const why = hunks.filter(id => (nodes[id] || {}).why).length;
+  const why = P.nodeTextCoverage(hunks, nodes).covered;
   // ===== v2.24（设计 §6.1）：模块卡片要能一眼判断「先看哪个」 =====
   // 设计要求模块默认展示：改动数量 / 风险等级 / 是否有主链路 / 是否有测试 / 推荐阅读优先级。
   // 这里全部从**已有节点数据**推导，不额外调模型（确定性、不增加成本）。

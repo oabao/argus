@@ -1648,13 +1648,11 @@ function runSemanticStrategy(p) {
 function buildPlan(o) {
   const x = o || {};
   const changed = (x.changed || []).map(String);
-  const explain = (x.explain || []).map(String);
-  const check = (x.check || []).map(String);
   const plan = {
     mode: x.mode === 'full' ? 'full' : 'incremental',
     changed,
-    explain: explain.length ? explain : changed.slice(),
-    check: check.length ? check : changed.slice(),
+    explain: Array.isArray(x.explain) ? x.explain.map(String) : changed.slice(),
+    check: Array.isArray(x.check) ? x.check.map(String) : changed.slice(),
     migrated: Array.isArray(x.migrated) ? x.migrated : [],
     symbols: Array.isArray(x.symbols) ? x.symbols : [],
     reasons: x.reasons && typeof x.reasons === 'object' ? x.reasons : {},
@@ -1685,9 +1683,10 @@ function summarize(plan) {
   const affected = Math.max(0, check - explain);
   const moveNote = migrated ? `，${migrated} 处只是行号变动（已按内容认领、评论与发现没有丢）` : '';
   if (p.mode === 'full') return `全量：本次 ${changed} 处改动全部重新生成说明与检查${moveNote}`;
-  if (p.error) return `增量规划失败（${p.error}）：本次按全量重新生成${moveNote}`;
+  if (p.error) return `增量规划失败（${p.error}）：本次按过滤后的全量重新生成，说明 ${explain} 处、检查 ${check} 处${moveNote}`;
   const tail = p.inconclusive ? `（${p.reason || '依赖关系判不出来'}，已按保守口径扩大重跑范围）` : '';
-  if (!check || check === explain) {
+  if (!explain || !check) return `增量：${changed} 处明确变化，说明重跑 ${explain} 处、检查重跑 ${check} 处${moveNote}${tail}`;
+  if (check === explain) {
     return `增量：${changed} 处明确变化，没有别的改动受影响 → 重新生成说明与检查各 ${explain} 处${moveNote}${tail}`;
   }
   return `增量：${changed} 处明确变化，另判定 ${affected} 处受本次改动影响 → 说明重跑 ${explain} 处、检查重跑 ${check} 处${moveNote}${tail}`;

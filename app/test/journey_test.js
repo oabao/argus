@@ -141,7 +141,7 @@ function fakeModel(opts) {
       }
       state.meat++;                                          // 填肉
       const nodes = {};
-      for (const id of ids) nodes[id] = { t: '这一处改动 ' + id, why: '按调用链顺序读它', m: 'src' };
+      for (const id of ids) nodes[id] = o.nodeFor ? o.nodeFor(id) : { t: '这一处改动 ' + id, why: '按调用链顺序读它', m: 'src' };
       return JSON.stringify({ nodes, edges: {} });
     }
   };
@@ -386,6 +386,41 @@ function knowledgeModel(opts) {
 
   // ---------- 5. 无模型确定性降级（QA 端到端就用这条） ----------
   const repo = makeRepo();
+  await ok('Q5 完整生成和 node-text 都只算有效导语；missing 只发缺导语的一处，补齐后零调用', async () => {
+    const payload = { repo, base: 'main', target: 'feature', key: 'node-coverage' };
+    const progress = [];
+    const ctx = { report: msg => progress.push(msg), touch() {}, isCanceled: () => false };
+    const art = memArtifacts(null);
+    let missingId, repaired = false;
+    const fake = fakeModel({ patchKnowledge: [{ t: '接口', short: '约定' }],
+      nodeFor: id => id === missingId && !repaired ? { m: 'src' } : { t: id, m: 'src', why: '入口先处理请求' } });
+    const engine = createJourney({ artifacts: art, llm: fake.llm });
+    const ids = engine.collectHunks(payload).map(h => h.id);
+    assert.equal(ids.length, 2);
+    missingId = ids[0];
+    for (const stage of ['full', 'node-text']) {
+      progress.length = 0;
+      await engine.handler({ payload: { ...payload, stage } }, ctx);
+      const j = art.current().journey;
+      assert.ok(progress.some(msg => msg.includes('导语 1/2')));
+      assert.equal(j.stages.nodeText.status, 'partial');
+      assert.equal(j.stats.quality.nodeRate, 50);
+      assert.ok(j.stats.degradedKinds.includes('node-text-fallback'));
+      assert.deepStrictEqual(j.stages.nodeText.failedUnits, ['hunk:' + missingId]);
+      assert.deepStrictEqual(missingJourneyStages(j, ids), ['node-text']);
+    }
+    repaired = true;
+    const start = fake.state.calls;
+    await engine.handler({ payload: { ...payload, stage: 'missing' } }, ctx);
+    assert.equal(fake.state.calls - start, 1);
+    assert.ok(fake.state.prompts.at(-1).includes(missingId) && !fake.state.prompts.at(-1).includes(ids[1]));
+    const j = art.current().journey;
+    assert.equal(j.stages.nodeText.status, 'success');
+    assert.equal(j.stats.quality.nodeRate, 100);
+    await engine.handler({ payload: { ...payload, stage: 'missing' } }, ctx);
+    assert.equal(fake.state.calls - start, 1);
+  });
+
   await ok('missing 在同一任务修复所需阶段，正常导语、模块、人工顺序与历史保留', async () => {
     const payload = { key: 'repair-missing', repo, base: 'main', target: 'feature', stage: 'missing' };
     const ctx = { report() {}, touch() {}, isCanceled: () => false };
@@ -1068,7 +1103,8 @@ function knowledgeModel(opts) {
     assert.strictEqual(again.status, 200);
     assert.ok(again.json().jobId, '无 manual 时第二次也应直接入队：' + again.body);
     const missingBody = { repo: repo2, base: 'main', target: 'feature', stage: 'missing' };
-    const engine = createJourney({ artifacts: store, llm });
+    const fixtureModel = fakeModel({ modelOrder: ids => ids, patchKnowledge: [{ t: '接口', short: '约定' }] });
+    const engine = createJourney({ artifacts: store, llm: fixtureModel.llm });
     const hunks = engine.collectHunks(missingBody);
     const ids = hunks.map(h => h.id);
     const retryKey = store.storeKey(repo2, 'main', 'feature');
@@ -1084,6 +1120,55 @@ function knowledgeModel(opts) {
     assert.ok((await call('POST', '/api/journey/generate', missingBody)).json().jobId);
     assert.equal(enqueued.at(-1).payload.stage, 'missing');
     assert.equal(enqueued.at(-1).payload.overwriteManual, false);
+    const ctx = { report() {}, touch() {}, isCanceled: () => false };
+    const uiSource = fs.readFileSync(path.join(APP, 'public/app.js'), 'utf8');
+    const apply = uiSource.match(/  function jrApply\(data\) \{[\s\S]*?^  \}/m)[0];
+    async function checkViews(expectedOrder, manual) {
+      const data = (await call('GET', '/api/journey?key=' + retryKey)).json();
+      const overview = (await call('GET', '/api/journey/view?key=' + retryKey)).json().view;
+      const drawer = {};
+      require('node:vm').runInNewContext(apply + '\njrApply(data)', {
+        data, jr: drawer, jrTrackDegraded() {}, jrReadPos: () => ({})
+      });
+      assert.deepStrictEqual(Array.from(drawer.order), expectedOrder);
+      assert.deepStrictEqual(overview.order, expectedOrder);
+      assert.equal(drawer.manual, manual);
+      assert.equal(overview.orderSource, manual ? 'manual' : 'ai');
+      return data.journey;
+    }
+    const manual = { order: ids.slice().reverse(), at: '2026-12-01', by: 'owner' };
+    const history = [{ order: ids, at: '2026-11-30', by: 'reviewer' }];
+    complete.manual = manual;
+    complete.manualHistory = history;
+    await store.saveReview(retryKey, { repo: repo2, journey: complete });
+    const full = { ...missingBody, stage: 'full', confirmCost: true };
+    for (const stage of ['missing', 'node-text']) {
+      const accepted = await call('POST', '/api/journey/generate', { ...full, stage, overwriteManual: true });
+      assert.ok(accepted.json().jobId, accepted.body);
+      const job = enqueued.at(-1);
+      assert.equal(job.payload.overwriteManual, false);
+      await engine.handler(job, ctx);
+      assert.deepStrictEqual((await checkViews(manual.order, true)).manualHistory, history);
+    }
+    const n = enqueued.length;
+    assert.equal((await call('POST', '/api/journey/generate', full)).json().needOverwriteConfirm, true);
+    assert.equal(enqueued.length, n);
+    // 后台完整生成（例如自动续接）没有覆盖确认时也必须保留人工版本。
+    await engine.handler({ payload: { ...full, key: retryKey } }, ctx);
+    assert.deepStrictEqual((await checkViews(manual.order, true)).manualHistory, history);
+    const accepted = await call('POST', '/api/journey/generate', { ...full, overwriteManual: true });
+    assert.ok(accepted.json().jobId, accepted.body);
+    assert.equal(enqueued.at(-1).payload.overwriteManual, true);
+    await engine.handler(enqueued.at(-1), ctx);
+    const overwritten = await checkViews((await store.loadReview(retryKey)).journey.order, false);
+    assert.deepStrictEqual(overwritten.order, ids);
+    assert.deepStrictEqual(overwritten.manualHistory, [manual, ...history]);
+    assert.ok(!overwritten.manual);
+    // 没有当前人工顺序时再次生成也保留可恢复的历史。
+    await engine.handler({ payload: { ...full, key: retryKey } }, ctx);
+    const restored = await call('POST', '/api/journey/order-restore', { key: retryKey, to: 'prev-manual' });
+    assert.equal(restored.json().restored, 'prev-manual');
+    await checkViews(manual.order, true);
     fs.rmSync(repo2, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
@@ -1125,6 +1210,13 @@ function knowledgeModel(opts) {
     assert.strictEqual(ord.positional, true, '序数键 + 条目数正好等于本批 → 按位置对齐');
     assert.strictEqual(ord.nodes['5cc0c136'].t, '一');
 
+    const repeated = normalizeNodesPayload({ nodes: [
+      { id: '5cc0c136', why: '有效导语' }, { id: '5cc0c136', why: ' ' }, { id: 'deadbeef', why: '越界' }
+    ] }, ids);
+    assert.equal(repeated.matched, 1);
+    assert.equal(repeated.nodes['5cc0c136'].why, '有效导语');
+    const ordinal = normalizeNodesPayload({ nodes: [{ t: 'A', why: '缺 id' }, { t: 'B', why: '缺 id' }] }, ids);
+    assert.ok(ordinal.positional && Object.values(ordinal.nodes).every(node => !node.why));
     const empty = normalizeNodesPayload({ nodes: {} }, ids);
     assert.strictEqual(empty.matched, 0);
     assert.deepStrictEqual(empty.sampleKeys, [], '空 nodes 不要编出键名');

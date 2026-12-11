@@ -4,7 +4,7 @@
 // 用户报障口径：「只有一句『部分降级』，不知道哪一步坏了、能不能只修那一步；
 // 点重新生成等于整份重来，还把手动调好的顺序和写好的文案一起冲掉」。
 //
-// 这组用例全部是**纯逻辑 + 契约**断言（不联网、不启动服务），覆盖：
+// 这组用例包含纯逻辑、契约和临时仓库的落盘断言（不联网、不启动服务），覆盖：
 //   J1 阶段状态齐全 / J2 六类降级取值 / J3 每类有人话说明
 //   J5/J6/J7 局部重试的「不动其余部分」
 //   J8/J9/J10/J11 恢复 AI 顺序与恢复上一次人工顺序
@@ -14,6 +14,9 @@
 'use strict';
 const assert = require('assert');
 const path = require('path');
+const { makeRepo } = require('../../tests/lib/harness');
+const { LocalFsArtifactStore } = require('../src/storage/artifactStore');
+const { createApi } = require('../src/http/api');
 const ROOT = path.join(__dirname, '..', '..');
 const J = require(path.join(ROOT, 'app/src/engine/journey.js'));
 const P = require(path.join(ROOT, 'app/src/engine/journeyPipeline.js'));
@@ -164,9 +167,57 @@ async function okAsync(name, fn) {
     assert.ok(/\[.?ai.?,\s*.?prev-manual.?\].includes/.test(src) || /'ai', 'prev-manual'/.test(src),
       '恢复目标的白名单不对');
   });
-  ok('J8/J9 manualHistory 上限为 5（防产物无限膨胀）', () => {
-    const src = require('fs').readFileSync(path.join(ROOT, 'app/src/engine/journey.js'), 'utf8');
-    assert.ok(/slice\(0,\s*5\)/.test(src), 'manualHistory 没有上限');
+  await okAsync('J8/J9 覆盖、保留、补跑和恢复后，manualHistory 只保存最近五份', async () => {
+    const repo = makeRepo({ 'a.js': 'a\n', 'b.js': 'b\n' }, { change: { files: { 'a.js': 'aa\n', 'b.js': 'bb\n' } } });
+    try {
+      const artifacts = new LocalFsArtifactStore(path.join(repo.dir, 'artifacts'));
+      const key = artifacts.storeKey(repo.dir, 'main', 'feature');
+      const payload = { key, repo: repo.dir, base: 'main', target: 'feature' };
+      const ctx = { report() {}, touch() {}, isCanceled: () => false };
+      const llm = { resolveLLM: () => ({ model: 'fixture' }) };
+      const engine = J.createJourney({ artifacts, llm });
+      const order = engine.collectHunks(payload).map(h => h.id);
+      assert.strictEqual(order.length, 2);
+      const nodes = Object.fromEntries(order.map(id => [id, { t: '节点', m: '模块甲', why: '先看入口' }]));
+      const modules = [{ n: '模块甲', summary: '入口', hunks: order }];
+      const knowledge = [{ t: '入口', short: '调用起点' }];
+      llm.llmChat = async () => JSON.stringify({ order, nodes, modules, knowledge });
+
+      const manual = { order: order.slice().reverse(), at: '2026-12-08', by: 'owner' };
+      const history = Array.from({ length: 7 }, (_, i) => ({
+        order: i % 2 ? manual.order : order, at: '2026-12-0' + (7 - i), by: 'reviewer'
+      }));
+      const seed = () => artifacts.saveReview(key, { journey: {
+        order, aiOrder: order, modules, knowledge, nodes: {}, manual, manualHistory: history,
+        stages: { fileOrder: { status: 'partial', failedUnits: ['batch:1'] } },
+        stats: { failedBatchHunks: [order[0]] }
+      } });
+      const newestFive = history.slice(0, 5);
+      const withCurrent = [manual, ...history.slice(0, 4)];
+      for (const stage of ['full', 'missing', 'file-order', 'module', 'batch', 'node-text', 'text-only']) {
+        seed();
+        await engine.handler({ payload: { ...payload, stage } }, ctx);
+        const saved = artifacts.loadReview(key).journey;
+        assert.deepStrictEqual(saved.manualHistory, newestFive, stage);
+        assert.deepStrictEqual(saved.manual, manual, stage);
+        if (stage !== 'full') assert.strictEqual(saved.stats.retryStage, stage === 'text-only' ? 'node-text' : stage);
+      }
+      seed();
+      await engine.handler({ payload: { ...payload, stage: 'full', overwriteManual: true } }, ctx);
+      assert.deepStrictEqual(artifacts.loadReview(key).journey.manualHistory, withCurrent, '确认覆盖');
+
+      const { handleApi } = createApi({ artifacts, trigger: {} });
+      const url = '/api/journey/order-restore';
+      for (const to of ['ai', 'prev-manual']) {
+        seed();
+        const res = { writeHead() {}, end() {} };
+        await handleApi({ method: 'POST', url }, res, url, { key, to }, { role: 'owner' });
+        assert.strictEqual(res._runlogRes.status, 200, to);
+        const saved = artifacts.loadReview(key).journey;
+        assert.deepStrictEqual(saved.manualHistory, withCurrent, to);
+        assert.deepStrictEqual(saved.manual?.order, to === 'ai' ? undefined : history[0].order, to);
+      }
+    } finally { repo.rm(); }
   });
   ok('J10 恢复顺序不动节点说明（落盘只改 journey.manual / order，不重建 nodes）', () => {
     const src = require('fs').readFileSync(path.join(ROOT, 'app/src/http/api.js'), 'utf8');

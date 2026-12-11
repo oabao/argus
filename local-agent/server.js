@@ -880,6 +880,19 @@ ${bodyText}
 function buildPrompt(p) {
   // v2.33：kind=survey 走独立的勘察提示词（输出 JSON，不是说明正文）
   if (p && p.kind === 'survey') return buildSurveyPrompt(p);
+  // 平台的 question 自带逐处 diff 或候选清单。也兼容通过 diffText 单独给材料的调用方。
+  if (p.kind === 'findings' || p.kind === 'arbitrate') {
+    const detecting = p.kind === 'findings';
+    const role = detecting ? '代码评审员' : '代码评审仲裁员';
+    const question = String(p.question || '');
+    const embedded = question.includes(detecting ? '\n【评审材料】\n' : '\n候选发现（已按 hunkId 归组）：\n') ||
+      question.includes(p.diffText);
+    return [
+      `你是${role}。只用只读工具核对仓库，禁止修改文件、编译、运行测试或启动服务。`,
+      '工作目录：' + p.repoPath, p.filePath && '文件：' + p.filePath,
+      '按任务给出的字段只输出一个 JSON 对象。', question, !embedded && p.diffText
+    ].filter(Boolean).join('\n\n');
+  }
   // 这些任务自带结构化输出契约；普通追问的「2-5 句」会与 JSON 契约冲突。
   if (['verify', 'flowchart', 'journey'].includes(p.kind) && p.question) {
     return [
@@ -965,7 +978,8 @@ ${STOP_RULE}
 5. 只读，禁止修改/新建任何文件；禁止编造仓库里不存在的东西，查不到就写「代码中未体现，需确认」。`;
 
   // 追问不套四段模板：用户要的是答案，不是又一份说明书
-  const multi = !!p.multi;   // 一次深读同一个文件的多个 hunk（走读网站的批量生成用）
+  const multi = !!p.multi;   // 平台生成的逐处说明带锚点和证据块
+  const firstId = multi && diff.match(/^\[HUNK_ID\] ([0-9a-f]{8})$/im)?.[1];
   const tail = p.question
     ? `用户在读过上面的内容后追问：${p.question}
 请结合仓库里的真实代码直接回答，2-5 句，不要套固定段落，必要时指到 文件:行。`
@@ -979,28 +993,24 @@ ${STOP_RULE}
 **需要留意**：读这段代码容易踩的坑或潜在缺陷`
       : multi
         ? (fcBlock
-          // v2.33：带线索时不再说「包含多处变更，先把该文件看明白」—— 这句话会直接推翻上面的
-          // 「不要重复探索」，模型照着做就等于勘察白跑。此时只要求这一处的输出格式。
-          ? `上面的改动已用 [HUNK_ID] 标出。请为**这一处**产出业务说明（不必把整个文件重新勘一遍）。
+          ? '请为已标出的这一处产出业务说明（不必把整个文件重新勘一遍）。'
+          : '请用只读工具核对文件与关联调用方，为每一处标出的改动分别产出业务说明。') +
+          `
 
-输出格式（严格遵循，不要 Markdown 标题、不要代码块围栏）：
-### [HUNK_ID] 文件路径 @@ 位置（HUNK_ID 原样保留我给的值）
+只读取证，不编译、不运行测试、不启动服务。每处以三级标题起头，照录该处的八位 HUNK_ID、文件路径和 HUNK_HEADER。首处标题示例：
+### [${firstId || 'HUNK_ID'}] ${p.filePath || '文件路径'} ${diff.match(/^\[HUNK_HEADER\] (.+)$/m)?.[1] || p.header || '@@ 头'}
+标题后按顺序写五段正文，每段一行：
+**一句话结论**：用不超过 40 字说明业务变化与含义
 **改动逻辑**：这处改动在业务上做了什么
-**为什么这样改**：需求/缺陷背景（结合 git log 与调用方判断）
-**影响面**：调用链与上下游影响，写到 文件:行
-**风险点**：空值/并发/兼容/权限/时区/回滚，给可执行的验证建议
+**为什么这样改**：改动动机，不确定就写无法确定
+**影响面**：调用链与上下游影响，引用时写到 文件:行
+**风险点**：边界、异常与待验证事项
 
-HUNK_ID 必须原样保留我给的值，不要输出其它小节。`
-          : `上面的改动里包含多处变更，每处用 [HUNK_ID] 标出。请先用只读工具把该文件及关联调用方看明白，再为**每一处**产出业务说明。
-
-输出格式（严格遵循，不要 Markdown 标题、不要代码块围栏）：
-### [HUNK_ID] 文件路径 @@ 位置（HUNK_ID 原样保留我给的值）
-**改动逻辑**：这处改动在业务上做了什么
-**为什么这样改**：需求/缺陷背景（结合 git log 与调用方判断）
-**影响面**：调用链与上下游影响，写到 文件:行
-**风险点**：空值/并发/兼容/权限/时区/回滚，给可执行的验证建议
-
-每一处都不能漏，HUNK_ID 必须与输入一一对应，不要输出其它小节。`)
+每节最后单列一个 JSON 证据块。以下为格式示例，路径、行号和引文必须换成实际读到的内容：
+\`\`\`json
+{"certainty":"confirmed","source":"agent","evidence":[{"kind":"code","path":"src/file.js","line":42,"quote":"真实代码原文"}]}
+\`\`\`
+只有读过文件且有可定位的代码证据才用 confirmed。仅凭 diff 推断用 inferred，无法判断用 unknown。没有证据时 evidence 写 []，仍须输出证据块。`
         : `请产出这处改动的**业务说明**（不是代码复述）。
 
 输出格式（严格四行起头，不要加 Markdown 标题、不要加代码块围栏，每段 2-4 句）：

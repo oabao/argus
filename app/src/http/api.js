@@ -3066,9 +3066,6 @@ function createApi(deps) {
         // 后到的那个在 webhookClaim 处就被 deduplicated 挡掉了。
         if (presetRef) common.preset = presetRef;
         else if (ar.mode === 'parallel') common.mode = 'parallel';
-        // 增量：先只带上「明确变化」的改动。真正的重跑清单要等 agent 判完影响才定（见下面 plan）——
-        // 但 poolEmpty 分支（没配组合）不叫 trigger，那里直接用这一份。
-        if (missingIds && missingIds.length) common.hunkIds = missingIds;
         // v2.22.1：把 URL 参数带进 trigger —— **只在用户真的写了才带**，
         // 不写就完全不下发（trigger 的 resolveSkip 会回落全局默认，那条默认现在是空的，
         // 但「不写就不带」能保证老 URL 的请求体形状一个字都不变）。
@@ -3115,7 +3112,7 @@ function createApi(deps) {
           const runId = ts.makeRunId('whf');
           const job = queue.enqueue('findings', {
             repo: null, base: mr.targetBranch, target: mr.sourceBranch, key,
-            paths: null, useKb: false, mode: (ar.mode === 'parallel' ? 'parallel' : 'single'),
+            paths: null, hunkIds: keptIds.slice(), useKb: false, mode: (ar.mode === 'parallel' ? 'parallel' : 'single'),
             diffText, mr, autoVerify, remaining: null, via: 'webhook',
             historyRound: webhookCtx.historyRound, webhookEvent: idem, jobOwner: 'gitlab-webhook',
             runId, headSha, inputHunkIds: keptIds.slice(), triggerSource: 'webhook'
@@ -3142,38 +3139,47 @@ function createApi(deps) {
           //   explain = 真实变化（说明只回答「这处 diff 做了什么」）
           //   check   = 真实变化 + 依赖受影响 + 同文件其他 hunk（检查依赖整个仓库语义）
           if (isIncremental) {
-            const pr = await trigger.planIncremental({
-              mr, key,
-              hunkIds: missingIds || [],
-              moved: reloc.moved,
-              // v2.27（增量影响判定规范 6.1）：把设置里的增量段传下去（含仓库级 repos 覆盖）。
-              // 取不到就是 undefined —— trigger 侧会走模块内默认（strategy: cluster），
-              // 与「用户没配」的预期一致，不会因为读设置失败让整次评审挂掉。
-              impactConfig: (() => {
-                try {
-                  const st = llm.loadSettings();
-                  return (st && st.incremental) || null;
-                } catch (e) { return null; }
-              })()
-            });
-            if (pr && pr.ok && pr.plan) {
-              incPlan = pr.plan;
+            let pr;
+            try {
+              pr = await trigger.planIncremental({
+                mr, key,
+                hunkIds: missingIds || [],
+                moved: reloc.moved,
+                // v2.27（增量影响判定规范 6.1）：把设置里的增量段传下去（含仓库级 repos 覆盖）。
+                // 取不到就是 undefined —— trigger 侧会走模块内默认（strategy: cluster），
+                // 与「用户没配」的预期一致，不会因为读设置失败让整次评审挂掉。
+                impactConfig: (() => {
+                  try {
+                    const st = llm.loadSettings();
+                    return (st && st.incremental) || null;
+                  } catch (e) { /* silent-ok: 配置不可读时使用默认增量策略。 */ return null; }
+                })()
+              });
+            } catch (e) {
+              pr = { ok: false, error: String(e?.message || e) };
+            }
+            if (pr?.ok && Array.isArray(pr.plan?.explain) && Array.isArray(pr.plan?.check) && !pr.plan.error) {
+              const kept = new Set(keptIds);
+              incPlan = { ...pr.plan,
+                explain: wantExplain ? pr.plan.explain.filter(id => kept.has(id)) : [],
+                check: pr.plan.check.filter(id => kept.has(id))
+              };
             } else {
               // 规划不出来（本地仓库不可用等）→ **保守全量重跑**，绝不悄悄只跑一部分：
               // 少跑一段 = 用户拿着过期结论以为覆盖到了，比多跑几处严重。
+              const reason = String(pr?.error || pr?.plan?.error || '规划失败');
               incPlan = {
                 mode: 'incremental', changed: (missingIds || []).slice(),
-                explain: [], check: [], migrated: reloc.moved, symbols: [], reasons: {},
-                inconclusive: true, error: String((pr && pr.error) || '规划失败'),
-                reason: String((pr && pr.error) || '规划失败'), scan: null
+                explain: wantExplain ? keptIds.slice() : [], check: keptIds.slice(), migrated: reloc.moved, symbols: [], reasons: {},
+                inconclusive: true, error: reason, reason, scan: null
               };
-              incPlan.summary = `增量规划失败（${incPlan.reason}）：本次按全量重新生成`;
             }
+            incPlan.summary = require('../engine/impact').summarize(incPlan);
             // 规划结果记账：产物里也留一份（事后排查「为什么这次多跑了几处」只看产物就够）
             store.stats = Object.assign({}, store.stats, { incremental: incPlan });
             // 过时标记（设计文档 §1.4）：影响集里的改动在重跑完成前**不得**显示成「已确认无问题」。
             // 检查侧重新跑完写发现时会清掉这个标记（detector 落盘时带 clearStale）。
-            const checkSet = new Set(incPlan.error && !incPlan.check?.length ? keptIds : incPlan.check || []);
+            const checkSet = new Set(incPlan.check);
             const previousStale = store.stale || {};
             store.stale = {};
             const previousStates = store.findingStates || {};
@@ -3201,7 +3207,7 @@ function createApi(deps) {
             }
             try { await saveStore(key, store); } catch (e) { /* silent-ok: 记账失败不影响评审 */ }
             if (incPlan.error) {
-              wpNotes.push(`本次按全量重新生成：增量影响集没能算出来（${incPlan.reason}）`);
+              wpNotes.push(incPlan.summary);
             }
             common.incremental = incPlan;
           }
@@ -3209,8 +3215,8 @@ function createApi(deps) {
           // hunkIds 为空数组在 trigger 里等于「全量」，所以只有非空时才下发。
           const explainIds = incPlan ? (incPlan.explain || []) : (missingIds || []);
           const checkIds = incPlan ? (incPlan.check || []) : (missingIds || []);
-          nothingToCheck = !!(incPlan && !incPlan.error && !checkIds.length);
-          nothingToExplain = !!(incPlan && !incPlan.error && !explainIds.length);
+          nothingToCheck = !!(incPlan && !checkIds.length);
+          nothingToExplain = !!(incPlan && !explainIds.length);
           if (nothingToCheck && nothingToExplain) {
             notes.push('本次改动没有影响任何已有说明与检查，无需重新生成');
           }
@@ -3272,10 +3278,8 @@ function createApi(deps) {
           const store2 = st ? ensureStoreShape(st) : null;
           // 本轮归类要求重建的锚点（增量规划里 explain/check 两侧各自的清单）——
           // 有产物的也必须算缺失（铁律 2、3：内容没变不代表结论仍成立）。
-          const rebuildExplain = (incPlan && !incPlan.error && incPlan.explain) ? incPlan.explain
-            : (missingIds && missingIds.length ? missingIds : []);
-          const rebuildCheck = (incPlan && !incPlan.error && incPlan.check) ? incPlan.check
-            : (missingIds && missingIds.length ? missingIds : []);
+          const rebuildExplain = incPlan?.explain || missingIds || [];
+          const rebuildCheck = incPlan?.check || missingIds || [];
           const migratable = (reloc.moved || []).map(m => m.to);
           const expFacts = ts.sideFacts({
             kind: 'explain', hunkIds: keptIds, store: store2, currentHeadSha: headSha,
@@ -3395,7 +3399,7 @@ function createApi(deps) {
           headSha, triggerSource: 'webhook',
           taskState: preemptedIds.length ? ts.STATE.PREEMPTING : ts.STATE.RUNNING,
           preempted: preemptedIds, abandoned: abandonedIds,
-          inputHunkIds: common.hunkIds || []
+          inputHunkIds: incPlan ? [...new Set([...incPlan.explain, ...incPlan.check])] : keptIds.slice()
         });
         // A fast handler can finish before the start message and event membership are saved.
         // Recheck the same persisted state after closing registration.
@@ -3989,9 +3993,8 @@ function createApi(deps) {
       est = journeyEstimateOf(est);
       if (fr.skipped.length) est.skipNote = skipNote(fr.skipped);
       if (est.confirmNeeded && !confirmCost) return json(res, 200, { needConfirm: true, estimate: est });
-      // 人工顺序受保护：**只要**存在 manual 且请求没带 overwriteManual，就要求前端确认
-      // （产品口径：重新生成一律先问，与 force 无关；选「不覆盖」时前端不发任务）
-      if (retryStage !== 'missing' && !overwriteManual && (await loadStore(jkey))?.journey?.manual) {
+      const fullReorder = !retryStage || retryStage === 'full';
+      if (fullReorder && overwriteManual !== true && (await loadStore(jkey))?.journey?.manual) {
         return json(res, 200, { needOverwriteConfirm: true });
       }
       const steps = est.totalHunks || files.reduce((s, f) => s + f.hunks.length, 0);
@@ -4004,7 +4007,7 @@ function createApi(deps) {
         jobOwner: me?.username || 'local',
         repo, base, target, key: jkey, paths: paths || null, hunkIds: hunkIds || null,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
-        force: !!force, overwriteManual: retryStage !== 'missing' && !!overwriteManual,
+        force: !!force, overwriteManual: fullReorder && overwriteManual === true,
         // v2.24：重试范围（空 = 完整生成，与旧行为完全一致）
         stage: retryStage || '',
         kbBranchMap, kbWarnings,
@@ -4101,10 +4104,7 @@ function createApi(deps) {
       if (!j || !Array.isArray(j.order) || !j.order.length) {
         return json(res, 400, { error: '还没有走读旅程，无法恢复顺序' });
       }
-      const validSet = new Set(j.order.map(String));
-      const okOrder = (arr) => Array.isArray(arr) && arr.length
-        && arr.map(String).every(id => validSet.has(id))
-        && new Set(arr.map(String)).size === arr.length;
+      const okOrder = (arr) => validateOrder(arr, j.order);
       let next = null;
       let label = '';
       if (target === 'ai') {

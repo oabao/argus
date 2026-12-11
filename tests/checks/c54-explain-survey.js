@@ -107,7 +107,7 @@ function makeAgent(log, state) {
     return (String(p.diffText || '').match(/\[HUNK_ID\]\s*([0-9a-f]{8})/g) || [])
       .map(s => s.replace(/\[HUNK_ID\]\s*/, '').trim());
   };
-  const quote = (id) => `### [HUNK_ID] ${id} src/x.js
+  const note = (id, p) => `### [${id}] ${p.filePath} ${p.header}
 **一句话结论**：这处改动让缓存命中。
 **改动逻辑**：加了缓存判断。
 **为什么这样改**：省重复计算。
@@ -128,8 +128,19 @@ function makeAgent(log, state) {
         return { answer: JSON.stringify(surveyJson(idsOf(p), state.mode)), agent: 'fake', ms: 1 };
       }
       const ids = idsOf(p);
-      log.push({ kind: 'hunk', file: p.filePath, ids, fc: p.fileContext || null });
-      return { answer: ids.map(quote).join('\n\n'), agent: 'fake', ms: 1 };
+      const entry = { kind: 'hunk', file: p.filePath, ids, fc: p.fileContext || null };
+      log.push(entry);
+      let answer = ids.map(id => note(id, p)).join('\n\n');
+      if (state.mode === 'evidence') {
+        const group = log.filter(x => x.kind === 'hunk' && !!x.fc === !!entry.fc);
+        entry.sample = ['valid', 'empty', 'range'][(group.length - 1) % 3];
+        const lines = fs.readFileSync(path.join(p.repoPath, p.filePath), 'utf8').split('\n');
+        const quote = p.diffText.match(/^\+(const v.*)$/m)[1];
+        const line = entry.sample === 'range' ? lines.length + 20 : lines.indexOf(quote) + 1;
+        const evidence = entry.sample === 'empty' ? [] : [{ kind: 'code', path: p.filePath, line, quote }];
+        answer += '\n```json\n' + JSON.stringify({ certainty: 'confirmed', source: 'agent', evidence }) + '\n```';
+      }
+      return { answer, agent: 'fake', ms: 1 };
     }
   };
   return a;
@@ -141,8 +152,8 @@ function makeLlm() {
     const text = (messages || []).map(m => m.content || '').join('\n');
     const ids = (text.match(/\[HUNK_ID\]\s*([0-9a-f]{8})/g) || [])
       .map(s => s.replace(/\[HUNK_ID\]\s*/, '').trim());
-    if (!ids.length) return '1';       // 择优打分的调用
-    return ids.map(id => `### [HUNK_ID] ${id} src/x.js
+    if (!ids.length) return JSON.stringify({ status: 'need_confirm', support: [], counter: [] });
+    return ids.map(id => `### [${id}] src/x.js
 **一句话结论**：模型侧。
 **改动逻辑**：模型侧说明。
 **为什么这样改**：兼容。
@@ -152,7 +163,7 @@ function makeLlm() {
   return {
     modelToolEntries: () => entries,
     llmChat: chat,
-    llmChatWith: () => chat(),
+    llmChatWith: (_cfg, messages) => chat(messages),
     loadSettings: () => ({}),
     resolveConcurrency: () => ({ model: 1, agent: 1, score: 1 }),
     resolveLLM: () => ({ model: 'fake-model' }),
@@ -273,6 +284,32 @@ let REPO = null;
       await R.checkAsync('S13 择优路径进度里也有覆盖播报',
         r.progress.some(l => /处中 4 处有相关背景/.test(l)),
         JSON.stringify(r.progress.filter(l => /勘察/.test(l))));
+    }
+
+    // 两种模板各自经过真实解析、证据校验和产物重读；混合模式另外核对两个候选都参与择优。
+    for (const mixed of [false, true]) {
+      const r = await runOne({ mode: 'evidence', payload: { paths: ['src/big.js'],
+        tools: { explain: mixed ? ['main-model', 'main-agent'] : ['main-agent'] } } });
+      for (const withContext of [false, true]) {
+        for (const sample of ['valid', 'empty', 'range']) {
+          const entry = r.log.find(x => x.sample === sample && !!x.fc === withContext);
+          const id = entry?.ids[0];
+          const note = r.store.hunks[id];
+          const label = 'Q2 ' + [mixed ? '择优' : '单 agent', withContext ? '勘察' : '独立探索', sample].join(' / ');
+          const violations = note?.evidenceCheck?.violations || [];
+          if (mixed) {
+            const scores = r.store.meta.explainScores?.[id] || [];
+            R.check(label, scores.length === 2 && scores.some(x => x.id === 'main-agent' &&
+              x.evGate.pass === (sample === 'valid')) && (sample !== 'valid' || note.via === 'agent' && note.certainty === 'confirmed'));
+          } else {
+            R.check(label, !!note && note.body.startsWith('**一句话结论**') && !note.body.includes('```') &&
+              !note.body.includes('"evidence"') && !violations.some(x => x.code === 'W_NO_EVIDENCE_BLOCK') &&
+              (sample === 'valid' ? note.certainty === 'confirmed' && note.evidence.length === 1 && note.evidence[0].line > 0 :
+                note.certainty === 'inferred' && !note.evidence.length &&
+                violations.some(x => x.code === (sample === 'range' ? 'E_LINE_RANGE' : 'E_CONFIRMED_NO_CODE'))));
+          }
+        }
+      }
     }
 
     // ================= 三、降级路径 A：勘察调用抛错 =================
@@ -407,6 +444,14 @@ let REPO = null;
         noFc.split('工作方式')[1]);
       await R.checkAsync('S38 收束语改成证据导向（判断标准是每条结论都有证据，不是用了多少次工具）',
         /每一条结论都有证据/.test(noFc) && /不再查|别再查/.test(noFc));
+      for (const prompt of [withFc, noFc]) {
+        const headings = [...prompt.matchAll(/^\*\*(.+?)\*\*：/gm)].map(m => m[1]);
+        R.check('Q2 新说明的标题、五段与唯一证据块', prompt.includes('### [aaaaaaaa] a.js @@ -1,2 +1,2 @@') &&
+          headings.join('/') === '一句话结论/改动逻辑/为什么这样改/影响面/风险点' &&
+          (prompt.match(/```json/g) || []).length === 1 &&
+          JSON.parse(prompt.match(/```json\n([^\n]+)\n```/)[1]).evidence[0].kind === 'code' &&
+          prompt.includes('evidence 写 []') && !prompt.includes('不要代码块围栏'));
+      }
       const selPrompt = B.buildPrompt({
         kind: 'selection', repoPath: '/r', filePath: 'a.js', header: '@@ -1,2 +1,2 @@',
         diffText: 'x', selectionText: 'y'
