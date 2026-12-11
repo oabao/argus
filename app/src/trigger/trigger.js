@@ -312,11 +312,12 @@ function createTriggerService(deps) {
   const getDataDir = () =>
     (site && typeof site.getDataDir === 'function' ? site.getDataDir() : os.tmpdir());
 
-  const intentPreparer = createIntentPreparer({ llm, getDataDir });
+  const intentPreparer = createIntentPreparer({ llm, getDataDir, sharedArtifacts: activeActive && artifacts });
   const mrBgPreparer = createMrBackgroundPreparer({ llm });
 
   const kbsource = createKbSource({
     artifacts,
+    locks: activeActive && meta.locks,
     dataDir: getDataDir,
     onSaved: () => { try { if (kb && typeof kb.bust === 'function') kb.bust(); } catch (e) { /* silent-ok: 清检索缓存失败不影响生成 */ } }
   });
@@ -370,7 +371,10 @@ function createTriggerService(deps) {
     const plan = (body && body.kbBranchPlan && typeof body.kbBranchPlan === 'object') ? body.kbBranchPlan : null;
     let pc;
     try { pc = await kbsource.precheck({ repo, target, plan }); }
-    catch (e) { return { branchMap: {}, warnings: [{ level: 'warn', text: '⚠ 知识库预检失败：' + e.message }] }; }
+    catch (e) {
+      if (activeActive) throw e;
+      return { branchMap: {}, warnings: [{ level: 'warn', text: '⚠ 知识库预检失败：' + e.message }] };
+    }
     if (pc.missing.length && !plan) return { need: pc.missing };
     return await kbsource.applySync({ repo, branchMap: pc.branchMap });
   }
@@ -598,6 +602,7 @@ function createTriggerService(deps) {
   async function archiveCurrentVersion(key) {
     const store = await loadStore(key);
     if (!store) return;
+    if (artifacts.archiveReviewVersion) return artifacts.archiveReviewVersion(key, store, maxVersionsOf());
     const ts = versionStamp();
     if (typeof artifacts.saveVersion === 'function') await artifacts.saveVersion(key, ts, store);
     await pruneVersions(key);
@@ -614,8 +619,8 @@ function createTriggerService(deps) {
     }
   }
   async function listVersionsOf(key) {
-    if (typeof artifacts.listVersions !== 'function') return [];
-    try { return (await artifacts.listVersions(key)) || []; } catch (e) { return []; }
+    if (!key || typeof artifacts.listVersions !== 'function') return [];
+    return artifacts.listVersions(key);
   }
 
   // ---- 查询的 key 口径：repo+base+target 或 16 位 hex key ----

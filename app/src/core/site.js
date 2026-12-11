@@ -12,14 +12,20 @@ const path = require('path');
 // 项目根（src/core/site.js → 上两级 = app 根）
 const ROOT = path.join(__dirname, '..', '..');
 
-// 默认 data 目录：引导指针永远固定写在这里（换了工作目录也不会丢指针）
-function defaultDataDir() { return path.join(ROOT, 'data'); }
+function defaultDataDir() {
+  if (!process.env.ARGUS_DATA_DIR) return path.join(ROOT, 'data');
+  const dir = path.resolve(process.env.ARGUS_DATA_DIR);
+  const pub = path.join(ROOT, 'public');
+  if (dir === pub || dir.startsWith(pub + path.sep)) throw new Error('ARGUS_DATA_DIR 不能位于 public 目录内');
+  return dir;
+}
 
 function pointerFile() { return path.join(defaultDataDir(), 'site.json'); }
 
 // 读站点配置：优先读默认 data 目录里的指针；指针缺失时兜底读「当前目录自带的 site.json」不可行
 // （启动时还不知道当前目录在哪），所以只读指针。返回 {dataDir, codeDir, createdAt} | null。
 function readSite() {
+  if (process.env.ARGUS_DATA_DIR) return { dataDir: defaultDataDir(), codeDir: null, createdAt: null };
   try {
     const obj = JSON.parse(fs.readFileSync(pointerFile(), 'utf8'));
     if (obj && obj.dataDir && typeof obj.dataDir === 'string') {
@@ -37,6 +43,7 @@ function readSite() {
 
 // 写站点配置：默认 data 目录（指针）+ 真正的 dataDir（自我标识）两处都写，原子写防半截。
 function writeSite(obj) {
+  if (process.env.ARGUS_DATA_DIR) throw new Error('站点工作目录已由 ARGUS_DATA_DIR 指定');
   const data = {
     dataDir: String(obj && obj.dataDir || ''),
     codeDir: obj && obj.codeDir ? String(obj.codeDir) : null,

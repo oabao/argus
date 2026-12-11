@@ -4,6 +4,8 @@
 
 title: 智鉴 Argus
 
+# 容器用 ARGUS_DATA_DIR 指定已配置的数据卷，CRV_CONFIG 指向配置文件。
+# 双副本配置与启动命令见 ../docs/deploy-active-active.md。
 deployment:
   mode: standalone         # standalone（默认）| active-active
   siteId: ""               # AA 必填：同站点各副本取同值，每个 PG 数据库/schema 绑定一个站点

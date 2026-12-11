@@ -250,6 +250,7 @@ function createKbSource(deps) {
   const hash = repo => (typeof artifacts.repoHash === 'function'
     ? artifacts.repoHash(repo)
     : crypto.createHash('sha1').update(path.resolve(repo)).digest('hex').slice(0, 12));
+  const withLock = deps.locks ? (repo, fn) => deps.locks.run('kb', hash(repo), fn) : withRepoLock;
   const cloneDir = (repo, sid) => path.join(dataDir(), 'kbgit', hash(repo), sid);
 
   async function loadKb(repo) {
@@ -427,12 +428,12 @@ function createKbSource(deps) {
   return {
     validateGitUrl, normalizeSubdir, repoLabel, remoteBranches, precheck, loadKb,
     // 写操作一律经仓库级串行锁：同一仓库的并发同步/增删不会互相覆盖快照
-    addSource: (a) => withRepoLock(a.repo, () => _addSource(a)),
-    syncSource: (a) => withRepoLock(a.repo, () => _syncSource(a)),
-    deleteSource: (a) => withRepoLock(a.repo, () => _deleteSource(a)),
-    applySync: (a) => withRepoLock(a.repo, () => _applySync(a)),
+    addSource: (a) => withLock(a.repo, () => _addSource(a)),
+    syncSource: (a) => withLock(a.repo, () => _syncSource(a)),
+    deleteSource: (a) => withLock(a.repo, () => _deleteSource(a)),
+    applySync: (a) => withLock(a.repo, () => _applySync(a)),
     // 手工文档的增删也走同一把锁（它们同样是 kb json 的读-改-写）
-    withLock: withRepoLock,
+    withLock,
     FILES_MAX, TOTAL_MAX
   };
 }

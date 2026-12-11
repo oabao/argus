@@ -146,6 +146,7 @@ git add -A && git commit -m "chore(release): vX.Y.Z"   # 4. 提交
 | **个人** | 零外部组件，一个进程 + 本地目录 |
 | **团队** | 开启登录与 RBAC（`auth.enabled: true`），用户表落 `data/users.json` |
 | **企业** | 可选接入 S3/MinIO、SQLite/PostgreSQL、Redis（详见 `app/README.md`） |
+| **双副本 AA** | 两个应用共享 PostgreSQL、S3 与 Redis，容器配置和本机验收见[双副本部署](docs/deploy-active-active.md) |
 | **GitLab 集成** | 支持多实例接入，每个实例独立的地址 / 令牌 / 评审组合 |
 
 发布包内附 `start.sh` / `start.bat`，启动前会自检 Node 版本、git、端口占用与目录可写性。

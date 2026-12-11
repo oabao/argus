@@ -206,7 +206,8 @@ function renderHero() {
     (r.judgeError ? '<span class="err-note" style="color:#F6C177">' + esc(r.judgeError) + '</span>' : '') +
     '<span>发起 <b>' + esc(r.createdBy || '') + '</b> · ' + esc(String(r.createdAt || '').replace('T', ' ').slice(0, 16)) + '</span>' +
     '<span>运行 <span class="mono">' + esc(r.id) + '</span></span>';
-  $('foot').innerHTML = '智鉴 Argus 评测台 · 运行 ' + esc(r.id) + ' 已归档（data/bench/' + esc(r.id) + '/），平台内「评测台」随时可回看<br>' +
+  const location = r.artifactStore === 's3' ? '共享存储' : 'data/bench/' + esc(r.id) + '/';
+  $('foot').innerHTML = '智鉴 Argus 评测台 · 运行 ' + esc(r.id) + ' 已归档（' + location + '），平台内「评测台」随时可回看<br>' +
     '本页为自包含 HTML，可直接归档、发送或打印成 PDF；权重调整只影响本页视图';
 }
 

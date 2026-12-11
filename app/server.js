@@ -14,7 +14,7 @@ const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 
 // ---------- 站点工作目录（v2.5）：首次启动选一次，之后持久化、不再问 ----------
-// 引导指针固定写在默认 data 目录（ROOT/data/site.json）；代码仓库路径独立配置（缺省 <dataDir>/repos）。
+// ARGUS_DATA_DIR 直接指定工作目录；未指定时沿用 ROOT/data/site.json 引导。
 const { readSite, writeSite, defaultDataDir } = require('./src/core/site');
 const siteInfo = readSite();
 let currentDataDir = (siteInfo && siteInfo.dataDir) || defaultDataDir();
@@ -58,12 +58,17 @@ function parseTinyYaml(text) {
 
 function loadConfig() {
   const file = process.env.CRV_CONFIG || path.join(ROOT, 'config.yaml');
-  try { return parseTinyYaml(fs.readFileSync(file, 'utf8')); } catch (e) { return {}; }
+  try { return parseTinyYaml(fs.readFileSync(file, 'utf8')); }
+  catch (e) {
+    if (process.env.CRV_CONFIG) throw new Error('读取 CRV_CONFIG 失败：' + e.message);
+    return {}; /* silent-ok: 没有显式指定配置文件时沿用单机默认值 */
+  }
 }
 
 // ---------- 装配适配器（全部有零依赖默认实现） ----------
-const config = loadConfig();
-const deployment = require('./src/core/deployment').validateDeployment(config);
+const { validateDeployment, resolveDeploymentEnv } = require('./src/core/deployment');
+const config = resolveDeploymentEnv(loadConfig());
+const deployment = validateDeployment(config);
 const activeActive = deployment.mode === 'active-active';
 const { createArtifactStore } = require('./src/storage/artifactStore');
 const { createMetadataRepo } = require('./src/storage/metadata');
@@ -89,8 +94,10 @@ const { createMcpServer } = require('./src/mcp/server');
 const artifacts = createArtifactStore(config.storage, DATA_DIR);
 const meta = createMetadataRepo(config.storage, DATA_DIR, deployment);
 const queue = createQueue(config.queue, meta, deployment);
-const llm = createLlm(DATA_DIR);
-const kb = createKb(artifacts);
+const settingsDir = activeActive && config.deployment.settingsDir;
+const llm = createLlm(settingsDir || DATA_DIR);
+// 另一副本的编辑无法清除本进程的检索缓存，AA 从共享对象读取最新文档。
+const kb = createKb(artifacts, activeActive ? { cacheMs: 0 } : undefined);
 // v2.15.28：后台运行日志（模型/agent/API 请求与响应）。默认关闭，设置里开启；
 // 只保留最近 N 天（默认 1 天），落盘前统一打码，路径 data/logs/run-YYYY-MM-DD.jsonl。
 const { createRunLog } = require('./src/core/runlog');
@@ -119,8 +126,8 @@ const agentGate = configuredGate('agent');
 require('./src/engine/llm').setLlmGate(llmGate);
 require('./src/engine/agent').setAgentGate(agentGate);
 const agent = createAgent({ llm, dataDir: DATA_DIR, config, runlog });
-const rules = createRules(DATA_DIR);
-const archive = createArchive(DATA_DIR, meta, buildReportHtml);
+const rules = createRules(settingsDir || DATA_DIR);
+const archive = createArchive(DATA_DIR, meta, buildReportHtml, activeActive ? artifacts : null);
 // v2.15.6：cookie 名默认带端口 —— 浏览器 cookie 不区分端口，同机多实例会互相顶掉登录态
 const auth = new Auth(DATA_DIR, config, meta, { cookieName: 'crv_token_' + PORT });
 const appTitle = config.title || '智鉴 Argus';
@@ -157,7 +164,7 @@ const journey = createJourney({ artifacts, llm, agent, queue, getDataDir: () => 
 // 发起时快照 → AI 评委（模型或本地 agent）逐处打分 → 可归档对比报告。
 // getDataDir 延迟取值以兼容站点工作目录热切换。
 const { createBench } = require('./src/engine/bench');
-const bench = createBench({ artifacts, llm, agent, queue, getDataDir: () => currentDataDir });
+const bench = createBench({ artifacts, llm, agent, queue, meta: activeActive ? meta : null, getDataDir: () => currentDataDir });
 // v2.9.5：审稿人（Critic）—— 检查 AI 说明是否人能看懂、不偷懒（模型或本地 agent）
 const { createCritic } = require('./src/engine/critic');
 const critic = createCritic({ artifacts, llm, agent, queue });
@@ -173,6 +180,7 @@ const site = {
     currentDataDir = newDataDir;
     // 各适配器带 setRoot 才切（如 S3/Sqlite/Postgres 等外部存储不适用本地目录切换）
     for (const m of [artifacts, meta, llm, rules, archive, auth, agent, runlog, instances, gateway]) {
+      if (settingsDir && (m === llm || m === rules)) continue;
       if (m && typeof m.setRoot === 'function') m.setRoot(newDataDir);
     }
     writeSite({
@@ -490,7 +498,11 @@ function startupFailed(e) {
 
 if (process.env.CRV_NO_LISTEN !== '1') {
   if (activeActive) {
-    Promise.all([queue.ready, auth.ready, llmGate.stats(), agentGate.stats()]).then(startWorkers)
+    Promise.all([queue.ready, auth.ready, llmGate.stats(), agentGate.stats(), artifacts.client.checkBucket(artifacts.prefix)])
+      .then(() => archive.importLocalHtml()).then(count => {
+        if (count) console.log('[archive] 已将 ' + count + ' 份本机旧报告导入 S3');
+        return startWorkers();
+      })
       .then(resumed => server.listen(PORT, HOST, () => announce(resumed).catch(startupFailed))).catch(startupFailed);
   } else server.listen(PORT, HOST, () => startWorkers().then(announce).catch(startupFailed));
 }

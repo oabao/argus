@@ -5219,6 +5219,18 @@
         "tests/checks/c70-rating-calibration.js"
       ],
       "note": "18 个案例和单个已知变异自检已编写。完整六变异试点单独手动运行，结果待验证。"
+    },
+    {
+      "id": "AA-1C1-S3",
+      "area": "数据与部署",
+      "title": "双副本 S3 产物、版本 FIFO、归档正文与共享索引",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c73-aa-s3.js"
+      ],
+      "note": "用例已编写，待本机执行。真实 S3 四项参数缺一则跳过。覆盖幂等建桶、流程图、重跑快照、KB、评测、拒签、坏 JSON、旧报告补传与删除重试。另给 PG URL 时核对合入收据事务。[本机验证步骤](../docs/deploy-active-active.md#本机真实-s3-用例)"
     }
   ]
 }

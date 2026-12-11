@@ -82,7 +82,7 @@ function autoLabel(store) {
 }
 
 function createBench(deps) {
-  const { artifacts, llm, agent, queue, getDataDir } = deps;
+  const { artifacts, llm, agent, queue, getDataDir, meta: sharedMeta } = deps;
 
   const benchRoot = () => path.join(getDataDir(), 'bench');
   const runDir = (id) => path.join(benchRoot(), String(id));
@@ -91,30 +91,51 @@ function createBench(deps) {
   const snapPath = (id, vid) => path.join(runDir(id), `snap-${vid}.json`);
   const labelsPath = () => path.join(benchRoot(), 'labels.json');
 
-  function saveRun(run) {
+  function withExistingRun(id, action) {
+    return sharedMeta.locks.run('bench', id, async () => {
+      if (!await loadRun(id)) throw new Error('评测运行已删除');
+      checkJobLease();
+      return action();
+    });
+  }
+
+  function saveRun(run, creating = false) {
     checkJobLease();
     run.updatedAt = new Date().toISOString();
+    if (sharedMeta) {
+      const put = () => sharedMeta.put('benchRuns', run);
+      return creating ? put() : withExistingRun(run.id, put);
+    }
     fs.mkdirSync(runDir(run.id), { recursive: true });
     const tmp = runPath(run.id) + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(run, null, 2), 'utf8');
     fs.renameSync(tmp, runPath(run.id));
   }
   function loadRun(id) {
+    if (sharedMeta) return sharedMeta.get('benchRuns', id);
     try { return JSON.parse(fs.readFileSync(runPath(id), 'utf8')); } catch (e) { return null; }
   }
   function loadJudge(id) {
+    if (sharedMeta) return artifacts.loadBenchPart(id, 'judge').then(j => j || { hunks: {} });
     try { return JSON.parse(fs.readFileSync(judgePath(id), 'utf8')); } catch (e) { return { hunks: {} }; }
   }
   function saveJudge(id, j) {
     checkJobLease();
+    if (sharedMeta) return withExistingRun(id, () => artifacts.saveBenchPart(id, 'judge', j));
     const tmp = judgePath(id) + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(j, null, 2), 'utf8');
     fs.renameSync(tmp, judgePath(id));
   }
   function loadSnap(id, vid) {
+    if (sharedMeta) return artifacts.loadBenchPart(id, 'snap-' + vid).then(snap => {
+      if (!snap) throw new Error(`评测运行 ${id} 缺少 ${vid} 快照`);
+      return snap;
+    });
     try { return JSON.parse(fs.readFileSync(snapPath(id, vid), 'utf8')); } catch (e) { return null; }
   }
   function listRuns() {
+    const byTime = (a, b) => String(b.createdAt).localeCompare(String(a.createdAt));
+    if (sharedMeta) return Promise.resolve(sharedMeta.list('benchRuns')).then(runs => runs.sort(byTime));
     const out = [];
     let ids = [];
     try { ids = fs.readdirSync(benchRoot()); } catch (e) { return []; }
@@ -122,14 +143,19 @@ function createBench(deps) {
       const r = loadRun(id);
       if (r && r.id) out.push(r);
     }
-    return out.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return out.sort(byTime);
   }
 
   // ---- 报告命名（labels.json：storeKey → 用户起的名）----
   function loadLabels() {
+    if (sharedMeta) return Promise.resolve(sharedMeta.list('benchLabels')).then(rows => Object.fromEntries(rows.map(r => [r.id, r.label])));
     try { return JSON.parse(fs.readFileSync(labelsPath(), 'utf8')); } catch (e) { return {}; }
   }
   function setLabel(storeKey, label) {
+    if (sharedMeta) {
+      const name = String(label || '').trim().slice(0, 60);
+      return name ? sharedMeta.put('benchLabels', { id: storeKey, label: name }) : sharedMeta.delete('benchLabels', storeKey);
+    }
     const all = loadLabels();
     if (label && String(label).trim()) all[storeKey] = String(label).trim().slice(0, 60);
     else delete all[storeKey];
@@ -140,7 +166,7 @@ function createBench(deps) {
   // ---- 可选报告清单（同一份比对的多次生成产物）----
   // curRepo/curBase/curTarget：当前评审现场，命中的报告排最前（用户决策 3）。
   async function listReviews(curRepo, curBase, curTarget) {
-    const labels = loadLabels();
+    const labels = await loadLabels();
     const out = [];
     for (const { key, store } of await artifacts.listReviews()) {
       if (!store || !store.meta || !store.hunks) continue;
@@ -187,6 +213,13 @@ function createBench(deps) {
     let key = '';
     do { key = crypto.randomBytes(8).toString('hex'); } while (await artifacts.loadReview(key));
     const copy = JSON.parse(JSON.stringify(store));
+    if (sharedMeta) {
+      for (const id of Object.keys(copy.flowcharts || {})) {
+        const html = await artifacts.loadFlowchartHtml(sourceKey, id);
+        if (html === null) throw new Error('源评审缺少已登记的流程图：' + id);
+        await artifacts.saveFlowchartHtml(key, id, html);
+      }
+    }
     await artifacts.saveReview(key, copy);
     return { key, label: autoLabel(copy) };
   }
@@ -194,7 +227,7 @@ function createBench(deps) {
   // ---- 创建对比：校验同仓库同比对，逐版本快照（发起时刻冻结，之后重跑报告不影响本对比）----
   async function createRun(opts) {
     const { keys, label, weights, judge, createdBy } = opts;
-    const labels = loadLabels();
+    const labels = await loadLabels();
     const versions = [];
     let repo = '', base = '', target = '';
     for (let i = 0; i < keys.length; i++) {
@@ -222,7 +255,7 @@ function createBench(deps) {
         status: 'done', metrics: null
       }))
     };
-    fs.mkdirSync(runDir(id), { recursive: true });
+    if (!sharedMeta) fs.mkdirSync(runDir(id), { recursive: true });
     for (const v of versions) {
       const s = v.store;
       const snap = {
@@ -233,7 +266,8 @@ function createBench(deps) {
         findings: s.findings || {},
         flowchartCount: Object.keys(s.flowcharts || {}).length
       };
-      fs.writeFileSync(snapPath(id, v.id), JSON.stringify(snap), 'utf8');
+      if (sharedMeta) await artifacts.saveBenchPart(id, 'snap-' + v.id, snap);
+      else fs.writeFileSync(snapPath(id, v.id), JSON.stringify(snap), 'utf8');
       const meta = snap.meta;
       const sev = { blocker: 0, major: 0, minor: 0, info: 0 };
       let fTotal = 0;
@@ -257,7 +291,7 @@ function createBench(deps) {
         flowcharts: snap.flowchartCount
       };
     }
-    saveRun(run);
+    await saveRun(run, true);
     return run;
   }
 
@@ -297,11 +331,11 @@ function createBench(deps) {
 
   // ---- AI 评委：逐 hunk 对各版本说明匿名打分（断点续跑）----
   async function judgeRun(run, ctx) {
-    const j = loadJudge(run.id);
+    const j = await loadJudge(run.id);
     const vids = run.versions.map(v => v.id);
     if (vids.length < 2) throw new Error('至少两份报告才能对比');
     const snaps = {};
-    for (const v of run.versions) snaps[v.id] = loadSnap(run.id, v.id) || { hunks: {}, contexts: {} };
+    for (const v of run.versions) snaps[v.id] = await loadSnap(run.id, v.id) || { hunks: {}, contexts: {} };
     // hunk 全集：各快照 contexts 的并集（保持文件分组顺序）
     const all = [];
     const seen = new Set();
@@ -352,9 +386,9 @@ function createBench(deps) {
         j.hunks[id] = { order, results, judgedAt: new Date().toISOString() };
         done++;
       }
-      if ((done + failed) % 5 === 0) { saveJudge(run.id, j); await ctx.touch(); ctx.report(`评委进度 ${done + failed}/${all.length}（成功 ${done}）`); }
+      if ((done + failed) % 5 === 0) { await saveJudge(run.id, j); await ctx.touch(); ctx.report(`评委进度 ${done + failed}/${all.length}（成功 ${done}）`); }
     }
-    saveJudge(run.id, j);
+    await saveJudge(run.id, j);
     run.judgedAt = new Date().toISOString();
     run.judgeError = failed ? `${failed}/${all.length} 处评分失败（详见报告）` : null;
     ctx.report(`评委完成：${done} 处已评分${failed ? `，${failed} 处失败` : ''}（评委：${run.judge.type === 'agent' ? '本地 agent' : run.judge.name}）`);
@@ -362,13 +396,13 @@ function createBench(deps) {
 
   // ---- bench 任务主流程：只评分（生成在日常评审已完成）----
   async function handler(job, ctx) {
-    const run = loadRun(job.payload && job.payload.runId);
+    const run = await loadRun(job.payload && job.payload.runId);
     if (!run) { ctx.report('运行记录不存在'); job.error = '运行记录不存在'; return; }
-    if (job.payload && job.payload.clearJudge) saveJudge(run.id, { hunks: {} });
+    if (job.payload && job.payload.clearJudge) await saveJudge(run.id, { hunks: {} });
     if (run.status === 'done' && run.judgedAt && !(job.payload && job.payload.judgeOnly)) {
       ctx.report('该运行已完成'); return;
     }
-    run.status = 'judging'; saveRun(run);
+    run.status = 'judging'; await saveRun(run);
     ctx.report(`—— AI 评委打分开始（${run.versions.length} 份报告）——`);
     try {
       await judgeRun(run, ctx);
@@ -378,7 +412,7 @@ function createBench(deps) {
       run.status = 'error';
       ctx.report('⚠ 评委失败：' + run.judgeError);
     }
-    saveRun(run);
+    await saveRun(run);
     if (run.status === 'done') ctx.report('对比完成，报告随时可在评测台打开。');
   }
 
@@ -386,11 +420,11 @@ function createBench(deps) {
 
   // ---- 报告数据装配（给 benchReport 渲染）----
   async function buildReportData(runId) {
-    const run = loadRun(runId);
+    const run = await loadRun(runId);
     if (!run) return null;
-    const j = loadJudge(runId);
+    const j = await loadJudge(runId);
     const snaps = {};
-    for (const v of run.versions) snaps[v.id] = loadSnap(runId, v.id) || { hunks: {}, contexts: {} };
+    for (const v of run.versions) snaps[v.id] = await loadSnap(runId, v.id) || { hunks: {}, contexts: {} };
     // hunk 全集（并集，按首见顺序）
     const all = [];
     const seen = new Set();
@@ -424,6 +458,7 @@ function createBench(deps) {
         createdAt: run.createdAt, createdBy: run.createdBy, status: run.status,
         weights: run.weights, judgeType: run.judge.type, judgeName: run.judge.name,
         judgedAt: run.judgedAt, judgeError: run.judgeError,
+        ...(sharedMeta ? { artifactStore: 's3' } : {}),
         versions: run.versions.map(v => ({ id: v.id, label: v.label, status: v.status, error: v.error, metrics: v.metrics }))
       },
       dimLabels: DIM_LABEL,
@@ -432,6 +467,15 @@ function createBench(deps) {
   }
 
   async function deleteRun(id) {
+    if (sharedMeta) {
+      if (!/^[0-9a-f]{10}$/.test(id)) return false;
+      return sharedMeta.locks.run('bench', id, async () => {
+        const run = await loadRun(id);
+        await sharedMeta.delete('benchRuns', id);
+        await artifacts.deleteBenchParts(id);
+        return !!run;
+      });
+    }
     const run = loadRun(id);
     if (!run) return false;
     // 只删 bench 归档（run/judge/snap），源报告产物不动（它们是用户日常评审的数据）

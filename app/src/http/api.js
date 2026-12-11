@@ -32,7 +32,6 @@ const { TERMINAL_STATUSES, leaseExpired } = require('../queue/inqueue');
 const { createMrStoreLocator } = require('../core/mrstores');   // MR 产物定位（api 与 trigger 共用）
 // v2.34：拉代码凭据（实例 → 凭据解析 + 目标同源校验）；「测试拉代码」与自动评审/AI 走同一套
 const gitAuthLib = require('../gitlab/gitAuth');
-const { createIntentPreparer } = require('../engine/intent');
 const { createKbSource } = require('../engine/kbsource');   // v2.15.0：知识库的 git 来源
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
 const { STANDARD } = require('../rating/ratingPolicy');
@@ -747,6 +746,29 @@ function createApi(deps) {
   const loadStore = (key) => artifacts.loadReview(key);
   const saveStore = (key, store) => artifacts.saveReview(key, store);
   const storeKey = (repo, base, target) => artifacts.storeKey(repo, base, target);
+  // 先复制正文，再保存新锚点；索引写成后才允许删旧正文。
+  async function copyMovedFlowcharts(key, moves, existing) {
+    const copied = [];
+    if (!artifacts.loadFlowchartHtml) return copied;
+    for (const { from, to } of moves) {
+      try {
+        if (existing.has(to)) { copied.push(from); continue; }
+        const html = await artifacts.loadFlowchartHtml(key, from);
+        if (html !== null && html !== undefined) {
+          await artifacts.saveFlowchartHtml(key, to, html);
+          copied.push(from);
+        }
+      } catch (e) { if (activeActive) throw e; /* silent-ok: 单机保留既有的可选流程图降级 */ }
+    }
+    return copied;
+  }
+  async function deleteOldFlowcharts(key, ids) {
+    if (!artifacts.deleteFlowchartHtml) return;
+    for (const id of ids) {
+      try { await artifacts.deleteFlowchartHtml(key, id); }
+      catch (e) { if (activeActive) throw e; /* silent-ok: 单机兼容旧图清理失败仍可读评审 */ }
+    }
+  }
   // MR 产物定位器（api 与 trigger 共用同一实现，见 core/mrstores.js）
   const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
   // v2.20.4：MR 评论「只留一条」的统一入口（有就 edit，没有才 post；noteId 落盘）
@@ -877,17 +899,11 @@ function createApi(deps) {
     return engineTools.pickByIds(models.concat(agents), ids || []);
   }
 
-  // ---- v2.11.0（P1）：本次改动背景的长度治理（实现在 engine/intent.js，可单测）----
-  const intentPreparer = createIntentPreparer({
-    llm,
-    // site 在个别测试/嵌入场景可能没有：兜底到系统临时目录，保证不炸
-    getDataDir: () => (site && typeof site.getDataDir === 'function' ? site.getDataDir() : require('os').tmpdir())
-  });
-
   // v2.15.0：知识库 git 来源（克隆 / 按分支同步 / 预检）。
   // 克隆放站点工作目录的 kbgit/ 下；落盘后清掉 kb 的检索缓存（否则同步完还会读到旧文档）。
   const kbsource = createKbSource({
     artifacts,
+    locks: activeActive && deps.meta.locks,
     dataDir: () => (site && typeof site.getDataDir === 'function' ? site.getDataDir() : require('os').tmpdir()),
     onSaved: () => { try { if (kb && typeof kb.bust === 'function') kb.bust(); } catch (e) { /* 忽略 */ } }
   });
@@ -1747,7 +1763,7 @@ function createApi(deps) {
 
       if (req.method === 'POST' && pathname === '/api/bench/label') {
         // 报告命名：空串 = 恢复自动名（组合信息 + 时间）
-        bench.setLabel(String(body.key || ''), String(body.label || ''));
+        await bench.setLabel(String(body.key || ''), String(body.label || ''));
         return json(res, 200, { ok: true });
       }
 
@@ -1796,7 +1812,7 @@ function createApi(deps) {
 
       if (req.method === 'GET' && pathname === '/api/bench/list') {
         return json(res, 200, {
-          runs: bench.listRuns().map(r => ({
+          runs: (await bench.listRuns()).map(r => ({
             id: r.id, label: r.label, repo: r.repo, base: r.base, target: r.target,
             createdAt: r.createdAt, createdBy: r.createdBy, status: r.status,
             judgeType: r.judge && r.judge.type, judgeName: r.judge && r.judge.name, judgedAt: r.judgedAt,
@@ -1806,13 +1822,13 @@ function createApi(deps) {
       }
 
       if (req.method === 'GET' && pathname === '/api/bench/detail') {
-        const r = bench.loadRun(q.get('id') || '');
+        const r = await bench.loadRun(q.get('id') || '');
         if (!r) return json(res, 404, { error: '运行不存在' });
         return json(res, 200, r);
       }
 
       if (req.method === 'POST' && pathname === '/api/bench/judge') {
-        const r = bench.loadRun(body.id || '');
+        const r = await bench.loadRun(body.id || '');
         if (!r) return json(res, 404, { error: '运行不存在' });
         if (body.judgeType === 'agent') {
           const s = llm.loadSettings();
@@ -1826,7 +1842,7 @@ function createApi(deps) {
         }
         if (body.weights) r.weights = bench.normalizeWeights(body.weights);
         r.judgedAt = null; r.judgeError = null; r.status = 'judging';
-        bench.saveRun(r);
+        await bench.saveRun(r);
         // 重评：清空旧评分后整体重跑（judgeRun 内部断点续跑逻辑按空表从头来）
         const job = await queue.enqueue('bench', { runId: r.id, ...(activeActive ? { jobOwner: me.username } : {}), judgeOnly: true, clearJudge: true }, '评测台：重新评分');
         return json(res, 200, { runId: r.id, jobId: job.id });
@@ -2818,7 +2834,7 @@ function createApi(deps) {
             store.mr = Object.assign({}, store.mr, mr, { instanceId: instance.id });
             const options = { key, appTitle, createdBy: 'gitlab-webhook', archivedBy: 'merge' };
             const entry = activeActive ? await pgClaims.archive(deps.meta, claim.ticket, () => archive.prepareEntry(store, options))
-              : archive.archive(store, options);
+              : await archive.archive(store, options);
             if (!activeActive) await finishEvent({ id: idem, at: new Date().toISOString(), key, archivedReport: entry.id, state: 'done' });
             return json(res, 200, { ok: true, merged: true, archivedReport: entry.id, verdict: entry.verdict });
           }
@@ -2949,18 +2965,12 @@ function createApi(deps) {
         // 修法：清理前按「文件路径 + 变更行内容」的位置无关指纹重新配对：内容没变 = 搬家（数据迁到新 id）。
         // ⚠ 顺序不能动：必须在重建 store.contexts 之前（老改动的内容与文件名只存在老 contexts 里）。
         const reloc = { moved: [], removed: [], conflicts: [], kept: [] };
+        const oldFlowcharts = [];
         if (isIncremental && stale.orphanCount) {
+          const existing = new Set(Object.keys(store.flowcharts || {}));
           const r = relocateOrphans(store, files);
           reloc.moved = r.moved; reloc.removed = r.removed; reloc.conflicts = r.conflicts; reloc.kept = r.kept || [];
-          // 流程图正文是独立文件（store 之外）：跟着搬一份，搬不动只影响流程图，不阻断评审
-          for (const mv of r.moved) {
-            try {
-              if (artifacts && typeof artifacts.loadFlowchartHtml === 'function') {
-                const html = artifacts.loadFlowchartHtml(key, mv.from);
-                if (html) { artifacts.saveFlowchartHtml(key, mv.to, html); artifacts.deleteFlowchartHtml(key, mv.from); }
-              }
-            } catch (e) { /* silent-ok: 流程图搬不动就退化成没有流程图，不影响说明/发现 */ }
-          }
+          oldFlowcharts.push(...await copyMovedFlowcharts(key, r.moved, existing));
           if (r.conflicts.length && runlog && typeof runlog.write === 'function') {
             try {
               runlog.write({ kind: 'api', level: 'warn', path: '/api/webhook/gitlab', status: 200, actor: 'gitlab-webhook',
@@ -2985,6 +2995,7 @@ function createApi(deps) {
         // missing 的判据是「当前每个 hunk 在 store.hunks 里有没有说明」，这才是用户关心的「有没有东西要生成」。
         if (isIncremental && stale.missingCount === 0 && stale.orphanCount === 0) {
           await saveStore(key, store);          // 只更新 mr 元信息（标题可能变了），不动说明
+          await deleteOldFlowcharts(key, oldFlowcharts);
           // v2.20.9：「不重跑」不等于「评论不用管」—— 评论可能停在「进行中/已开始」，
           // 而那两个任务其实早就跑完了（实测：评论卡在「第 5/5 个文件」）。
           // v2.27（规范 4.1 A6「保持原状态」/ 3.3）：刷新时**按状态机判定**，不再无条件写「已完成」。
@@ -3055,10 +3066,14 @@ function createApi(deps) {
             delete store.threads[id];
             if (store.findings) delete store.findings[id];
             if (store.comments) delete store.comments[id];
-            if (store.flowcharts) delete store.flowcharts[id];
+            if (store.flowcharts?.[id]) {
+              oldFlowcharts.push(id);
+              delete store.flowcharts[id];
+            }
           }
         }
         await saveStore(key, store);
+        await deleteOldFlowcharts(key, oldFlowcharts);
 
         // 增量时「明确变化」的改动（没有对应说明的这几处）。空数组 = 没有新改动。
         const missingIds = (isIncremental && stale.missingCount) ? stale.missing.slice() : null;
@@ -3674,6 +3689,10 @@ function createApi(deps) {
           repoPath: body.source.repoPath !== undefined ? String(body.source.repoPath || '') : (prev.repoPath || '')
         };
       }
+      // 认领移动的锚点要用旧 contexts 中的 diffText。目标已有流程图时保留目标正文。
+      const existing = new Set(Object.keys(store.flowcharts || {}));
+      const reloc = relocateOrphans(store, files);
+      const oldFlowcharts = await copyMovedFlowcharts(key, reloc.moved, existing);
       store.contexts = {};
       for (const f of files) {
         for (const h of f.hunks) {
@@ -3686,15 +3705,6 @@ function createApi(deps) {
       // v2.26（T3）：清理之前先按「内容指纹」把只是行号移动的改动认领回来 —— 否则
       // 「在文件开头插 5 行」会让整份产物里的说明/评论/发现被这里一次性删光（用户数据）。
       {
-        const reloc = relocateOrphans(store, files);
-        for (const mv of reloc.moved) {
-          try {
-            if (artifacts && typeof artifacts.loadFlowchartHtml === 'function') {
-              const html = artifacts.loadFlowchartHtml(key, mv.from);
-              if (html) { artifacts.saveFlowchartHtml(key, mv.to, html); artifacts.deleteFlowchartHtml(key, mv.from); }
-            }
-          } catch (e) { /* silent-ok: 流程图搬不动只影响流程图 */ }
-        }
         const alive = new Set(Object.keys(store.contexts));
         for (const id of Object.keys(store.hunks || {})) if (!alive.has(id)) delete store.hunks[id];
         for (const id of Object.keys(store.findings || {})) if (!alive.has(id)) delete store.findings[id];
@@ -3703,7 +3713,7 @@ function createApi(deps) {
         for (const id of Object.keys(store.flowcharts || {})) {
           if (alive.has(id)) continue;
           delete store.flowcharts[id];
-          try { await artifacts.deleteFlowchartHtml(key, id); } catch (e) { /* 文件不存在等，忽略 */ }
+          oldFlowcharts.push(id);
         }
       }
       const stale = staleInfo(store, files);
@@ -3717,6 +3727,7 @@ function createApi(deps) {
       if (!runningJob) {
         store.stats = { files: files.length, hunks: stale.total, covered: stale.covered, at: new Date().toISOString() };
         await saveStore(key, store);
+        await deleteOldFlowcharts(key, oldFlowcharts);
       }
 
       const hasReview = !!(store.meta && Object.keys(store.hunks).length);
@@ -4745,13 +4756,16 @@ function createApi(deps) {
       if (deps.meta) await deps.meta.put('historyDeleted', {
         id: clearKey, mr, at: new Date(deps.now?.() ?? Date.now()).toISOString()
       });
-      try { await artifacts.deleteReview(clearKey); }
+      try {
+        if (activeActive && artifacts.deleteFlowcharts) await artifacts.deleteFlowcharts(clearKey);
+        await artifacts.deleteReview(clearKey);
+      }
       catch (e) {
         if (previous) await deps.meta.put('historyDeleted', previous);
         else await deps.meta?.delete?.('historyDeleted', clearKey);
         throw e;
       }
-      if (typeof artifacts.deleteFlowcharts === 'function') {
+      if (!activeActive && typeof artifacts.deleteFlowcharts === 'function') {
         try { await artifacts.deleteFlowcharts(body.key); } catch (e) { /* 忽略 */ }
       }
       return json(res, 200, { ok: true });
@@ -5061,7 +5075,7 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/report/archive') {
       const store = await loadStore(body.key);
       if (!store) return json(res, 404, { error: '产物不存在' });
-      const entry = archive.archive(store, {
+      const entry = await archive.archive(store, {
         key: body.key, appTitle, createdBy: actorOf(me),
         archivedBy: body.via || 'manual'
       });
@@ -5076,8 +5090,9 @@ function createApi(deps) {
       const id = String(q.get('id') || '').replace(/[^a-f0-9]/g, '');
       if (!id) return json(res, 404, { error: '报告不存在' });
       const entry = await deps.meta?.get?.('reports', id);
+      if (activeActive && !entry) return json(res, 404, { error: '报告不存在' });
       if (entry?.ratingId && !ratingVisible(entry, me, req)) return json(res, 403, { error: '没有权限读取该评级报告' });
-      const html = archive.readHtml(id);
+      const html = await archive.readHtml(id);
       if (!entry && auth?.enabled && html?.includes('<section data-rating-id=')) {
         return json(res, 403, { error: '缺少该评级报告的授权索引' });
       }
@@ -5086,7 +5101,7 @@ function createApi(deps) {
       return res.end(html);
     }
     if (req.method === 'POST' && pathname === '/api/reports/delete') {
-      archive.remove(body.id);
+      await archive.remove(body.id);
       return json(res, 200, { ok: true });
     }
 
@@ -5414,7 +5429,7 @@ function createApi(deps) {
           if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);
         }
         const hash = artifacts.repoHash(repo);
-        const obj = readOne(hash);
+        const obj = activeActive ? await deps.meta.get('projectDefaults', hash) : readOne(hash);
         // 没有默认值不是错误：tools / prefs **各自独立**返回 null（前端据此用「全局默认」）。
         // 两者绝不能合成一个 null —— 某仓库可能只存过 tools 没存过 prefs，合成的话前端会
         // 误判「这仓库什么都没有」→ 回头把已有的 tools 覆盖掉（静默数据丢失，最难查）。
@@ -5441,7 +5456,6 @@ function createApi(deps) {
         // 早先这里是整体覆盖（一次 POST 写全 {tools}），前端只存 prefs 时就会把 tools 清空 ——
         // 静默数据丢失：界面上没有任何报错，下次打开默认勾选全没，极难定位。
         const hasKey = (k) => Object.prototype.hasOwnProperty.call(body || {}, k);
-        const cur = readOne(hash) || {};
         const out = {
           // 逻辑标识原样存（不要 path.resolve，否则会写成 /…/app/gitlab-mr:1!1 这种假路径）
           repo: isLogicalRepoId(repo) ? repo : path.resolve(repo),
@@ -5461,12 +5475,20 @@ function createApi(deps) {
             fit[kind] = ids;
           }
           out.tools = fit;
-        } else if (cur.tools !== undefined) {
-          out.tools = cur.tools;
         }
         if (hasKey('prefs')) out.prefs = shapePrefs(body.prefs);
-        else if (cur.prefs !== undefined) out.prefs = cur.prefs;
-        try { writeOne(hash, out); }
+        async function saveDefaults() {
+          const cur = activeActive ? await deps.meta.get('projectDefaults', hash) : readOne(hash);
+          for (const field of ['tools', 'prefs']) {
+            if (!hasKey(field) && cur?.[field] !== undefined) out[field] = cur[field];
+          }
+          if (activeActive) await deps.meta.put('projectDefaults', { ...out, id: hash });
+          else writeOne(hash, out);
+        }
+        try {
+          if (activeActive) await deps.meta.locks.run('projectDefaults', hash, saveDefaults);
+          else await saveDefaults();
+        }
         catch (e) { return json(res, 500, { error: '保存默认工具失败：' + String(e.message).slice(0, 120) }); }
         // 回包与 GET 同形（缺哪段就 null）：前端拿到 POST 的结果可以直接当缓存用，
         // 不必再区分「没存过」和「存成了空」。
@@ -5493,14 +5515,23 @@ function createApi(deps) {
       });
       return json(res, 200, r);
     }
-    if (req.method === 'GET' && pathname === '/api/external/history') {
+    async function sendReviewHistory() {
       const r = await trigger.historyQuery({ repo: q.get('repo'), base: q.get('base'), target: q.get('target'), key: q.get('key') });
       return json(res, 200, r);
     }
-    if (req.method === 'GET' && pathname === '/api/external/review-version') {
+    async function sendReviewVersion() {
       const r = await trigger.reviewVersion({ key: q.get('key'), version: q.get('version') });
       if (!r.ok) return json(res, r.code || 400, { error: r.error });
       return json(res, 200, reviewForReader(r.store, me, req));
+    }
+    if (req.method === 'GET' && pathname === '/api/external/history') {
+      return sendReviewHistory();
+    }
+    if (req.method === 'GET' && pathname === '/api/external/review-version') {
+      return sendReviewVersion();
+    }
+    if (req.method === 'GET' && pathname === '/api/report/versions') {
+      return q.has('version') ? sendReviewVersion() : sendReviewHistory();
     }
     if (req.method === 'POST' && pathname === '/api/external/estimate') {
       // v2.18：组合需要用户上下文（可见性），ctx 一起传下去；失败时 reason/missing 原样透出

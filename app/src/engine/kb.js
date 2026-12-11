@@ -40,16 +40,15 @@ function docsFor(kb, opts) {
   });
 }
 
-function createKb(artifactStore) {
+function createKb(artifactStore, { cacheMs = 3000 } = {}) {
   // 短时缓存：一次生成里按文件循环调用 retrieve，几秒内没必要反复读盘 + parse 大 JSON。
   // 只缓存 3 秒（宁愿偶尔多读一次，也不要在同步之后拿到旧文档）；saveKb 后调用方应 bust()。
   let cache = { repo: null, at: 0, docs: null };
-  const TTL_MS = 3000;
   function bust() { cache = { repo: null, at: 0, docs: null }; }
 
   async function loadDocs(repo) {
     const now = Date.now();
-    if (cache.docs && cache.repo === repo && now - cache.at < TTL_MS) return cache.docs;
+    if (cache.docs && cache.repo === repo && now - cache.at < cacheMs) return cache.docs;
     const kb = await artifactStore.loadKb(repo);
     const docs = (kb && kb.docs) || [];
     cache = { repo, at: now, docs };

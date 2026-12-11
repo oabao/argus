@@ -1,0 +1,26 @@
+deployment:
+  mode: active-active
+  siteId: ${ARGUS_SITE_ID}
+  settingsDir: /var/lib/argus/settings
+storage:
+  artifacts: s3
+  metadata: postgres
+  maxVersions: 10
+  postgres:
+    host: postgres
+    database: argus
+    user: argus
+    password: ${POSTGRES_PASSWORD}
+  s3:
+    endpoint: ${ARGUS_S3_ENDPOINT}
+    region: ${ARGUS_S3_REGION}
+    bucket: ${ARGUS_S3_BUCKET}
+    prefix: ${ARGUS_SITE_ID}
+    accessKey: ${ARGUS_S3_ACCESS_KEY}
+    secretKey: ${ARGUS_S3_SECRET_KEY}
+queue:
+  driver: pg
+  redis:
+    url: ${ARGUS_REDIS_URL}
+auth:
+  cookieName: argus_aa

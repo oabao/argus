@@ -1,0 +1,129 @@
+name: argus-aa
+
+x-s3-env: &s3-env
+  ARGUS_S3_ENDPOINT: ${ARGUS_S3_ENDPOINT:-http://rustfs:9000}
+  ARGUS_S3_REGION: ${ARGUS_S3_REGION:-us-east-1}
+  ARGUS_S3_BUCKET: ${ARGUS_S3_BUCKET:-argus}
+  ARGUS_S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY}
+  ARGUS_S3_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY}
+
+x-app: &app
+  image: ${ARGUS_IMAGE:-argus:aa-local}
+  pull_policy: never
+  restart: unless-stopped
+  stop_grace_period: 100s
+  environment:
+    <<: *s3-env
+    CRV_CONFIG: /etc/argus/config.yaml
+    ARGUS_DATA_DIR: /var/lib/argus
+    ARGUS_SITE_ID: ${ARGUS_SITE_ID:-argus-aa}
+    ARGUS_SECRET_KEY: ${ARGUS_SECRET_KEY:?set a shared 32-byte ARGUS_SECRET_KEY}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    ARGUS_REDIS_URL: ${ARGUS_REDIS_URL:-redis://redis:6379/0}
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    s3-init:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: argus
+      POSTGRES_USER: argus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "argus", "-d", "argus"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rustfs-volume:
+    image: ${NODE_IMAGE:-node:20-alpine}
+    user: "0:0"
+    command: ["chown", "10001:10001", "/data"]
+    volumes:
+      - s3-data:/data
+    restart: "no"
+
+  rustfs:
+    image: ${RUSTFS_IMAGE:-rustfs/rustfs:latest}
+    user: "10001:10001"
+    restart: unless-stopped
+    command: ["/data"]
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY}
+    ports:
+      - "127.0.0.1:${ARGUS_S3_PORT:-9000}:9000"
+    volumes:
+      - s3-data:/data
+    depends_on:
+      rustfs-volume:
+        condition: service_completed_successfully
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  s3-init:
+    image: ${ARGUS_IMAGE:-argus:aa-local}
+    build:
+      context: ..
+      target: active-active
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:20-alpine}
+    pull_policy: never
+    command: ["node", "../scripts/s3-init.js", "--wait"]
+    environment: *s3-env
+    depends_on:
+      rustfs:
+        condition: service_started
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  argus1:
+    <<: *app
+    ports:
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - ./config.aa.yaml:/etc/argus/config.yaml:ro
+      - argus1-data:/var/lib/argus
+      - repos:/var/lib/argus/repos
+      - settings:/var/lib/argus/settings
+
+  argus2:
+    <<: *app
+    ports:
+      - "127.0.0.1:8789:8788"
+    volumes:
+      - ./config.aa.yaml:/etc/argus/config.yaml:ro
+      - argus2-data:/var/lib/argus
+      - repos:/var/lib/argus/repos
+      - settings:/var/lib/argus/settings
+
+volumes:
+  pg-data:
+  s3-data:
+  redis-data:
+  argus1-data:
+  argus2-data:
+  repos:
+  settings:

@@ -8,6 +8,7 @@ const { requestController } = require('./gate');
 const { checkJobLease } = require('../queue/execution');
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 
 // v2.6.30（P1-3）：LLM 调用超时与重试。settings 结构里没有现成的超时字段，
 // 故默认直接写死 120s；用户可在 settings.json 里加 llmTimeoutMs（毫秒，>0）覆盖。
@@ -361,7 +362,7 @@ function createLlm(dataDir) {
     // 工具清单也落在同一目录），非原子写一旦在写入中途被打断，会把整份配置留成半截 JSON ——
     // 那等于把用户的密钥与模型清单一起丢掉。
     fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
-    const tmp = settingsFile + '.tmp';
+    const tmp = settingsFile + '.' + randomUUID() + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(s, null, 2), s.ratingMail?.pass ? { encoding: 'utf8', mode: 0o600 } : 'utf8');
     fs.renameSync(tmp, settingsFile);
   }

@@ -8,6 +8,24 @@ function redisUrlValid(value) {
   } catch (e) { return false; /* silent-ok: 由配置校验统一报告具体缺项。 */ }
 }
 
+// 只替换 AA 配置中完整的 ${NAME} 标量。YAML 已解析，密钥里的 #、冒号等保持原值。
+function resolveDeploymentEnv(config, env = process.env) {
+  if (config.deployment?.mode !== 'active-active') return config;
+  function expand(obj) {
+    for (const [key, value] of Object.entries(obj)) {
+      if (value && typeof value === 'object') expand(value);
+      else if (typeof value === 'string') {
+        const match = /^\$\{([A-Z_][A-Z_0-9]*)\}$/.exec(value);
+        if (!match) continue;
+        if (!env[match[1]]) throw new Error('AA 配置缺少环境变量 ' + match[1]);
+        obj[key] = env[match[1]];
+      }
+    }
+  }
+  expand(config);
+  return config;
+}
+
 function validateDeployment(config, env = process.env) {
   if (config.deployment != null && (typeof config.deployment !== 'object' || Array.isArray(config.deployment))) {
     throw new Error('deployment 必须是包含 mode 的配置段');
@@ -29,4 +47,4 @@ function validateDeployment(config, env = process.env) {
   return { mode, siteId: siteId.trim() };
 }
 
-module.exports = { validateDeployment };
+module.exports = { validateDeployment, resolveDeploymentEnv };

@@ -64,7 +64,7 @@ function createRules(dataDir) {
         enabled: r.enabled !== false
       }));
     const data = { categories, custom, updatedAt: new Date().toISOString() };
-    const tmp = file + '.tmp';
+    const tmp = file + '.' + crypto.randomUUID() + '.tmp';
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
     fs.renameSync(tmp, file);

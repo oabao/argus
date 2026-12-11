@@ -1224,56 +1224,62 @@ function createJourney(deps) {
   }
 
   // 读「本仓库」已缓存的组件描述（最多 20 篇）：拼进骨架提示词，让模型「沿用」而不是重新编
-  function readTechCache(repo) {
-    const dir = techDir(repo);
-    if (!dir) return [];
+  async function readTechCache(repo) {
     const out = [];
-    try {
-      for (const f of fs.readdirSync(dir)) {
-        if (!f.endsWith('.md') || out.length >= 20) continue;
-        const text = fs.readFileSync(path.join(dir, f), 'utf8');
-        const nameM = /^name:\s*(.+)$/m.exec(text);
-        const atM = /^at:\s*(.+)$/m.exec(text);
-        const body = text.split(/^---$/m).slice(2).join('---').trim();
-        if (!body) continue;
-        out.push({
-          slug: f.slice(0, -3),
-          name: nameM ? nameM[1].trim() : f.slice(0, -3),
-          at: atM ? atM[1].trim() : '',
-          short: body.split('\n')[0].trim().slice(0, 200)
-        });
-      }
-    } catch (e) { return []; }
+    function add(file, text) {
+      const name = /^name:\s*(.+)$/m.exec(text);
+      const at = /^at:\s*(.+)$/m.exec(text);
+      const body = text.split(/^---$/m).slice(2).join('---').trim();
+      const slug = file.slice(0, -3);
+      if (body) out.push({ slug, name: name ? name[1].trim() : slug, at: at ? at[1].trim() : '',
+        short: body.split('\n')[0].trim().slice(0, 200) });
+    }
+    if (artifacts?.listTechNotes) {
+      for (const { file, text } of await artifacts.listTechNotes(repoSlot(repo))) add(file, text);
+    } else {
+      const dir = techDir(repo);
+      if (!dir) return [];
+      try {
+        for (const file of fs.readdirSync(dir)) {
+          if (file.endsWith('.md') && out.length < 20) add(file, fs.readFileSync(path.join(dir, file), 'utf8'));
+        }
+      } catch (e) { /* silent-ok: 单机本地缓存无法读取时允许重新生成 */ return []; }
+    }
     return out;
   }
 
   // 落盘本轮知识里的组件描述（同仓库同组件复用旧文件：不覆盖已缓存版本，只补缺）
-  function writeTechCache(repo, knowledge, meta) {
-    const dir = techDir(repo);
-    if (!dir) return 0;
+  async function writeTechCache(repo, knowledge, meta) {
+    const shared = !!artifacts?.addTechNote;
+    const dir = shared ? null : techDir(repo);
+    if (!shared && !dir) return 0;
     let n = 0;
     const at = (meta && meta.at) || new Date().toISOString();
     for (const k of Array.isArray(knowledge) ? knowledge : []) {
       if (!k || k.lv !== '组件' || !k.t) continue;
       const slug = slugOf(k.t);
-      const file = path.join(dir, slug + '.md');
-      try {
-        if (fs.existsSync(file)) continue;      // 已有缓存 → 复用，不覆盖
-        const body = [
-          '---',
-          'at: ' + at,
-          'version: ' + JOURNEY_VERSION,
-          'source: journey',
-          'repo: ' + String(repo || ''),
-          'name: ' + k.t,
-          '---',
-          (k.short || k.t),
-          (k.arch && k.arch.length ? 'arch: ' + k.arch.join(' › ') : ''),
-          (k.link ? 'link: ' + k.link : '')
-        ].filter(Boolean).join('\n');
-        fs.writeFileSync(file, body + '\n', 'utf8');
-        n++;
-      } catch (e) { /* 单篇失败忽略 */ }
+      const body = [
+        '---',
+        'at: ' + at,
+        'version: ' + JOURNEY_VERSION,
+        'source: journey',
+        'repo: ' + String(repo || ''),
+        'name: ' + k.t,
+        '---',
+        (k.short || k.t),
+        (k.arch && k.arch.length ? 'arch: ' + k.arch.join(' › ') : ''),
+        (k.link ? 'link: ' + k.link : '')
+      ].filter(Boolean).join('\n');
+      if (shared) {
+        if (await artifacts.addTechNote(repoSlot(repo), slug, body + '\n')) n++;
+      } else {
+        const file = path.join(dir, slug + '.md');
+        try {
+          if (fs.existsSync(file)) continue;
+          fs.writeFileSync(file, body + '\n', 'utf8');
+          n++;
+        } catch (e) { /* silent-ok: 单机缓存单篇失败不影响已生成的旅程 */ }
+      }
     }
     return n;
   }
@@ -2125,7 +2131,7 @@ function createJourney(deps) {
         return null;
       }
       ctx.report(`只重排失败批涉及的 ${targets.length} 处改动（其余 ${hunks.length - targets.length} 处顺序不变）`);
-      const cacheDocs = readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
+      const cacheDocs = await readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
       let sk = null;
       try { sk = await buildSkeleton(targets, payload, ctx, cacheDocs); }
       catch (e) { ctx.report(`  ⚠ 失败批重排失败（${reasonText(e.message)}）`); return null; }
@@ -2167,7 +2173,7 @@ function createJourney(deps) {
 
     if (stage === 'file-order') {
       // 只重排顺序：节点文案按 hunkId 复用
-      const cacheDocs = readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
+      const cacheDocs = await readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
       let skeleton = null;
       try {
         skeleton = await orderSkeleton(hunks, payload, ctx, cacheDocs);
@@ -2252,7 +2258,7 @@ function createJourney(deps) {
       const targets = scopedBatch ? hunks.filter(h => failed.has(h.id)) : hunks;
       if (orderStage === 'batch' && !scopedBatch && !fileOrderFailed) ctx.report('旧顺序没有记录失败节点，本次只修复排序阶段。');
       try {
-        const cache = readTechCache(payload.repo);
+        const cache = await readTechCache(payload.repo);
         let fileResult;
         if (fileOrderFailed) {
           fileResult = await buildSkeletonBatched(j.order.map(id => byId.get(id)), payload, ctx, cache, skeletonBatchLimit(), true);
@@ -2465,7 +2471,7 @@ function createJourney(deps) {
       }
       journey = degrade(hunks, { at }, ctx, 'no-llm');
     } else {
-      const cacheDocs = readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
+      const cacheDocs = await readTechCache(payload.repo); // scope-ok: payload 来自上方 o 的解构
       if (cacheDocs.length) ctx.report(`命中本仓库 ${cacheDocs.length} 篇组件知识缓存（本次沿用，不重复生成）`);
       // v2.15.11：改动多的时候不能再「一次排全部」（必然截断/漏 id → 必然降级 → 重试永远没用），
       // 超过阈值就拆成「先排文件 → 再排文件内」，每批 ≤ 阈值。
@@ -2729,7 +2735,7 @@ function createJourney(deps) {
             }
           }
         }
-        const wrote = writeTechCache(payload.repo, journey.knowledge, { at });
+        const wrote = await writeTechCache(payload.repo, journey.knowledge, { at });
         if (wrote) ctx.report(`已缓存 ${wrote} 篇组件知识（data/kb/<repoHash>/tech/，下次同仓库生成直接复用）`);
       }
     }

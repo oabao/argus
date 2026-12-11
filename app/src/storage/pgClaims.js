@@ -97,7 +97,7 @@ async function archive(meta, ticket, prepareEntry) {
     const args = [ticket.namespace, ticket.id, ticket.owner];
     const r = await db.query("SELECT id FROM crv_meta WHERE collection=$1 AND id=$2 AND data->>'claimOwner'=$3 FOR UPDATE", args);
     if (!r.rowCount) throw claimError('占位已被接管，无法归档旧结果');
-    const entry = prepareEntry();
+    const entry = await prepareEntry();
     await db.query("INSERT INTO crv_meta VALUES ('reports',$1,$2)", [entry.id, entry]);
     await db.query(`UPDATE crv_meta SET data=(data - 'claimOwner') || $3::jsonb || jsonb_build_object('at',clock_timestamp())
       WHERE collection=$1 AND id=$2`, [ticket.namespace, ticket.id, { state: 'done', archivedReport: entry.id, key: entry.key }]);

@@ -528,6 +528,7 @@ curl -s -X POST http://127.0.0.1:8799/mcp \
 - 每次重跑前，把上一版产物归档为 `<key>.v<ts>.json`（`ts` = 触发时间戳）。
 - 保留上限 `config.storage.maxVersions`（默认 10），先进先出滚动删除最老版本。
 - 通过 `history` 的 `versions[]` 查看，`review-version` 取具体版本。
+- 也可用 `GET /api/report/versions?key=…` 列历史，加上 `&version=…` 读指定快照。双副本模式在共享 S3 前缀中读写这些版本。
 
 ### 7.5 并发
 
