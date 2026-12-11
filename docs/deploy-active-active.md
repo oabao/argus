@@ -105,6 +105,57 @@ for port in 8788 8789; do
 done
 ```
 
+## 故障接管演练
+
+在 macOS 或 Linux 的 Docker 宿主机上，从仓库根目录运行。宿主机需要 Node.js 20+ 和 Docker Compose v2，Git 和 `psql` 分别使用 Argus 和 PostgreSQL 容器内的版本。先用上文的 Compose 启动独立演练项目，等 `argus1`（A）和 `argus2`（B）都显示 `healthy`。自定义 Compose 文件时，沿用示例的服务名、PG 库名和用户名 `argus`，以及应用的共享设置目录 `/var/lib/argus/settings`。
+
+演练期间保持队列空闲，暂停其他任务提交和设置编辑。`docker pause` 作用于整个副本，临时 `main-model` 对全站生效。
+
+```bash
+export ARGUS_AA_ENV_FILE="$HOME/.config/argus/aa.env"
+node scripts/aa-failover-drill.js
+```
+
+首次在空站点运行时，脚本随机补齐缺省的 owner 用户名和密码。输出会提示用户名和本机凭据文件的位置，密码仅保存在权限为 `0600` 的文件里。下次在同一宿主机使用相同项目名和 A 端口时会复用该文件。已有 owner 的站点也可以用下面的 Bash 命令提供凭据。
+
+```bash
+(
+  read -r -p 'Owner 用户名：' ARGUS_AA_OWNER
+  read -rs -p 'Owner 密码：' ARGUS_AA_PASSWORD
+  printf '\n'
+  export ARGUS_AA_OWNER ARGUS_AA_PASSWORD
+  node scripts/aa-failover-drill.js
+)
+```
+
+| 环境变量 | 默认值及用途 |
+| --- | --- |
+| `ARGUS_AA_COMPOSE_FILE`、`ARGUS_AA_ENV_FILE` | 仓库内的 `deploy/docker-compose.aa.yml`。env 文件可选，传给 Compose 的 `--env-file`，也可沿用启动时已导出的环境变量 |
+| `ARGUS_AA_PROJECT` | `argus-aa`，需与已启动的 Compose 项目一致 |
+| `ARGUS_AA_PORT1`、`ARGUS_AA_PORT2` | `8788`、`8789`，对应两个服务已发布到 `127.0.0.1` 的端口 |
+| `ARGUS_AA_OWNER`、`ARGUS_AA_PASSWORD` | 同时指定时直接使用。自动生成的凭据存放在 `${XDG_STATE_HOME:-$HOME/.local/state}/argus/aa-drill/<项目名>-<A端口>.json` |
+| `ARGUS_AA_REPO` | `/var/lib/argus/repos/aa-drill`，容器内的独立测试目录。父目录须已存在、可写，且按同一绝对路径共享 |
+| `ARGUS_AA_MODEL_DELAY_S` | 假模型响应延迟，默认 `60` 秒 |
+| `ARGUS_AA_TAKEOVER_TIMEOUT_S`、`ARGUS_AA_DONE_TIMEOUT_S` | 等待 B 接管默认 `180` 秒。从观察到接管起再给 B `模型延迟 + 120` 秒完成任务 |
+| `ARGUS_AA_KEEP_ARTIFACTS` | 默认 `0`，清理时移除当前评审。设为 `1` 保留产物，可按输出的 key 再次读取。同一仓库路径和分支重跑会使用相同的 key |
+
+1. 脚本检查两端的 Docker 健康状态和 `/api/version`，在共享卷中创建一份只有 `drill.js` 改动的仓库，`main` 和 `feature` 各有一次提交。也可复用手工准备的测试仓库，它应无远端，只有 `main` 的根提交和 `feature` 的一个直接后继提交。脚本核对两端修订，只向这份测试仓库发起生成请求。清理只删除脚本标记的仓库，手工准备的源码和真实项目均保留。
+2. 临时 Node 假模型监听宿主机 `0.0.0.0` 的一个随机端口，容器通过 `host.docker.internal` 访问。脚本在 A 建立 owner 会话，用原 Cookie 在 B 验证身份并注销，再把同一枚旧 Cookie 交回 A 确认已失效。重新登录后，把 `main-model` 临时指向假模型，并创建只选该模型的个人组合。
+3. 暂停 B，通过 A 的 `/api/generate` 对 `main` 和 `feature` 生成说明。等 PG 的 `crv_jobs` 显示 A 首次领取、假模型收到请求，再暂停 A、恢复 B。默认租约为 90 秒，从 **A 最后一次取得或续订租约** 起算。等待时仍看到 A 的 `running` 行是正常现象，脚本约每 10 秒输出进度和 `lease_until`。自定义长租约的环境请相应调大接管等待上限。
+4. 同一 job 必须由 B 以 `attempt >= 2` 接管并达到 `done`。保持 A 暂停，先从 B 的 `/api/store?key=…` 读取产物，再恢复 A 读取同一 key。两份产物的 `repo/base/target` 都须符合请求，至少一个相同 hunk ID 的完整 `body` 须一致，且带有 B 接管后生成的本轮标记。
+
+一次正常接管的关键输出如下，worker 的主机标识和启动 UUID 随容器变化。
+
+```text
+等待 A 领取并请求假模型 1/60s job=<id> status=running worker=A (<主机A>/<UUID>) attempt=1 error=- lease_until=…
+等待 B 接管 90/180s job=<id> status=running worker=B (<主机B>/<UUID>) attempt=2 error=- lease_until=…
+等待 B 完成 60/180s job=<id> status=done worker=B (<主机B>/<UUID>) attempt=2 error=-
+A/B 产物一致 key=<key> repo=/var/lib/argus/repos/aa-drill base=main target=feature hunk=<id>
+PASS 双实例故障接管演练完成，当前产物已清除
+```
+
+失败会返回非零退出码，输出本轮 job 的 `status/worker/attempt/error`、两端健康状态和各服务最后 20 行日志。退出或按 Ctrl-C 会恢复本轮暂停的实例，关闭假模型，移除本轮标记的仓库和临时组合，并从共享设置卷恢复原模型配置。首个 owner 和 PG 任务记录会保留。若宿主机断电或进程被强杀，先确认演练已停止，恢复暂停的容器并核对任务终态。共享设置卷的 `.aa-failover-drill/settings.json` 是原文件备份，`absent` 标记表示原先没有设置文件。恢复原状后再移除该备份目录并重跑。
+
 ## 本机真实 S3 用例
 
 在已有 RustFS 或兼容 S3 上指定四项测试参数即可运行 c73。下面沿用 Compose 的宿主机端口及上文保存的变量。用例需要本机 Git 和 Node，仅在随机前缀读写对象，结束时清理此前缀。
@@ -117,7 +168,7 @@ export ARGUS_TEST_S3_BUCKET="$ARGUS_S3_BUCKET"
 node tests/checks/c73-aa-s3.js
 ```
 
-任一必填测试参数缺失时，c73 会列出缺项并跳过。可用 `ARGUS_TEST_S3_REGION` 覆盖默认的 `us-east-1`。仅提供 S3 参数时，两个独立数据目录共用临时文件元数据索引。另提供 `ARGUS_TEST_PG_URL`、可创建临时 schema 的账号及现有可选驱动 `pg` 时，c73 使用两个 PG 连接池并核对合入收据。AA-1c2 可直接复用这两个独立服务名和宿主机端口进行故障演练。
+任一必填测试参数缺失时，c73 会列出缺项并跳过。可用 `ARGUS_TEST_S3_REGION` 覆盖默认的 `us-east-1`。仅提供 S3 参数时，两个独立数据目录共用临时文件元数据索引。另提供 `ARGUS_TEST_PG_URL`、可创建临时 schema 的账号及现有可选驱动 `pg` 时，c73 使用两个 PG 连接池并核对合入收据。
 
 ## 单机镜像
 
@@ -132,8 +183,8 @@ docker run --rm -p 127.0.0.1:8788:8788 -v argus-local:/var/lib/argus argus:stand
 
 ## 运行限制
 
-- 同一绝对仓库路径和 Git 修订须在两个容器都可访问。示例共享 `repos` 卷，接入宿主机已有仓库时须在两处挂载到相同绝对路径。
-- 运行日志、bridge 日志与本机 agent 会话按 Pod 保留。排障时按处理请求或领取任务的副本查看。使用本地 agent 的部署还需给两个副本提供可用的 agent CLI 或配置外部桥接。
+- 本地仓库的绝对路径和对应 Git 修订须在两个容器都可访问。示例共享 `repos` 卷，接入宿主机已有仓库时须在两处挂载到相同绝对路径。`settings.json` 和 `rules.json` 通过独立设置卷同步管理界面的写入，跨主机部署需提供支持原子重命名的共享目录。
+- 运行日志、bridge 日志与本机 agent 会话按 Pod 保留。接管排障时按 `worker_id` 到相应副本查看各次尝试。使用本地 agent 的部署还需给两个副本提供可用的 agent CLI 或配置外部桥接。
 - 两个应用依赖同一 PG、S3、Redis。示例中每种后端各有一个实例，跨主机部署需要另外安排后端可用性与持久化。
-- `settings.json` 和 `rules.json` 是运行配置。示例用单独的设置卷同步管理界面的写入；跨主机保留这项能力需支持原子重命名的共享目录。
 - PG 与 S3 分别提交。正文写成后、发布索引前中断，可能留下无索引对象；AA 文件接口只提供已发布报告。删除时先撤索引，若删对象失败可用同一报告 ID 重试。
+- GitLab 已接收回写但响应丢失时，Argus 仍可能显示 `publication=pending`。先按发布记录的正文摘要 `digest` 核对目标 MR 的 Argus 评论和描述中的 Argus 区块，再决定是否按该摘要补发，避免重复发布。
