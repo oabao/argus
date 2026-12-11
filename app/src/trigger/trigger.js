@@ -1088,6 +1088,7 @@ function createTriggerService(deps) {
         repo: localRepo, base: localBase, target: localTarget, key: expectKey, paths: paths || null, hunkIds: hunkIds || null,
         ...(ctx?.historyRound || busyG ? { historyRound: ctx?.historyRound || ts.makeRunId('review') } : {}),
         ...(ctx?.webhookEvent ? { webhookEvent: ctx.webhookEvent } : {}),
+        ...(config.deployment?.mode === 'active-active' ? { jobOwner: via === 'webhook' ? 'gitlab-webhook' : user.username || 'local' } : {}),
         runId, headSha, inputHunkIds: (hunkIds || []).slice(), triggerSource: via,
         useKb: !!useKb, viaAgent: !!viaAgentEff, flowchart: wantFlowchart,
         tools: explainIds ? { explain: explainIds } : null,
@@ -1119,7 +1120,7 @@ function createTriggerService(deps) {
       const label = `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
         `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
         `${wantFlowchart ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
-      const job = queue.enqueue('generate', payload, label);
+      const job = await queue.enqueue('generate', payload, label);
 
       const runConfig = buildRunConfigSnapshot(payload, {
         kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap,
@@ -1374,6 +1375,7 @@ function createTriggerService(deps) {
         repo: localRepo || null, base: localBase, target: localTarget, key: expectKey,
         ...(ctx?.historyRound || busyF ? { historyRound: ctx?.historyRound || ts.makeRunId('review') } : {}),
         ...(ctx?.webhookEvent ? { webhookEvent: ctx.webhookEvent } : {}),
+        ...(config.deployment?.mode === 'active-active' ? { jobOwner: via === 'webhook' ? 'gitlab-webhook' : user.username || 'local' } : {}),
         runId, headSha, inputHunkIds: (hunkIds || []).slice(), triggerSource: via,
         paths: paths || null, useKb: !!useKb,
         mode: agentOnly ? 'agent' : (parallel ? 'parallel' : 'single'), diffText, mr,
@@ -1410,7 +1412,7 @@ function createTriggerService(deps) {
         (checkIds
           ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
           : (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : '')));
-      const job = queue.enqueue('findings', payload, label);
+      const job = await queue.enqueue('findings', payload, label);
 
       const runConfig = buildRunConfigSnapshot(payload, {
         kind: 'findings', by: actorOf(user), via,

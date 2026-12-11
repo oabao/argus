@@ -172,7 +172,7 @@ function createCritic(deps) {
         await mergeSave(artifacts, key, {
           repo: store.repo, base: store.base, target: store.target, critic: results
         });
-        ctx.touch();
+        await ctx.touch();
       }
     }
     if (!ctx.isCanceled()) {
@@ -184,7 +184,7 @@ function createCritic(deps) {
     // 只自动跑一轮：多轮留给用户手动（避免成本失控与半夜长跑）。
     if (payload.autoFix && !job.error && !ctx.isCanceled() && weak > 0) {
       try {
-        enqueueFollowUp(queue, job, 'criticfix', { key, useAgent, rounds: 1, autoChain: true, sessionReuse,
+        await enqueueFollowUp(queue, job, 'criticfix', { key, useAgent, rounds: 1, autoChain: true, sessionReuse,
           ...(hunkIds?.length ? { hunkIds: todo.filter(id => results[id]?.verdict === 'weak') } : {}) },
           `按审稿意见重写 ${weak} 处说明`);
         ctx.report(`已入队「按审稿意见重写」：${weak} 处（改完自动复审，只有分数提高才写回）`);
@@ -257,7 +257,7 @@ function createCritic(deps) {
         failed++;
         ctx.report(`  ✗ ${String(h.file || '').split('/').pop()} 修正失败：${String(e.message).slice(0, 120)}`);
       }
-      if (i % 2 === 0 || i === targets.length) ctx.touch();
+      if (i % 2 === 0 || i === targets.length) await ctx.touch();
     }
     if (!ctx.isCanceled()) {
       ctx.report(`修正完成：${improved} 处已改进${failed ? `，${failed} 处失败` : ''}；报告已按新说明更新`);

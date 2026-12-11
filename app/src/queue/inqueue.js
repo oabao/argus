@@ -13,6 +13,13 @@ const { makeRunId } = require('../core/taskstate');
 // 128 文件 × 每文件多行的长任务会把落盘内容无限放大（写放大 + jobs 表膨胀）。
 const PROGRESS_CAP = 200;
 
+// 环形缓冲保留第一条关键信息以及最近的 199 条。
+function appendProgress(job, line) {
+  const p = Array.isArray(job.progress) ? job.progress : (job.progress = []);
+  p.push(line);
+  if (p.length > PROGRESS_CAP) job.progress = [p[0]].concat(p.slice(-(PROGRESS_CAP - 1)));
+}
+
 // v2.6.33（加固 9）：终态任务记录保留时长。done/failed/canceled 的 job 永不清理，
 // jobs 表会随时间无限膨胀（webhook 自动评审每个 MR 至少留一条）；重启恢复时顺带剔除
 // 超过 7 天的终态记录 —— 只清 jobs 集合里的记录，不影响 reviews 产物与报告归档。
@@ -28,6 +35,7 @@ const CANCEL_GRACE_MS = 10000;
 
 function leaseExpired(j, now = Date.now()) {
   if (!j || j.status !== 'running') return false;
+  if (typeof j.leaseExpired === 'boolean') return j.leaseExpired; // PG 在读取时按数据库时钟判定
   const t = Date.parse(String(j.updatedAt || j.startedAt || j.createdAt || ''));
   if (!Number.isFinite(t)) return false;
   const lease = Number(process.env.CRV_JOB_LEASE_MS) > 0
@@ -40,11 +48,13 @@ function leaseExpired(j, now = Date.now()) {
 function enqueueFollowUp(queue, parent, type, payload, label) {
   if (parent.canceled || parent.abandoned) return null;
   const p = parent.payload || {};
-  const child = queue.enqueue(type, {
+  const childPayload = {
     ...payload, parentJobId: parent.id, jobOwner: p.jobOwner, storeRepo: p.storeRepo || identity.mrIdentityOf(p.mr),
     ...(p.webhookEvent ? { webhookEvent: p.webhookEvent } : {}),
     historyRound: p.historyRound || parent.id, historyStartedAt: p.historyStartedAt || parent.createdAt
-  }, label);
+  };
+  if (queue.enqueueFollowUp) return queue.enqueueFollowUp(parent, type, childPayload, label);
+  const child = queue.enqueue(type, childPayload, label);
   if (child?.id) queue.setPayload?.(parent.id, { followUpIds: [...(p.followUpIds || []), child.id] });
   return child;
 }
@@ -208,13 +218,7 @@ class InProcessQueue {
   }
 
   report(job, line) {
-    const p = Array.isArray(job.progress) ? job.progress : (job.progress = []);
-    p.push(line);
-    // 环形缓冲：超过上限时只留「首条 + 最近 199 条」——首条通常是任务开始的关键信息（S-5 续跑提示等），
-    // 落盘内容随 job.progress 一起瘦身（_persist 写的就是这个数组）
-    if (p.length > PROGRESS_CAP) {
-      job.progress = [p[0]].concat(p.slice(-(PROGRESS_CAP - 1)));
-    }
+    appendProgress(job, line);
     job.updatedAt = new Date().toISOString();
     this._persist(job);
   }
@@ -437,11 +441,17 @@ class InProcessQueue {
   }
 }
 
-function createQueue(cfg, metaRepo) {
-  // cfg = config.queue 段本身：driver: inprocess|redis；redis 配置在 cfg.redis
+function createQueue(cfg, metaRepo, deployment) {
+  // 旧调用只传 config.queue 与 meta，显式 AA 部署才装载 PG Worker。
   const kind = (cfg && (cfg.driver || cfg.queue)) || 'inprocess';
-  // v2.16.0：任务级并发改为 config 可配（默认 2，兼容现状），不再写死。
+  if (deployment?.mode === 'active-active') {
+    if (kind !== 'pg') throw new Error('active-active 需要 queue.driver: pg');
+    const { PgQueue } = require('./pgqueue');
+    return new PgQueue(metaRepo, { ...cfg.pg, concurrency: Number(cfg.concurrency ?? 2), siteId: deployment.siteId });
+  }
+  // v2.16.0：单机队列沿用原先的取整和回退规则。
   const concurrency = Number(cfg && cfg.concurrency) >= 1 ? Math.floor(Number(cfg.concurrency)) : 2;
+  if (kind === 'pg') throw new Error('queue.driver: pg 需要 deployment.mode: active-active');
   if (kind === 'inprocess') return new InProcessQueue(metaRepo, { concurrency });
   if (kind === 'redis' || kind === 'bullmq') {
     const { RedisQueue } = require('./redisqueue');
@@ -450,4 +460,5 @@ function createQueue(cfg, metaRepo) {
   throw new Error('未知的队列类型：' + kind);
 }
 
-module.exports = { enqueueFollowUp, InProcessQueue, createQueue, leaseExpired, JOB_TTL_MS, TERMINAL_STATUSES };
+module.exports = { enqueueFollowUp, InProcessQueue, createQueue, leaseExpired, JOB_TTL_MS, TERMINAL_STATUSES,
+  appendProgress, PROGRESS_CAP, CANCEL_GRACE_MS };

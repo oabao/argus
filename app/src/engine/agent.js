@@ -2,6 +2,7 @@
 // 桥接脚本路径的解析顺序（v2.15.27）：设置界面 agentScript → 环境变量 GDE_BRIDGE_SCRIPT →
 // config.agent.bridgeScript → 常见相对位置自动探测；全都没有则明确报错（并列出试过哪些路径）。
 'use strict';
+const { checkJobLease } = require('../queue/execution');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -138,6 +139,7 @@ function createAgent(deps) {
   }
 
   async function bridgeReachable(cfg, timeoutMs) {
+    checkJobLease(true);
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), timeoutMs || 1500);
@@ -152,6 +154,7 @@ function createAgent(deps) {
 
   async function ensureBridge(cfg) {
     if (await bridgeReachable(cfg)) return { ok: true, started: false };
+    checkJobLease(true);
     const target = bridgeTarget(cfg);
     if (!target) return { ok: false, error: `桥接地址 ${cfg.bridgeUrl} 不是本机，无法代为启动，请手动启动` };
     const script = bridgeScript();
@@ -208,6 +211,7 @@ function createAgent(deps) {
   }
 
   async function bridgeFetch(cfg, pathname, payload, timeoutMs) {
+    checkJobLease(true);
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), Math.max(15000, timeoutMs || 30000));
     try {
@@ -300,6 +304,7 @@ function createAgent(deps) {
   //   只包 bridgeFetch 是不够的：bridgeFetch 只拿到响应头就返回，真正的时长在「把流读完」这段，
   //   提前放槽等于没限流。一次 agent 调用 = 一个槽，且槽一直持有到回答拼完。
   async function agentExplainWith(cfg, payload) {
+    checkJobLease(true);
     if (!cfg || cfg.enabled === false) throw new Error('本地 Agent 已停用');
     const run = () => agentExplainRun(cfg, payload);
     return agentGate ? agentGate.run(run) : run();

@@ -2,6 +2,7 @@
 // 原则：对「已存在的本地仓库」只跑只读子命令（rev-parse/for-each-ref/show/diff）；
 // 唯一的写操作是 clone —— 且只写进用户指定的空工作目录，绝不覆盖已有目录（由 api 层把关）。
 'use strict';
+const { checkJobLease } = require('../queue/execution');
 const os = require('os');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
@@ -20,6 +21,7 @@ function repoNameFromUrl(url) {
 // v2.34：新增可选 `auth`（见本文件下方「带认证的 git 操作」）。
 // **不传 auth 时逐字沿用老实现** —— 本地仓库评审等老调用方一行都不用改，行为也不能变。
 function cloneRepo(gitUrl, targetDir, options) {
+  checkJobLease(true);
   const opts = options || {};
   const auth = normalizeAuth(opts.auth);
   if (!auth) return cloneRepoLegacy(gitUrl, targetDir, opts);   // 老路径原样，不做任何前置校验
@@ -74,6 +76,7 @@ function cloneRepoLegacy(gitUrl, targetDir, options) {
 // 那种情况下凭据可能被发到一个没人校验过的地址上 —— 所以认证模式改成
 // 「单一、经过校验的仓库目标 + 显式 refspec 映射到 origin/*」。
 function fetchRepo(repo, onLog, options) {
+  checkJobLease(true);
   if (isLogicalRepoId(repo)) return Promise.reject(new Error('不是磁盘上的 git 仓库（MR 逻辑标识）：' + String(repo)));
   const opts = options || {};
   const auth = normalizeAuth(opts.auth);
@@ -444,6 +447,7 @@ function lsRemote(gitUrl, options) {
 const isLogicalRepoId = (repo) => /^gitlab-mr:/.test(String(repo || ''));
 
 function runGit(repo, args) {
+  checkJobLease();
   if (isLogicalRepoId(repo)) throw new Error('不是磁盘上的 git 仓库（MR 逻辑标识）：' + String(repo));
   return execFileSync('git', ['-C', repo, ...args], { maxBuffer: 128 * 1024 * 1024 }).toString('utf8');
 }

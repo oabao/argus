@@ -2425,7 +2425,7 @@ function createJourney(deps) {
         : '这些改动已经不存在了（或已被过滤规则全部跳过），无需生成走读旅程');
       return;
     }
-    ctx.touch();
+    await ctx.touch();
     ctx.report(`已收集 ${hunks.length} 处改动（${new Set(hunks.map(h => h.file)).size} 个文件），开始生成走读顺序`);
 
     // ===== v2.24（设计文档 §5.2）：按阶段重试 —— 只重跑坏掉的那一段 =====

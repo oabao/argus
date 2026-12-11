@@ -4,6 +4,11 @@
 
 title: 智鉴 Argus
 
+deployment:
+  mode: standalone         # standalone（默认）| active-active
+  siteId: ""               # AA 必填：同站点各副本取同值，每个 PG 数据库/schema 绑定一个站点
+  # AA 需要 postgres + pg 队列 + s3，并由部署方为所有副本注入同一 ARGUS_SECRET_KEY
+
 storage:
   # 产物存储：local（默认：本地 JSON，格式兼容 v1）| s3 / minio（M6：S3 兼容对象存储，零 npm 依赖 SigV4）
   artifacts: local
@@ -22,6 +27,7 @@ storage:
   #   prefix: ""                           # 可选：多实例共用 bucket 时的对象前缀
   # ---- PostgreSQL（仅 metadata: postgres 时需要；需先 npm install pg） ----
   # postgres:
+  #   connectionString: ""                # 可选 PG 连接 URI，设置后优先于以下分项
   #   host: 127.0.0.1
   #   port: 5432
   #   database: argus
@@ -29,12 +35,19 @@ storage:
   #   password: secret
 
 queue:
-  # inprocess（默认：任务落盘、重启续跑）| redis（M6：任务状态持久化到 Redis，多实例共享；零 npm 依赖 RESP 实现）
+  # inprocess（单机默认）| redis（单机执行、Redis 持久化状态）| pg（仅 active-active，共用 metadata 连接池）
   driver: inprocess
-  # 任务级并发（v2.16.0，API/MCP 外部触发）：全局同时在跑任务数上限。默认 2（不写 = 2，兼容现状）。
+  # 每个进程同时执行的任务数。默认 2。
   concurrency: 2
+  # pg:
+  #   leaseMs: 90000
+  #   heartbeatMs: 15000
+  #   pollMs: 500
+  #   progressFlushMs: 1000
+  #   cancelGraceMs: 10000
   # ---- Redis（仅 driver: redis 时需要；连不上会明确报错退出，不会静默降级） ----
   # redis:
+  #   AA-1b 的共享协调地址也预留在本段。AA-1a 不连接 Redis。
   #   url: redis://127.0.0.1:6379          # 带密码：redis://:password@127.0.0.1:6379
   #   prefix: crv                          # 键前缀（多实例共用 Redis 时隔离）
 

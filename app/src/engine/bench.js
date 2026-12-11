@@ -5,6 +5,7 @@
 // → 发起时把各报告的说明/发现/组合信息**快照**进 bench/<runId>/（之后重跑报告不影响历史对比）
 // → AI 评委对每一处改动逐条打分（匿名乱序防偏、举证+幻觉）→ 可归档对比报告。
 'use strict';
+const { checkJobLease } = require('../queue/execution');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -91,6 +92,7 @@ function createBench(deps) {
   const labelsPath = () => path.join(benchRoot(), 'labels.json');
 
   function saveRun(run) {
+    checkJobLease();
     run.updatedAt = new Date().toISOString();
     fs.mkdirSync(runDir(run.id), { recursive: true });
     const tmp = runPath(run.id) + '.tmp';
@@ -104,6 +106,7 @@ function createBench(deps) {
     try { return JSON.parse(fs.readFileSync(judgePath(id), 'utf8')); } catch (e) { return { hunks: {} }; }
   }
   function saveJudge(id, j) {
+    checkJobLease();
     const tmp = judgePath(id) + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(j, null, 2), 'utf8');
     fs.renameSync(tmp, judgePath(id));
@@ -349,7 +352,7 @@ function createBench(deps) {
         j.hunks[id] = { order, results, judgedAt: new Date().toISOString() };
         done++;
       }
-      if ((done + failed) % 5 === 0) { saveJudge(run.id, j); ctx.touch(); ctx.report(`评委进度 ${done + failed}/${all.length}（成功 ${done}）`); }
+      if ((done + failed) % 5 === 0) { saveJudge(run.id, j); await ctx.touch(); ctx.report(`评委进度 ${done + failed}/${all.length}（成功 ${done}）`); }
     }
     saveJudge(run.id, j);
     run.judgedAt = new Date().toISOString();

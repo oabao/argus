@@ -509,6 +509,7 @@ function createApi(deps) {
   // （响应已发出时不二次写响应）。只加这一行接线，调用点一个都不用改。
   const json = safeJson;
   const { artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab, archive, auth, site, bench, critic, runlog } = deps;
+  const activeActive = config?.deployment?.mode === 'active-active';
   // v2.23：GitLab 实例存储（server.js 注入）。缺省 null = 未装配（单测直调 createApi 时）——
   // 此时所有「实例」相关接口明确报错，而不是静默返回空表或落到某个实例上。
   const instances = deps.instances || null;
@@ -1216,6 +1217,10 @@ function createApi(deps) {
 
   async function handleApi(req, res, pathname, body, user) {
     const q = new URL(req.url, 'http://x').searchParams;
+    if (activeActive && req.method === 'GET') {
+      const detail = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
+      if (detail) { pathname = '/api/job'; q.set('id', detail[1]); }
+    }
     const me = user || currentUser(req);
     if (req.method === 'POST' && (pathname.startsWith('/api/gitlab/') || pathname === '/api/webhook/gitlab/review-done')) {
       const required = routePerm(req.method, pathname);
@@ -1231,6 +1236,7 @@ function createApi(deps) {
     // 后两种根本没有登录用户。让 trigger 去关心用户身份是错的抽象 —— 只有接口层知道「现在是谁」。
     // 补记失败不阻断任务（任务记录里最多显示「—」，不该因为多记一个字段就让用户发不出评审）。
     const stampOwner = (jobId, owner) => {
+      if (activeActive) return; // PG 入队事务已经提交归属，派生任务从数据库继承它
       const id = String(jobId || '');
       if (!id || typeof queue.setPayload !== 'function') return;
       // owner 显式给定时优先（webhook 没有登录用户，标成 gitlab-webhook 才不会冒充某个人）
@@ -1779,7 +1785,7 @@ function createApi(deps) {
             createdBy: (me && me.username) || ''
           });
         } catch (e) { return json(res, 400, { error: e.message }); }
-        const job = queue.enqueue('bench', { runId: run.id }, `评测台：${run.versions.length} 份报告对比评分`);
+        const job = await queue.enqueue('bench', { runId: run.id, ...(activeActive ? { jobOwner: me.username } : {}) }, `评测台：${run.versions.length} 份报告对比评分`);
         return json(res, 200, { runId: run.id, jobId: job.id });
       }
 
@@ -1817,7 +1823,7 @@ function createApi(deps) {
         r.judgedAt = null; r.judgeError = null; r.status = 'judging';
         bench.saveRun(r);
         // 重评：清空旧评分后整体重跑（judgeRun 内部断点续跑逻辑按空表从头来）
-        const job = queue.enqueue('bench', { runId: r.id, judgeOnly: true, clearJudge: true }, '评测台：重新评分');
+        const job = await queue.enqueue('bench', { runId: r.id, ...(activeActive ? { jobOwner: me.username } : {}), judgeOnly: true, clearJudge: true }, '评测台：重新评分');
         return json(res, 200, { runId: r.id, jobId: job.id });
       }
 
@@ -3109,7 +3115,7 @@ function createApi(deps) {
             // 规范 1.4 / C4：停止超时 → 标记 abandoned，新任务照常启动；
             // 旧 run 的迟到写入由 runId 隔离（5.2）在落盘处丢弃，所以这里可以放心放行。
             try {
-              if (typeof queue.abandon === 'function') queue.abandon(id, '停止超时未退出，已由新一轮提交取代');
+              if (typeof queue.abandon === 'function') await queue.abandon(id, '停止超时未退出，已由新一轮提交取代');
               else await queue.cancel(id);
             } catch (e) { /* silent-ok: 放弃旧任务失败不阻断新任务（写入隔离仍会拦住迟到写入） */ }
             abandonedIds.push({ id, type: (byId.get(id) || {}).type || '', why: (byId.get(id) || {}).why || '' });
@@ -3178,7 +3184,7 @@ function createApi(deps) {
           // v2.27（规范 5.1/5.2）：这条路径不经过 trigger，快照与「当前有效 run」要在这里补上，
           // 否则它写出的产物没有来源标识（事后一律算「来源不明」）、也无法被抢占隔离。
           const runId = ts.makeRunId('whf');
-          const job = queue.enqueue('findings', {
+          const job = await queue.enqueue('findings', {
             repo: null, base: mr.targetBranch, target: mr.sourceBranch, key,
             paths: null, hunkIds: keptIds.slice(), useKb: false, mode: (ar.mode === 'parallel' ? 'parallel' : 'single'),
             diffText, mr, autoVerify, remaining: null, via: 'webhook',
@@ -3547,7 +3553,7 @@ function createApi(deps) {
             '可以「直接打开本地已有的」；如果确实要重新拉取，请更换一个空的工作目录——系统不会覆盖或删除本地已有内容。'
         });
       }
-      const job = queue.enqueue('clone', { jobOwner: me.username, gitUrl, target, branch }, `克隆仓库：${name}`);
+      const job = await queue.enqueue('clone', { jobOwner: me.username, gitUrl, target, branch }, `克隆仓库：${name}`);
       return json(res, 200, { ok: true, jobId: job.id, path: target, name });
     }
 
@@ -3557,7 +3563,7 @@ function createApi(deps) {
       if (isLogicalRepoId(body.repo)) return json(res, 400, { error: MR_NO_LOCAL_REPO_MSG });
       const repo = path.resolve(String(body.repo || ''));
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
-      const job = queue.enqueue('fetch', { jobOwner: me.username, repo }, `拉取远端更新：${path.basename(repo)}`);
+      const job = await queue.enqueue('fetch', { jobOwner: me.username, repo }, `拉取远端更新：${path.basename(repo)}`);
       return json(res, 200, { ok: true, jobId: job.id });
     }
 
@@ -3785,7 +3791,7 @@ function createApi(deps) {
         artifacts.listReviews({ currentOnly: true, includeIncompleteMr: true }), queue.listJobs ? queue.listJobs() : deps.meta?.list?.('jobs') || [],
         deps.meta?.list?.('webhookSeen') || [], deps.meta?.list?.('historyDeleted') || []
       ]);
-      const snap = queue.snapshot?.() || { waiting: [], active: 0, concurrency: 0 };
+      const snap = (activeActive ? await queue.snapshot(jobs) : queue.snapshot?.()) || { waiting: [], active: 0, concurrency: 0 };
       const now = deps.now ? deps.now() : Date.now();
       const view = buildHistory({ reviews, jobs, events, deleted, snapshot: snap, now,
         visible: visibleJob,
@@ -3807,7 +3813,7 @@ function createApi(deps) {
       }
       return json(res, 200, { ...view, gate: gateStats(), queue: {
         concurrency: Number(snap.concurrency) || 0,
-        active: allJobsVisible ? Number(snap.active) || 0 : jobs.filter(j => visibleJob(j) && j.status === 'running').length,
+        active: allJobsVisible ? Number(snap.active) || 0 : jobs.filter(j => visibleJob(j) && j.status === 'running' && (!activeActive || !j.leaseExpired)).length,
         waiting: allJobsVisible ? snap.waiting.length : jobs.filter(j => visibleJob(j) && j.status === 'pending').length
       } });
     }
@@ -4071,7 +4077,7 @@ function createApi(deps) {
         if (!body.replaceActive) return json(res, 200, { activeJob: busyJ });
         await cancelAndWait(busyJ.id);
       }
-      const job = queue.enqueue('journey', {
+      const job = await queue.enqueue('journey', {
         jobOwner: me?.username || 'local',
         repo, base, target, key: jkey, paths: paths || null, hunkIds: hunkIds || null,
         skipDirs: skip.skipDirs, skipNonCode: skip.skipNonCode,
@@ -4251,7 +4257,7 @@ function createApi(deps) {
       if (!store || !store.hunks || !Object.keys(store.hunks).length) {
         return json(res, 400, { error: '还没有 AI 说明，先把说明生成出来再审稿' });
       }
-      const job = queue.enqueue('critic', {
+      const job = await queue.enqueue('critic', {
         ...(store.mr ? { mr: store.mr, headSha: store.meta?.headSha || '' } : {}), jobOwner: me?.username || 'local',
         key, hunkIds: Array.isArray(hunkIds) ? hunkIds : null, force: !!force,
         sessionReuse: await reuseOfReview(store, presets)   // v2.19（T02）：审稿跟随产物所属组合
@@ -4300,7 +4306,7 @@ function createApi(deps) {
       const weak = Object.keys(criticMap).filter(id => criticMap[id] && criticMap[id].verdict === 'weak');
       if (!weak.length) return json(res, 400, { error: '没有「建议改进」的说明（先跑一次审稿）' });
       const useAgent = judgeType === 'agent' || (judgeType == null && llm.loadSettings().agentEnabled);
-      const job = queue.enqueue('criticfix', {
+      const job = await queue.enqueue('criticfix', {
         ...(store.mr ? { mr: store.mr, headSha: store.meta?.headSha || '' } : {}), jobOwner: me?.username || 'local',
         key, hunkIds: Array.isArray(hunkIds) && hunkIds.length ? hunkIds : null,
         useAgent, rounds: Math.max(1, Math.min(3, Number(rounds) || 1)),
@@ -4595,7 +4601,7 @@ function createApi(deps) {
         const j = await queue.get(body.id);
         if (j && !visibleJob(j)) return json(res, 403, { error: '没有权限停止其他成员的任务' });
       }
-      const ok = queue.cancel(body.id);
+      const ok = await queue.cancel(body.id);
       return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '任务不存在或已结束' });
     }
 

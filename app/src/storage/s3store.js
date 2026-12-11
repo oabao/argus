@@ -13,6 +13,7 @@
 //       secretKey: minioadmin
 //       prefix: ""                           # 可选对象前缀（多实例共用 bucket 时用）
 'use strict';
+const { checkJobLease } = require('../queue/execution');
 const { preserveCommentConfirmations } = require('../core/contract');
 const https = require('https');
 const http = require('http');
@@ -47,6 +48,7 @@ class S3Client {
 
   // SigV4 签名请求；key 形如 'reviews/abc.json'（不含 bucket）
   async request(method, key, { body, query, condition = {} } = {}) {
+    checkJobLease();
     const bodyBuf = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
     const payloadHash = sha256Hex(bodyBuf || '');
     const now = new Date();

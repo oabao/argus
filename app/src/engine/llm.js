@@ -4,6 +4,7 @@
 //   - reviewModels 里启用的模型在「并行评审」模式下与主模型一起跑 Detector，Findings 标注 detectedBy；
 //   - llmChatWith(cfg, messages) 支持按指定模型配置调用（多模型并行用）。
 'use strict';
+const { checkJobLease } = require('../queue/execution');
 const fs = require('fs');
 const path = require('path');
 
@@ -541,6 +542,7 @@ function createLlm(dataDir) {
   // 计时：ms 只算「请求本身」（拿到槽位之后），排队时间单独记 gateWaitMs ——
   // 否则压测时看到「某次请求 60 秒」，会以为是端点慢，其实是在排队。
   async function llmChatRaw(endpoint, model, apiKey, messages, timeoutMs, opts) {
+    checkJobLease(true);
     const t0 = Date.now();
     let host = endpoint;
     try { host = new URL(endpoint).host; } catch (e) { /* silent-ok: endpoint 不是合法 URL 时原样记录，日志不需要更精确 */ }
@@ -579,6 +581,7 @@ function createLlm(dataDir) {
     let lastErr = null;
     // 网络层错误（ECONNRESET/ETIMEDOUT/AbortError 等）重试 1 次；其余错误立即抛出
     for (let attempt = 0; attempt <= 1; attempt++) {
+      checkJobLease(true); // 拿到模型槽（包括网络重试）时原世代仍须有效
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), tm);
       try {

@@ -63,6 +63,8 @@ function loadConfig() {
 
 // ---------- 装配适配器（全部有零依赖默认实现） ----------
 const config = loadConfig();
+const deployment = require('./src/core/deployment').validateDeployment(config);
+const activeActive = deployment.mode === 'active-active';
 const { createArtifactStore } = require('./src/storage/artifactStore');
 const { createMetadataRepo } = require('./src/storage/metadata');
 const { createQueue } = require('./src/queue/inqueue');
@@ -85,8 +87,8 @@ const { createTriggerService } = require('./src/trigger/trigger');
 const { createMcpServer } = require('./src/mcp/server');
 
 const artifacts = createArtifactStore(config.storage, DATA_DIR);
-const meta = createMetadataRepo(config.storage, DATA_DIR);
-const queue = createQueue(config.queue, meta);
+const meta = createMetadataRepo(config.storage, DATA_DIR, deployment);
+const queue = createQueue(config.queue, meta, deployment);
 const llm = createLlm(DATA_DIR);
 const kb = createKb(artifacts);
 // v2.15.28：后台运行日志（模型/agent/API 请求与响应）。默认关闭，设置里开启；
@@ -197,11 +199,12 @@ const presets = createPresetStore({
 // 主密钥绝不写进实例 JSON，也绝不复用 webhookSecret（那个值会显示在面板上）。
 const { loadKeyMaterial, createSecretCrypto } = require('./src/gitlab/secretCrypto');
 const keyMaterial = loadKeyMaterial({
-  dataDir: DATA_DIR,
+  ...(activeActive ? { env: { ARGUS_SECRET_KEY: process.env.ARGUS_SECRET_KEY } } : { dataDir: DATA_DIR }),
   log: (level, msg) => console.log('[crypto] ' + (level === 'warn' ? '警告：' : '') + msg)
 });
 const cryptoBox = createSecretCrypto({ key: keyMaterial && keyMaterial.key });
 if (!cryptoBox.available) {
+  if (activeActive) console.error('[crypto] 请检查 ARGUS_SECRET_KEY 的 32 字节密钥格式');
   console.log('[crypto] 警告：没有可用的主密钥 —— 拉代码密码无法保存（历史明文令牌仍可读）');
 }
 const instances = createGitlabInstanceStore({ meta, config, presets, crypto: cryptoBox });
@@ -283,6 +286,7 @@ const GUEST_READ_APIS = new Set([
 ]);
 
 function isGuestReadAllowed(method, pathname) {
+  if (activeActive && method === 'GET' && /^\/api\/jobs\/[^/]+$/.test(pathname)) return true;
   return GUEST_READ_APIS.has(method + ' ' + pathname);
 }
 
@@ -427,46 +431,64 @@ server.on('error', (e) => {
 // 测试可 require 这个模块拿解析器（设 CRV_NO_LISTEN=1 时不监听端口）
 module.exports = { parseTinyYaml, parseTinyScalar };
 
-if (process.env.CRV_NO_LISTEN === '1') {
-  // 只为了 require 解析器：不监听、也不跑 resume（避免测试碰到真实数据目录）
-} else server.listen(PORT, HOST, () => {
+function startWorkers() {
   // v2.23：先把「GitLab 实例」预热好（老部署的 config.yaml 在这里被迁移成一条实例），
   // 再恢复队列 —— 顺序不能反：恢复出来的 MR 任务要在收尾时按实例回写评论。
   // 播种失败只打日志，绝不阻止启动（面板会显示「读取失败」，用户还能手工新增）。
-  Promise.resolve(instances.warmup()).catch(e => {
+  return Promise.resolve(instances.warmup()).catch(e => {
     console.error('[gitlab] 实例预热失败（不影响启动）：' + ((e && e.message) || String(e)));
-  }).then(() => Promise.resolve(queue.resume())).then(resumed => {
-    console.log(`${appTitle} v2 已启动：http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}` +
-      (HOST === '0.0.0.0' ? '（已监听 0.0.0.0，局域网可访问）' : ''));
-    console.log('零依赖个人模式 · 产物存储：' + ((config.storage && config.storage.artifacts) || 'local') +
-      '（' + path.join(DATA_DIR, 'reviews') + '，格式兼容 v1）');
-    api.recoverReviewRounds().catch(e => console.error('[gitlab] 恢复评审收尾失败：' + e.message));
-    if (resumed) console.log(`已恢复 ${resumed} 个未完成任务（断点续跑）`);
-    if (auth.enabled) {
-      if (auth.needsSetup()) console.log('登录已开启（默认）：首次打开页面请「创建所有者账号」，第一个注册的账号即为所有者');
-      else {
-        // 明确列出已有账号（尤其 owner）：换目录/复用旧数据时，一眼看出「为什么提示账号已存在」
-        const list = auth.listUsers();
-        const owner = list.find(u => u.role === 'owner');
-        const names = list.slice(0, 3).map(u => u.username).join('、') + (list.length > 3 ? ' 等' : '');
-        console.log(`登录已开启：共 ${list.length} 个账号（${names}）${owner ? '，owner：' + owner.username : ''}` +
-          ' —— 打开页面用已有账号登录，不需要再注册');
-      }
-      if (!auth.allowSignup) console.log('自助注册已关闭（默认：站点已有账号即关闭；开放请写 auth.allowSignup: true）：新账号需管理员在「用户管理」里创建');
-    } else {
-      console.log('免登录个人模式（auth.enabled: false）：评论作者记为 local；需要署名与 @成员请开启登录');
+  }).then(() => queue.resume());
+}
+
+function announce(resumed) {
+  console.log(`${appTitle} v2 已启动：http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}` +
+    (HOST === '0.0.0.0' ? '（已监听 0.0.0.0，局域网可访问）' : ''));
+  if (activeActive) console.log('active-active · 站点 ' + deployment.siteId + ' · PG Worker ' + queue.workerId + ' · 产物存储 S3');
+  else console.log('零依赖个人模式 · 产物存储：' + ((config.storage && config.storage.artifacts) || 'local') +
+    '（' + path.join(DATA_DIR, 'reviews') + '，格式兼容 v1）');
+  api.recoverReviewRounds().catch(e => console.error('[gitlab] 恢复评审收尾失败：' + e.message));
+  if (resumed) console.log(`已恢复 ${resumed} 个未完成任务（断点续跑）`);
+  if (auth.enabled) {
+    if (auth.needsSetup()) console.log('登录已开启（默认）：首次打开页面请「创建所有者账号」，第一个注册的账号即为所有者');
+    else {
+      // 明确列出已有账号（尤其 owner）：换目录/复用旧数据时，一眼看出「为什么提示账号已存在」
+      const list = auth.listUsers();
+      const owner = list.find(u => u.role === 'owner');
+      const names = list.slice(0, 3).map(u => u.username).join('、') + (list.length > 3 ? ' 等' : '');
+      console.log(`登录已开启：共 ${list.length} 个账号（${names}）${owner ? '，owner：' + owner.username : ''}` +
+        ' —— 打开页面用已有账号登录，不需要再注册');
     }
-    console.log('先在页面右上角「设置」里配置 GLM / DeepSeek 的 API Key。');
-    // 实例计数：升级用户一眼看出「config.yaml 里那套配置已经迁成一条实例了」
-    const glCounts = instances.counts();
-    if (glCounts.total) console.log(`GitLab 实例：${glCounts.total} 个（启用 ${glCounts.enabled} 个）`);
-    else console.log('GitLab 实例：0 个（需要接入时在页面「GitLab MR」面板里新增）');
-  }).catch(e => {
-    console.error('启动失败：' + e.message);
-    process.exit(1);
-  });
-});
+    if (!auth.allowSignup) console.log('自助注册已关闭（默认：站点已有账号即关闭；开放请写 auth.allowSignup: true）：新账号需管理员在「用户管理」里创建');
+  } else {
+    console.log('免登录个人模式（auth.enabled: false）：评论作者记为 local；需要署名与 @成员请开启登录');
+  }
+  console.log('先在页面右上角「设置」里配置 GLM / DeepSeek 的 API Key。');
+  // 实例计数：升级用户一眼看出「config.yaml 里那套配置已经迁成一条实例了」
+  const glCounts = instances.counts();
+  if (glCounts.total) console.log(`GitLab 实例：${glCounts.total} 个（启用 ${glCounts.enabled} 个）`);
+  else console.log('GitLab 实例：0 个（需要接入时在页面「GitLab MR」面板里新增）');
+}
+
+function startupFailed(e) {
+  console.error('启动失败：' + e.message);
+  process.exit(1);
+}
+
+if (process.env.CRV_NO_LISTEN !== '1') {
+  if (activeActive) {
+    queue.ready.then(startWorkers).then(resumed => server.listen(PORT, HOST, () => announce(resumed))).catch(startupFailed);
+  } else server.listen(PORT, HOST, () => startWorkers().then(announce).catch(startupFailed));
+}
 
 process.on('exit', () => agent.stopBridgeChild());
 process.on('SIGINT', () => { agent.stopBridgeChild(); process.exit(0); });
-process.on('SIGTERM', () => { agent.stopBridgeChild(); process.exit(0); });
+process.on('SIGTERM', () => {
+  const exit = () => { agent.stopBridgeChild(); process.exit(0); };
+  if (!activeActive) return exit();
+  queue.stopClaiming();
+  setTimeout(exit, queue.leaseMs).unref();
+  Promise.all([new Promise(resolve => server.close(resolve)), queue.drain()]).then(exit, e => {
+    console.error('[pg-queue] 停机排空失败：' + e.message);
+    exit();
+  });
+});

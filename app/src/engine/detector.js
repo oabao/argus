@@ -321,7 +321,7 @@ function createDetector(deps) {
       ctx.report(`跳过 ${skipped.length} 个二进制/纯模式变更文件（无可检查的代码改动）`);
     }
     files = files.filter(f => (f.hunks || []).length);
-    if (payload.remaining && payload.remaining.length) {
+    if (payload.remaining && (payload.remaining.length || ctx?.resumed)) {
       const rem = new Set(payload.remaining);
       files = files.filter(f => rem.has(f.path));
     }
@@ -803,7 +803,8 @@ function createDetector(deps) {
       const { filterRetryFiles } = require('../../public/retry-scope');
       files = filterRetryFiles(files, initialStore, 'findings', false, payload.jobFailure);
     }
-    if (!files.length) {
+    // 接管时所有文件可能已经落盘，汇总及后处理仍须完成。
+    if (!files.length && !(ctx.resumed && payload.remaining?.length === 0)) {
       // v2.6.32：全是二进制/纯模式变更时，「已经不存在了」会误导用户
       ctx.report(files.skippedCount
         ? `这些改动只有二进制/纯模式变更（${files.skippedCount} 个文件），没有可检查的代码内容`
@@ -837,7 +838,7 @@ function createDetector(deps) {
     // 不要再在 buildPrompt 里直接引用 payload —— 那是 runHandler 的局部变量，勾了知识库就必炸。
     files.forEach(f => { f.kbBranchMap = payload.kbBranchMap || null; });
     payload.remaining = files.map(f => f.path);
-    ctx.touch();
+    await ctx.touch();
 
     let totalNew = 0, totalDropped = 0, arbitratedFiles = 0, failCount = 0;
     // v2.16.0：本轮失败汇总（用户反馈：32/32 全失败，界面只说「可重试」，不说为什么、该怎么办）
@@ -1033,11 +1034,12 @@ function createDetector(deps) {
       } catch (e) {
         // v2.6.32：落盘失败不能只在界面进度里留一行（进程无人看时等于不可观测）
         console.error('[argus][save-failed]', key, f.path, e.message);
+        if (ctx.signal) throw e; // PG 检查点只确认已经保存的文件
         ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续检查后面的文件`);
       }
       donePaths.add(f.path);
       payload.remaining = files.filter(x => !donePaths.has(x.path)).map(x => x.path);
-      ctx.touch();
+      await ctx.touch();
     };
     await poolMap(files, outerLimit, workerOf);
     // 取消发生在 worker 内：与旧行为一致，取消后不再写结尾汇总（已写过的逐文件结果保留）

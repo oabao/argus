@@ -729,11 +729,16 @@ async function okAsync(name, fn) {
   });
   ok('PG 元数据：未安装 pg 时给出明确安装指引（不静默降级）', () => {
     const { createMetadataRepo } = require(path.join(APP, 'src/storage/metadata'));
-    let err = null;
-    try { createMetadataRepo({ metadata: 'postgres' }, '/tmp/x'); }
-    catch (e) { err = e; }
-    if (!err) { console.log('    （本机已安装 pg，跳过缺依赖路径）'); return; }
-    assert.ok(/npm install pg/.test(err.message), '错误信息应包含安装指引：' + err.message);
+    // 装有 AA 可选依赖的测试机也验证缺包分支，避免在此负例中打开到默认数据库的连接。
+    const Module = require('node:module');
+    const load = Module._load;
+    try {
+      Module._load = function (name, ...args) {
+        if (name === 'pg') throw Object.assign(new Error('pg unavailable'), { code: 'MODULE_NOT_FOUND' });
+        return load.call(this, name, ...args);
+      };
+      assert.throws(() => createMetadataRepo({ metadata: 'postgres' }, '/tmp/x'), /npm install pg/);
+    } finally { Module._load = load; }
   });
   ok('Redis 队列：RESP 命令编码符合协议', () => {
     const { RedisClient } = require(path.join(APP, 'src/queue/redisqueue'));

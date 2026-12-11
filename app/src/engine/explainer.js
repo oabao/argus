@@ -500,7 +500,7 @@ function createExplainer(deps) {
       files = files.map(f => Object.assign({}, f, { hunks: f.hunks.filter(h => want.has(h.id)) }))
         .filter(f => f.hunks.length);
     }
-    if (payload.remaining && payload.remaining.length) {
+    if (payload.remaining && (payload.remaining.length || ctx?.resumed)) {
       const rem = new Set(payload.remaining);
       files = files.filter(f => rem.has(f.path));
     }
@@ -1423,7 +1423,8 @@ function createExplainer(deps) {
       const { filterRetryFiles } = require('../../public/retry-scope');
       files = filterRetryFiles(files, await artifacts.loadReview(key), 'explain', payload.expectedAgent ?? (gens ? !!selectedAgent : viaAgent));
     }
-    if (!files.length) {
+    // 接管时空的已提交清单表示文件阶段结束，仍需执行汇总及派生任务。
+    if (!files.length && !(ctx.resumed && payload.remaining?.length === 0)) {
       // v2.6.32：全是二进制/纯模式变更时，说「已经不存在了」会误导用户
       ctx.report(files.skippedCount
         ? `这些改动只有二进制/纯模式变更（${files.skippedCount} 个文件），没有可生成的代码内容`
@@ -1431,7 +1432,7 @@ function createExplainer(deps) {
       return;
     }
     payload.remaining = files.map(f => f.path);
-    ctx.touch();
+    await ctx.touch();
 
     // v2.26（T4）：**任务入口读一次**任务内并行度（v2.20 T06 口径：不在循环里重读设置）。
     // 读不到（老装配 / 单测注入的 llm 没这个方法）→ 1 = 逐文件串行（老行为）。
@@ -1763,12 +1764,13 @@ function createExplainer(deps) {
       catch (e) {
         // v2.6.32：落盘失败不能只留在界面进度里 —— 补一条 stderr 结构化日志，方便接告警
         console.error('[argus][save-failed]', key, f.path, e.message);
+        if (ctx.signal) throw e; // PG 检查点只确认已经保存的文件
         ctx.report(`  ⚠ 保存失败（${String(e.message).slice(0, 60)}），继续生成后面的文件`);
       }
       // 断点续跑：完成一个文件就更新剩余清单并落盘
       donePaths.add(f.path);
       payload.remaining = files.filter(x => !donePaths.has(x.path)).map(x => x.path);
-      ctx.touch();
+      await ctx.touch();
     };
     await poolMap(files, outerLimit, workerOf);
     // 取消与旧行为一致：不再写结尾汇总（已逐文件落盘的结果保留）
@@ -1884,7 +1886,7 @@ function createExplainer(deps) {
     const criticIds = payload.missingOnly ? Object.keys(hunks) : null;
     if (payload.autoCritic && criticIds?.length !== 0 && !job.error && !ctx.isCanceled()) {
       try {
-        enqueueFollowUp(queue, job, 'critic', {
+        await enqueueFollowUp(queue, job, 'critic', {
           key, hunkIds: criticIds, force: false, autoFix: true,
           sessionReuse: payload.sessionReuse === true   // v2.19（T02）：审稿跟随本轮组合的复用开关
         }, '审稿：检查说明是否人看得懂');
@@ -1900,7 +1902,7 @@ function createExplainer(deps) {
       require('./journey').missingJourneyStages(finalStore.journey, journeyIds, new Set(allIds.filter(id => !journeyIdSet.has(id)))).length > 0);
     if (needJourney && !job.error && !ctx.isCanceled()) {
       try {
-        enqueueFollowUp(queue, job, 'journey', {
+        await enqueueFollowUp(queue, job, 'journey', {
           ...(gens ? { sourceToolId: (selectedAgent || gens[0]).id } : {}),
           repo, base, target, key,
           ...(payload.missingOnly

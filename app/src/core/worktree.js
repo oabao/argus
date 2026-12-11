@@ -17,6 +17,7 @@
 //   · 异步检出：`git worktree add` 大仓库要几秒到几十秒，必须异步，
 //     否则同步执行期间整个 HTTP 服务（含 /api/job 进度轮询）全卡住。
 'use strict';
+const { checkJobLease } = require('../queue/execution');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -181,6 +182,7 @@ async function ensureWorktree(repo, commit, key) {
 //   mode='workspace' 表示 agent 直接读用户工作区（要么本来就一致，要么建不出临时检出）
 // 注意：拿到返回值就必须配对调用 releaseAgentWorkspace（放在 finally 里）
 async function prepareAgentWorkspace(opts) {
+  checkJobLease(true);
   const repo = opts && opts.repo;
   const ref = (opts && opts.ref) || 'HEAD';
   const key = opts && opts.key;
