@@ -360,7 +360,7 @@ function createLlm(dataDir) {
     // 那等于把用户的密钥与模型清单一起丢掉。
     fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
     const tmp = settingsFile + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(s, null, 2), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2), s.ratingMail?.pass ? { encoding: 'utf8', mode: 0o600 } : 'utf8');
     fs.renameSync(tmp, settingsFile);
   }
 

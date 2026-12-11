@@ -90,6 +90,7 @@ function createGitlab(cfg) {
         sourceProjectId: String(mr.source_project_id || mr.project_id),
         targetProjectId: String(mr.target_project_id || mr.project_id),
         webUrl: mr.web_url, lastCommit: mr.sha || (mr.diff_refs && mr.diff_refs.head_sha) || '',
+        diffBaseSha: mr.diff_refs?.base_sha || '',
         description: mr.description || '',
         // v2.20.5：MR 模式下工具条要显示「项目路径 · 分支 → 分支」而不是 `gitlab-mr:1!1`。
         // /changes 接口不一定带 path_with_namespace，从 web_url 里取（.../<namespace>/<project>/-/merge_requests/N）。

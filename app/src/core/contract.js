@@ -181,6 +181,8 @@ function commentsSummary(store) {
 // 产物结构 v2：在 v1 store 上仅追加 findings / comments 两个集合（向后兼容）
 function ensureStoreShape(store) {
   if (!store.hunks) store.hunks = {};
+  if (!store.rating) store.rating = null;
+  if (!Array.isArray(store.ratingHistory)) store.ratingHistory = [];
   if (!store.contexts) store.contexts = {};
   if (!store.threads) store.threads = {};
   if (!store.sels) store.sels = {};
@@ -191,6 +193,35 @@ function ensureStoreShape(store) {
   // 「某个面板没有版本下拉」的割裂感。
   try { require('./versions').ensureStoreVersions(store); } catch (e) { /* silent-ok: 版本归一化失败不影响主流程，前端会按无版本渲染 */ }
   return store;
+}
+
+// 后台任务与评论处置可能从更早的产物开始写。由确认接口拥有的字段随最新记录合入，避免撤销被旧写复活。
+function preserveCommentConfirmations(store, latest) {
+  for (const [hid, comments] of Object.entries(latest?.comments || {})) {
+    if (!store.contexts?.[hid] || !Array.isArray(comments)) continue;
+    for (const current of comments) {
+      if (current.confirmation?.source !== 'human_direct' && !current.confirmationHistory?.length) continue;
+      store.comments ||= {};
+      const rows = store.comments[hid] ||= [];
+      const row = rows.find(c => c.id === current.id);
+      if (row) {
+        row.confirmation = current.confirmation;
+        if (current.confirmationHistory) row.confirmationHistory = current.confirmationHistory;
+      } else rows.push(current);
+    }
+  }
+}
+
+// 通用产物接口还服务只读深链。评级历史和补证必须服从报告的仓库授权。
+function reviewForRatingAccess(store, allowed) {
+  if (allowed) return store;
+  const { ratingEvidence, testRuns, kbReferences, ...view } = store;
+  const comments = Object.fromEntries(Object.entries(store.comments || {}).map(([hid, rows]) => [hid, !Array.isArray(rows) ? rows : rows.map(c => {
+    if (!c || (!c.confirmationHistory && c.confirmation?.source !== 'human_direct')) return c;
+    const { confirmation, confirmationHistory, ...comment } = c;
+    return comment;
+  })]));
+  return { ...view, comments, rating: null, ratingHistory: [] };
 }
 
 function findingsSummary(store) {
@@ -222,5 +253,5 @@ module.exports = {
   cleanText,
   SEVERITIES, CATEGORIES, CONFIDENCES, FINDING_STATUS, COMMENT_TYPES, COMMENT_STATUS,
   validateFinding, validateFindings, validateComment, severityRank,
-  ensureStoreShape, findingsSummary, threadComments, commentsSummary
+  ensureStoreShape, preserveCommentConfirmations, reviewForRatingAccess, findingsSummary, threadComments, commentsSummary
 };

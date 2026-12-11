@@ -33,7 +33,8 @@ function createArchive(dataDir, metaRepo, buildReportHtml) {
       base: store.base || (store.meta && store.meta.base) || '',
       target: store.target || (store.meta && store.meta.target) || '',
       mr: store.mr ? { iid: store.mr.iid, title: store.mr.title, webUrl: store.mr.webUrl } : null,
-      verdict: !sum.total ? '无发现'
+      ...(store.rating ? { ratingId: store.rating.ratingId } : {}),
+      verdict: store.rating ? store.rating.mergeDisposition : !sum.total ? '无发现'
         : sum.all.some(f => f.status !== 'dismissed' && (f.severity === 'blocker' || f.severity === 'major'))
           ? '建议修复后合并' : '可视情况合并',
       findings: { total: sum.total, bySeverity: sum.bySeverity, open: sum.open, adopted: sum.adopted, dismissed: sum.dismissed },

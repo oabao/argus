@@ -6,6 +6,7 @@
 'use strict';
 const { findingsSummary, commentsSummary, threadComments } = require('../core/contract');
 const path = require('path');
+const { ratingMarkdown, ratingHtml } = require('./ratingReport');
 
 const SEV_LABEL = { blocker: '阻塞', major: '严重', minor: '一般', info: '提示' };
 const CAT_LABEL = {
@@ -16,11 +17,16 @@ const STATUS_LABEL = { draft: '待处理', adopted: '已采纳', dismissed: '已
 const COMMENT_TYPE_LABEL = { blocking: '阻塞意见', suggestion: '建议', question: '提问', note: '笔记' };
 
 // ---------- v1 兼容：AI_REVIEW.md（仅 hunk 说明） ----------
-function buildMarkdown(meta, hunks) {
+function buildMarkdown(meta, hunks, rating) {
+  if (arguments.length === 1 && meta?.hunks) {
+    const store = meta;
+    ({ meta, hunks, rating } = store);
+  }
   const lines = [
     '<!-- 由 AI 代码评审平台 v2 生成（兼容 diff-walkthrough / GitLab Diff Explainer 浏览器扩展） -->',
     `# AI 改动说明${meta ? `（${meta.base} → ${meta.target}）` : ''}\n`
   ];
+  if (rating) lines.push(ratingMarkdown(rating));
   for (const [id, h] of Object.entries(hunks || {})) {
     lines.push(`### [${id}] ${h.file}`);
     lines.push(h.body + '\n');
@@ -88,45 +94,48 @@ function buildReportMd(store) {
   L.push(`- 比较范围：${mr ? `MR !${mr.iid} \`${mr.sourceBranch}\` → \`${mr.targetBranch}\`` : `\`${meta.base || store.base}\` → \`${meta.target || store.target}\``}`);
   if (mr) L.push(`- MR 标题：${mr.title}${mr.webUrl ? `（${mr.webUrl}）` : ''}`);
   L.push(`- 说明模型：${meta.model || '未生成'}${meta.findingsModel && meta.findingsModel !== meta.model ? `；发现模型：${meta.findingsModel}` : ''}`);
-  L.push(`- 覆盖率：${sum.total >= 0 && meta.totalHunks ? `${Math.min(100, Math.round(Object.keys(store.hunks || {}).length / meta.totalHunks * 100))}%（${Object.keys(store.hunks || {}).length}/${meta.totalHunks} 处改动有说明）` : '未生成说明'}`);
+  if (!store.rating) L.push(`- 覆盖率：${sum.total >= 0 && meta.totalHunks ? `${Math.min(100, Math.round(Object.keys(store.hunks || {}).length / meta.totalHunks * 100))}%（${Object.keys(store.hunks || {}).length}/${meta.totalHunks} 处改动有说明）` : '未生成说明'}`);
   L.push(`- 生成时间：${meta.generatedAt || store.updatedAt || new Date().toISOString()}`);
   L.push('');
 
-  L.push('## 执行摘要');
-  L.push('');
-  if (!sum.total) {
-    L.push('未生成评审发现（或未发现问题）。');
+  if (store.rating) {
+    L.push(ratingMarkdown(store.rating));
   } else {
-    L.push(`共 ${sum.total} 条 AI 评审发现：**阻塞 ${sum.bySeverity.blocker} · 严重 ${sum.bySeverity.major} · 一般 ${sum.bySeverity.minor} · 提示 ${sum.bySeverity.info}**；待处理 ${sum.open}、已采纳 ${sum.adopted}、已驳回 ${sum.dismissed}。`);
-    const openBlocking = sum.all.filter(f => f.status !== 'dismissed' && (f.severity === 'blocker' || f.severity === 'major'));
+    L.push('## 执行摘要');
     L.push('');
-    L.push(openBlocking.length
-      ? `**结论建议**：存在 ${openBlocking.length} 条未处理的阻塞/严重问题，建议修复后再合并。`
-      : '**结论建议**：无未处理的阻塞/严重问题，可视情况合并。');
-  }
-  L.push('');
-
-  L.push('## 风险清单');
-  L.push('');
-  if (sum.all.length) {
-    L.push('| 严重度 | 类别 | 位置 | 问题 | 状态 |');
-    L.push('|---|---|---|---|---|');
-    for (const f of sum.all) {
-      const file = (store.contexts && store.contexts[f.hunkId] && store.contexts[f.hunkId].file) || '';
-      L.push(`| ${SEV_LABEL[f.severity] || f.severity} | ${CAT_LABEL[f.category] || f.category} | ${file} | ${f.title} | ${STATUS_LABEL[f.status] || f.status} |`);
+    if (!sum.total) {
+      L.push('未生成评审发现（或未发现问题）。');
+    } else {
+      L.push(`共 ${sum.total} 条 AI 评审发现：**阻塞 ${sum.bySeverity.blocker} · 严重 ${sum.bySeverity.major} · 一般 ${sum.bySeverity.minor} · 提示 ${sum.bySeverity.info}**；待处理 ${sum.open}、已采纳 ${sum.adopted}、已驳回 ${sum.dismissed}。`);
+      const openBlocking = sum.all.filter(f => f.status !== 'dismissed' && (f.severity === 'blocker' || f.severity === 'major'));
+      L.push('');
+      L.push(openBlocking.length
+        ? `**结论建议**：存在 ${openBlocking.length} 条未处理的阻塞/严重问题，建议修复后再合并。`
+        : '**结论建议**：无未处理的阻塞/严重问题，可视情况合并。');
     }
-  } else {
-    L.push('（无）');
-  }
-  L.push('');
+    L.push('');
 
+    L.push('## 风险清单');
+    L.push('');
+    if (sum.all.length) {
+      L.push('| 严重度 | 类别 | 位置 | 问题 | 状态 |');
+      L.push('|---|---|---|---|---|');
+      for (const f of sum.all) {
+        const file = (store.contexts && store.contexts[f.hunkId] && store.contexts[f.hunkId].file) || '';
+        L.push(`| ${SEV_LABEL[f.severity] || f.severity} | ${CAT_LABEL[f.category] || f.category} | ${file} | ${f.title} | ${STATUS_LABEL[f.status] || f.status} |`);
+      }
+    } else {
+      L.push('（无）');
+    }
+    L.push('');
+  }
   L.push('## 逐文件说明');
   L.push('');
   for (const [id, h] of Object.entries(store.hunks || {})) {
     L.push(`### [${id}] ${h.file}`);
     L.push(h.body);
     const fs = (store.findings || {})[id];
-    if (fs && fs.length) {
+    if (!store.rating && fs && fs.length) {
       L.push('');
       for (const f of fs) {
         L.push(`> **[${SEV_LABEL[f.severity]}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${STATUS_LABEL[f.status] || f.status}）`);
@@ -141,6 +150,9 @@ function buildReportMd(store) {
   if (csMd) { L.push(csMd); }
   const maMd = modelAppendixMd(store);
   if (maMd) { L.push(maMd); }
+  if (store.rating) {
+    L.push('## 附录：本次评级标准', '', '```json', JSON.stringify(store.rating.profileSnapshot, null, 2), '```');
+  }
   return L.join('\n');
 }
 
@@ -191,7 +203,7 @@ function buildReportHtml(store, opts) {
   };
 
   const hunkSection = ([id, h]) => {
-    const fs = (store.findings || {})[id] || [];
+    const fs = store.rating ? [] : (store.findings || {})[id] || [];
     return `<details class="hunk" open>
   <summary><span class="mono">${esc(id)}</span> ${esc(h.file)}${h.via === 'agent' ? ' <span class="ai">本地 agent</span>' : ''}</summary>
   <div class="hunk-body">${mdLite(h.body)}</div>
@@ -281,18 +293,18 @@ footer{margin-top:32px;color:var(--muted);font-size:11px;border-top:1px solid va
   ${mr
     ? `MR !${esc(String(mr.iid))} · ${esc(mr.sourceBranch || '')} → ${esc(mr.targetBranch || '')} · ${esc(mr.title || '')}`
     : `${esc(meta.base || store.base || '')} → ${esc(meta.target || store.target || '')}`} ·
-  说明 ${covered}/${meta.totalHunks || '?'} 处（${coverPct === null ? '—' : coverPct + '%'}） ·
+  ${store.rating ? '评级生成于 ' + esc(fmtDate(store.rating.generatedAt)) : `说明 ${covered}/${meta.totalHunks || '?'} 处（${coverPct === null ? '—' : coverPct + '%'}）`} ·
   ${meta.generatedAt ? '说明生成于 ' + esc(meta.generatedAt.slice(0, 19).replace('T', ' ')) + ' · ' : ''}
   ${meta.findingsAt ? '发现生成于 ' + esc(meta.findingsAt.slice(0, 19).replace('T', ' ')) : ''}
 </div>
 
-<h2>执行摘要</h2>
+${store.rating ? ratingHtml(store.rating, esc) : `<h2>执行摘要</h2>
 <div class="verdict"><b>${esc(verdict[0])}</b><span>${esc(verdict[1])}</span></div>
 <div class="cards">${sevCard('blocker')}${sevCard('major')}${sevCard('minor')}${sevCard('info')}</div>
 <div class="meta">AI 发现共 ${sum.total} 条：待处理 ${sum.open} · 已采纳 ${sum.adopted} · 已驳回 ${sum.dismissed}${meta.findingsModel ? ' · 发现模型：' + esc(meta.findingsModel) : ''}</div>
 
 <h2>风险清单（按严重度排序）</h2>
-${sum.all.length ? sum.all.map(findingRow).join('\n') : '<div class="meta">无 AI 评审发现（未运行检查或未发现问题）。</div>'}
+${sum.all.length ? sum.all.map(findingRow).join('\n') : '<div class="meta">无 AI 评审发现（未运行检查或未发现问题）。</div>'}`}
 
 ${csec.length ? `<h2>讨论纪要（${csec.length} 个话题）</h2>\n${csec.map(commentRow).join('\n')}` : ''}
 
@@ -300,6 +312,8 @@ ${csec.length ? `<h2>讨论纪要（${csec.length} 个话题）</h2>\n${csec.map
 ${hunks.length ? hunks.map(hunkSection).join('\n') : '<div class="meta">尚未生成说明。</div>'}
 
 ${models.length ? `<h2>附录：模型透明度</h2>\n<div class="meta">评审模式：${meta.findingsMode === 'parallel' ? '多模型并行（相同问题跨模型合并，标注共识来源）' : '单模型'} · 参与模型：${esc(models.join('、'))}</div>\n${modelRows}` : ''}
+
+${store.rating ? '<h2>附录：本次评级标准</h2><pre style="white-space:pre-wrap;overflow-wrap:anywhere">' + esc(JSON.stringify(store.rating.profileSnapshot, null, 2)) + '</pre>' : ''}
 
 <footer>由 ${esc(appTitle)} v2 生成 · AI 发现仅辅助判断，采纳/驳回由评审人决定 · 可用浏览器「打印 → 另存为 PDF」归档</footer>
 </div>

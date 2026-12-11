@@ -245,6 +245,7 @@ function mrStoreMeta(mr, background) {
     sourceProjectId: mr.sourceProjectId,
     targetProjectId: mr.targetProjectId,
     lastCommit: mr.lastCommit,
+    ...(mr.diffBaseSha ? { diffBaseSha: mr.diffBaseSha } : {}),
     background: background || ''
   };
 }

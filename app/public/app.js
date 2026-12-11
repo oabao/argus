@@ -215,7 +215,8 @@
     if (!res.ok) {
       if (res.status === 401 && data.needLogin) {
         // 记下这次被拒的写请求，登录成功后可重放一次（读请求不重放，避免登录后忽然刷新一堆界面）
-        if (!AUTH_PATHS.has(pathname) && opts) {
+        const mailAction = pathname === '/api/rating/mail/send' || pathname === '/api/rating/mail/retry' || opts?.ratingMail;
+        if (!AUTH_PATHS.has(pathname) && opts && !mailAction) {
           try { pendingReplay = { pathname, opts: JSON.parse(JSON.stringify(opts)) }; }
           catch (e2) { pendingReplay = null; }
         }
@@ -459,12 +460,12 @@
 
   // ---------- 仓库与分支 ----------
   // v2.4：统一打开仓库的入口（加载按钮 / 刷新恢复 / 历史恢复 / 「本地已有」分支都复用它）
-  async function openRepoAt(p, valid = () => true) {
+  async function openRepoAt(p, { valid = () => true, persist = true } = {}) {
     const r = await api('/api/repo', { repo: p });
     if (!valid()) return;
     applyRepo(r);
     $('repoPath').value = r.repo;
-    saveState();
+    if (persist) saveState();
     toast(`仓库已加载：${r.branches.length} 个分支，当前在 ${r.current}`);
     return r;
   }
@@ -672,7 +673,7 @@
         cfgError('拉取失败：' + (j.error || j.abandonReason || histTaskState(j)?.text || j.status));
         return;
       }
-      await openRepoAt(targetPath, valid);
+      await openRepoAt(targetPath, { valid });
       if (!valid()) return;
       cfgMsgHtml(doneText || '已拉取到 <code>' + esc(targetPath) + '</code>，请选择 base / target 分支后点「查看差异」。');
       if (onDone) await onDone();
@@ -807,7 +808,9 @@
     reviewGroup = null;
     if (parseDeepLink()?.key !== r.key && parseDeepLink()) history.replaceState(null, '', location.pathname + location.search);
     state.base = base; state.target = target;
+    if (state.key !== r.key) state.store = null;
     state.key = r.key; state.files = r.files; state.mr = r.mr || null;
+    syncActionAvailability();
     clearForeignJobBoxes();     // v2.15.2：换了评审就先把上一个评审的进度框收掉
     resetFindingsFailureState();  // v2.16.0：上一个评审的「检查失败摘要」不跟到新评审上
     state.blobs = {}; state.blobLoading.clear();
@@ -857,6 +860,7 @@
     reviewGroup = null;
     state.coveredIds = null;
     state.repo = r.repo; state.base = r.base; state.target = r.target;
+    if (state.key !== r.key) state.store = null;
     state.key = r.key; state.files = r.files;
     state.mr = {
       ...r.mr,
@@ -866,6 +870,7 @@
       // 实例已删除时，open 的 instanceName 只有「（已删除）」标记，名称仍可从产物读取。
       instanceName: (!r.instanceMissing && r.instanceName) || r.mr.instanceName
     };
+    syncActionAvailability();
     // The opened artifact and the cached picker can have been read at different times.
     if (!r.readOnly && r.instanceId) state.glInstancesLoaded = false;
     // v2.20.6：把 MR 的仓库 / 分支回填到配置区。
@@ -976,7 +981,8 @@
     if (s.src === 'git' || s.src === 'local') setSrc(s.src, { persist: false });
     probeWorkspace();     // 只是提示，不 await，别拖慢恢复
     try {
-      const r = await openRepoAt(repoPath);
+      // 恢复期间保留上次的分支。再次刷新也能从同一份现场开始，loadDiff 成功后才落盘。
+      const r = await openRepoAt(repoPath, { persist: false });
       if (s.base && r.branches.includes(s.base)) $('baseBranch').value = s.base;
       if (s.target && r.branches.includes(s.target)) $('targetBranch').value = s.target;
       if ($('baseBranch').value && $('targetBranch').value && $('baseBranch').value !== $('targetBranch').value) {
@@ -1363,7 +1369,7 @@
       } else {
         const artifact = histLast?.items.find(it => it.key === row.key);
         if (!artifact?.repoExists) { showDetails('评审产物尚不可用', true); return; }
-        await openRepoAt(artifact.repo, valid);
+        await openRepoAt(artifact.repo, { valid });
         if (!valid()) return;
         if (!await finishRestoreFromHistory(artifact, { resume: false, valid })) return;
       }
@@ -1665,6 +1671,7 @@
     loadSelThreads();
     // v2.16.0：刷新页面 / 回到这个评审后，把上次检查的失败账目从落盘 meta.findingsFailures 恢复出来
     hydrateFindingsFailureFromMeta();
+    syncActionAvailability();
     // v2.14.0：产物刷新后同步刷新走读旅程（生成任务跑完 → pollJob → refreshStore，抽屉内容自动到位）
     jrOnStoreReady();
   }
@@ -3452,6 +3459,8 @@
           '<option value="' + v.v + '">v' + v.v + ' · ' + (VER_LABEL[v.via] || v.via || '模型') +
           (v.at ? ' · ' + fmtVerTime(v.at) : '') + '</option>').join('');
         verSel.value = String(vw.cur);
+      } else {
+        verSel.replaceChildren(new Option('暂无说明版本', ''));
       }
     }
     const verBar = $('cardVerBar');
@@ -4341,8 +4350,6 @@
     }
     // v2.7.0：动作按钮的可用性集中判断（有对象 + 角色够），避免「点了才吃 403」
     syncActionAvailability();
-    // 工具条只读徽章：当前用什么组合在评审（异常态同时给出原因）
-    syncPresetBadge();
     renderRiskBadges();
     refreshCommentCount();
     refreshFindingsBadge();
@@ -4450,6 +4457,7 @@
       await api('/api/store/clear', { key: state.key });
     } catch (e) { cfgError('清除失败：' + (e.message || String(e))); return; }
     state.store = null; state.threads = {}; state.storeError = null;
+    ratingDrawer = {};
     hideCard(); state.pinned = false;
     updateCoverage(); renderFileList(); updateReviewBar({});
     refreshEstimate();
@@ -6451,6 +6459,11 @@
 
   // ---------- 设置（模型 + 本地 agent） ----------
   let settingsCache = null;
+  const journeyDefaultTitle = $('btnJourney').title;
+  function cacheToolSettings(settings) {
+    settingsCache = settings;
+    syncJourneyTitle();
+  }
 
   const AGENT_PRESET_FALLBACK = [
     { name: 'deepseek-anthropic', label: 'DeepSeek（Anthropic 兼容端点）' },
@@ -6649,6 +6662,37 @@
     }
   });
 
+  let originalMailSettings = null;
+  function showMailSettings(view) {
+    originalMailSettings = view || null;
+    $('ratingMailSettings').classList.toggle('hidden', !view);
+    $('smtpEnabled').checked = !!view?.enabled;
+    $('smtpSecure').checked = !!view?.secure;
+    $('smtpHost').value = view?.host || '';
+    $('smtpPort').value = view?.port ?? 587;
+    $('smtpUser').value = view?.user || '';
+    $('smtpFrom').value = view?.from || '';
+    $('smtpPass').value = '';
+  }
+  function mailSettingsPatch() {
+    const old = originalMailSettings;
+    if (!old) return null;
+    const fields = { enabled: $('smtpEnabled').checked, secure: $('smtpSecure').checked,
+      host: $('smtpHost').value.trim(), port: Number($('smtpPort').value),
+      from: $('smtpFrom').value.trim(), user: $('smtpUser').value.trim() };
+    const patch = Object.fromEntries(Object.entries(fields).filter(([k,v]) => old[k] !== v));
+    if ($('smtpPass').value) patch.pass = $('smtpPass').value;
+    if (!Object.keys(patch).length) return null;
+    if (!fields.enabled && Object.keys(patch).length === 1 && 'enabled' in patch) return patch;
+    if (!fields.host || /[\s/@]/.test(fields.host)) throw new Error('请填写有效的 SMTP 主机');
+    if (!Number.isInteger(fields.port) || fields.port < 1 || fields.port > 65535) throw new Error('端口须为 1–65535');
+    if (!/^(?:[^<>\r\n]+\s*<[^\s<>@]+@[^\s<>@]+>|[^\s<>@]+@[^\s<>@]+)$/.test(fields.from)) throw new Error('请填写有效的发件人邮箱');
+    if (fields.user && !patch.pass && !old.hasPass) throw new Error('请配置认证密码或 ARGUS_SMTP_PASS');
+    if (!fields.user && patch.pass) throw new Error('使用认证密码时请填写账号');
+    // YAML 可能省略端口，即使输入框显示了 587，启用时仍需保存实际端口。
+    return { port: fields.port, ...patch };
+  }
+
   $('btnSettings').addEventListener('click', async () => {
     // v2.7.0：读取失败必须有反馈（原来是裸 await，抛出去谁也看不见，按钮像是点了没反应），
     // 且按钮要保持可用，让用户能再点一次。
@@ -6666,7 +6710,8 @@
       btn.disabled = false;
       btn.textContent = orig;
     }
-    settingsCache = s;
+    cacheToolSettings(s);
+    showMailSettings(roleAllows('POST /api/settings') ? s.ratingMail : null);
     // ---- ③ 高级：桥接 / 默认超时 / 并发度 ----
     $('setLlmTimeout').value = Math.round((Number(s.llmTimeoutMs) || TIMEOUT_DEFAULT_MS.llmTimeoutMs) / 1000); // v2.9.1：模型超时（秒）
     $('setAgentTimeout').value = Math.round((Number(s.agentTimeoutMs) || TIMEOUT_DEFAULT_MS.agentTimeoutMs) / 1000); // v2.9.1：agent 超时（秒）
@@ -6718,6 +6763,10 @@
     // ② 评审组合：与工具池同构的一行一条（异步拉列表，先开窗别让用户等）
     renderSetPresetList();
     if (!state.presetsLoaded) loadPresets().then(() => renderSetPresetList());
+    const profilesPanel = $('ratingProfilesPanel');
+    profilesPanel.open = false;
+    profilesPanel.classList.toggle('hidden', !roleAllows('POST /api/rating/profiles/draft'));
+    $('ratingProfilesManager').replaceChildren();
     openModal($('settingsMask'));
   });
   $('btnSettingsCancel').addEventListener('click', () => closeModal($('settingsMask')));
@@ -6851,6 +6900,8 @@
       body.agentTimeoutMs = Math.min(3600, Math.max(30, Number($('setAgentTimeout').value) || Math.round(TIMEOUT_DEFAULT_MS.agentTimeoutMs / 1000))) * 1000;
     }
     try {
+      const mail = mailSettingsPatch();
+      if (mail) body.ratingMail = mail;
       await api('/api/settings', body);
       if (settingsCache) {
         settingsCache.llmTimeoutMs = body.llmTimeoutMs || settingsCache.llmTimeoutMs;
@@ -8152,7 +8203,7 @@
       state.presetsError = (e && e.message) || String(e);
     }
     state.presetsLoaded = true;
-    syncPresetBadge();
+    syncActionAvailability();
     return state.presets;
   }
 
@@ -8170,7 +8221,7 @@
     if (!state.presetsLoaded) await loadPresets();
     if ((state.presets || []).length) { lsWriteStr(PRESET_LS.seeded, '1'); return false; }
     if (!settingsCache) {
-      try { settingsCache = await api('/api/settings'); } catch (e) { return false; }
+      try { cacheToolSettings(await api('/api/settings')); } catch (e) { return false; }
     }
     // 工具池为空 → 不是「种」，是「去配」：种出来也会被服务端 PRESET_NO_TOOL 拒掉
     if (!toolCatalog().some(t => t.usable)) return false;
@@ -8863,7 +8914,6 @@
     renderPresetSummary('explain');
     renderPresetSummary('check');
     renderPresetWarn();
-    syncPresetBadge();
     syncActionAvailability();
     refreshFoldLabels();
     if ($('costMask') && !$('costMask').classList.contains('hidden')) { syncFcRow(); syncCostGoState(); refreshCostEstimate(); }
@@ -8892,19 +8942,19 @@
   async function refreshModelCount() {
     try {
       const s = await api('/api/settings');
-      settingsCache = s;   // 工具清单（含后端分配的 id）以这份最近读到的设置为准
+      cacheToolSettings(s);
       // v2.19（T03b）：整池视图（含默认那条），不再「1 + 副模型数」
       state.reviewModelCount = (s.poolModels || []).filter(m => m.enabled !== false).length;
       state.reviewAgentCount = (s.poolAgents || []).filter(a => a.enabled !== false).length;
     } catch (e) { state.reviewModelCount = 0; state.reviewAgentCount = 0; }
-    syncPresetBadge();
+    if (state.presetsLoaded) syncPresetBadge();
   }
 
   // 顶栏提示：当前是否走本地 agent
   async function refreshAgentBadge() {
     try {
       const s = await api('/api/settings');
-      settingsCache = s;
+      cacheToolSettings(s);
       state.agentEnabled = !!s.agentEnabled;
       state.benchEnabled = !!s.benchEnabled; // v2.8.0：评测台入口跟随开关
     } catch (e) { state.agentEnabled = false; }
@@ -9552,7 +9602,10 @@
     const bar = $('fdVerBar'), sel = $('fdVerSel'), hint = $('fdVerHint');
     const vs = fVersionsOf(f);
     bar.classList.toggle('hidden', !vs.length);
-    if (!vs.length) return;
+    if (!vs.length) {
+      sel.replaceChildren(new Option('暂无发现版本', ''));
+      return;
+    }
     const latest = vs[vs.length - 1].v;
     const cur = vs.some(x => Number(x.v) === Number(f.fv)) ? Number(f.fv) : latest;
     sel.innerHTML = vs.slice().reverse().map(v =>
@@ -10220,8 +10273,16 @@
   // 权限映射与服务端 app/src/core/auth.js 的 ROUTE_PERMS 同源（该文件只读参考，前端不改它）。
   const ROLE_RANK = { viewer: 0, developer: 1, reviewer: 2, admin: 3, owner: 4 };
   const ROUTE_PERMS = {
+    'GET /api/rating/profiles': 'viewer', 'GET /api/rating/audit': 'admin',
+    'POST /api/rating/profiles/draft': 'admin', 'POST /api/rating/profiles/publish': 'admin',
+    'POST /api/rating/profiles/bind': 'admin', 'POST /api/rating/profiles/unbind': 'admin',
+    'POST /api/comments/confirm': 'reviewer', 'POST /api/comments/unconfirm': 'reviewer',
+    'GET /api/rating': 'viewer', 'GET /api/rating/standard': 'viewer',
+    'POST /api/rating/generate': 'developer', 'POST /api/rating/mail/preview': 'developer',
+    'POST /api/rating/mail/send': 'developer', 'POST /api/rating/mail/retry': 'developer', 'GET /api/rating/mail/log': 'developer',
     'POST /api/diff': 'developer',
     'POST /api/generate': 'developer',
+    'POST /api/critic/run': 'developer',
     // v2.14.0：走读旅程三个写接口，权限与 /api/generate 同级（服务于 src/core/auth.js 的 ROUTE_PERMS）
     'POST /api/journey/generate': 'developer', 'POST /api/journey/order': 'developer',
     'POST /api/journey/order-restore': 'developer',
@@ -10270,21 +10331,20 @@
   }
 
   // 一个动作按钮的可用性 = 「现在有可操作对象」且「角色够」；角色不足永远赢（点下去只会吃 403）
-  function setActionAvail(id, allow, route) {
+  function setActionAvail(id, allow, route, unavailableTitle) {
     const el = $(id);
     if (!el) return;
     const okRole = route ? roleAllows(route) : true;
     el.disabled = !allow || !okRole;
-    if (!okRole) {
-      el.setAttribute('aria-disabled', 'true');
+    if (!okRole) el.setAttribute('aria-disabled', 'true');
+    else el.removeAttribute('aria-disabled');
+    const reason = !okRole ? roleDenyTitle(route) : !allow && unavailableTitle;
+    if (reason) {
       if (el.dataset.origTitle === undefined) el.dataset.origTitle = el.title || '';
-      el.title = roleDenyTitle(route);
-    } else {
-      el.removeAttribute('aria-disabled');
-      if (el.dataset.origTitle !== undefined) {
-        el.title = el.dataset.origTitle;
-        delete el.dataset.origTitle;
-      }
+      el.title = reason;
+    } else if (el.dataset.origTitle !== undefined) {
+      el.title = el.dataset.origTitle;
+      delete el.dataset.origTitle;
     }
   }
 
@@ -10311,6 +10371,7 @@
     // 结果是 MR 态按钮永远禁用且不说原因，用户以为「API 没触发」）
     setActionAvail('btnGenerate', hasKey, 'POST /api/generate');
     setActionAvail('btnFindings', hasKey, 'POST /api/findings/generate');
+    setActionAvail('btnCritic', hasMd, 'POST /api/critic/run', '先生成 AI 说明，再来审稿');
     setActionAvail('btnRegen', hasKey, 'POST /api/generate');
     setActionAvail('btnClear', hasKey, 'POST /api/store/clear');
     setActionAvail('btnArchive', hasKey, 'POST /api/report/archive');
@@ -10320,6 +10381,15 @@
     setActionAvail('btnGitlabPush', !!state.mr, 'POST /api/gitlab/push');
     setActionAvail('btnKbAdd', true, 'POST /api/kb/add');
     setActionAvail('btnKbGitAdd', true, 'POST /api/kb/source/add');
+    const panel = $('ratingProfilesPanel');
+    const canManageProfiles = roleAllows('POST /api/rating/profiles/draft');
+    panel.classList.toggle('hidden', !canManageProfiles);
+    if (!canManageProfiles && panel.open) { panel.open = false; $('ratingProfilesManager').replaceChildren(); }
+    if (!canManageProfiles) showMailSettings(null);
+    if (!roleAllows('POST /api/rating/mail/send')) {
+      setActionAvail('ratingSend', false, 'POST /api/rating/mail/send');
+      setActionAvail('ratingRetry', false, 'POST /api/rating/mail/retry');
+    }
     setActionAvail('btnSettingsSave', true, 'POST /api/settings');
     setActionAvail('btnRulesSave', true, 'POST /api/rules/save');
     setActionAvail('btnRuleAdd', true, 'POST /api/rules/save');
@@ -10465,7 +10535,7 @@
   const READONLY_HIDDEN = [
     'cfgSection', 'btnGitlab', 'btnHistory', 'btnDocs', 'btnSettings', 'btnUsers',
     'btnKb', 'btnRules', 'btnLogout', 'btnBench', 'btnFindingsPanel', 'btnComments',
-    'btnReports', 'btnArchive', 'btnReport', 'btnExport', 'reportMenu'
+    'btnReports', 'btnRatingStandard', 'btnRating', 'btnArchive', 'btnReport', 'btnExport', 'reportMenu'
   ];
 
   function applyReadonlyGuest() {
@@ -10752,13 +10822,7 @@
     const text = $('icBody').value.trim();
     if (!text) { toast('评论内容为空'); return; }
     try {
-      const r = await api('/api/comments/add', {
-        key: state.key, hunkId: icHunkId, body: text, type: $('icType').value, parentId: null
-      });
-      // 本地同步产物缓存（免整轮刷新）
-      const store = state.store || (state.store = {});
-      store.comments = store.comments || {};
-      store.comments[icHunkId] = [...(store.comments[icHunkId] || []), r.comment];
+      if (!await postReviewComment(icHunkId, text, $('icType').value)) return;
       $('icBody').value = '';
       renderIcThread(icHunkId);
       updateCoverage();
@@ -10883,7 +10947,21 @@
   function closeModal(mask) {
     const m = mask || (modalStack.length ? modalStack[modalStack.length - 1].mask : null);
     if (!m) return;
+    if (m.id === 'settingsMask') $('smtpPass').value = '';
     if (m.id === 'histMask') endHistoryView();
+    if (m.id === 'ratingMask') resetRatingCard();
+    if (m.id === 'ratingMail') {
+      mailDialog = null;
+      $('ratingTo').value = '';
+      $('ratingMailLog').replaceChildren();
+      $('ratingMailResult').textContent = '';
+      $('ratingSend').disabled = $('ratingRetry').disabled = true;
+      $('ratingSend').title = '请先打开邮件预览';
+      $('ratingSubject').textContent = $('ratingMessage').textContent = '';
+      $('ratingCopy').disabled = true;
+      $('ratingCopy').title = '请先打开评级的邮件预览';
+    }
+    if (m.id === 'ratingStandardMask') ratingStandardRequest++;
     m.classList.add('hidden');
     const idx = modalStack.findIndex(x => x.mask === m);
     const prevFocus = idx >= 0 ? modalStack[idx].prevFocus : null;
@@ -11072,6 +11150,8 @@
   function renderComments() {
     const list = $('commentsList');
     const threads = allCommentThreads();
+    const canAdd = roleAllows('POST /api/comments/add'), canAct = roleAllows('POST /api/comments/act');
+    $('commentsMask').querySelector('.comment-add').classList.toggle('hidden', !canAdd);
     const open = threads.filter(t => !t.resolved).length;
     $('commentsStat').textContent = threads.length ? `（${threads.length} 个线程 · 讨论中 ${open}）` : '';
     if (!threads.length) {
@@ -11080,19 +11160,38 @@
       list.innerHTML = threads.map((t, i) =>
         `<div class="cm-thread ${t.resolved ? 'resolved' : ''}" data-i="${i}">` +
           `<div class="cmt-file" data-jump="${t.hid}">${esc(t.file || t.hid)} <span class="hint">${esc((t.header || '').slice(0, 40))}</span></div>` +
-          commentHtml(t.root, true) +
-          t.replies.map(r => commentHtml(r, false)).join('') +
+          commentHtml(t.root, t) +
+          t.replies.map(r => commentHtml(r, t)).join('') +
           `<div class="cmt-acts">` +
-            (t.resolved
+            (!canAct ? '' : t.resolved
               ? `<button class="mini" data-cact="reopen" data-hid="${t.hid}" data-cid="${t.root.id}">重新打开</button>`
               : `<button class="mini" data-cact="resolve" data-hid="${t.hid}" data-cid="${t.root.id}">✓ 解决（resolve）</button>`) +
-            `<button class="mini" data-creply="${t.hid}" data-cid="${t.root.id}">回复</button>` +
+            (canAdd ? `<button class="mini" data-creply="${t.hid}" data-cid="${t.root.id}">回复</button>` : '') +
           `</div>` +
           `<div class="cmt-reply hidden" data-replybox="${t.hid}-${t.root.id}">` +
             `<textarea rows="2" placeholder="回复…支持 @用户名"></textarea>` +
             `<button class="mini primary" data-rsend="${t.hid}" data-cid="${t.root.id}">发送</button>` +
           `</div>` +
         '</div>').join('');
+      list.querySelectorAll('[data-confirm-action]').forEach(btn => {
+        btn.onclick = async () => {
+          const box = btn.closest('[data-comment-confirm]'), remove = btn.dataset.confirmAction === 'unconfirm';
+          const payload = { key: state.key, hunkId: box.dataset.hid, commentId: box.dataset.commentConfirm };
+          if (!remove) {
+            payload.severity = box.querySelector('select').value;
+            payload.reason = box.querySelector('textarea').value.trim();
+            if (!payload.reason) { toast('请填写人工验证理由'); return; }
+          }
+          btn.disabled = true;
+          try {
+            await api(remove ? '/api/comments/unconfirm' : '/api/comments/confirm', payload);
+            await refreshStore();
+            renderComments();
+            toast(remove ? '已撤销确认' : '已确认为正式问题');
+          } catch (e) { toast(e.data?.error || e.message); }
+          finally { btn.disabled = false; }
+        };
+      });
       list.querySelectorAll('button[data-cact]').forEach(btn => {
         btn.addEventListener('click', () => actComment(btn.dataset.hid, btn.dataset.cid, btn.dataset.cact));
       });
@@ -11126,27 +11225,49 @@
     renderMentionBar('cmMentionBar', 'cmBody');   // 成员 @ 提示（异步填充，不阻塞渲染）
   }
 
-  function commentHtml(c, isRoot) {
+  function commentConfirmationHtml(c, thread) {
+    const active = c.confirmation?.status === 'confirmed' && c.confirmation.authorized;
+    const note = active ? `<p>已确认｜来源：人工直接验证｜确认人 ${esc(c.confirmation.by)} · ${esc(c.confirmation.at)} · ${esc(c.confirmation.severity)}</p>` : '';
+    const route = 'POST /api/comments/confirm';
+    if (!roleAllows(route)) return note + `<small class="hint">${esc(roleDenyTitle(route))}</small>`;
+    if (!active && (thread.resolved || c.status !== 'published')) return note;
+    const controls = active ? '<button type="button" class="mini" data-confirm-action="unconfirm">撤销确认</button>' :
+      `<details><summary>确认为正式问题</summary>
+        <label>严重度 <select>${['minor','major','blocker','info'].map(v => '<option>' + v + '</option>').join('')}</select></label>
+        <label>人工验证理由 <textarea rows="2" placeholder="记录违反的契约、触发条件与实际影响"></textarea></label>
+        <button type="button" class="mini" data-confirm-action="confirm">确认问题</button></details>`;
+    return `<div class="rating-confirm" data-comment-confirm="${esc(c.id)}" data-hid="${esc(thread.hid)}">${note}${controls}</div>`;
+  }
+  function commentHtml(c, thread) {
     const ai = String(c.author || '').startsWith('ai:') || c.via === 'ai';
     const who = authorLabel(c.author);
     return `<div class="cm-msg${ai ? ' cm-ai' : ''}">` +
       `<b>${esc(who)}</b>${ai ? ' <span class="ai-tag">' + ST_LABEL.draft + '</span>' : ''}` +
       `<span class="cm-meta">${CM_TYPE_LABEL[c.type] || c.type} · ${fmtTime(c.createdAt)}${c.mentions && c.mentions.length ? ' · @' + esc(c.mentions.join(' @')) : ''}</span>` +
-      `<div class="cm-body">${esc(c.body)}</div></div>`;
+      `<div class="cm-body">${esc(c.body)}</div>${commentConfirmationHtml(c, thread)}</div>`;
+  }
+
+  async function postReviewComment(hunkId, body, type, parentId = null) {
+    const generation = reviewGeneration;
+    const { comment } = await api('/api/comments/add', { key: state.key, hunkId, body, type, parentId });
+    if (generation !== reviewGeneration) return null;
+    const store = state.store ||= {};
+    const comments = store.comments ||= {};
+    const rows = comments[hunkId] ||= [];
+    if (!rows.some(row => row.id === comment.id)) rows.push(comment);
+    syncRatingButton();
+    return comment;
   }
 
   async function addComment(body, type, target) {
     const hunkId = target && target.hid || $('cmHunk').value;
     if (!hunkId) { toast('请先选择要评论的改动处'); return false; }
     try {
-      const r = await api('/api/comments/add', {
-        key: state.key, hunkId, body, type: type || $('cmType').value,
-        parentId: target && target.parentId || null
-      });
-      if (target && target.parentId) { /* 回复 */ }
-      else { $('cmBody').value = ''; }
+      const comment = await postReviewComment(hunkId, body, type || $('cmType').value, target?.parentId);
+      if (!comment) return false;
+      if (!target?.parentId) $('cmBody').value = '';
       toast('评论已发布');
-      return r.comment;
+      return comment;
     } catch (e) { toast(e.message); return false; }
   }
   $('btnCommentAdd').addEventListener('click', async () => {
@@ -11235,6 +11356,643 @@
     } catch (e) { $('rulesMsg').textContent = e.message; }
   });
 
+  // ---------- 代码走读评级（只投影服务端冻结的判定） ----------
+  const RATING_GENERATE = 'POST /api/rating/generate';
+  const RATING_PREVIEW = 'POST /api/rating/mail/preview';
+  const ratingConfidence = { high: '高', medium: '中', low: '低', unrated: '不可评级' };
+  const ratingOutcomes = { met: '满足（pass）', violated: '不满足（fail）', unknown: '未知（unknown）', notApplicable: '不适用（na）' };
+  const ratingScopes = { overall: '总体', code: '代码实现', testing: '测试充分度', designDoc: '设计文档',
+    'overall+ownedCore': '总体及唯一归属的核心维度', process: '合并流程' };
+  let ratingDrawer = {};
+  let ratingCard = null;
+  let mailDialog = null;
+  let ratingStandardRequest = 0;
+
+  function ratingTable(headers, rows) {
+    const cells = rows.map(row => '<tr>' + row.map(value => `<td>${esc(value ?? '—')}</td>`).join('') + '</tr>');
+    return `<div class="rating-scroll"><table><thead><tr>${headers.map(h => `<th scope="col">${esc(h)}</th>`).join('')}</tr></thead><tbody>${cells.join('')}</tbody></table></div>`;
+  }
+
+  function ratingList(values) {
+    return values.length ? `<ul>${values.map(v => `<li>${esc(v)}</li>`).join('')}</ul>` : '<p class="hint">无</p>';
+  }
+
+  function ratingLocations(refs) {
+    return [...new Set(refs.map(ref => {
+      const place = ref.path ? ref.path + (ref.line ? ':' + ref.line : '') : ref.artifactId || ref.hunkId || ref.field;
+      return [ref.side === 'base' && '基线', ref.revision, place, ref.documentId, ref.version, ref.section, ref.state].filter(Boolean).join(' · ');
+    }).filter(Boolean))].join('\n');
+  }
+
+  function gradeName(grade, profile) {
+    return grade == null ? '不可评级' : [grade, profile.gradeLabels[grade]].filter(Boolean).join(' ');
+  }
+
+  function renderRatingStandard(s, rating) {
+    const resultColumn = rating ? ['本次判定'] : [];
+    const criteria = s.dimensions.flatMap(d => {
+      const results = rating?.dimensions.find(dim => d.id === dim.id)?.criteriaResults || [];
+      return d.criteria.map(c => {
+        const outcomes = results.filter(r => r.criterionId === c.id).map(r => ratingOutcomes[r.outcome] || r.outcome);
+        return [d.name, c.level, c.id, c.description, c.applicability, c.evidenceRequired,
+          ...(rating ? [[...new Set(outcomes)].join('、') || '—'] : [])];
+      });
+    });
+    const gates = s.gates.map(g => [g.id, g.condition, ratingScopes[g.scope] || g.scope, g.cap ?? '无', g.evidenceRequired, g.disposition,
+      ...(rating ? [rating.gatesHit.some(hit => hit.gateId === g.id) ? '命中' : '未命中'] : [])]);
+    const confidence = s.confidenceRules.map(c => [c.priority, c.condition, c.status, ratingConfidence[c.level] || '—']);
+    return `<div class="rating-panel rating-standard-version"><strong>标准 ${esc(s.version)}</strong>
+      <span class="rating-tag">${rating ? '本次使用' : '已发布'}</span> · ${esc(s.name || s.id)}
+      ${s.description ? '<p>' + esc(s.description) + '</p>' : ''}
+      <p>生效时间 ${esc(s.effectiveAt)} · 条款版本 ${esc(s.rubricVersion)} · 算法版本 ${esc(s.algorithmVersion)}</p></div>
+      <h4>维度与条款</h4>${ratingTable(['维度','档位','条款','判定标准','适用条件','所需证据', ...resultColumn], criteria)}
+      <h4>聚合算法</h4><p>${esc(s.gradeOrder.map(g => gradeName(g, s)).join(' ＜ '))}</p><p>${esc(s.algorithm)}</p>
+      <h4>正式问题谓词</h4><p>${esc(s.formalIssueRule)}</p>
+      <h4>闸门与合并处置</h4>${ratingTable(['闸门','触发条件','作用域','上限','触发证据','处置', ...resultColumn], gates)}
+      <p>处置优先级　${esc(s.dispositionPriority.join(' → '))}</p>
+      <h4>可信度判定</h4><p>有效说明阈值 ${esc(s.explanationThreshold)}%。${esc(s.denominators.zero)}</p>
+      ${ratingTable(['优先级','判定条件','状态','可信度'], confidence)}
+      <h4>修改记录</h4>${ratingTable(['版本','生效时间','修改摘要'], [[s.version, s.effectiveAt, s.changeSummary]])}`;
+  }
+
+  function profileLabel(p) { return p.name + ' · ' + p.profileId + ' @ ' + p.version; }
+  const bindingLabels = { project: '项目绑定', instance: '实例默认', builtin: '内置兜底' };
+  async function openRatingStandard(card) {
+    const request = ++ratingStandardRequest;
+    const mask = $('ratingStandardMask'), body = $('ratingStandardBody');
+    body.textContent = '读取标准中…';
+    openModal(mask);
+    if (card) {
+      const frozen = card.rating.profileSnapshot;
+      body.innerHTML = frozen ? renderRatingStandard(frozen, card.rating) : '历史标准未记录';
+      if (frozen?.bindingSource) body.insertAdjacentHTML('afterbegin', '<p>本次绑定来源 · ' + esc(bindingLabels[frozen.bindingSource]) + '</p>');
+      return;
+    }
+    try {
+      const [{ profiles }, effective] = await Promise.all([api('/api/rating/profiles'),
+        api(ratingStandardUrl({ key: state.key }))]);
+      if (request !== ratingStandardRequest) return;
+      const p = effective.effective;
+      const source = bindingLabels[effective.bindingSource] + (effective.projectKey ? ' · ' + effective.projectKey : '');
+      body.innerHTML = `<p>当前生效 · ${esc(p.profileId)} @ ${esc(p.version)}｜${esc(source)}</p>
+        <div data-version-picker></div><div data-version-body></div>`;
+      const content = body.querySelector('[data-version-body]');
+      content.innerHTML = renderRatingStandard(effective.standard);
+      // 只有内置版时保持 P0 的纯只读标准页。
+      if (profiles.length < 2) return;
+      const picker = body.querySelector('[data-version-picker]');
+      picker.innerHTML = '<label>浏览已发布版本 <select>' + profiles.map((v,i) =>
+        `<option value="${i}">${esc(profileLabel(v))}</option>`).join('') + '</select></label>';
+      const select = picker.querySelector('select');
+      select.value = profiles.findIndex(v => v.profileId === p.profileId && v.version === p.version);
+      let shown = select.value, serial = 0;
+      select.onchange = async () => {
+        const seq = ++serial, idx = select.value, v = profiles[idx];
+        try {
+          const { standard } = await api(ratingStandardUrl(v));
+          if (request !== ratingStandardRequest || seq !== serial) return;
+          content.innerHTML = renderRatingStandard(standard);
+          shown = idx;
+        } catch (e) {
+          /* silent-ok: 已切换或关闭标准页时丢弃过期请求的反馈。 */
+          if (seq === serial && request === ratingStandardRequest) { select.value = shown; toast(e.data?.error || e.message); }
+        }
+      };
+    } catch (e) {
+      if (request !== ratingStandardRequest) return;
+      closeModal(mask);
+      toast(e.data?.error || e.message);
+    }
+  }
+
+  const dimensionNames = { code: '代码实现', testing: '测试充分度', designDoc: '设计文档', security: '安全性',
+    performance: '性能', compatibility: '兼容性', observability: '可观测性' };
+  const clauseLevels = { min: '最低', plus: '增强', best: '优秀' };
+  function editableProfile(profile) {
+    const builtin = !profile.profileId;
+    return { profileId: builtin ? '' : profile.profileId, name: builtin ? '' : profile.name,
+      description: profile.description || '', changeSummary: builtin ? '' : profile.changeSummary,
+      dimensions: profile.dimensions.map(d => ({ id: d.id, name: d.name, clauses: d.clauses || d.criteria.map(c => ({
+        id: c.id, level: Object.keys(clauseLevels).find(k => clauseLevels[k] === c.level), description: c.description,
+        appliesWhen: d.core ? c.applicability : 'referencedDesignDoc', evidenceRequired: c.evidenceRequired
+      })) })), gates: profile.gates.map(g => ({ id: g.id, condition: g.condition,
+        ...(g.id === 'G07' && { threshold: profile.explanationThreshold }) })) };
+  }
+  function clauseInputs(c, isCore) {
+    const condition = typeof c.appliesWhen === 'string' ? c.appliesWhen : JSON.stringify(c.appliesWhen);
+    return `<div data-clause class="rating-clause"><label>条款 ID <input name="clauseId" value="${esc(c.id)}"></label>
+      <label>档位 <select name="level">${Object.entries(clauseLevels).map(([k,v]) =>
+        `<option value="${k}" ${k === c.level ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+      <label>条款描述 <textarea name="clauseText" rows="2">${esc(c.description)}</textarea></label>
+      <label>适用条件 <input name="appliesWhen" value="${esc(condition)}" ${isCore ? 'readonly' : ''}></label>
+      <label>所需证据 <input name="evidenceRequired" value="${esc(c.evidenceRequired)}"></label>
+      <button type="button" class="mini" data-delete-clause>移除此条款</button></div>`;
+  }
+  function renderProfileEditor(root, draft) {
+    const dims = Object.entries(dimensionNames).map(([id,name]) => {
+      const def = draft.dimensions.find(d => d.id === id), isCore = ['code','testing'].includes(id);
+      const clauses = def?.clauses || [{ id: id + '-1', level: 'min', description: '', appliesWhen: '*', evidenceRequired: '' }];
+      return `<fieldset data-edit-dimension="${id}"><legend><label><input type="checkbox" ${def || isCore ? 'checked' : ''} ${isCore ? 'disabled' : ''}> ${esc(def?.name || name)}</label></legend>
+        <details ${def ? '' : 'hidden'}><summary>编辑条款</summary><div data-clauses>${clauses.map(c => clauseInputs(c, isCore)).join('')}</div>
+        <button type="button" class="mini" data-add-clause>添加条款</button></details></fieldset>`;
+    });
+    root.innerHTML = `<h4>编辑草稿</h4>
+      <label>模板 ID <input name="profileId" placeholder="如 payments" value="${esc(draft.profileId)}"></label>
+      <label>名称 <input name="name" value="${esc(draft.name)}"></label>
+      <label>描述 <textarea name="description">${esc(draft.description)}</textarea></label>
+      <label>修改摘要 <input name="changeSummary" value="${esc(draft.changeSummary)}"></label>
+      <p class="hint">领域条款可用 *（所有改动）、文件 glob、关键词，或组合条件，如 {"categories":["security"],"fileGlobs":["src/**"]}。</p>
+      ${dims.join('')}
+      <details><summary>闸门说明与阈值</summary>${draft.gates.map(g =>
+        `<div data-gate="${esc(g.id)}"><label>${esc(g.id)} 说明 <input name="condition" value="${esc(g.condition)}"></label>
+        ${g.id === 'G07' ? '<label>有效说明覆盖阈值（%） <input type="number" min="0" max="100" step="1" name="threshold" value="' + esc(g.threshold ?? 100) + '"></label>' : ''}</div>`).join('')}</details>
+      <label>操作原因 <input name="reason" placeholder="发布时必填"></label>
+      <button type="button" class="mini" data-action="preview">预览草稿</button>
+      <button type="button" class="mini" data-action="save">保存草稿</button>
+      <button type="button" class="mini primary" data-action="publish">发布新版本</button>
+      <div data-draft-preview></div>`;
+    root.onchange = e => {
+      if (e.target.type === 'checkbox') e.target.closest('fieldset').querySelector('details').hidden = !e.target.checked;
+    };
+    root.onclick = e => {
+      if (e.target.hasAttribute('data-delete-clause')) e.target.closest('[data-clause]').remove();
+      if (e.target.hasAttribute('data-add-clause')) {
+        const dim = e.target.closest('fieldset'), id = dim.dataset.editDimension;
+        dim.querySelector('[data-clauses]').insertAdjacentHTML('beforeend', clauseInputs({
+          id: '', level: 'plus', description: '', appliesWhen: '*', evidenceRequired: ''
+        }, ['code','testing'].includes(id)));
+      }
+    };
+  }
+  function readProfileEditor(root) {
+    const val = (el, name) => el.querySelector('[name="' + name + '"]').value.trim();
+    const dimensions = [...root.querySelectorAll('[data-edit-dimension]')].filter(el => el.querySelector('input').checked).map(el => {
+      const id = el.dataset.editDimension;
+      const clauses = [...el.querySelectorAll('[data-clause]')].map(row => {
+        const input = val(row,'appliesWhen');
+        let appliesWhen = input;
+        if (input.startsWith('{')) {
+          try { appliesWhen = JSON.parse(input); }
+          catch (e) { throw new Error(val(row,'clauseId') + ' 适用条件 JSON 无效：' + e.message); }
+        }
+        return { id: val(row,'clauseId'), level: val(row,'level'), description: val(row,'clauseText'), appliesWhen,
+          evidenceRequired: val(row,'evidenceRequired') };
+      });
+      return { id, name: el.querySelector('legend').textContent.trim(), clauses };
+    });
+    const gates = [...root.querySelectorAll('[data-gate]')].map(el => ({ id: el.dataset.gate, condition: val(el,'condition'),
+      ...(el.dataset.gate === 'G07' && { threshold: val(el,'threshold') === '' ? null : Number(val(el,'threshold')) }) }));
+    return { profileId: val(root,'profileId'), name: val(root,'name'), description: val(root,'description'),
+      changeSummary: val(root,'changeSummary'), dimensions, gates, reason: val(root,'reason') };
+  }
+  let managerRequest = 0;
+  async function loadProfileManager(selectedId, selectedVersion) {
+    const panel = $('ratingProfilesPanel'), root = $('ratingProfilesManager'), seq = ++managerRequest;
+    if (!panel.open || !roleAllows('POST /api/rating/profiles/draft')) return;
+    root.textContent = '读取评级模板…';
+    try {
+      const [catalog, { standard }] = await Promise.all([api('/api/rating/profiles'),
+        api(ratingStandardUrl({ profileId: 'code-walkthrough-v1', version: 'v1' }))]);
+      if (seq !== managerRequest || !panel.open) return;
+      const { profiles, drafts, bindings } = catalog;
+      const targets = Object.entries(bindings.projects);
+      if (bindings.instance) targets.unshift(['实例默认', bindings.instance]);
+      const match = (v,p) => v?.profileId === p.profileId && v.version === p.version;
+      const rows = profiles.map(p => [p.name,p.profileId,p.version,p.effectiveAt,
+        targets.filter(([,b]) => match(b,p)).map(([scope]) => scope).join('、') || (p.profileId === standard.id ? '内置兜底' : '未绑定')]);
+      const options = profiles.map((p,i) => `<option value="${i}">${esc(profileLabel(p))}</option>`).join('');
+      root.innerHTML = ratingTable(['名称','模板 ID','版本','生效时间','绑定范围'], rows) +
+        `<label>从草稿或已发布版本编辑 <select data-edit-source><option value="">新模板（以内置版为起点）</option>
+          <optgroup label="草稿">${drafts.map((d,i) => `<option value="d${i}">${esc(d.name)} · ${esc(d.profileId)}</option>`).join('')}</optgroup>
+          <optgroup label="发布版本">${profiles.map((p,i) => `<option value="p${i}">${esc(profileLabel(p))}</option>`).join('')}</optgroup></select></label>
+        <div data-editor></div>
+        <h4>绑定已发布版本</h4><label>发布版本 <select data-bind-version>${options}</select></label>
+        <label>绑定范围 <select data-bind-scope><option value="instance">实例默认</option><option value="project">项目</option></select></label>
+        <label hidden data-project-label>项目键 <input data-project-key placeholder="实例 ID:项目 ID 或 repo:仓库路径"></label>
+        <label>绑定变更原因 <input data-bind-reason></label>
+        <button type="button" class="mini" data-action="bind">绑定此版本</button>
+        <button type="button" class="mini" data-action="unbind">解绑此范围</button>
+        <button type="button" class="mini" data-action="audit">查看审计</button><div data-audit></div>`;
+      const editor = root.querySelector('[data-editor]'), source = root.querySelector('[data-edit-source]');
+      const version = root.querySelector('[data-bind-version]'), scope = root.querySelector('[data-bind-scope]');
+      const found = drafts.findIndex(d => d.profileId === selectedId);
+      if (found >= 0) source.value = 'd' + found;
+      const publishedIndex = profiles.findIndex(p => p.profileId === selectedId && p.version === selectedVersion);
+      if (publishedIndex >= 0) version.value = publishedIndex;
+      let baseline;
+      function edit(draft) {
+        // 允许从只覆盖部分闸门的 API 草稿继续编辑，所有固定门始终可见。
+        const defaults = editableProfile(standard);
+        const complete = { ...draft, gates: defaults.gates.map(g => ({ ...g, ...draft.gates.find(v => v.id === g.id) })) };
+        renderProfileEditor(editor, complete);
+        baseline = readProfileEditor(editor);
+      }
+      edit(found >= 0 ? drafts[found] : editableProfile(standard));
+      source.onchange = async () => {
+        const value = source.value, idx = Number(value.slice(1));
+        if (!value || value.startsWith('d')) { edit(value ? drafts[idx] : editableProfile(standard)); return; }
+        const p = profiles[idx];
+        try {
+          const { standard: selected } = await api(ratingStandardUrl(p));
+          if (seq === managerRequest && value === source.value) edit(editableProfile(selected));
+        } catch (e) { toast(e.data?.error || e.message); }
+      };
+      scope.onchange = () => { root.querySelector('[data-project-label]').hidden = scope.value !== 'project'; };
+      root.onclick = async e => {
+        const btn = e.target.closest('button[data-action]');
+        if (!btn || btn.disabled) return;
+        const action = btn.dataset.action;
+        btn.disabled = true;
+        try {
+          if (action === 'audit') {
+            const { audit } = await api('/api/rating/audit');
+            root.querySelector('[data-audit]').innerHTML = audit.length ? ratingTable(['时间','操作者','操作','对象','原因','字段差异'],
+              audit.map(a => [a.at,a.actor,a.action,a.target,a.reason,JSON.stringify(a.diff,null,2)])) : '<p>暂无模板操作记录</p>';
+          } else if (action === 'bind' || action === 'unbind') {
+            const p = profiles[Number(version.value)];
+            const body = { scope: scope.value, projectKey: root.querySelector('[data-project-key]').value.trim(),
+              reason: root.querySelector('[data-bind-reason]').value.trim() };
+            if (action === 'bind') await api('/api/rating/profiles/bind', { ...body, profileId: p.profileId, version: p.version });
+            else await api('/api/rating/profiles/unbind', body);
+            toast(action === 'bind' ? '绑定已更新' : '已解绑');
+            await loadProfileManager(p.profileId, p.version);
+          } else {
+            const draft = readProfileEditor(editor);
+            if (action === 'preview') {
+              const latest = profiles.filter(p => p.profileId === draft.profileId).sort((a,b) => b.version - a.version)[0];
+              const before = latest ? editableProfile((await api(ratingStandardUrl(latest))).standard) : baseline;
+              if (seq !== managerRequest || !editor.isConnected) return;
+              const changes = Object.keys(draft).filter(k => k !== 'reason' && JSON.stringify(before[k]) !== JSON.stringify(draft[k]));
+              const differences = changes.map(k => [k, JSON.stringify(before[k],null,2), JSON.stringify(draft[k],null,2)]);
+              editor.querySelector('[data-draft-preview]').innerHTML = '<h5>草稿预览 · ' + esc(draft.name) + '</h5>' +
+                '<p>对照' + (latest ? '发布版 v' + esc(latest.version) : '编辑起点') + ' · ' + esc(changes.join('、') || '无修改') + '</p>' +
+                (changes.length ? '<details><summary>展开字段差异</summary>' + ratingTable(['字段','修改前','修改后'], differences) + '</details>' : '') +
+                ratingTable(['维度','档位','条款','描述','适用条件','证据'], draft.dimensions.flatMap(d => d.clauses.map(c =>
+                  [d.name,clauseLevels[c.level],c.id,c.description,typeof c.appliesWhen === 'string' ? c.appliesWhen : JSON.stringify(c.appliesWhen),c.evidenceRequired]))) +
+                ratingTable(['闸门','说明','阈值'], draft.gates.map(g => [g.id,g.condition,g.threshold]));
+              return;
+            }
+            if (action === 'publish' && !draft.reason) throw new Error('请填写发布原因');
+            const { draftHash } = await api('/api/rating/profiles/draft', draft);
+            let published;
+            if (action === 'publish') ({ profile: published } = await api('/api/rating/profiles/publish', {
+              profileId: draft.profileId, reason: draft.reason, draftHash }));
+            toast(published ? '已发布 v' + published.version : '草稿已保存');
+            await loadProfileManager(draft.profileId, published?.version);
+          }
+        } catch (e) { toast(e.data?.error || e.message); }
+        finally { btn.disabled = false; }
+      };
+    } catch (e) {
+      /* silent-ok: 设置已关闭或另一次读取已接管时，不再覆盖新面板。 */
+      if (seq === managerRequest) root.textContent = e.data?.error || e.message;
+    }
+  }
+  $('ratingProfilesPanel').addEventListener('toggle', () => {
+    if ($('ratingProfilesPanel').open) loadProfileManager();
+    else managerRequest++;
+  });
+
+  function ratingGateTable(r, hits) {
+    if (!hits.length) return '<p class="hint">无命中闸门</p>';
+    const facts = new Map(r.formalIssues.map((f, i) => [f.factId, `问题 ${i + 1} · ${f.severity} · ${f.title}`]));
+    const rows = hits.map(g => {
+      const rule = r.profileSnapshot.gates.find(item => item.id === g.gateId);
+      let value = g.evaluatedValue;
+      if (Array.isArray(value)) {
+        value = value.map(id => facts.get(id) || id).join('\n');
+      } else if (g.gateId === 'G06') {
+        value = ['至少 ' + value.atLeast + ' 个关键文件', ...value.paths].join('\n');
+      } else if (g.gateId === 'G07') {
+        value = value.success + '/' + value.total + '（阈值 ' + g.threshold + '%）';
+      }
+      const decision = [g.gradeDecisive && '决定等级', g.flowDecisive && '决定处置'].filter(Boolean).join('、');
+      const change = g.scope === 'process' ? '仅流程' : (g.before ?? '不可评级') + ' → ' + (g.after ?? '不可评级');
+      return [[g.gateId, rule?.condition].filter(Boolean).join(' · '), ratingScopes[g.scope] || g.scope, value,
+        g.cap ?? '无', change, [g.disposition, decision].filter(Boolean).join('\n'), ratingLocations(g.evidenceRefs) || '—'];
+    });
+    return ratingTable(['命中闸门','作用域','触发依据','上限','前 → 后','处置','证据'], rows);
+  }
+
+  function ratingDimension(r, d) {
+    const def = r.profileSnapshot.dimensions.find(item => item.id === d.id);
+    const applicable = d.applicability !== 'notApplicable';
+    const grade = applicable ? gradeName(d.finalGrade, r.profileSnapshot) : '不适用';
+    const criteria = d.criteriaResults.map(c => {
+      const rule = def.criteria.find(item => item.id === c.criterionId);
+      return [[c.criterionId, rule?.description].filter(Boolean).join(' · '), c.behavior || '—', ratingOutcomes[c.outcome] || c.outcome,
+        [c.reason, c.confirmedBy, c.documentVersion, c.section].filter(Boolean).join(' · '), ratingLocations(c.evidenceRefs) || '—'];
+    });
+    const hits = r.gatesHit.filter(g => g.scope === d.id || (d.id === 'designDoc' && g.gateId === 'G10'));
+    const caps = hits.filter(g => g.gradeDecisive).map(g => {
+      const rule = r.profileSnapshot.gates.find(item => item.id === g.gateId);
+      return g.gateId + ' ' + (rule?.condition || '') + '，封顶 ' + g.cap;
+    });
+    return `<details class="rating-panel rating-dimension" data-dimension="${esc(d.id)}">
+      <summary><strong>${esc(def.name)}</strong> · ${esc(grade)}${d.reason ? ' · ' + esc(d.reason) : ''}
+      <span class="hint">${def.core ? '总体可信度' + esc(ratingConfidence[r.confidence.level]) : '独立维度 · ' + (applicable ? '适用' : '不适用')}</span></summary>
+      ${applicable ? `<p>条款等级 ${esc(d.baseGrade ?? '不可评级')} → ${caps.length ? esc(caps.join('、')) + ' → ' : ''}维度最终等级 ${esc(d.finalGrade ?? '不可评级')}</p>` : ''}
+      <h5>优点</h5>${ratingList(d.strengths)}<h5>不足</h5>${ratingList(d.gaps)}
+      <h5>条款判定与证据</h5>${ratingTable(['条款','适用行为','判定','理由与确认','证据'], criteria)}
+      <h5>命中闸门</h5>${ratingGateTable(r, hits)}</details>`;
+  }
+
+  function ratingIssues(r) {
+    const formal = r.formalIssues.map((f, i) => `<li><strong>问题 ${esc(i + 1)} · ${esc(f.title)}</strong>
+      <p>${esc(f.severity)} · ${f.origin === 'human_comment' ? '人工直接验证' : 'AI 经人工确认'}</p>
+      <p>确认人 ${esc(f.confirmedBy)} · ${esc(f.confirmedAt)}<br>${esc(f.reason)}</p>
+      <p>负责人 ${esc(f.owner || '待登记')} · ${esc(f.disposition || '待处置')}</p>
+      <div class="rating-location">${esc(ratingLocations(f.evidenceRefs))}</div></li>`);
+    // 候选本身没有严重度。只取同一来源修订的记录，保持与该快照一致。
+    const sourceKey = s => JSON.stringify([s.kind, s.id, s.hunkId, s.revision]);
+    const sources = new Map(r.inputSnapshot.confirmations.map(s => [sourceKey(s), s]));
+    const pending = r.pendingCandidates.map(c => `<li><strong>${esc(c.title || c.id)}</strong>
+      <p>${c.kind === 'finding' ? '评审发现' : '评论'} · 候选严重度 ${esc(sources.get(sourceKey(c))?.severity || '未标注')}</p>
+      <p>${esc(c.reason)}</p><div class="rating-location">${esc(ratingLocations(c.evidenceRefs))}</div></li>`);
+    const column = (title, items) => `<section class="rating-panel"><h4>${esc(title)}（${esc(items.length)}）</h4>
+      ${items.length ? '<ul>' + items.join('') + '</ul>' : '<p class="hint">无</p>'}</section>`;
+    return `<div class="rating-issues">${column('正式问题', formal)}${column('未确认候选', pending)}</div>`;
+  }
+
+  function renderRatingBody(r) {
+    const c = r.completeness;
+    const count = m => m.total ? (m.success ?? '未知') + '/' + m.total : 'N/A（0/0）';
+    const missing = [...c.missingFiles.map(path => '检查失败或漏检 · ' + path), ...c.missingHunks.map(id => '待补说明 · ' + id)];
+    return `<section class="rating-panel rating-summary" data-grade="${esc(r.overall ?? '')}">
+      <div class="hint">${esc(r.overallScope)}总体评级</div><strong class="rating-grade">${esc(gradeName(r.overall, r.profileSnapshot))}</strong>
+      <dl><div><dt>可信度</dt><dd>${esc(ratingConfidence[r.confidence.level])}</dd></div>
+      <div><dt>合并处置</dt><dd>${esc(r.mergeDisposition)}</dd></div>
+      <div><dt>生成时间</dt><dd>${esc(r.generatedAt)}</dd></div></dl>
+      <p>${r.overall == null ? '不可评级原因（overall=null）' : '可信度依据'}　${esc(r.confidence.reasons.join('、'))}</p>
+      <p>应检文件 ${esc(count(c.files))} · 关键文件 ${esc(count(c.keyFiles))} · 有效说明 ${esc(count(c.hunks))}</p>
+      ${missing.length ? '<details><summary>查看完整性缺口</summary>' + ratingList(missing) + '</details>' : ''}
+      </section><h4>维度评级</h4>
+      <p class="rating-basis">代码 ${esc(r.code ?? '不可评级')} 与测试 ${esc(r.testing ?? '不可评级')} 取低 → 基础等级 ${esc(r.baseGrade ?? '不可评级')} → 总体 ${esc(r.overall ?? '不可评级')}</p>
+      ${r.dimensions.map(d => ratingDimension(r, d)).join('')}
+      <h4>${r.overall == null ? '保留的风险与命中闸门' : '命中闸门与处置依据'}</h4>${ratingGateTable(r, r.gatesHit)}
+      ${ratingIssues(r)}`;
+  }
+
+  function renderRatingHistory(r, history) {
+    const snapshots = history.some(h => h.ratingId === r.ratingId) ? history : [...history, r];
+    const latestId = snapshots[snapshots.length - 1].ratingId;
+    const select = $('ratingHistory');
+    select.innerHTML = snapshots.slice().reverse().map(h => {
+      const latest = h.ratingId === latestId ? '最新 · ' : '';
+      return `<option value="${esc(h.ratingId)}">${latest}${esc(h.generatedAt)} · ${esc(h.overall ?? '不可评级')} · ${esc(h.profileVersion)}</option>`;
+    }).join('');
+    select.value = r.ratingId;
+    select.disabled = snapshots.length < 2;
+    select.title = select.disabled ? '当前只有这份评级快照' : '选择评级快照';
+    $('ratingSnapshotNote').textContent = '历史快照，按当时标准 ' + r.profileVersion + ' 展示';
+    $('ratingSnapshotNote').classList.toggle('hidden', r.ratingId === latestId);
+  }
+
+  function resetRatingCard() {
+    ratingCard = null;
+    if (!$('ratingMail').classList.contains('hidden')) closeModal($('ratingMail'));
+    $('ratingHistory').replaceChildren(new Option('暂无评级', ''));
+    $('ratingHistory').disabled = true;
+    $('ratingHistory').title = '请先生成评级';
+    $('ratingPreview').disabled = true;
+    $('ratingPreview').title = '请先生成评级';
+    $('ratingPreview').textContent = '邮件预览';
+    $('ratingVersion').textContent = '评级标准';
+    $('ratingVersion').disabled = false;
+    $('ratingSnapshotNote').classList.add('hidden');
+    $('ratingBody').replaceChildren();
+  }
+
+  function showRating(r, history) {
+    if (!$('ratingMail').classList.contains('hidden')) closeModal($('ratingMail'));
+    ratingCard = { key: state.key, rating: r };
+    renderRatingHistory(r, history);
+    $('ratingVersion').textContent = '评级标准 ' + r.profileVersion;
+    $('ratingVersion').disabled = false;
+    const canPreview = roleAllows(RATING_PREVIEW);
+    $('ratingPreview').classList.toggle('hidden', !canPreview);
+    $('ratingPreview').disabled = !canPreview;
+    $('ratingPreview').textContent = '邮件预览';
+    $('ratingPreview').title = canPreview ? '预览当前快照的邮件' : roleDenyTitle(RATING_PREVIEW);
+    $('ratingBody').innerHTML = renderRatingBody(r);
+    openModal($('ratingMask'));
+    $('ratingMask').querySelector('.modal').scrollTop = 0;
+  }
+
+  function ratingUrl(key, id) {
+    return '/api/rating?key=' + encodeURIComponent(key) + (id ? '&ratingId=' + encodeURIComponent(id) : '');
+  }
+
+  function ratingError(e, write) {
+    toast(write && e.status === 403 ? '需要开发者权限。' + e.message : e.message);
+  }
+
+  function hasRatingEvidence(store) {
+    if (!store) return false;
+    if (store.md || store.rating || store.ratingHistory?.length) return true;
+    return [store.findings, store.comments].some(byHunk =>
+      Object.values(byHunk || {}).some(rows => Array.isArray(rows) && rows.length > 0));
+  }
+
+  function syncRatingButton() {
+    const allowed = state.userReady && !isReadonlyGuest();
+    $('btnRatingStandard').disabled = !allowed;
+    if (ratingDrawer.generation !== reviewGeneration || ratingDrawer.key !== state.key || ratingDrawer.user !== state.user) {
+      if (ratingCard) {
+        if (!$('ratingStandardMask').classList.contains('hidden')) closeModal($('ratingStandardMask'));
+        closeModal($('ratingMask'));
+      }
+      ratingDrawer = { generation: reviewGeneration, key: state.key, user: state.user, status: 'unchecked' };
+    }
+    const ctx = ratingDrawer;
+    if (allowed && ctx.key && jr.open && ctx.status === 'unchecked') {
+      loadDrawerRating(ctx);
+      return;
+    }
+    const btn = $('btnRating');
+    const denied = ctx.status === 'empty' && !roleAllows(RATING_GENERATE);
+    const needsEvidence = ctx.status === 'empty' && !hasRatingEvidence(state.store);
+    const labels = { ready: '查看评级', retry: '重试读取评级', reading: '读取评级中…', generating: '正在生成评级…' };
+    btn.textContent = labels[ctx.status] || '生成评级';
+    btn.disabled = !allowed || !ctx.key || ['unchecked', 'reading', 'generating'].includes(ctx.status) || denied || needsEvidence;
+    btn.title = !ctx.key ? '请先加载比对' : denied ? roleDenyTitle(RATING_GENERATE)
+      : needsEvidence ? '先生成 AI 说明或运行 AI 检查，再生成评级' : btn.textContent;
+  }
+
+  function ratingContextCurrent(ctx) {
+    return ctx === ratingDrawer && ctx.generation === reviewGeneration && ctx.key === state.key;
+  }
+
+  async function loadDrawerRating(ctx, open = false) {
+    ctx.showWhenReady = open;
+    ctx.status = 'reading';
+    syncRatingButton();
+    try {
+      const { rating, history } = await api(ratingUrl(ctx.key));
+      if (!ratingContextCurrent(ctx)) return;
+      ctx.status = rating ? 'ready' : 'empty';
+      if (ctx.showWhenReady && rating && jrIsOpen() && !topVisibleMask()) showRating(rating, history);
+    } catch (e) {
+      if (!ratingContextCurrent(ctx)) return;
+      ctx.status = e.status === 404 ? 'empty' : 'retry';
+      if (ctx.status === 'retry') ratingError(e);
+    } finally {
+      if (ratingContextCurrent(ctx)) syncRatingButton();
+    }
+  }
+
+  $('btnRating').addEventListener('click', async () => {
+    const ctx = ratingDrawer;
+    if (!ctx.key || !ratingContextCurrent(ctx)) return;
+    if (ctx.status === 'retry' || ctx.status === 'ready') return loadDrawerRating(ctx, true);
+    if (ctx.status !== 'empty') return;
+    if (!roleAllows(RATING_GENERATE)) return toast(roleDenyTitle(RATING_GENERATE));
+    if (!hasRatingEvidence(state.store)) return;
+    ctx.showWhenReady = true;
+    ctx.status = 'generating';
+    syncRatingButton();
+    try {
+      const { rating } = await api('/api/rating/generate', { key: ctx.key });
+      if (!ratingContextCurrent(ctx)) return;
+      ctx.status = 'ready';
+      syncRatingButton();
+      if (!ctx.showWhenReady || !jrIsOpen() || topVisibleMask()) return;
+      showRating(rating, [rating]);
+      const card = ratingCard;
+      try {
+        const { history } = await api(ratingUrl(ctx.key, rating.ratingId));
+        if (ratingCard === card) renderRatingHistory(rating, history);
+      } catch (e) {
+        if (ratingCard === card) toast('历史评级读取失败：' + e.message);
+      }
+    } catch (e) {
+      if (ratingContextCurrent(ctx)) {
+        // 网络中断可能发生在落盘之后，重试时先读回结果。
+        ctx.status = e.status ? 'empty' : 'retry';
+        ratingError(e, true);
+      }
+    } finally {
+      if (ratingContextCurrent(ctx)) syncRatingButton();
+    }
+  });
+
+  $('ratingHistory').addEventListener('change', async e => {
+    const select = e.target, card = ratingCard;
+    if (!card) return;
+    const id = select.value;
+    select.value = card.rating.ratingId;
+    select.disabled = true;
+    $('ratingVersion').disabled = true;
+    $('ratingPreview').disabled = true;
+    try {
+      const data = await api(ratingUrl(card.key, id));
+      if (ratingCard === card) showRating(data.rating, data.history);
+    } catch (err) {
+      if (ratingCard === card) {
+        select.disabled = false;
+        $('ratingVersion').disabled = false;
+        $('ratingPreview').disabled = !roleAllows(RATING_PREVIEW);
+        ratingError(err);
+      }
+    }
+  });
+
+  $('btnRatingStandard').addEventListener('click', () => openRatingStandard(null));
+  $('ratingVersion').addEventListener('click', () => openRatingStandard(ratingCard));
+  $('ratingPreview').addEventListener('click', async () => {
+    const card = ratingCard;
+    if (!card || !roleAllows(RATING_PREVIEW)) return;
+    const preview = $('ratingPreview'), history = $('ratingHistory');
+    preview.disabled = true;
+    preview.textContent = '读取邮件预览…';
+    history.disabled = true;
+    try {
+      const mail = await api('/api/rating/mail/preview', { key: card.key, ratingId: card.rating.ratingId });
+      if (ratingCard !== card || topVisibleMask() !== $('ratingMask')) return;
+      $('ratingSubject').textContent = mail.subject;
+      $('ratingMessage').textContent = mail.body;
+      $('ratingCopy').disabled = false;
+      $('ratingCopy').title = '复制当前快照的邮件主题与正文';
+      const dialog = { key: card.key, ratingId: card.rating.ratingId, version: card.rating.profileVersion, failed: [], busy: false, logRequest: 0 };
+      mailDialog = dialog;
+      updateMailButtons(dialog);
+      openModal($('ratingMail'));
+      await refreshMailLog(dialog);
+    } catch (e) { if (ratingCard === card) ratingError(e, true); }
+    finally {
+      if (ratingCard === card) {
+        preview.textContent = '邮件预览';
+        preview.disabled = false;
+        history.disabled = history.options.length < 2;
+      }
+    }
+  });
+  function updateMailButtons(dialog) {
+    const canSend = roleAllows('POST /api/rating/mail/send');
+    const send = $('ratingSend'), retry = $('ratingRetry');
+    setActionAvail('ratingSend', !dialog.busy, 'POST /api/rating/mail/send');
+    send.textContent = dialog.busy ? '发送中…' : '发送';
+    send.title = !canSend ? roleDenyTitle('POST /api/rating/mail/send') : dialog.busy ? '正在等待 SMTP 回执' : '确认收件人与版本后发送';
+    setActionAvail('ratingRetry', !dialog.busy && dialog.failed.length > 0, 'POST /api/rating/mail/retry');
+    retry.title = !canSend || dialog.busy ? send.title : dialog.failed.length ? '仅重试尚未成功的收件人' : '暂无可重试的失败项';
+    $('ratingTo').readOnly = dialog.busy;
+  }
+  async function refreshMailLog(dialog) {
+    const request = ++dialog.logRequest;
+    try {
+      const result = await api('/api/rating/mail/log?key=' + encodeURIComponent(dialog.key) + '&ratingId=' + encodeURIComponent(dialog.ratingId));
+      if (mailDialog !== dialog || request !== dialog.logRequest) return;
+      const labels = { pending: '待回执', unknown: '回执未知', sent: '已接收', partial: '部分失败', failed: '失败' };
+      const held = new Set(result.log.flatMap(r => [...r.accepted, ...(r.result === 'pending' ? r.to : r.uncertain || [])]));
+      dialog.failed = [...new Set(result.log.flatMap(r => r.rejected))].filter(t => !held.has(t));
+      $('ratingMailLog').innerHTML = result.log.length ? ratingTable(['时间','操作者','收件人数','结果','失败项 / 阶段'], result.log.map(r =>
+        [fmtTime(r.at), r.actor, r.to.length, labels[r.result], [...r.rejected, ...(r.uncertain || []), r.error].filter(Boolean).join(' · ')])) : '暂无发送记录';
+    } catch (e) {
+      if (mailDialog !== dialog || request !== dialog.logRequest) return;
+      dialog.failed = [];
+      $('ratingMailLog').textContent = '读取发送记录失败：' + e.message;
+    }
+    if (mailDialog === dialog) updateMailButtons(dialog);
+  }
+  async function submitRatingMail(retry) {
+    const dialog = mailDialog;
+    if (!dialog || dialog.busy || !roleAllows('POST /api/rating/mail/send')) return;
+    const input = retry ? dialog.failed.slice(0, 20) : $('ratingTo').value.split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+    const to = [...new Set(input)];
+    if (!to.length || input.length > 20 || to.some(t => !/^[^\s<>@,]+@[^\s<>@,]+$/.test(t))) {
+      $('ratingMailResult').textContent = '请填写 1–20 个合法邮箱地址';
+      return;
+    }
+    if (!confirm('确认发送评级快照 ' + dialog.ratingId + '（标准 ' + dialog.version + '）？\n\n' + to.join('\n'))) return;
+    dialog.busy = true;
+    updateMailButtons(dialog);
+    let receipt, message;
+    try {
+      const payload = { key: dialog.key, ratingId: dialog.ratingId, to };
+      receipt = retry ? await api('/api/rating/mail/retry', payload) : await api('/api/rating/mail/send', payload);
+      message = receipt.ok ? receipt.accepted.length ? '评级邮件已由服务器接收' : '没有需要重发的收件人' : '评级邮件部分发送失败';
+    } catch (e) {
+      receipt = e.data;
+      message = '评级邮件发送失败：' + e.message;
+    }
+    if (mailDialog !== dialog) return;
+    const parts = [message];
+    for (const [field, label] of [['accepted','已接收'], ['rejected','失败'], ['uncertain','回执未知']]) {
+      if (receipt?.[field]?.length) parts.push(label + '：' + receipt[field].join('、'));
+    }
+    $('ratingMailResult').textContent = parts.join(' · ');
+    toast(message);
+    await refreshMailLog(dialog);
+    dialog.busy = false;
+    if (mailDialog === dialog) updateMailButtons(dialog);
+  }
+  $('ratingSend').addEventListener('click', () => submitRatingMail(false));
+  $('ratingRetry').addEventListener('click', () => submitRatingMail(true));
+  $('ratingCopy').addEventListener('click', async () => {
+    const ok = await copyText($('ratingSubject').textContent + '\n\n' + $('ratingMessage').textContent);
+    toast(ok ? '已复制邮件主题与正文' : '复制失败，请手动选中主题与正文');
+  });
+
   // ---------- 报告中心（M5b） ----------
   $('btnReports').addEventListener('click', openReports);
   $('btnReportsClose').addEventListener('click', () => closeModal($('reportsMask')));
@@ -11251,15 +12009,16 @@
       return `<div class="report-item">` +
         `<div class="rep-top"><b>${esc(it.repoName)}${it.mr ? ' · MR !' + esc(String(it.mr.iid)) : ''}</b>` +
           `<span class="rep-verdict ${it.verdict === '建议修复后合并' ? 'bad' : (it.verdict === '可视情况合并' ? 'ok' : '')}">${esc(it.verdict)}</span>` +
-          `<span class="hint">${fmtTime(it.createdAt)}</span></div>` +
+          (it.ratingId ? '<span class="rating-tag">含评级</span>' : '') +
+          `<span class="hint">${esc(fmtTime(it.createdAt))}</span></div>` +
         `<div class="rep-sub">` +
           `<span>${esc(it.base)} → ${esc(it.target)}</span>` +
-          `<span>阻塞 ${sev.blocker || 0} · 严重 ${sev.major || 0} · 一般 ${sev.minor || 0} · 提示 ${sev.info || 0}</span>` +
+          `<span>阻塞 ${esc(sev.blocker || 0)} · 严重 ${esc(sev.major || 0)} · 一般 ${esc(sev.minor || 0)} · 提示 ${esc(sev.info || 0)}</span>` +
           (it.findingsModel ? `<span>模型 ${esc(it.findingsModel)}</span>` : '') +
           (it.createdBy && it.createdBy !== 'local' ? `<span>归档人 ${esc(it.createdBy)}</span>` : '') +
         `</div>` +
-        `<div class="rep-acts"><button class="mini primary" data-rep-open="${it.id}">查看</button>` +
-          `<button class="mini danger" data-rep-del="${it.id}">删除</button></div>` +
+        `<div class="rep-acts"><button class="mini primary" data-rep-open="${esc(it.id)}">查看</button>` +
+          `<button class="mini danger" data-rep-del="${esc(it.id)}">删除</button></div>` +
       '</div>';
     }).join('');
     el.querySelectorAll('button[data-rep-open]').forEach(btn => {
@@ -12816,7 +13575,6 @@
       syncFndGoEnabled();
       refreshFndEstimate();
     }
-    syncPresetBadge();
     syncActionAvailability();
     refreshFoldLabels();
   }
@@ -14051,6 +14809,7 @@
     const o = opts || {};
     if (!$('jrRail') || !$('jrDrawer')) return;
     if (!jr.open) {
+      if (!['reading', 'generating'].includes(ratingDrawer.status)) ratingDrawer.status = 'unchecked';
       const saved = jrApplyPos();
       jr.open = true;
       $('jrRail').classList.add('open');
@@ -14067,6 +14826,7 @@
 
   function jrClose(reason) {
     if (!jr.open) return;
+    ratingDrawer.showWhenReady = false;   // 用户收起后，旧请求仍可完成，结果只更新入口。
     const body = $('jrBody');
     if (body) jr.scrollTop = body.scrollTop;
     jr.open = false;
@@ -14482,12 +15242,21 @@
   }
 
   // ---------- 入口可用性（走既有 syncActionAvailability：viewer 不可点） ----------
+  function syncJourneyTitle() {
+    const route = 'POST /api/journey/generate';
+    const title = roleAllows(route) ? journeyDefaultTitle : roleDenyTitle(route);
+    $('btnJourney').title = settingsCache && !usableTools().length
+      ? title + '\n未配置模型/agent，将按本地规则生成（无逐处说明/知识点质量受限）' : title;
+  }
+
   function jrSyncAvailability() {
     const hasKey = !!state.key;
+    syncRatingButton();
     // v2.25：MR 评审也能生成走读旅程了 —— /api/journey/generate 新增 mr 分支：
     // 服务端把该 MR 的源码拉到本地检出再走原有旅程流程，key 仍用这份 MR 产物的 key。
     // 之前三个入口统一 !state.mr 是「服务端没有 mr 分支、点了必吃 400」的临时禁用，现已不成立。
     setActionAvail('btnJourney', hasKey, 'POST /api/journey/generate');
+    syncJourneyTitle();
     setActionAvail('jrMissing', hasKey, 'POST /api/journey/generate');
     setActionAvail('jrRegen', hasKey, 'POST /api/journey/generate');
     const emptyGen = $('jrEmptyGen');
@@ -14699,7 +15468,7 @@
       if (e.key === 'Enter') {
         const ae = document.activeElement;
         const inDrawer = !!(ae && ae.closest && ae.closest('#jrDrawer'));
-        if (!inDrawer) return;           // 焦点不在抽屉里就不抢回车（别干扰 diff 区）
+        if (!inDrawer || ae.closest('.jr-head-acts')) return; // 工具条按钮保留原生回车操作
         if (!jr.cur) return;
         e.preventDefault();
         jrGo(jr.cur);

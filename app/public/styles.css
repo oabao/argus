@@ -158,7 +158,7 @@ header .hdr-divider { width: 1px; height: 18px; background: rgba(255, 255, 255, 
 /* 工具区（小号 ghost） */
 header .hdr-tools, header .hdr-account { display: flex; align-items: center; gap: 6px; }
 
-@media (min-width: 981px) and (max-width: 1100px) {
+@media (min-width: 981px) and (max-width: 1200px) {
   /* 精确账（1024 实测）：内容 998 + 节间距 48 + 左右内边距 40 = 1086 > 1024。
      所以这一档压的是「隐形开销」而不是继续缩文字：
        · 内边距 16→8（左右各省 8）
@@ -169,10 +169,9 @@ header .hdr-tools, header .hdr-account { display: flex; align-items: center; gap
   header .sub, header .ver-badge { display: none; }
   header .hdr-divider { display: none; }
   header .hdr-nav, header .hdr-tools, header .hdr-account { gap: 3px; }
-  /* 导航 6 项 × 左右各 7px = 84px 内边距，收到 5px 再省 24px（1038 → 1014，进入 1024 以内）。
-     字号不动：13px 是这套顶栏的可读下限，再小就不该叫「压内边距」了。 */
-  header .nav-btn { white-space: nowrap; padding: 6px 5px; }
-  header .tool-btn { white-space: nowrap; padding: 4px 6px; }
+  header .hdr-nav { min-width: 0; overflow-x: auto; }
+  header .nav-btn { flex: none; white-space: nowrap; padding: 6px 4px; }
+  header .hdr-tools .tool-btn, header .hdr-account .tool-btn { white-space: nowrap; padding: 4px 5px; }
 }
 
 header .tool-btn {
@@ -1173,6 +1172,42 @@ body.split-dragging * { cursor: col-resize !important; }
 .rep-verdict.ok { background: var(--ok-soft); color: var(--ok-text); }
 .rep-sub { color: var(--muted); font-size: 12px; margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
 .rep-acts { margin-top: 6px; display: flex; gap: 8px; }
+
+/* 评级卡与该快照使用的只读标准 */
+.modal.rating-modal { width: min(1000px, calc(100vw - 24px)); overflow-wrap: anywhere; }
+.rating-modal h4 { margin: 18px 0 8px; font-size: 15px; }
+.rating-modal h5 { margin: 12px 0 4px; font-size: 13px; }
+.rating-modal p, .rating-modal ul { margin: 6px 0; }
+.rating-modal ul { padding-left: 20px; }
+.rating-tools { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.rating-tools label { max-width: 100%; margin: 0; }
+.rating-panel { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; }
+.rating-panel h4:first-child { margin-top: 0; }
+.rating-summary, .rating-standard-version { border-left: 4px solid var(--primary); }
+.rating-grade { font-size: 26px; line-height: 1.4; }
+.rating-summary[data-grade="A"] .rating-grade { color: var(--ok-text); }
+.rating-summary[data-grade="C"] .rating-grade { color: var(--sev-blocker-text); }
+.rating-summary[data-grade=""] { border-left-color: var(--faint); }
+.rating-summary dl { display: flex; flex-wrap: wrap; gap: 8px 32px; margin: 8px 0; }
+.rating-summary dt { color: var(--muted); font-size: 12px; }
+.rating-summary dd { margin: 0; font-weight: 600; }
+.rating-tag { display: inline-block; background: var(--primary-soft); color: var(--primary-dark); border-radius: 4px; padding: 1px 6px; font-size: 12px; }
+.rating-dimension { margin: 6px 0; }
+.rating-dimension summary { cursor: pointer; }
+.rating-dimension summary .hint { margin-left: 8px; }
+.rating-basis { color: var(--muted); }
+.rating-scroll { overflow-x: auto; }
+.rating-scroll table { width: 100%; border-collapse: collapse; }
+.rating-scroll th, .rating-scroll td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); padding: 6px 8px; }
+.rating-scroll th { color: var(--muted); background: var(--bg); white-space: nowrap; }
+.rating-scroll td, .rating-location { white-space: pre-line; }
+.rating-issues { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+.rating-issues li + li { border-top: 1px solid var(--border); padding-top: 6px; }
+#ratingMessage { white-space: pre-wrap; font-family: inherit; }
+@media (max-width: 680px) {
+  .rating-issues { grid-template-columns: 1fr; }
+  .rating-modal .rating-scroll table { min-width: 540px; }
+}
 
 /* GitLab */
 /* ===== v2.23：多 GitLab 实例面板 ===== */
@@ -2623,3 +2658,14 @@ body.readonly-guest #cfgSection,
 body.readonly-guest .hdr-tools { display: none !important; }
 /* 只读时把「看着能改但其实是空操作」的按钮明确置灰（而不是靠藏，藏了反而让人找） */
 body.readonly-guest #reviewBar button[disabled] { opacity: .5; cursor: not-allowed; }
+
+#ratingProfilesPanel { margin-block: 1rem; }
+#ratingProfilesManager [hidden] { display: none; }
+#ratingProfilesManager label:not([hidden]), .rating-confirm label { display: block; margin-block: .45rem; }
+#ratingProfilesManager input:not([type=checkbox]), #ratingProfilesManager textarea,
+#ratingProfilesManager select { max-width: 100%; box-sizing: border-box; }
+#ratingProfilesManager textarea, #ratingProfilesManager input:not([type=checkbox]):not([type=number]) { width: 100%; }
+#ratingProfilesManager fieldset { min-width: 0; margin-block: .5rem; }
+.rating-clause, .rating-confirm { padding: .5rem; margin-block: .4rem; border-left: 2px solid var(--border); }
+#ratingProfilesManager [data-audit] td:last-child { max-width: 28rem; overflow-wrap: anywhere; white-space: pre-wrap; }
+.rating-confirm textarea { width: 100%; box-sizing: border-box; }

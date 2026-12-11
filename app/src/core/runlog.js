@@ -63,6 +63,7 @@ function createRunLog(deps) {
     const push = (v) => { const s = String(v == null ? '' : v).trim(); if (s.length >= 6) out.add(s); };
     const s = settings();
     push(s.apiKey); push(s.agentToken); push(s.token);
+    push(s.ratingMail?.pass); push(deps?.ratingMail?.pass); push(process.env.ARGUS_SMTP_PASS);
     for (const k of ['reviewModels', 'reviewAgents']) {
       for (const it of (Array.isArray(s[k]) ? s[k] : [])) {
         if (it && typeof it === 'object') { push(it.apiKey); push(it.token); push(it.key); }
@@ -81,7 +82,7 @@ function createRunLog(deps) {
       .replace(/sk-[A-Za-z0-9_\-]{6,}/g, 'sk-***')
       .replace(/(Bearer\s+)[A-Za-z0-9._-]{6,}/gi, '$1***')
       .replace(/((?:authorization|proxy-authorization|cookie|set-cookie)\s*[:=]\s*)[^\r\n]*/gi, '$1***')
-      .replace(/\b((?:[\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|access[_-]?key)[\w-]*)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;&}]+)/gi, '$1***')
+      .replace(/\b((?:[\w-]*(?:token|secret|password|passwd|argus_smtp_pass|api[_-]?key|authorization|credential|private[_-]?key|access[_-]?key)[\w-]*)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;&}]+)/gi, '$1***')
       .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1***@');
   }
   function clip(v, max) {

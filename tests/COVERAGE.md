@@ -801,3 +801,38 @@ GL-P1-05 至 GL-P1-11 的用例分别登记在 `coverage.json`。服务端用例
 | Q6 | 自动复核只使用本轮新发现 | `app/test/findings_fail_test.js` |
 | Q7 | 知识库分支和开关控制提示、索引与落盘 | `app/test/findings_fail_test.js` |
 | Q8 | 完整覆盖、分类保留及人工顺序恢复 | `app/test/journey_test.js` |
+
+### 代码走读评级 P0（M3）
+
+| 编号 | 核验内容 | 本机用例 |
+| --- | --- | --- |
+| RATING-M3 | 两核心维度 4×4、逐级条款、G01–G10、正式问题与候选、独立设计文档、可信度及零分母、输入指纹、五份历史、角色与产物可见性、并发写入、Markdown / HTML 和脱敏邮件预览 | `tests/checks/c68-rating.js` |
+
+专项用例已编写，待本机执行。`tests/run-all.js` 的 checks 组自动发现该文件。
+
+### 代码走读评级 P0（M4 前端）
+
+| 编号 | 浏览器核验内容 | 本机用例 |
+| --- | --- | --- |
+| RATING-M4 | viewer 只读标准与查看权限、developer 生成与重试、major 封顶的条款和证据、不可评级时保留风险、历史快照与标准版本、邮件预览和复制、报告中心归档 HTML 顶部评级章节 | `app/test/ui_rating.js`、`tests/ui/u5-controls.js` |
+
+用例已编写，待本机执行。`tests/run-all.js` 的 UI 组自动发现该文件。
+
+### 代码走读评级 P1-A
+
+| 标识 | 验收范围 | 用例 |
+| --- | --- | --- |
+| RATING-P1A | 草稿校验、不可变发布、项目及实例绑定与回退、失效绑定拒绝生成、旧快照、领域证据缺口、G01/G05、评论确认的权限、证据去重和撤销审计 | `tests/checks/c68-rating.js` |
+| RATING-P1A 界面 | 管理员编辑、预览、发布、绑定与审计；查看者切版与绑定来源、快照锁定和领域卡；评论确认、原文报错与撤销 | `app/test/ui_rating.js` |
+| RATING-P1A 接线 | 八个独立精确路由与角色映射，沿用设置、标准页和评论区遮罩 | `tests/checks/c6-wiring.js`、`tests/ui/u5-controls.js` |
+
+本轮用例仅编写，待本机执行。模板编辑、版本选择和线程操作的动态控件由上述浏览器用例实际操作。
+
+### 代码走读评级 P1-B
+
+| ID | 范围 | 用例 |
+| --- | --- | --- |
+| RATING-P1B-MAIL | SMTP 命令、TLS 证书、认证、超时、历史快照正文、部分拒收、重复重试、未知回执、权限与脱敏 | `tests/checks/c69-rating-mail.js`、`app/test/ui_rating.js`、`tests/ui/u5-controls.js` |
+| RATING-P1B-CAL | 18 个标注案例，逐维、总体、闸门、可信度、版本；已知取高变异自检 | `tests/checks/c70-rating-calibration.js` |
+
+以上用例已编写，执行结果待本机验证。六项完整变异仅供手动试点，见 [案例与运行说明](rating-calibration/README.md)。

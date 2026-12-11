@@ -7,6 +7,21 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { createHash } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
+
+const ratingCollections = new Set(['ratingProfiles','ratingDrafts','ratingBindings','ratingAudit']);
+
+function checkRatingRevision(current, expected) {
+  if (!isDeepStrictEqual(current ?? null, expected ?? null)) {
+    throw Object.assign(new Error('评级配置已被其他请求更新，请刷新后重试'), { status: 409 });
+  }
+}
+
+// 同一快照的尝试号只可占用一次。并发请求重新读取审计后才能再决定目标。
+function mailAttemptConflict() {
+  throw Object.assign(new Error('评级邮件已在其他请求中处理，请刷新发送记录'), { status: 409 });
+}
 
 class JsonFileRepo {
   constructor(dataDir) { this.setRoot(dataDir); }
@@ -17,9 +32,34 @@ class JsonFileRepo {
     fs.mkdirSync(this.root, { recursive: true });
   }
   fileOf(collection, id) {
+    // projectKey 可含冒号、斜杠和中文，不可用下划线替换后作为绑定主键。
+    if (collection === 'ratingBindings') return path.join(this.root, collection + '.' +
+      createHash('sha256').update(String(id)).digest('hex') + '.json');
     const safeId = String(id).replace(/[^a-zA-Z0-9_-]/g, '_');
     const safeCol = String(collection).replace(/[^a-zA-Z0-9_-]/g, '_');
     return path.join(this.root, safeCol + '.' + safeId + '.json');
+  }
+  // JSON 适配器的同步写入在本地服务内串行。先持久化重做记录，读接口投影已提交的记录，下次写入前补齐两份文件。
+  recoverRatingChange() {
+    const pending = this.get('ratingTransaction', 'pending', { strict: true });
+    if (!pending) return;
+    const { collection, key, after, audit } = pending;
+    if (after) this.put(collection, after);
+    else this.delete(collection, key);
+    this.put('ratingAudit', audit);
+    this.delete('ratingTransaction', 'pending');
+  }
+  ratingChange(collection, id, expected, after, audit) {
+    this.recoverRatingChange();
+    checkRatingRevision(this.get(collection, id, { strict: true }), expected);
+    this.put('ratingTransaction', { id: 'pending', collection, key: id, after, audit });
+    this.recoverRatingChange();
+  }
+  reserveRatingMail(row) {
+    // JSON 为单实例适配器，检查和原子写之间不让出事件循环。
+    if (this.list('ratingMailLog', { strict: true }).some(r =>
+      r.key === row.key && r.ratingId === row.ratingId && r.attempt === row.attempt)) mailAttemptConflict();
+    this.put('ratingMailLog', row);
   }
   put(collection, obj) {
     if (!obj || !obj.id) throw new Error('metadata 对象缺少 id');
@@ -30,9 +70,17 @@ class JsonFileRepo {
     return obj;
   }
   get(collection, id, { strict = false } = {}) {
+    if (ratingCollections.has(collection)) {
+      const pending = this.get('ratingTransaction', 'pending', { strict: true });
+      if (pending?.collection === collection && pending.key === id) return pending.after;
+      if (collection === 'ratingAudit' && pending?.audit.id === id) return pending.audit;
+    }
     try { return JSON.parse(fs.readFileSync(this.fileOf(collection, id), 'utf8')); }
     catch (e) {
-      if (strict && e.code !== 'ENOENT') throw new Error('元数据读取失败，请检查存储后重试');
+      if (strict && e.code !== 'ENOENT') {
+        if (e instanceof SyntaxError && ratingCollections.has(collection)) throw Object.assign(new Error('评级元数据格式无效'), { status: 409 });
+        throw new Error('元数据读取失败，请检查存储后重试');
+      }
       /* silent-ok: 记录不存在，或调用者要求兼容旧版的容错读取。 */
       return null;
     }
@@ -42,15 +90,24 @@ class JsonFileRepo {
     if (fs.existsSync(p)) fs.unlinkSync(p);
   }
   list(collection, { strict = false } = {}) {
+    const pending = ratingCollections.has(collection) && this.get('ratingTransaction', 'pending', { strict: true });
     const prefix = String(collection).replace(/[^a-zA-Z0-9_-]/g, '_') + '.';
     const out = [];
     if (!strict && !fs.existsSync(this.root)) return out;
     for (const f of fs.readdirSync(this.root)) {
       if (!f.startsWith(prefix) || !f.endsWith('.json')) continue;
       try { out.push(JSON.parse(fs.readFileSync(path.join(this.root, f), 'utf8'))); } catch (e) {
-        if (strict) throw new Error('元数据列表读取失败，请检查存储后重试');
+        if (strict) {
+          if (e instanceof SyntaxError && ratingCollections.has(collection)) throw Object.assign(new Error('评级元数据格式无效'), { status: 409 });
+          throw new Error('元数据列表读取失败，请检查存储后重试');
+        }
         /* silent-ok: 容错列表允许跳过无法读取的记录。 */
       }
+    }
+    if (pending && (pending.collection === collection || collection === 'ratingAudit')) {
+      const row = collection === 'ratingAudit' ? pending.audit : pending.after;
+      const id = row?.id || pending.key;
+      return [...out.filter(r => r.id !== id), ...(row ? [row] : [])];
     }
     return out;
   }
@@ -70,20 +127,49 @@ class SqliteRepo {
     this.delStmt = this.db.prepare('DELETE FROM crv_meta WHERE collection = ? AND id = ?');
     this.listStmt = this.db.prepare('SELECT data FROM crv_meta WHERE collection = ?');
   }
+  ratingChange(collection, id, expected, after, audit) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      checkRatingRevision(this.get(collection, id, { strict: true }), expected);
+      if (after) this.put(collection, after);
+      else this.delete(collection, id);
+      this.put('ratingAudit', audit);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  reserveRatingMail(row) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const found = this.db.prepare(`SELECT 1 FROM crv_meta WHERE collection='ratingMailLog'
+        AND json_extract(data,'$.key')=? AND json_extract(data,'$.ratingId')=? AND json_extract(data,'$.attempt')=?`)
+        .get(row.key, row.ratingId, row.attempt);
+      if (found) mailAttemptConflict();
+      this.put('ratingMailLog', row);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
   put(collection, obj) {
     if (!obj || !obj.id) throw new Error('metadata 对象缺少 id');
     this.putStmt.run(String(collection), String(obj.id), JSON.stringify(obj));
     return obj;
   }
-  get(collection, id) {
+  get(collection, id, { strict = false } = {}) {
     const row = this.getStmt.get(String(collection), String(id));
-    try { return row ? JSON.parse(row.data) : null; } catch (e) { return null; }
+    try { return row ? JSON.parse(row.data) : null; }
+    catch (e) {
+      if (strict) throw Object.assign(e, ratingCollections.has(collection) ? { status: 409 } : {});
+      /* silent-ok: 兼容旧调用方，非严格读取遇到坏行返回 null。 */
+      return null;
+    }
   }
   delete(collection, id) { this.delStmt.run(String(collection), String(id)); }
-  list(collection) {
+  list(collection, { strict = false } = {}) {
     const out = [];
     for (const row of this.listStmt.all(String(collection))) {
-      try { out.push(JSON.parse(row.data)); } catch (e) { /* 跳过坏行 */ }
+      try { out.push(JSON.parse(row.data)); } catch (e) {
+        if (strict) throw Object.assign(e, ratingCollections.has(collection) ? { status: 409 } : {});
+        /* silent-ok: 非严格列表保留旧版跳过坏行的契约。 */
+      }
     }
     return out;
   }
@@ -106,6 +192,37 @@ class PostgresRepo {
     this.ready = this.pool.query(
       'CREATE TABLE IF NOT EXISTS crv_meta (collection TEXT NOT NULL, id TEXT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (collection, id))'
     ).catch(e => { throw new Error('Postgres 连接失败：' + e.message); });
+  }
+  async ratingChange(collection, id, expected, after, audit) {
+    await this.ready;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // 包括目标行尚不存在的并发首次发布。
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [collection, id]);
+      const old = await client.query('SELECT data FROM crv_meta WHERE collection=$1 AND id=$2', [collection,id]);
+      checkRatingRevision(old.rows[0]?.data, expected);
+      if (after) await client.query('INSERT INTO crv_meta VALUES ($1,$2,$3::jsonb) ON CONFLICT (collection,id) DO UPDATE SET data=excluded.data',
+        [collection,id,JSON.stringify(after)]);
+      else await client.query('DELETE FROM crv_meta WHERE collection=$1 AND id=$2', [collection,id]);
+      await client.query('INSERT INTO crv_meta VALUES ($1,$2,$3::jsonb)', ['ratingAudit',audit.id,JSON.stringify(audit)]);
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; }
+    finally { client.release(); }
+  }
+  async reserveRatingMail(row) {
+    await this.ready;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [row.key, row.ratingId]);
+      const found = await client.query(`SELECT 1 FROM crv_meta WHERE collection='ratingMailLog'
+        AND data->>'key'=$1 AND data->>'ratingId'=$2 AND data->>'attempt'=$3`, [row.key, row.ratingId, String(row.attempt)]);
+      if (found.rowCount) mailAttemptConflict();
+      await client.query('INSERT INTO crv_meta VALUES ($1,$2,$3::jsonb)', ['ratingMailLog', row.id, JSON.stringify(row)]);
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK'); throw e; }
+    finally { client.release(); }
   }
   async put(collection, obj) {
     if (!obj || !obj.id) throw new Error('metadata 对象缺少 id');

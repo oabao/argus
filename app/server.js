@@ -94,7 +94,7 @@ const kb = createKb(artifacts);
 const { createRunLog } = require('./src/core/runlog');
 const { createAdoptionPreview } = require('./src/gitlab/ownership');
 const { sensitivePath, apiLogEntry } = require('./src/core/logprivacy');
-const runlog = createRunLog({ dataDir: DATA_DIR, llm });
+const runlog = createRunLog({ dataDir: DATA_DIR, llm, ratingMail: config.rating?.mail });
 require('./src/engine/llm').setRunLog(runlog);   // 模型调用也进运行日志（llm 模块级注入点）
 // v2.20（T06）：全局并发闸门（第 3 层，唯一硬边界）。
 // 为什么需要：queue.concurrency（任务级，默认 2）× settings.concurrency（任务内 model 3 / agent 2）

@@ -19,6 +19,13 @@ function atLeast(userRole, minRole) { return rank(userRole) >= rank(minRole); }
 // 各 API 的最低角色（权限矩阵，M1 验收口径）
 // 缺省 = viewer（登录即可读）。个人模式（auth 关闭）时调用方直接放行。
 const ROUTE_PERMS = {
+  'GET /api/rating/profiles': 'viewer', 'GET /api/rating/audit': 'admin',
+  'POST /api/rating/profiles/draft': 'admin', 'POST /api/rating/profiles/publish': 'admin',
+  'POST /api/rating/profiles/bind': 'admin', 'POST /api/rating/profiles/unbind': 'admin',
+  'POST /api/comments/confirm': 'reviewer', 'POST /api/comments/unconfirm': 'reviewer',
+  'GET /api/rating': 'viewer', 'GET /api/rating/standard': 'viewer',
+  'POST /api/rating/generate': 'developer', 'POST /api/rating/mail/preview': 'developer',
+  'POST /api/rating/mail/send': 'developer', 'POST /api/rating/mail/retry': 'developer', 'GET /api/rating/mail/log': 'developer',
   // 读：全部 viewer
   // 提问/解读/划词：developer
   // v2.4：工作目录（浏览只读；建目录/拉仓库属于写操作 → developer）

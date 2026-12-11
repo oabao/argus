@@ -5154,6 +5154,71 @@
         "app/test/journey_test.js"
       ],
       "note": "已编写回归用例，待本机执行。"
+    },
+    {
+      "id": "RATING-M3",
+      "area": "代码走读评级",
+      "title": "九条款、两维取低、十闸门、证据完整性、归档、只读标准、权限、报告及脱敏邮件预览",
+      "type": "准确性与兼容",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c68-rating.js"
+      ],
+      "note": "已编写；待本机执行。checks 组自动发现。"
+    },
+    {
+      "id": "RATING-M4",
+      "area": "代码走读评级",
+      "title": "评级标准、抽屉生成与查看、快照评级卡、邮件预览与归档报告入口",
+      "type": "功能",
+      "priority": "P0",
+      "status": "covered",
+      "cases": [
+        "app/test/ui_rating.js",
+        "tests/ui/u5-controls.js"
+      ],
+      "note": "隔离 MR 产物与 viewer/developer 会话。覆盖条款与证据、major 封顶、不可评级、历史切换、邮件复制、归档章节及错误重试。已编写，待本机执行。"
+    },
+    {
+      "id": "RATING-P1A",
+      "area": "代码走读评级",
+      "title": "多模板不可变发布、项目与实例绑定、独立领域条款、评论确认撤销和审计",
+      "type": "功能与兼容",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c68-rating.js",
+        "app/test/ui_rating.js",
+        "tests/checks/c6-wiring.js"
+      ],
+      "note": "已编写，待本机执行。覆盖无效模板、失效绑定、旧快照、G01/G05、真实角色与评论证据去重。"
+    },
+    {
+      "id": "RATING-P1B-MAIL",
+      "area": "代码走读评级",
+      "title": "冻结邮件投递、设置与权限、部分失败和幂等重试",
+      "type": "安全与功能",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c69-rating-mail.js",
+        "app/test/ui_rating.js",
+        "tests/ui/u5-controls.js"
+      ],
+      "note": "已编写，待本机执行。涵盖隐式 TLS、STARTTLS、认证与证书、回执未知、历史版本、审计与运行日志脱敏。"
+    },
+    {
+      "id": "RATING-P1B-CAL",
+      "area": "代码走读评级",
+      "title": "人工标注校准与已知变异自检",
+      "type": "准确性",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/checks/c70-rating-calibration.js"
+      ],
+      "note": "18 个案例和单个已知变异自检已编写。完整六变异试点单独手动运行，结果待验证。"
     }
   ]
 }

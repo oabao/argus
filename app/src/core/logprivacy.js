@@ -1,12 +1,17 @@
 'use strict';
 
 const { isValidInstanceId } = require('../gitlab/identity');
-const sensitiveKey = key => key === 'confirmation' || /token|secret|password|passwd|apikey|authorization|credential|privatekey|accesskey|cookie/i.test(String(key).replace(/[-_\s]/g, ''));
+function sensitiveKey(key) {
+  const name = String(key).replace(/[-_\s]/g, '').toLowerCase();
+  return ['pass','argussmtppass','ratingmail','confirmation'].includes(name) ||
+    /token|secret|password|passwd|apikey|authorization|credential|privatekey|accesskey|cookie/.test(name);
+}
 const sensitivePaths = new Set([
   '/api/gitlab/instances/save', '/api/gitlab/instances/reveal-secret', '/api/gitlab/instances/regenerate-secret',
   '/api/gitlab/instances/test', '/api/gitlab/instances/test-git',
   '/api/auth/login', '/api/auth/logout', '/api/auth/register', '/api/auth/config', '/api/auth/me',
   '/api/users/list', '/api/users/create', '/api/users/update', '/api/users/delete', '/api/users/password',
+  '/api/rating/mail/preview', '/api/rating/mail/send', '/api/rating/mail/retry', '/api/rating/mail/log',
   '/api/settings', '/api/llm/test', '/api/agent/status'
 ]);
 const sensitivePath = pathname => sensitivePaths.has(pathname) || /^\/api\/.*(?:credential|password|secret|token)/i.test(pathname);

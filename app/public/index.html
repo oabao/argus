@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>智鉴 Argus · AI 代码评审平台</title>
 <!-- v2.7.0：uiPatch 内联兜底已全部迁入 styles.css 末尾「uiPatch 迁移」分节，本块删除（类名不变） -->
-<link rel="stylesheet" href="/styles.css?v=2.35.1">
+<link rel="stylesheet" href="/styles.css?v=2.36.0">
 </head>
 <body>
 <header>
@@ -19,6 +19,7 @@
     <button id="btnFindingsPanel" class="nav-btn nav-accent" title="发现清单：AI 按严重度排序的结构化问题，可采纳 / 驳回（人守门）">发现清单<span id="findingsBadge" class="cnt-chip"></span></button>
     <button id="btnComments" class="nav-btn" title="评论区：按改动处聚合的评论线程，可回复、@ 提及、解决（resolve）；采纳的 AI 发现也会落成线程">评论区<span id="commentCount" class="cnt-chip"></span></button>
     <button id="btnReports" class="nav-btn" title="报告中心：已归档的评审报告（查看/删除）">报告中心</button>
+    <button id="btnRatingStandard" class="nav-btn" type="button" title="查看已发布的代码走读评级标准" disabled>评级标准</button>
     <button id="btnHistory" class="nav-btn" title="任务记录：正在跑 / 排队中的任务，以及已完成的走读。点一条已完成的即可恢复当时的仓库、分支与说明">任务记录</button>
     <button id="btnBench" class="nav-btn hidden" title="评测台（测试模式 · 仅所有者）：同一比对用多种模式全量生成，AI 评委逐处打分，产出可归档的对比报告">评测台</button>
     <button id="btnDocs" class="nav-btn" title="使用文档：产品说明、全局流程与各功能用法（新窗口打开，不丢当前比对现场）">📖 文档</button>
@@ -213,6 +214,7 @@
             <button id="jrOpenFull" class="mini" type="button" title="在独立页面查看完整总览：改动思路、主链路、模块地图">完整总览</button>
             <button id="jrMissing" class="mini" type="button" title="补齐顺序、模块、知识点和节点导语，保留人工顺序">仅生成缺失部分</button>
             <button id="jrRegen" class="mini" type="button" title="重新生成走读旅程（已有人工顺序时会先问是否覆盖）">重新生成</button>
+            <button id="btnRating" class="mini" type="button" title="请先加载比对" disabled>生成评级</button>
             <button id="jrClose" class="mini" type="button" title="收起抽屉（Esc）">收起</button>
           </span>
         </div>
@@ -348,7 +350,7 @@
     </span>
     <!-- v2.15.31：说明版本（默认最新；切历史版本为只读）+ 编辑。只在有说明时显示 -->
     <span id="cardVerBox" class="card-ver hidden">
-      <select id="cardNoteVer" title="说明版本：默认最新；选历史版本为只读查看"></select>
+      <select id="cardNoteVer" title="说明版本：默认最新；选历史版本为只读查看"><option value="">暂无说明版本</option></select>
       <button id="cardNoteEdit" class="card-x" title="编辑这份说明（保存为新版本，历史保留）" aria-label="编辑说明">✎</button>
     </span>
     <!-- v2.15.24：放大（左代码 / 右对话）。420px 里塞不下长回答与多轮追问，放大后追问记录不再被 200px 截断 -->
@@ -593,6 +595,24 @@
     </div>
     <div id="setPresetList" class="tools-list"></div>
     <p class="hint pool-foot">组合没有「连接」可测 —— 它的状态就是<b>引用的工具还在不在</b>（服务端已在 <code>preset.issues</code> 里算好）。<b>「仲裁去重」与「复用会话」都是组合自己的属性</b>，用哪个工具终审也在组合里选。</p>
+
+    <section id="ratingMailSettings" class="agent-sec hidden">
+      <h4 class="sec-title">邮件发送（评级）</h4>
+      <div class="form">
+        <label for="smtpEnabled">启用发送</label><input id="smtpEnabled" type="checkbox">
+        <label for="smtpHost">SMTP 主机</label><input id="smtpHost" placeholder="smtp.example.com">
+        <label for="smtpPort">端口</label><input id="smtpPort" type="number" min="1" max="65535" placeholder="587">
+        <label for="smtpSecure">隐式 TLS</label><input id="smtpSecure" type="checkbox">
+        <label for="smtpUser">认证账号</label><input id="smtpUser" autocomplete="off" placeholder="匿名中继可留空">
+        <label for="smtpPass">认证密码</label><input id="smtpPass" type="password" autocomplete="new-password" placeholder="留空保留原密码">
+        <label for="smtpFrom">发件人</label><input id="smtpFrom" placeholder="Argus &lt;argus@example.com&gt;">
+      </div>
+      <p class="hint">465 通常使用隐式 TLS，587 会尝试 STARTTLS。认证需要加密连接。密码也可由 ARGUS_SMTP_PASS 提供。</p>
+    </section>
+    <details id="ratingProfilesPanel" class="hidden">
+      <summary class="sec-title">评级模板</summary>
+      <div id="ratingProfilesManager"></div>
+    </details>
 
     <!-- ============ ③ 高级（一般不用动） ============ -->
     <h4 class="sec-title"><span class="no">③</span>高级 <span class="tag">一般不用动</span></h4>
@@ -1247,6 +1267,41 @@
   </div>
 </div>
 
+<div id="ratingMask" class="mask hidden">
+  <div class="modal rating-modal">
+    <h3>代码走读评级</h3>
+    <div class="rating-tools">
+      <label>评级快照 <select id="ratingHistory" disabled title="请先生成评级"><option value="">暂无评级</option></select></label>
+      <button id="ratingVersion" class="ghost" type="button">评级标准</button>
+      <button id="ratingPreview" type="button" disabled title="请先生成评级">邮件预览</button>
+    </div>
+    <p id="ratingSnapshotNote" class="rating-tag hidden"></p>
+    <div id="ratingBody"></div>
+  </div>
+</div>
+<div id="ratingMail" class="mask hidden">
+  <div class="modal rating-modal">
+    <h3>邮件预览</h3>
+    <b>主题</b><p id="ratingSubject"></p>
+    <b>正文</b><pre id="ratingMessage"></pre>
+    <label for="ratingTo">收件人（逗号或换行分隔，最多 20 个）</label>
+    <textarea id="ratingTo" rows="2" placeholder="qa@example.com"></textarea>
+    <div class="rating-tools">
+      <button id="ratingSend" class="primary" type="button" disabled title="请先打开邮件预览">发送</button>
+      <button id="ratingRetry" type="button" disabled title="暂无可重试的失败项">重试失败项</button>
+    </div>
+    <p id="ratingMailResult" role="status"></p>
+    <h4>发送记录</h4><div id="ratingMailLog"></div>
+    <button id="ratingCopy" class="mini" type="button" disabled title="请先打开评级的邮件预览">复制主题与正文</button>
+  </div>
+</div>
+<div id="ratingStandardMask" class="mask hidden">
+  <div class="modal rating-modal">
+    <h3>代码走读评级标准</h3>
+    <div id="ratingStandardBody"></div>
+  </div>
+</div>
+
 <!-- v2.8.1：评测台（owner 专属运营设施 · 比较器：不做生成，只比已有报告） -->
 <div id="benchMask" class="mask hidden">
   <div class="modal wide">
@@ -1348,7 +1403,7 @@
     <!-- v2.15.31：这条发现的版本（默认最新；历史只读）+ 编辑 -->
     <div id="fdVerBar" class="fd-verbar hidden">
       <span class="lab">版本</span>
-      <select id="fdVerSel" title="这条发现的版本：默认最新，选历史版本为只读"></select>
+      <select id="fdVerSel" title="这条发现的版本：默认最新，选历史版本为只读"><option value="">暂无发现版本</option></select>
       <button id="fdEditBtn" class="mini" title="编辑标题/说明/依据（保存为新版本）">✎ 编辑</button>
       <button id="fdRestoreBtn" class="mini hidden" title="把这一版复制成新版本">恢复此版本</button>
       <span id="fdVerHint" class="hint"></span>
@@ -1374,8 +1429,9 @@
 </div>
 
 <!-- b=fe2：本波改动的缓存破坏参数（版本号仍取 VERSION，避免与 /api/version 误判不一致） -->
-<script src="/preview.js?v=2.35.1"></script>
+<script src="/preview.js?v=2.36.0"></script>
 <script src="/retry-scope.js"></script>
-<script src="/app.js?v=2.35.1"></script>
+<script src="/rating-standard-url.js"></script>
+<script src="/app.js?v=2.36.0"></script>
 </body>
 </html>

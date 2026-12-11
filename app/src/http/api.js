@@ -12,11 +12,11 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { runGit, validateRepo, isLogicalRepoId, listBranches, detectDefaultBranch, isSafeRef, fileLines, lsRemote } = require('../core/git');
-const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo, relocateOrphans } = require('../core/diffparse');
+const { parseUnifiedDiff, decorateHunks, liteFile, staleInfo, relocateOrphans, fingerprintOf, hunkIdsOf } = require('../core/diffparse');
 const { normalizeHeader } = require('../core/anchor');
 const { asBool, rank, atLeast, routePerm } = require('../core/auth');
 const {
-  ensureStoreShape, findingsSummary, commentsSummary, threadComments,
+  ensureStoreShape, reviewForRatingAccess, findingsSummary, commentsSummary, threadComments,
   validateComment, validateFindings, validateFinding
 } = require('../core/contract');
 const { estimateFromFiles, PRICE } = require('../engine/cost');
@@ -35,6 +35,13 @@ const gitAuthLib = require('../gitlab/gitAuth');
 const { createIntentPreparer } = require('../engine/intent');
 const { createKbSource } = require('../engine/kbsource');   // v2.15.0：知识库的 git 来源
 const { buildMarkdown, buildReportMd, buildReportHtml } = require('../report/report');
+const { STANDARD } = require('../rating/ratingPolicy');
+const { generateRating, appendRating } = require('../rating/ratingEngine');
+const { createProfiles, profileHash } = require('../rating/ratingProfiles');
+const { cachedMrDiff, changeConfirmation } = require('../rating/ratingEvidence');
+const ratingMail = require('../rating/ratingMail');
+const { mailConfig } = require('../rating/smtp');
+const { mailPreview } = require('../report/ratingReport');
 const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = require('../core/site');
 const worktree = require('../core/worktree');
 // v2.17：工具选择（模型/agent 的 id、指纹与重复校验）与「多生成器择优」的成本口径
@@ -497,6 +504,7 @@ async function reuseOfReview(store, presets, kind, presetId) {
 }
 
 function createApi(deps) {
+  const profiles = createProfiles(deps.meta, deps.now);
   // v2.34.3：全部 353 处 json(res, …) 与 return { …, json, … } 统一委托到顶层的 safeJson
   // （响应已发出时不二次写响应）。只加这一行接线，调用点一个都不用改。
   const json = safeJson;
@@ -698,6 +706,39 @@ function createApi(deps) {
       return { ok: true };
     }
     return { ok: false, code: 404, error: '不支持的版本操作：' + action };
+  }
+
+  // MR 以已授权的产物为边界，离线核对最后导入的 diff。磁盘仓库沿用代码目录白名单。
+  function ratingVisible(store, me, req) {
+    if (req._guest || (auth?.enabled && !me?.username)) return false;
+    if (store.mr) return true;
+    return !!store.repo && repoWhitelisted(store.repo, req, me);
+  }
+
+  function reviewForReader(raw, me, req) {
+    const store = ensureStoreShape(raw);
+    return reviewForRatingAccess(store, ratingVisible(store, me, req));
+  }
+
+  function currentRatingDiff(store) {
+    if (store.mr) return cachedMrDiff(store);
+    const { repo, base, target } = store;
+    if (!repo || !isSafeRef(repo, base) || !isSafeRef(repo, target)) {
+      throw Object.assign(new Error('无法核对当前比对修订，请刷新 diff'), { status: 409 });
+    }
+    const baseSha = revResolve(repo, base), headSha = revResolve(repo, target);
+    if (!baseSha || !headSha) throw Object.assign(new Error('无法核对当前提交'), { status: 409 });
+    try {
+      const ids = hunkIdsOf(diffFilesCached(repo, baseSha, headSha));
+      const diffBaseSha = runGit(repo, ['merge-base', baseSha, headSha]).trim();
+      return { headSha, baseSha, diffBaseSha, diffFingerprint: fingerprintOf(ids) };
+    } catch (cause) {
+      throw Object.assign(new Error('无法核对当前 diff，请刷新比对', { cause }), { status: 409 });
+    }
+  }
+
+  function mrDiffSnapshot(files, mr) {
+    return { headSha: mr.lastCommit || null, diffBaseSha: mr.diffBaseSha || null, diffFingerprint: fingerprintOf(hunkIdsOf(files)) };
   }
 
   // ---- 关于产物：所有读写都经 ArtifactStore（个人模式 = 本地 JSON，格式兼容 v1） ----
@@ -984,11 +1025,11 @@ function createApi(deps) {
     if (rReal && cReal) return rReal === cReal || rReal.startsWith(cReal + path.sep);
     return r === c || r.startsWith(c + path.sep);
   };
-  const repoWhitelisted = (repo, req) => {
+  const repoWhitelisted = (repo, req, user) => {
     if (!(auth && auth.enabled)) return true;                       // 个人模式：行为完全不变
     const sec = (config && config.security) || {};
     if (asBool(sec.allowOutsideCodeDir, false)) return true;        // 显式放宽
-    const u = currentUser(req);
+    const u = user || currentUser(req);
     if (rank(u && u.role) >= rank('developer')) return true;        // developer 及以上不受限
     const siteCfg = (site && site.get && site.get()) || null;
     const codeDir = (siteCfg && siteCfg.codeDir) ||
@@ -1395,6 +1436,9 @@ function createApi(deps) {
     // ================= 设置（+ 统一工具池 reviewModels / reviewAgents） =================
     if (req.method === 'GET' && pathname === '/api/settings') {
       const s = llm.loadSettings();
+      if (!req._guest && (!auth?.enabled || atLeast(me?.role, 'admin'))) {
+        s.ratingMail = ratingMail.publicSettings(config?.rating?.mail, s.ratingMail);
+      } else delete s.ratingMail;
       const poolModels = Array.isArray(s.reviewModels) ? s.reviewModels : [];
       const poolAgents = Array.isArray(s.reviewAgents) ? s.reviewAgents : [];
 
@@ -1463,7 +1507,7 @@ function createApi(deps) {
       // 「我填了 10，实际最多 3」这件事，否则用户会以为是设置没生效。
       s.concurrency = Object.assign(llmEngine.clampConcurrency(s.concurrency),
         { intra: llmEngine.clampIntra((s.concurrency || {}).intra) });
-      return json(res, 200, s);
+      return json(res, 200, s, { 'Cache-Control': 'no-store' });
     }
     if (req.method === 'POST' && pathname === '/api/settings') {
       const cur = llm.loadSettings();
@@ -1471,6 +1515,11 @@ function createApi(deps) {
       const next = Object.assign({}, cur, body);
       // v2.19：poolModels / poolAgents 是 GET 的**只读整池视图**，不是可提交字段。
       // 不清掉的话，客户端顺手把它们回传就会在 settings.json 里长出一份永远不更新的死数据。
+      if (body.ratingMail !== undefined) {
+        if (req._guest || (auth?.enabled && !atLeast(me?.role, 'admin'))) return json(res, 403, { error: '邮件设置需要管理员权限' });
+        try { next.ratingMail = ratingMail.updateSettings(config?.rating?.mail, cur.ratingMail, body.ratingMail); }
+        catch (e) { return json(res, 400, { error: e.message }); }
+      }
       delete next.poolModels;
       delete next.poolAgents;
 
@@ -1895,8 +1944,9 @@ function createApi(deps) {
 
     // ================= 在线评论（M2a） =================
     if (req.method === 'GET' && pathname === '/api/comments') {
-      const store = await loadStore(q.get('key'));
-      if (!store) return json(res, 404, { error: '产物不存在' });
+      const raw = await loadStore(q.get('key'));
+      if (!raw) return json(res, 404, { error: '产物不存在' });
+      const store = reviewForReader(raw, me, req);
       return json(res, 200, {
         comments: store.comments || {},
         threads: Object.fromEntries(Object.entries(store.comments || {})
@@ -1919,6 +1969,21 @@ function createApi(deps) {
       store.comments[hunkId] = [...(store.comments[hunkId] || []), c];
       await saveStore(key, store);
       return json(res, 200, { ok: true, comment: c, summary: commentsSummary(store) });
+    }
+    async function updateCommentConfirmation(remove) {
+      return withRatingKey(key => withReviewLock(key, async () => {
+        const raw = await loadVisibleRatingStore(key);
+        const result = changeConfirmation(raw, body, me.username || 'local', new Date(deps.now?.() ?? Date.now()).toISOString(),
+          remove ? null : currentRatingDiff(raw), remove);
+        if (result.changed) await artifacts.saveReview(key, raw, { ratingParent: raw });
+        return json(res, 200, { ok: true, comment: result.item });
+      }));
+    }
+    if (req.method === 'POST' && pathname === '/api/comments/confirm') {
+      return updateCommentConfirmation(false);
+    }
+    if (req.method === 'POST' && pathname === '/api/comments/unconfirm') {
+      return updateCommentConfirmation(true);
     }
     if (req.method === 'POST' && pathname === '/api/comments/act') {
       const { key, hunkId, commentId, action } = body;
@@ -2025,6 +2090,7 @@ function createApi(deps) {
           }
         }
         store.mr = mr;
+        store.diffSnapshot = mrDiffSnapshot(files, mr);
         store.historyStartedAt = new Date().toISOString();
         const fsum = findingsSummary(store);
         store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: Object.keys(store.hunks || {}).length, at: new Date().toISOString() };
@@ -2084,6 +2150,7 @@ function createApi(deps) {
         }
       }
       store.mr = Object.assign({}, store.mr, mr);
+      if (!cached) store.diffSnapshot = mrDiffSnapshot(files, mr);
       const stale = staleInfo(store, files);
       // v2.15.5：与 /api/diff 同口径 —— 这份评审正在跑任务时，不判「代码有更新」、也不整份写回
       const runningMr = await activeJobOf(body.key, store);
@@ -2875,6 +2942,7 @@ function createApi(deps) {
           stale = staleInfo(store, filesKept);
         }
         store.stats = { files: files.length, hunks: files.reduce((s, f) => s + f.hunks.length, 0), covered: stale.covered, at: new Date().toISOString() };
+        store.diffSnapshot = mrDiffSnapshot(files, mr);
         if (reloc.moved.length) store.stats.relocated = reloc.moved.length;
         // contexts 按当前 diff 重建（认领迁移已在上一步做完，这里只放「本轮真存在」的锚点）
         store.contexts = {};
@@ -4601,7 +4669,7 @@ function createApi(deps) {
       const store = await loadStore(q.get('key'));
       if (!store) return json(res, 404, { error: '产物不存在' });
       // v2.15.31：读取路径也做版本归一化（老产物折成 v1），否则前端拿不到 versions/cur
-      return json(res, 200, ensureStoreShape(store));
+      return json(res, 200, reviewForReader(store, me, req));
     }
     // v2.15.3：生成过程中的增量可见。
     // 说明是**逐文件落盘**的（explainer.mergeSave），任务跑到一半服务端已经有部分产物了，
@@ -4784,25 +4852,162 @@ function createApi(deps) {
       res.end(html);
       return;
     }
+    async function withRatingPermission(action) {
+      if (req._guest || (auth?.enabled && (!me.username || !atLeast(me.role, routePerm(req.method, pathname))))) {
+        return json(res, 403, { error: '没有该评级操作的权限' });
+      }
+      try { return await action(); }
+      catch (e) { return json(res, [400,403,404,409].includes(e.status) ? e.status : 500, { error: e.message }); }
+    }
+
+    function withRatingKey(action) {
+      return withRatingPermission(async () => {
+        const key = req.method === 'GET' ? q.get('key') : body?.key;
+        if (typeof key !== 'string' || !/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: 'key 不合法' });
+        return action(key);
+      });
+    }
+
+    async function loadVisibleRatingStore(key) {
+      const raw = await loadStore(key);
+      if (!raw) throw Object.assign(new Error('产物不存在'), { status: 404 });
+      if (!ratingVisible(raw, me, req)) throw Object.assign(new Error('没有权限读取该产物'), { status: 403 });
+      return raw;
+    }
+
+    async function loadRatingSnapshot(key) {
+      const store = ensureStoreShape(await loadVisibleRatingStore(key));
+      const id = req.method === 'GET' ? q.get('ratingId') : body.ratingId;
+      const rating = id ? store.ratingHistory.find(r => r.ratingId === id) : store.rating;
+      if (id && !rating) throw Object.assign(new Error('评级快照不存在'), { status: 404 });
+      return { store, rating };
+    }
+
+    if (req.method === 'GET' && pathname === '/api/rating') {
+      return withRatingKey(async key => {
+        const { store, rating } = await loadRatingSnapshot(key);
+        const history = store.ratingHistory.map(({ ratingId, generatedAt, status, overall, profileVersion }) =>
+          ({ ratingId, generatedAt, status, overall, profileVersion }));
+        return json(res, 200, { rating, history, standard: rating?.profileSnapshot || (await profiles.resolve(store)).profile });
+      });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/rating/standard') {
+      return withRatingPermission(async () => {
+        const key = q.get('key');
+        if (key !== null && !/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: 'key 不合法' });
+        const store = key ? await loadVisibleRatingStore(key) : null;
+        const explicit = q.has('profileId') || q.has('version');
+        const binding = !explicit || key ? await profiles.resolve(store) : null;
+        const standard = explicit ? await profiles.readVersion(q.get('profileId') || STANDARD.id, q.get('version')) : binding.profile;
+        if (!standard) return json(res, 404, { error: '标准版本不存在' });
+        return json(res, 200, { standard, ...(binding && { bindingSource: binding.bindingSource, projectKey: binding.projectKey,
+          effective: { profileId: binding.profile.profileId || binding.profile.id, version: binding.profile.version } }) });
+      });
+    }
+    if (req.method === 'GET' && pathname === '/api/rating/profiles') {
+      return withRatingPermission(async () => json(res, 200, await profiles.catalog(!auth?.enabled || atLeast(me.role, 'admin'))));
+    }
+    function editProfile(action) {
+      return withRatingPermission(() => withReviewLock('ratingProfiles', async () =>
+        json(res, 200, await action(me.username || 'local'))));
+    }
+    if (req.method === 'POST' && pathname === '/api/rating/profiles/draft') {
+      return editProfile(async actor => {
+        const draft = await profiles.save(body, actor);
+        return { draft, draftHash: profileHash(draft) };
+      });
+    }
+    if (req.method === 'POST' && pathname === '/api/rating/profiles/publish') {
+      return editProfile(async actor => ({ profile: await profiles.publish(body, actor) }));
+    }
+    if (req.method === 'POST' && pathname === '/api/rating/profiles/bind') {
+      return editProfile(async actor => ({ binding: await profiles.bind(body, actor) }));
+    }
+    if (req.method === 'POST' && pathname === '/api/rating/profiles/unbind') {
+      return editProfile(async actor => ({ binding: await profiles.bind(body, actor, true) }));
+    }
+    if (req.method === 'GET' && pathname === '/api/rating/audit') {
+      return withRatingPermission(async () => json(res, 200, { audit: await profiles.audit() }));
+    }
+
+    if (req.method === 'POST' && pathname === '/api/rating/generate') {
+      return withRatingKey(key => withReviewLock(key, async () => {
+        const raw = await loadVisibleRatingStore(key);
+        if (!queue?.listByKey) return json(res, 409, { error: '无法确认当前任务状态' });
+        const { rows } = await listReviewJobs(key, raw, true);
+        if (rows.some(j => ['generate', 'findings', 'criticfix'].includes(j.type))) {
+          return json(res, 409, { error: '说明或检查任务正在进行，请在任务结束后生成评级' });
+        }
+        // 队列查询和计算期间若有产物更新，saveReview 按读时的文件修订 / ETag 拒绝写入。
+        const current = currentRatingDiff(raw);
+        const store = ensureStoreShape(raw);
+        const resolved = await profiles.resolve(store);
+        const rating = generateRating({ store, ...resolved, now: deps.now?.() ?? Date.now(), opts: { current } });
+        await artifacts.saveReview(key, appendRating(store, rating), { ratingParent: raw });
+        return json(res, 200, { ratingId: rating.ratingId, rating });
+      }));
+    }
+
+    if (req.method === 'POST' && pathname === '/api/rating/mail/preview') {
+      return withRatingKey(async key => {
+        const { rating } = await loadRatingSnapshot(key);
+        return rating ? json(res, 200, mailPreview(rating, key)) : json(res, 404, { error: '尚未生成评级' });
+      });
+    }
+
+    function sendRatingMail(retry) {
+      return withRatingKey(key => withReviewLock('mail:' + key, async () => {
+        if (retry && !body.ratingId) return json(res, 400, { error: '重试需要评级快照 ID' });
+        const { rating } = await loadRatingSnapshot(key);
+        if (!rating) return json(res, 404, { error: '尚未生成评级' });
+        try {
+          const result = await ratingMail.deliver({ meta: deps.meta, key, rating, retry, to: body.to,
+            actor: me?.username || 'local', config: mailConfig(config?.rating?.mail, llm?.loadSettings?.()?.ratingMail) });
+          return json(res, 200, result);
+        } catch (e) {
+          if (e.status === 502) return json(res, 502, { ...e.delivery, error: e.message, stage: e.stage });
+          if ([400,404,409].includes(e.status)) throw e;
+          throw new Error('评级邮件审计存储不可用，请核对发送记录');
+        }
+      }));
+    }
+    if (req.method === 'POST' && pathname === '/api/rating/mail/send') {
+      return sendRatingMail(false);
+    }
+    if (req.method === 'POST' && pathname === '/api/rating/mail/retry') {
+      return sendRatingMail(true);
+    }
+    if (req.method === 'GET' && pathname === '/api/rating/mail/log') {
+      return withRatingKey(async key => {
+        if (!q.get('ratingId')) return json(res, 400, { error: '查询记录需要评级快照 ID' });
+        const { rating } = await loadRatingSnapshot(key);
+        return json(res, 200, { log: await ratingMail.mailLog(deps.meta, key, rating.ratingId) }, { 'Cache-Control': 'no-store' });
+      });
+    }
+
     if (req.method === 'GET' && pathname === '/api/export') {
       const store = await loadStore(q.get('key'));
       if (!store) return json(res, 404, { error: '产物不存在' });
-      if (!store.md && store.hunks && Object.keys(store.hunks).length) {
+      if (store.rating && !ratingVisible(store, me, req)) return json(res, 403, { error: '没有权限读取该评级报告' });
+      if (!store.rating && !store.md && store.hunks && Object.keys(store.hunks).length) {
         store.md = buildMarkdown(store.meta, store.hunks); // 兜底：有说明没 md 时现场重建
         await saveStore(q.get('key'), store);
       }
-      if (!store.md) return json(res, 404, { error: '无可导出的说明文件' });
+      const markdown = store.rating ? buildMarkdown(store) : store.md;
+      if (!markdown) return json(res, 404, { error: '无可导出的说明文件' });
       res.writeHead(200, {
         'Content-Type': 'text/markdown; charset=utf-8',
         'Content-Disposition': 'attachment; filename="AI_REVIEW.md"'
       });
-      return res.end(store.md);
+      return res.end(markdown);
     }
 
     // ================= v2：一键评审报告（HTML / MD）+ 报告中心（M5b） =================
     if (req.method === 'GET' && pathname === '/api/report') {
       const store = await loadStore(q.get('key'));
       if (!store) return json(res, 404, { error: '产物不存在' });
+      if (store.rating && !ratingVisible(store, me, req)) return json(res, 403, { error: '没有权限读取该评级报告' });
       const format = (q.get('format') || 'html').toLowerCase();
       const repoBase = path.basename(store.repo || 'repo');
       if (format === 'md' || format === 'markdown') {
@@ -4832,10 +5037,19 @@ function createApi(deps) {
       return json(res, 200, { ok: true, report: entry });
     }
     if (req.method === 'GET' && pathname === '/api/reports') {
-      return json(res, 200, { items: await archive.list() });
+      const items = (await archive.list()).filter(entry => !entry.ratingId || ratingVisible(entry, me, req));
+      return json(res, 200, { items });
     }
     if (req.method === 'GET' && pathname === '/api/report/file') {
-      const html = archive.readHtml(q.get('id'));
+      // 索引校验与 archive.readHtml 使用同一规范化 id。
+      const id = String(q.get('id') || '').replace(/[^a-f0-9]/g, '');
+      if (!id) return json(res, 404, { error: '报告不存在' });
+      const entry = await deps.meta?.get?.('reports', id);
+      if (entry?.ratingId && !ratingVisible(entry, me, req)) return json(res, 403, { error: '没有权限读取该评级报告' });
+      const html = archive.readHtml(id);
+      if (!entry && auth?.enabled && html?.includes('<section data-rating-id=')) {
+        return json(res, 403, { error: '缺少该评级报告的授权索引' });
+      }
       if (!html) return json(res, 404, { error: '报告不存在' });
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(html);
@@ -5255,7 +5469,7 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/external/review-version') {
       const r = await trigger.reviewVersion({ key: q.get('key'), version: q.get('version') });
       if (!r.ok) return json(res, r.code || 400, { error: r.error });
-      return json(res, 200, r.store);
+      return json(res, 200, reviewForReader(r.store, me, req));
     }
     if (req.method === 'POST' && pathname === '/api/external/estimate') {
       // v2.18：组合需要用户上下文（可见性），ctx 一起传下去；失败时 reason/missing 原样透出

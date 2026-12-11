@@ -116,6 +116,9 @@ const MASK_ENTRY = {
   commentsMask: { chain: ['btnComments'] },
   rulesMask: { chain: ['btnRules'] },
   reportsMask: { chain: ['btnReports'] },
+  ratingMask: { drawer: true, chain: ['btnRating'] },
+  ratingMail: { drawer: true, chain: ['btnRating', 'ratingPreview'] },
+  ratingStandardMask: { chain: ['btnRatingStandard'] },
   benchMask: { chain: ['btnBench'] },
   gitlabMask: { chain: ['btnGitlab'] },
   jrKnowMask: { sel: '#jrDrawer [data-jr-know]' },
@@ -485,7 +488,7 @@ async function observe(pg, sel, opts) {
     const docsHunk = order.find(id => fileOfHunk[id] === 'docs/GUIDE.md') || order[2];
     const store = {
       repo: repo.dir, base: 'main', target: 'feature',
-      hunks: {}, contexts: {}, threads: {}, md: '',
+      hunks: {}, contexts: {}, threads: {}, md: '# 改动说明\n\n将常量 1 改为 2。',
       meta: { model: 'u5-stub', generatedAt: new Date().toISOString(), intent: '' },
       journey: {
         v: 'stub', at: new Date().toISOString(), mode: 'model', model: 'u5-stub',
@@ -662,6 +665,11 @@ async function observe(pg, sel, opts) {
     // 1) 主页面上的按钮
     for (const c of byCtx.plain) {
       await resetUi(page);
+      if (c.id === 'btnCritic') {
+        if (await page.locator('#reviewBar.folded').count()) await page.click('#btnBarFold');
+        const critic = page.locator('#btnCritic');
+        await R.checkAsync('[A2] 有说明的评审可手动重新审稿', await critic.isVisible() && await critic.isEnabled());
+      }
       await clickButtonCase(page, c, '');
     }
 
@@ -706,6 +714,8 @@ async function observe(pg, sel, opts) {
     // ---------- B. 每个遮罩/弹窗（27 条 × 打开/背景/三种关闭） ----------
     for (const m of maskList) {
       await maskCase(page, m, byCtx.mask[m.id] || []);
+      // 站点引导的两个提交入口都会刷新页面。等同一份比对恢复，再巡检依赖它的控件。
+      if (m.id === 'siteMask') await page.locator('#reviewBar').waitFor();
     }
 
     // ---------- C. 每个输入控件（79 条） ----------
@@ -746,7 +756,7 @@ async function observe(pg, sel, opts) {
     }
     fs.writeFileSync(longStoreFile, JSON.stringify(longStore, null, 2), 'utf8');
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(1500);      // 等 restoreState 重新 loadDiff + refreshStore
+    await page.locator('#reviewBar').waitFor();   // loadDiff 读回当前评审的产物后才显示
     await maskCaseOpen(page, 'findingsMask', { chain: ['btnFindingsPanel'] });
     const longList = await page.evaluate(() => {
       const mask = document.getElementById('findingsMask');
@@ -949,6 +959,8 @@ async function observe(pg, sel, opts) {
     // ---------- UI-11：长 diff 主区内部滚动 + 工具条可点 + 页脚仍贴底 ----------
     await page.setViewportSize({ width: 768, height: 720 });
     await page.waitForTimeout(300);
+    await page.locator('#reviewBar').waitFor();
+    if (await page.locator('#reviewBar.folded').count()) await page.click('#btnBarFold');
     const scrollInfo = await page.evaluate(() => {
       const main = document.querySelector('main');
       main.scrollTop = main.scrollHeight;
@@ -1355,20 +1367,10 @@ async function loadDiff(pg, dir, expectFiles) {
 }
 
 async function ensureDrawer(pg) {
-  await pg.evaluate(() => {
-    const rail = document.getElementById('jrRail');
-    const d = document.getElementById('jrDrawer');
-    if (d.classList.contains('hidden')) {
-      const tab = document.getElementById('jrTab');
-      if (tab) tab.click();
-    }
-    if (document.getElementById('jrDrawer').classList.contains('hidden')) {
-      // jrTab 在无旅程时是 disabled：直接按「展开」语义揭开，只为了让抽屉里的按钮可点
-      if (rail) rail.classList.add('open');
-      if (d) d.classList.remove('hidden');
-    }
-  });
-  await pg.waitForTimeout(200);
+  // 从实际评审打开抽屉，收起按钮、Esc 和 DOM 共用同一份打开状态。
+  await pg.locator('#jrTab:enabled').waitFor({ state: 'attached' });
+  await pg.evaluate(() => window.ArgusJourney.open({ by: 'user' }));
+  await pg.locator('#jrDrawer').waitFor();
 }
 
 // 点开一个遮罩：先试真实入口（按钮链 / 选择器），失败返回 ''
@@ -1388,6 +1390,10 @@ async function visibleMaskIds(pg) {
 async function openMaskVia(pg, entry, maskId) {
   if (!entry) return '';
   try {
+    if (entry.drawer) {
+      await pg.evaluate(() => window.ArgusJourney.open());
+      await pg.locator('#' + entry.chain[0] + ':enabled').waitFor({ timeout: 5000 });
+    }
     if (entry.chain) {
       for (const id of entry.chain) {
         const before = (await visibleMaskIds(pg)).join(',');
@@ -1834,7 +1840,7 @@ async function inputCase(pg, inputList) {
     }
     if (f.type === 'number' || f.tag === 'select') continue;
     // 文本框：能输入且不会抛异常（抽 6 个有意义的，避免 79 个全填一遍拖慢）
-    if (['workspacePath', 'repoPath', 'gitUrl', 'fileFilter', 'kbName', 'genIntent'].indexOf(f.id) >= 0) {
+    if (['workspacePath', 'repoPath', 'gitUrl', 'fileFilter', 'kbName', 'genIntent', 'ratingTo'].indexOf(f.id) >= 0) {
       const e0 = errs.length;
       await pg.evaluate(({ id }) => {
         const el = document.getElementById(id);
@@ -1851,7 +1857,7 @@ async function inputCase(pg, inputList) {
 
   // 数字类越界：设置窗里的两个超时（模型 5~600 / agent 30~3600）
   await maskCaseOpen(pg, 'settingsMask', { chain: ['btnSettings'] });
-  for (const [id, lo, hi] of [['setLlmTimeout', 5, 600], ['setAgentTimeout', 30, 3600]]) {
+  for (const [id, lo, hi] of [['setLlmTimeout', 5, 600], ['setAgentTimeout', 30, 3600], ['smtpPort', 1, 65535]]) {
     const res = await pg.evaluate(({ id, lo, hi }) => {
       const el = document.getElementById(id);
       if (!el) return { found: false };

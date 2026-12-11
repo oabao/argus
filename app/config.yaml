@@ -121,3 +121,15 @@ agent:
 # 仅 HTTP/SSE 形态（stdio 列为后续可选项，本期不实现）。
 mcp:
   enabled: true
+
+# 评级邮件。带认证的连接必须使用 TLS；可用 ARGUS_SMTP_PASS 提供密码。
+rating:
+  mail:
+    enabled: false
+    host: smtp.example.com
+    port: 587
+    secure: false
+    user: ""
+    pass: ""
+    from: "Argus <argus@example.com>"
+    rejectUnauthorized: true

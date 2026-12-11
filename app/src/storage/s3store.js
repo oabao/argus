@@ -13,6 +13,7 @@
 //       secretKey: minioadmin
 //       prefix: ""                           # 可选对象前缀（多实例共用 bucket 时用）
 'use strict';
+const { preserveCommentConfirmations } = require('../core/contract');
 const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
@@ -45,7 +46,7 @@ class S3Client {
   }
 
   // SigV4 签名请求；key 形如 'reviews/abc.json'（不含 bucket）
-  async request(method, key, { body, query } = {}) {
+  async request(method, key, { body, query, condition = {} } = {}) {
     const bodyBuf = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
     const payloadHash = sha256Hex(bodyBuf || '');
     const now = new Date();
@@ -73,6 +74,7 @@ class S3Client {
         host: this.host, port: this.port || undefined, method,
         path: canonicalUri + (canonicalQuery ? '?' + canonicalQuery : ''),
         headers: {
+          ...condition,
           Host: this.host,
           Authorization: authorization,
           'x-amz-content-sha256': payloadHash,
@@ -85,8 +87,8 @@ class S3Client {
         res.on('end', () => {
           const buf = Buffer.concat(chunks);
           if (res.statusCode >= 300) {
-            reject(new Error(`S3 ${method} ${key} HTTP ${res.statusCode}：` + buf.toString('utf8').slice(0, 200)));
-          } else resolve({ status: res.statusCode, body: buf });
+            reject(Object.assign(new Error(`S3 ${method} ${key} HTTP ${res.statusCode}：` + buf.toString('utf8').slice(0, 200)), { upstreamStatus: res.statusCode }));
+          } else resolve({ status: res.statusCode, body: buf, etag: res.headers.etag });
         });
       });
       req.on('error', reject);
@@ -95,7 +97,7 @@ class S3Client {
     });
   }
 
-  async put(key, content) { return this.request('PUT', key, { body: content }); }
+  async put(key, content, condition) { return this.request('PUT', key, { body: content, condition }); }
   async get(key) { return this.request('GET', key); }
   async del(key) {
     try { return await this.request('DELETE', key); } catch (e) { /* 404 视为已删除 */ return { status: 404 }; }
@@ -119,6 +121,7 @@ class S3Client {
 
 class S3ArtifactStore {
   constructor(cfg, dataDir) {
+    this.reviewReads = new WeakMap();
     this.client = new S3Client(cfg || {});
     this.prefix = (cfg && cfg.prefix ? String(cfg.prefix).replace(/^\/+|\/+$/g, '') + '/' : '');
     this.dataDir = dataDir; // 兼容字段（kb hash 之外不再落盘）
@@ -135,13 +138,48 @@ class S3ArtifactStore {
   }
   async loadReview(key) {
     try {
-      const { body } = await this.client.get(this._k('reviews/' + key + '.json'));
-      return JSON.parse(body.toString('utf8'));
-    } catch (e) { return null; }
+      return await this.readReviewObject(key);
+    } catch (e) { /* silent-ok: loadReview 的历史契约以 null 表示无法读取 */ return null; }
   }
-  async saveReview(key, store) {
-    store.updatedAt = new Date().toISOString();
-    await this.client.put(this._k('reviews/' + key + '.json'), JSON.stringify(store, null, 2));
+  async readReviewObject(key) {
+    const { body, etag } = await this.client.get(this._k('reviews/' + key + '.json'));
+    const store = JSON.parse(body.toString('utf8'));
+    this.reviewReads.set(store, { etag, rated: !!store.rating });
+    return store;
+  }
+  async saveReview(key, store, { ratingParent } = {}) {
+    const objectKey = this._k('reviews/' + key + '.json');
+    const read = this.reviewReads.get(ratingParent || store);
+    let etag = !ratingParent && read?.rated ? null : read?.etag;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (!etag) {
+        if (ratingParent) throw Object.assign(new Error('无法确认评级输入的存储修订'), { status: 409 });
+        try {
+          const latest = await this.readReviewObject(key);
+          etag = this.reviewReads.get(latest).etag;
+          if (!etag) throw new Error('对象存储没有返回 ETag');
+          preserveCommentConfirmations(store, latest);
+          if (latest.rating) {
+            store.rating = latest.rating;
+            store.ratingHistory = latest.ratingHistory;
+          }
+        } catch (e) {
+          if (e.upstreamStatus !== 404) throw e;
+        }
+      }
+      store.updatedAt = new Date().toISOString();
+      try {
+        const saved = await this.client.put(objectKey, JSON.stringify(store, null, 2),
+          etag ? { 'If-Match': etag } : { 'If-None-Match': '*' });
+        this.reviewReads.set(store, { etag: saved.etag, rated: !!store.rating });
+        return;
+      } catch (e) {
+        if (![409, 412].includes(e.upstreamStatus)) throw e;
+        if (ratingParent) break;
+        etag = null;
+      }
+    }
+    throw Object.assign(new Error('产物已被其他请求更新，请重新读取'), { status: 409 });
   }
   async deleteReview(key) {
     await this.client.del(this._k('reviews/' + key + '.json'));

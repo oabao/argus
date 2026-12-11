@@ -3,6 +3,7 @@
 // v2.2-M6：S3/MinIO 实现（src/storage/s3store.js，零 npm 依赖 SigV4）——企业模式共享产物存储。
 // 契约：本地实现同步返回值，S3 实现返回 Promise；调用方统一 await（对同步值同样成立）。
 'use strict';
+const { preserveCommentConfirmations } = require('../core/contract');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -17,11 +18,16 @@ function contained(dir, p) {
   return r;
 }
 
+function fileRevision(stat) {
+  return stat && [stat.dev, stat.ino, stat.ctimeNs, stat.size].join(':');
+}
+
 class LocalFsArtifactStore {
   constructor(dataDir) { this.setRoot(dataDir); }
 
   // v2.5：站点工作目录热切换 —— 重算内部路径并确保目录存在（server.js 的 site.switchTo 调用）
   setRoot(dataDir) {
+    this.reviewReads = new WeakMap();
     this.dataDir = dataDir;
     this.reviewsDir = path.join(dataDir, 'reviews');
     this.kbDir = path.join(dataDir, 'kb');
@@ -63,14 +69,37 @@ class LocalFsArtifactStore {
     return crypto.createHash('sha256').update(`${repoStr}|${base}|${target}`, 'utf8').digest('hex').slice(0, 16);
   }
   loadReview(key) {
-    try { return JSON.parse(fs.readFileSync(contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json')), 'utf8')); }
-    catch (e) { return null; }
+    try {
+      const file = contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json'));
+      const fd = fs.openSync(file, 'r');
+      try {
+        const store = JSON.parse(fs.readFileSync(fd, 'utf8'));
+        this.reviewReads.set(store, { revision: fileRevision(fs.fstatSync(fd, { bigint: true })), rated: !!store.rating });
+        return store;
+      } finally { fs.closeSync(fd); }
+    } catch (e) { /* silent-ok: 与旧读取契约一致，不存在或损坏的产物返回 null */ return null; }
   }
-  saveReview(key, store) {
+  saveReview(key, store, { ratingParent } = {}) {
+    const file = contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json'));
+    const revision = fileRevision(fs.statSync(file, { bigint: true, throwIfNoEntry: false }));
+    const read = this.reviewReads.get(ratingParent || store);
+    if (ratingParent && (!read || revision !== read.revision)) {
+      throw Object.assign(new Error('产物在评级生成期间已变化'), { status: 409 });
+    }
+    if (!ratingParent && revision !== undefined && (revision !== read?.revision || read.rated)) {
+      // 旧的说明/评论请求可能在评级写入之前就已开始，保留后来追加的历史。
+      const latest = this.loadReview(key);
+      preserveCommentConfirmations(store, latest);
+      if (latest?.rating) {
+        store.rating = latest.rating;
+        store.ratingHistory = latest.ratingHistory;
+      }
+    }
     store.updatedAt = new Date().toISOString();
-    const tmp = contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json.tmp'));
+    const tmp = file + '.' + process.pid + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
-    fs.renameSync(tmp, contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json'))); // 原子写：tmp + rename
+    fs.renameSync(tmp, file);
+    this.reviewReads.set(store, { revision: fileRevision(fs.statSync(file, { bigint: true })), rated: !!store.rating });
   }
   deleteReview(key) {
     const p = contained(this.reviewsDir, path.join(this.reviewsDir, key + '.json'));

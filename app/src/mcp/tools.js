@@ -4,6 +4,8 @@
 // 这里的 run 只做「参数直传 + 触发服务调用 + 结果直出」，不做二次校验/估算/入队（那些只在 trigger.js 一份）。
 'use strict';
 
+const { reviewForRatingAccess } = require('../core/contract');
+
 const EXPLAIN_SCHEMA = {
   type: 'object',
   properties: {
@@ -175,7 +177,9 @@ function createTools(trigger) {
       },
       run: async (args, ctx) => {
         const r = await trigger.reviewVersion(args);
-        return r.ok ? r.store : { error: r.error };
+        if (!r.ok) return { error: r.error };
+        const allowed = r.store.mr || (ctx?.allowRepo && ctx.allowRepo(r.store.repo));
+        return reviewForRatingAccess(r.store, allowed);
       }
     }
   ];
