@@ -182,6 +182,20 @@ const LOGIN_LOCK_MSG = '尝试次数过多，请 10 分钟后再试';
 // 因为那种情况本来就该用不同域名（域名已经隔离了 cookie）。
 const LEGACY_COOKIE = 'crv_token';
 
+function newUser(username, password, displayName, role) {
+  const salt = crypto.randomBytes(12).toString('hex');
+  return {
+    id: crypto.randomBytes(6).toString('hex'), username,
+    displayName: String(displayName || '').slice(0, 40) || username, role,
+    salt, passHash: hashPassword(password, salt), createdAt: new Date().toISOString(), disabled: false
+  };
+}
+
+function newSession(userId) {
+  const token = crypto.randomBytes(24).toString('hex');
+  return { id: token, token, userId, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 7 * 864e5).toISOString() };
+}
+
 class Auth {
   constructor(dataDir, cfg, metaRepo, opts) {
     this.dataDir = dataDir;
@@ -201,6 +215,12 @@ class Auth {
     this.ownerCfg = authCfg.owner || null; // {username, password}（可选：脚本化预置所有者）
     // cookie 名：config 里显式配了就用配置（多实例部署可各配一个），否则用调用方给的（server.js 传端口）
     this.cookieName = String(authCfg.cookieName || (opts && opts.cookieName) || LEGACY_COOKIE);
+    if (cfg?.deployment?.mode === 'active-active') {
+      const { PgAuthStore } = require('./pgAuth');
+      this.shared = new PgAuthStore(metaRepo, cfg.deployment.siteId.trim());
+      this.ready = this.shared.initialize(this.usersFile, () => this._configuredOwner());
+      return;
+    }
     this.sessions = new Map(); // token -> {userId, createdAt, expiresAt}
     this.loginFails = new Map(); // 'ip|username' -> { count, until }（加固 10：登录限流，内存级）
     this._ensureUsers();
@@ -209,6 +229,7 @@ class Auth {
 
   // v2.5：站点工作目录热切换 —— 用户表/目录重算；会话从新 meta 目录合并装载（不清内存态）
   setRoot(dataDir) {
+    if (this.shared) return;
     this.dataDir = dataDir;
     this.usersFile = path.join(dataDir, 'users.json');
     fs.mkdirSync(this.dataDir, { recursive: true });
@@ -218,10 +239,12 @@ class Auth {
 
   // 用户表已有账号？
   hasUsers() {
+    if (this.shared) return this.ready.then(() => this.shared.hasUsers());
     return this._readUsers().length > 0;
   }
   // 尚未初始化（用户表为空）：前端据此引导「创建所有者账号」而不是「登录」
   needsSetup() {
+    if (this.shared) return this.hasUsers().then(has => !has);
     return !this.hasUsers();
   }
 
@@ -230,28 +253,25 @@ class Auth {
   get allowSignup() {
     if (this._signupExplicit === true) return true;
     if (this._signupExplicit === false) return false;
-    return !this.hasUsers();
+    return this.needsSetup();
   }
 
   // 仅当 config 显式给了 auth.owner 时预置所有者（脚本化部署）；
   // 否则保持空表 —— 首个注册者即 owner，不再自动预置 admin/argus-admin。
-  _ensureUsers() {
-    if (fs.existsSync(this.usersFile)) return;
+  _configuredOwner() {
     const username = this.ownerCfg ? String(this.ownerCfg.username || '').trim() : '';
     const password = this.ownerCfg ? String(this.ownerCfg.password || '') : '';
-    if (!username || !password) return; // 空表：等第一个人注册
-    const salt = crypto.randomBytes(12).toString('hex');
-    const users = [{
-      id: crypto.randomBytes(6).toString('hex'),
-      username, displayName: '所有者',
-      role: 'owner',
-      salt, passHash: hashPassword(password, salt),
-      createdAt: new Date().toISOString(), disabled: false
-    }];
+    return username && password ? newUser(username, password, '所有者', 'owner') : null;
+  }
+  _ensureUsers() {
+    if (fs.existsSync(this.usersFile)) return;
+    const owner = this._configuredOwner();
+    if (!owner) return;
+    const users = [owner];
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.writeFileSync(this.usersFile, JSON.stringify({ users }, null, 2), 'utf8');
     if (this.enabled) {
-      console.log(`[auth] 已按 config 预置所有者账号：${username}（请登录后立即修改密码）`);
+      console.log(`[auth] 已按 config 预置所有者账号：${owner.username}（请登录后立即修改密码）`);
     }
   }
 
@@ -305,24 +325,26 @@ class Auth {
 
   // 签发会话令牌（登录与注册共用：注册后自动登录）
   _issueSession(u) {
-    const token = crypto.randomBytes(24).toString('hex');
-    const s = { id: token, token, userId: u.id, createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 7 * 864e5).toISOString() };
-    this.sessions.set(token, s);
+    const s = newSession(u.id);
+    this.sessions.set(s.token, s);
     this._persistSession(s);
-    return { ok: true, token, user: this.sanitize(u) };
+    return { ok: true, token: s.token, user: this.sanitize(u) };
   }
 
   login(username, password, ip) {
     // v2.6.33（加固 10）：同一 IP+用户名 连续失败 5 次锁 10 分钟（内存级限流，防在线爆破口令）
     const failKey = String(ip || '') + '|' + String(username || '').trim();
+    const valid = u => !!(u && !u.disabled && hashPassword(String(password || ''), u.salt) === u.passHash);
+    if (this.shared) return this.ready.then(() => this.shared.login(String(username || '').trim(), failKey, valid, u => ({
+      session: newSession(u.id), user: this.sanitize(u)
+    })));
     const rec = this.loginFails.get(failKey);
     if (rec && rec.until) {
       if (rec.until > Date.now()) return { ok: false, error: LOGIN_LOCK_MSG };
       this.loginFails.delete(failKey);   // 锁已过期：重新计数
     }
     const u = this._readUsers().find(x => x.username === String(username || '').trim());
-    const credsOk = !!(u && !u.disabled && hashPassword(String(password || ''), u.salt) === u.passHash);
-    if (!credsOk) {
+    if (!valid(u)) {
       const count = ((rec && rec.count) || 0) + 1;
       if (count >= LOGIN_MAX_FAILS) {
         this.loginFails.set(failKey, { count, until: Date.now() + LOGIN_LOCK_MS });
@@ -343,28 +365,21 @@ class Auth {
     password = String(password || '');
     if (!USERNAME_RE.test(username)) return { ok: false, error: USERNAME_RULE_MSG };
     if (password.length < 6) return { ok: false, error: '密码至少 6 位' };
-    const users = this._readUsers();
-    if (users.some(u => u.username === username)) {
-      // code 供前端区分「撞名」与其它校验失败：撞名应引导去登录，而不是让用户反复试
-      return { ok: false, error: '用户名已存在', code: 'USERNAME_TAKEN' };
-    }
-    const bootstrapping = users.length === 0;           // 首个账号 = 所有者（不受邀请制限制）
-    if (!bootstrapping && !this.allowSignup) {
-      return { ok: false, error: '注册已关闭，请联系管理员创建账号' };
-    }
-    const role = bootstrapping ? 'owner' : 'developer';
-    const salt = crypto.randomBytes(12).toString('hex');
-    const u = {
-      id: crypto.randomBytes(6).toString('hex'), username,
-      displayName: String(displayName || '').slice(0, 40) || username, role,
-      salt, passHash: hashPassword(password, salt),
-      createdAt: new Date().toISOString(), disabled: false
-    };
-    this._writeUsers([...users, u]);
-    return this._issueSession(u); // 注册成功即自动登录
+    return this._editUsers(users => {
+      if (users.some(u => u.username === username)) {
+        // code 供前端区分「撞名」与其它校验失败。
+        return { ok: false, error: '用户名已存在', code: 'USERNAME_TAKEN' };
+      }
+      if (users.length && !this._signupExplicit) return { ok: false, error: '注册已关闭，请联系管理员创建账号' };
+      return newUser(username, password, displayName, users.length ? 'developer' : 'owner');
+    }, { signIn: true });
   }
 
-  logout(token) { if (token) this._dropSession(token); }
+  logout(token) {
+    if (!token) return;
+    if (this.shared) return this.ready.then(() => this.shared.logout(token));
+    this._dropSession(token);
+  }
 
   // 从请求头解析令牌（Cookie: <cookieName>=...，或 Authorization: Bearer ...）
   // 兼容：升级前写下的 crv_token 仍然认（只读），避免老用户被迫重新登录一次。
@@ -380,10 +395,11 @@ class Auth {
     return pick(this.cookieName) || (this.cookieName === LEGACY_COOKIE ? null : pick(LEGACY_COOKIE));
   }
 
-  userOf(req, options) {
+  resolveUser(req, options) {
     if (!this.enabled) return { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' };
     const token = this.tokenOf(req);
     if (!token) return null;
+    if (this.shared) return this.ready.then(() => this.shared.resolve(token)).then(u => u && this.sanitize(u));
     const s = this.sessions.get(token);
     if (!s || new Date(s.expiresAt) <= new Date()) { if (s && !options?.readOnly) this._dropSession(token); return null; }
     const u = this._readUsers().find(x => x.id === s.userId);
@@ -391,12 +407,36 @@ class Auth {
     return this.sanitize(u);
   }
 
+  userOf(req, options) { return this.resolveUser(req, options); }
+
   sanitize(u) {
     return { id: u.id, username: u.username, displayName: u.displayName || u.username, role: u.role, createdAt: u.createdAt };
   }
 
   // ---- 用户管理（admin/owner） ----
-  listUsers() { return this._readUsers().map(u => this.sanitize(u)); }
+  listUsers() {
+    if (this.shared) return this.ready.then(() => this.meta.list('users')).then(users => users.map(u => this.sanitize(u)));
+    return this._readUsers().map(u => this.sanitize(u));
+  }
+
+  // edit 在最新用户表上运行，返回待写用户或原有的业务错误。AA 把用户和会话变更一起提交。
+  _editUsers(edit, { remove = false, signIn = false, revoke = false } = {}) {
+    if (this.shared) return this.ready.then(() => this.shared.edit(users => {
+      const user = edit(users);
+      if (user.ok === false) return { result: user };
+      const session = signIn ? newSession(user.id) : null;
+      const result = remove ? { ok: true } : { ok: true, user: this.sanitize(user) };
+      if (session) result.token = session.token;
+      return { user, session, remove, revoke, result };
+    }));
+    const users = this._readUsers();
+    const user = edit(users);
+    if (user.ok === false) return user;
+    if (remove) this._writeUsers(users.filter(u => u.id !== user.id));
+    else this._writeUsers(users.includes(user) ? users : [...users, user]);
+    if (signIn) return this._issueSession(user);
+    return remove ? { ok: true } : { ok: true, user: this.sanitize(user) };
+  }
 
   _assertManager(actor, targetRole) {
     // admin 只能创建/修改 reviewer 及以下；owner 全权
@@ -417,21 +457,15 @@ class Auth {
     if (!ROLES.includes(role)) return { ok: false, error: '未知角色：' + role };
     const err = this._assertManager(actor, role);
     if (err) return { ok: false, error: err };
-    if (this._readUsers().some(u => u.username === username)) return { ok: false, error: '用户名已存在', code: 'USERNAME_TAKEN' };
-    const salt = crypto.randomBytes(12).toString('hex');
-    const u = {
-      id: crypto.randomBytes(6).toString('hex'), username,
-      displayName: String(displayName || '').slice(0, 40) || username, role,
-      salt, passHash: hashPassword(password, salt),
-      createdAt: new Date().toISOString(), disabled: false
-    };
-    this._writeUsers([...this._readUsers(), u]);
-    return { ok: true, user: this.sanitize(u) };
+    return this._editUsers(users => users.some(u => u.username === username)
+      ? { ok: false, error: '用户名已存在', code: 'USERNAME_TAKEN' } : newUser(username, password, displayName, role));
   }
 
   updateUser(actor, userId, patch) {
-    const users = this._readUsers();
-    const u = users.find(x => x.id === userId);
+    return this._editUsers(users => this._updateUser(actor, users.find(x => x.id === userId), patch),
+      { revoke: patch.password !== undefined || (!!patch.disabled && actor.id !== userId) });
+  }
+  _updateUser(actor, u, patch) {
     if (!u) return { ok: false, error: '用户不存在' };
     const targetRole = patch.role !== undefined ? String(patch.role).toLowerCase() : u.role;
     if (!ROLES.includes(targetRole)) return { ok: false, error: '未知角色：' + targetRole };
@@ -475,20 +509,19 @@ class Auth {
     if (patch.role !== undefined) u.role = targetRole;
     if (patch.displayName !== undefined) u.displayName = String(patch.displayName).slice(0, 40) || u.username;
     if (patch.disabled !== undefined && u.id !== actor.id) u.disabled = !!patch.disabled;
-    this._writeUsers(users);
-    return { ok: true, user: this.sanitize(u) };
+    return u;
   }
 
   deleteUser(actor, userId) {
-    const users = this._readUsers();
-    const u = users.find(x => x.id === userId);
+    return this._editUsers(users => this._deleteUser(actor, users.find(x => x.id === userId)), { remove: true, revoke: true });
+  }
+  _deleteUser(actor, u) {
     if (!u) return { ok: false, error: '用户不存在' };
     if (u.id === actor.id) return { ok: false, error: '不能删除自己' };
     if (rank(u.role) >= rank('owner')) return { ok: false, error: '不能删除所有者' };
     if (rank(actor.role) < rank('admin')) return { ok: false, error: '需要管理员或所有者权限' };
     if (rank(actor.role) < rank('owner') && rank(u.role) >= rank('admin')) return { ok: false, error: '删除管理员需要所有者权限' };
-    this._writeUsers(users.filter(x => x.id !== userId));
-    return { ok: true };
+    return u;
   }
 }
 

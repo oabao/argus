@@ -17,6 +17,7 @@ const KEY = 'ab'.repeat(8);
 const MR = { instanceId: 'gli_aaaaaaaa', projectId: '42', iid: '8' };
 const SITE = { mode: 'active-active', siteId: 'c71' };
 const QUEUE = { driver: 'pg', concurrency: 2,
+  redis: { url: 'redis://127.0.0.1:6379' }, // c71 只验证配置；队列执行仍只连接测试 PG。
   pg: { leaseMs: 2400, heartbeatMs: 240, pollMs: 50, progressFlushMs: 400, cancelGraceMs: 900 } };
 
 function latch() {
@@ -391,7 +392,7 @@ async function main() {
   const R = createRunner('c71 active-active PostgreSQL 队列');
   R.begin();
   const config = { deployment: SITE, storage: { metadata: 'postgres', artifacts: 's3' }, queue: QUEUE };
-  const env = { ARGUS_SECRET_KEY: 'deployment-supplied' };
+  const env = { ARGUS_SECRET_KEY: 'ab'.repeat(32) };
   assert.deepEqual(validateDeployment({}), { mode: 'standalone' });
   assert(createQueue({}, {}) instanceof InProcessQueue);
   assert.throws(() => createQueue({ driver: 'pg' }, {}), /active-active/);

@@ -29,6 +29,8 @@ async function initActiveActiveSchema(pool, siteId, metaDdl) {
     if (schema.version !== 1) throw new Error('不支持的 crv_queue_schema 版本 ' + schema.version + '（需要 1）');
     if (schema.site_id !== siteId) throw new Error('deployment.siteId 与此 PostgreSQL schema 已绑定的站点不一致');
     await client.query(metaDdl);
+    await client.query("CREATE UNIQUE INDEX IF NOT EXISTS crv_users_name ON crv_meta ((data->>'username')) WHERE collection='users'");
+    await client.query("CREATE INDEX IF NOT EXISTS crv_sessions_user ON crv_meta ((data->>'userId')) WHERE collection='sessions'");
     await client.query(`CREATE TABLE IF NOT EXISTS crv_jobs (
       id text PRIMARY KEY, type text NOT NULL, label text NOT NULL,
       status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','done','failed','canceled','abandoned')),

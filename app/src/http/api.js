@@ -42,7 +42,7 @@ const { cachedMrDiff, changeConfirmation } = require('../rating/ratingEvidence')
 const ratingMail = require('../rating/ratingMail');
 const { mailConfig } = require('../rating/smtp');
 const { mailPreview } = require('../report/ratingReport');
-const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData } = require('../core/site');
+const { defaultDataDir: siteDefaultDataDir, hasMigratable, migrateData, MIGRATE_ENTRIES } = require('../core/site');
 const worktree = require('../core/worktree');
 // v2.17：工具选择（模型/agent 的 id、指纹与重复校验）与「多生成器择优」的成本口径
 const engineTools = require('../engine/tools');
@@ -653,18 +653,19 @@ function createApi(deps) {
   // v2.20（T06）：全局并发闸门（server.js 注入 createGate 实例；未装配时返回 null）。
   // 只读它的 stats()，绝不对闸门做任何控制动作 —— 接口层不该有「放行/掐断」的权力。
   const gates = deps.gates || {};
-  function gateStats() {
-    const one = (g) => {
+  async function gateStats() {
+    const one = async (g) => {
       if (!g || typeof g.stats !== 'function') return null;
       try {
-        const s = g.stats() || {};
+        const s = await g.stats() || {};
         return {
           inflight: Number(s.inflight) || 0, max: Number(s.max) || 0,
           waiting: Number(s.waiting) || 0, peak: Number(s.peak) || 0
         };
       } catch (e) { return null; /* silent-ok: 闸门读不到数字不该让任何接口失败 */ }
     };
-    return { llm: one(gates.llm), agent: one(gates.agent) };
+    const [llm, agent] = await Promise.all([one(gates.llm), one(gates.agent)]);
+    return { llm, agent };
   }
   // v2.15.31：说明 / 发现的版本操作（core/versions.js 纯函数，接口层只做分派与落盘）
   const {
@@ -713,7 +714,7 @@ function createApi(deps) {
   function ratingVisible(store, me, req) {
     if (req._guest || (auth?.enabled && !me?.username)) return false;
     if (store.mr) return true;
-    return !!store.repo && repoWhitelisted(store.repo, req, me);
+    return !!store.repo && repoWhitelisted(store.repo, me);
   }
 
   function reviewForReader(raw, me, req) {
@@ -761,7 +762,8 @@ function createApi(deps) {
     }
   });
 
-  const publication = createPublisher({ meta: deps.meta, writeNote: mrNoteStore.upsert, writeDescription: syncMRDescription });
+  const publication = createPublisher({ meta: deps.meta, writeNote: mrNoteStore.upsert, writeDescription: syncMRDescription,
+    withLock: activeActive && ((id, action) => deps.meta.locks.run('publication', id, action)) });
   function publicationView(result) {
     return result && { publication: result.publication, comment: result.comment, desc: result.desc, digest: result.digest,
       ...(result.noteId ? { noteId: result.noteId } : {}),
@@ -799,9 +801,9 @@ function createApi(deps) {
     res.setHeader('Set-Cookie', `${name}=${token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax`);
   }
 
-  const currentUser = (req) => {
-    if (auth && auth.userOf) {
-      const u = auth.userOf(req, { readOnly: !!req._guest || req.method === 'GET' || req.url?.split('?')[0] === '/api/gitlab/open' });
+  const currentUser = async (req) => {
+    if (auth?.resolveUser || auth?.userOf) {
+      const u = await (auth.resolveUser || auth.userOf).call(auth, req, { readOnly: !!req._guest || req.method === 'GET' || req.url?.split('?')[0] === '/api/gitlab/open' });
       if (u) return u;
     }
     if (auth?.enabled) return { username: '', role: 'viewer' };
@@ -1026,12 +1028,11 @@ function createApi(deps) {
     if (rReal && cReal) return rReal === cReal || rReal.startsWith(cReal + path.sep);
     return r === c || r.startsWith(c + path.sep);
   };
-  const repoWhitelisted = (repo, req, user) => {
+  const repoWhitelisted = (repo, user) => {
     if (!(auth && auth.enabled)) return true;                       // 个人模式：行为完全不变
     const sec = (config && config.security) || {};
     if (asBool(sec.allowOutsideCodeDir, false)) return true;        // 显式放宽
-    const u = user || currentUser(req);
-    if (rank(u && u.role) >= rank('developer')) return true;        // developer 及以上不受限
+    if (rank(user?.role) >= rank('developer')) return true;        // developer 及以上不受限
     const siteCfg = (site && site.get && site.get()) || null;
     const codeDir = (siteCfg && siteCfg.codeDir) ||
       path.join(site && site.getDataDir ? site.getDataDir() : siteDefaultDataDir(), 'repos');
@@ -1164,6 +1165,7 @@ function createApi(deps) {
   // 不同 meta 适配器方法名不一（json/sqlite/pg 的 list / all / values），三种都试；
   // 读不到就当没有历史记录 —— 最坏退化成「完成时不编辑评论」，不能因此让评审失败。
   async function metaRepoList(col) {
+    if (activeActive) return deps.meta.list(col);
     if (!deps.meta) return [];
     try {
       if (typeof deps.meta.list === 'function') return await deps.meta.list(col);
@@ -1179,12 +1181,14 @@ function createApi(deps) {
   // 完成后再写 state:'done'；③ 执行失败删除占位，同一事件后续重发可重试。
   // 崩溃残留的 running 记录超过 30 分钟视为过期，允许新事件接管。
   const WEBHOOK_STALE_MS = 30 * 60 * 1000;
-  const webhookInFlight = new Set();
+  const pgClaims = require('../storage/pgClaims');
+  const webhookInFlight = activeActive ? null : new Set();
   // v2.22.2：占位记录带「这条事件是按什么规则跑的」。
   // 起因（实测踩到）：同一个 GitLab 项目上挂着两条指向本平台的 webhook（一条带参数、一条不带），
   // GitLab 会**两条都发**，先到的那条把事件占掉，后到的直接 deduplicated —— 带参数那条等于没用。
   // 现在带上 rich（参数是否更完整），后来者如果更完整且前一条还没真正落任务，就允许接管。
   async function webhookClaim(idem, opt) {
+    if (activeActive) return pgClaims.claim(deps.meta, 'webhookSeen', idem, opt);
     const o = opt || {};
     if (webhookInFlight.has(idem)) return { dup: true };
     // 进程内互斥：占坑必须在第一个 await 之前完成（否则两个并发请求都会通过哈希检查）
@@ -1213,7 +1217,7 @@ function createApi(deps) {
     }
     return { claimed: true };
   }
-  const webhookRelease = (idem) => { webhookInFlight.delete(idem); };
+  const webhookRelease = (idem) => { webhookInFlight?.delete(idem); };
 
   async function handleApi(req, res, pathname, body, user) {
     const q = new URL(req.url, 'http://x').searchParams;
@@ -1221,7 +1225,7 @@ function createApi(deps) {
       const detail = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
       if (detail) { pathname = '/api/job'; q.set('id', detail[1]); }
     }
-    const me = user || currentUser(req);
+    const me = user || await currentUser(req);
     if (req.method === 'POST' && (pathname.startsWith('/api/gitlab/') || pathname === '/api/webhook/gitlab/review-done')) {
       const required = routePerm(req.method, pathname);
       if (required !== 'viewer' && (req._guest || (auth?.enabled && !atLeast(me.role, required)))) {
@@ -1290,9 +1294,10 @@ function createApi(deps) {
       // 迁移：新目录为空、且旧 DATA_DIR 里已有内容 → 拷贝过去再切换（拷贝而非移动，绝不删旧目录）
       if (newDataDir !== curDataDir) {
         const st = dirState(newDataDir);
-        if ((st === 'missing' || st === 'empty') && hasMigratable(curDataDir)) {
+        const entries = activeActive ? MIGRATE_ENTRIES.filter(name => name !== 'users.json' && name !== 'meta') : MIGRATE_ENTRIES;
+        if ((st === 'missing' || st === 'empty') && hasMigratable(curDataDir, entries)) {
           ensureDir(newDataDir);
-          migrateData(curDataDir, newDataDir);
+          migrateData(curDataDir, newDataDir, entries);
         }
       }
       try {
@@ -1307,16 +1312,16 @@ function createApi(deps) {
 
     // ================= 认证与用户（M1 / v2.3 个人模式也登录） =================
     // 引导状态：enabled（是否要登录）+ needSetup（用户表为空 → 首个注册者成为所有者）+ allowSignup（是否开放自助注册）
-    const authFlags = () => {
+    const authFlags = async () => {
       const enabled = !!(auth && auth.enabled);
       return {
         enabled,
-        needSetup: enabled ? auth.needsSetup() : false,
-        allowSignup: enabled ? !!auth.allowSignup : false
+        needSetup: enabled ? await auth.needsSetup() : false,
+        allowSignup: enabled ? !!(await auth.allowSignup) : false
       };
     };
     if (req.method === 'GET' && pathname === '/api/auth/config') {
-      return json(res, 200, authFlags());
+      return json(res, 200, await authFlags());
     }
     // 版本自报：前端展示 + 排查「页面像是旧版/缺功能」（v2.6.10）
     if (req.method === 'GET' && pathname === '/api/version') {
@@ -1326,34 +1331,34 @@ function createApi(deps) {
         uptimeSec: Math.round(process.uptime()),
         // v2.20（T06）：全局并发闸门的实时数字。**只给数字**（不给 endpoint / key）。
         // peak = 历史最高在飞数，是唯一能回答「gate.llm 该设多大」的数据。
-        gate: gateStats()
+        gate: await gateStats()
       });
     }
     if (req.method === 'POST' && pathname === '/api/auth/login') {
       if (!(auth && auth.enabled)) return json(res, 200, { ok: true, user: { username: 'local', displayName: '本地模式', role: 'owner' }, enabled: false });
       // v2.6.33（加固 10）：带上客户端 IP —— auth 内做「同一 IP+用户名 连续失败 5 次锁 10 分钟」的限流
       const ip = (req.socket && req.socket.remoteAddress) || '';
-      const r = auth.login(body.username, body.password, ip);
+      const r = await auth.login(body.username, body.password, ip);
       if (!r.ok) return json(res, 401, { error: r.error });
       setSessionCookie(res, r.token);
       // v2.16.0：外部调用方拿 token 走 Authorization: Bearer（与 register 已有 token 字段对齐；前端只用 cookie，无影响）
-      return json(res, 200, { ok: true, token: r.token, user: r.user, ...authFlags() });
+      return json(res, 200, { ok: true, token: r.token, user: r.user, ...await authFlags() });
     }
     if (req.method === 'POST' && pathname === '/api/auth/register') {
       // 自助注册：空表 → owner；否则 developer（allowSignup: false 时明确拒绝，不静默成功）
       if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: '当前为免登录模式，无需注册' });
-      const r = auth.register({ username: body.username, password: body.password, displayName: body.displayName });
+      const r = await auth.register({ username: body.username, password: body.password, displayName: body.displayName });
       if (!r.ok) return json(res, 400, { ok: false, error: r.error, code: r.code || null });
       setSessionCookie(res, r.token);
-      return json(res, 200, { ok: true, token: r.token, user: r.user, ...authFlags() });
+      return json(res, 200, { ok: true, token: r.token, user: r.user, ...await authFlags() });
     }
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
-      if (auth && auth.enabled) auth.logout(auth.tokenOf(req));
+      if (auth && auth.enabled) await auth.logout(auth.tokenOf(req));
       res.setHeader('Set-Cookie', (auth && auth.cookieName ? auth.cookieName : 'crv_token') + '=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax');
       return json(res, 200, { ok: true });
     }
     if (req.method === 'GET' && pathname === '/api/auth/me') {
-      const flags = authFlags();
+      const flags = await authFlags();
       // 登录模式下未登录 = user:null（前端据此弹登录框）；免登录模式回传 local 用户
       const meUser = flags.enabled ? (me && me.username && me.username !== 'local' ? me : null) : me;
       return json(res, 200, { ...flags, user: meUser });
@@ -1361,7 +1366,7 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/users/list') {
       // 任何已登录用户（viewer 即可）都能拿成员列表：评论 @提及要用（sanitize 已剔除 salt/passHash）
       if (!(auth && auth.enabled)) return json(res, 200, { users: [], enabled: false });
-      return json(res, 200, { users: auth.listUsers(), enabled: true });
+      return json(res, 200, { users: await auth.listUsers(), enabled: true });
     }
     // v2.15.23：
     //  ① 免登录模式（auth.enabled:false）下用户管理写接口一律拒绝 —— 原来照样写盘，
@@ -1372,17 +1377,17 @@ function createApi(deps) {
     const AUTH_OFF_MSG = '当前为免登录模式（auth.enabled: false），用户管理不可用';
     if (req.method === 'POST' && pathname === '/api/users/create') {
       if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: AUTH_OFF_MSG });
-      return usersDeny(auth.createUser(me, body));
+      return usersDeny(await auth.createUser(me, body));
     }
     if (req.method === 'POST' && pathname === '/api/users/update') {
       if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: AUTH_OFF_MSG });
-      return usersDeny(auth.updateUser(me, body.id, {
+      return usersDeny(await auth.updateUser(me, body.id, {
         role: body.role, displayName: body.displayName, password: body.password, disabled: body.disabled
       }));
     }
     if (req.method === 'POST' && pathname === '/api/users/delete') {
       if (!(auth && auth.enabled)) return json(res, 400, { ok: false, error: AUTH_OFF_MSG });
-      return usersDeny(auth.deleteUser(me, body.id));
+      return usersDeny(await auth.deleteUser(me, body.id));
     }
 
     // ================= v2.15.28：后台运行日志（owner 专属） =================
@@ -2707,6 +2712,11 @@ function createApi(deps) {
     }
 
     if (req.method === 'POST' && pathname === '/api/webhook/gitlab') {
+      if (!activeActive) return handleWebhook();
+      try { return await handleWebhook(); }
+      catch (e) { return json(res, 502, { error: e.message }); }
+    }
+    async function handleWebhook() {
       // ---- v2.23 多实例：入口先解析「这条事件属于哪个实例」并验签（设计 §5.2 W1–W10）----
       // 失败一律直接回 route.status / route.body：
       //   · 认证类（找不到实例 / secret 不对 / 没实例）→ 4xx：GitLab 侧显示「失败」，用户才查得出地址贴错
@@ -2730,6 +2740,38 @@ function createApi(deps) {
       const idemOf = (e) => (typeof gitlab.idempotencyKey === 'function'
         ? gitlab.idempotencyKey(e) : `mr-${e.projectId}-${e.iid}-${e.lastCommit || 'na'}`);
 
+      if (!['merge', 'open', 'update', 'reopen'].includes(ev.action)) return json(res, 200, { ok: true, ignored: true });
+      // v2.20（回链）：onActions 决定「哪些事件**允许**触发」，不等于「一定触发」。
+      // v2.20.3（增量）：update 太吵（改描述、加标签都发），但推代码也发 update ——
+      //   只按 action 滤会把「真增量」一起挡掉（用户实测：推了新文件，平台完全不动）。
+      //   所以 update 放行，真正的门槛交给下面的「头提交指纹有没有变」。
+      if (ev.action !== 'merge' && !backlink.shouldTrigger(ev.action, ar.onActions)) {
+        return json(res, 200, { ok: true, ignored: true, reason: `action=${ev.action} 不在 autoReview.onActions 内` });
+      }
+      const idem = (ev.action === 'merge' ? 'merged-' : '') + idemOf(ev);
+      // v2.22.2：带参数（且有实际内容）的事件算「更完整」，遇到同一事件已被一条**无参**的
+      // webhook 占掉时可以接管 —— 否则项目上同时挂着两条时，用户配的参数永远不生效。
+      // ⚠ 这里绝不能把 gl 算进 hasAny（否则每条事件都「更完整」→ 已完成的记录被接管 → 同一事件重跑）。
+      const rich = ev.action !== 'merge' && !!wp.hasAny;
+      const claim = await webhookClaim(idem, ev.action === 'merge' ? undefined : {
+        rich,
+        summary: require('../gitlab/webhookParams').summaryOf(wp)
+      });
+      // 事件已经受理。发布失败由回写入口按 digest 补发。
+      if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
+
+      const finishEvent = row => activeActive ? pgClaims.complete(deps.meta, claim.ticket, row) : metaRepoPut('webhookSeen', row);
+      const clearEvent = async (strict, published) => {
+        if (activeActive) {
+          const jobId = await pgClaims.release(deps.meta, claim.ticket, published?.publication === 'done');
+          if (jobId) await settleReviewRound(await queue.get(jobId));
+          return;
+        }
+        return strict ? deps.meta.delete('webhookSeen', idem) : metaRepoDelete('webhookSeen', idem);
+      };
+      const beforeWrite = activeActive && (pending => pgClaims.publishing(deps.meta, claim.ticket, pending));
+      const publishEvent = (mr, key, body) => publication.publish(instance.id, mr, key, body, { beforeWrite });
+
       // 令牌失效的统一处置（F5）：①实例状态点变红 ②MR 评论写明原因 ③502 INSTANCE_TOKEN_INVALID
       const tokenInvalid = async (key, mr, errMsg) => {
         try {
@@ -2739,7 +2781,7 @@ function createApi(deps) {
         } catch (e) { /* silent-ok: 状态点写不进去不该影响错误返回 */ }
         try {
           if (key && mr) {
-            await publication.publish(instance.id, mr, key, backlink.noteBody({
+            await publishEvent(mr, key, backlink.noteBody({
               kind: 'failed', base, key,
               reason: '本次未完成评审：该 GitLab 实例的访问令牌无效或权限不足。请在「GitLab 集成」面板更新访问令牌后重新推送代码。'
             }));
@@ -2748,23 +2790,21 @@ function createApi(deps) {
       };
       // 组合不可用的统一处置（F3/F4）：**不静默降级成默认组合**，写清原因并释放未入队占位
       const presetUnusable = async (key, mr, why, code) => {
+        let diagnostic;
         try {
           if (key && mr) {
             const failBody = backlink.noteBody({ kind: 'failed', base, key, reason: why });
             // 评论 + 描述顶部都写清原因（用户可能先看描述区；只写一处等于半途而废）
-            await publication.publish(instance.id, mr, key, failBody);
+            diagnostic = await publishEvent(mr, key, failBody);
           }
-        } catch (e) { /* silent-ok: 评论写不进去不影响「没跑」这个事实 */ }
-        await deps.meta.delete('webhookSeen', idem);
+        } catch (e) { if (activeActive) throw e; /* silent-ok: 评论写不进去不影响「没跑」这个事实 */ }
+        await clearEvent(true, diagnostic);
         return json(res, 409, { ok: false, code: code || 'INSTANCE_PRESET_UNUSABLE', instanceId: instance.id,
           presetId: ar.preset, error: why + ' 也可清空绑定后按模式跑。修复后请重新投递本事件。' });
       };
 
       // ---- M6：MR 合并 → 自动归档评审报告（快照留痕，与手动「归档报告」同一入口） ----
       if (ev.action === 'merge') {
-        const idem = 'merged-' + idemOf(ev);
-        const claim = await webhookClaim(idem);
-        if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
         try {
           const { mr, diffText } = await client.getMRDiff(ev.projectId, ev.iid);
           mr.instanceId = instance.id;
@@ -2776,38 +2816,21 @@ function createApi(deps) {
           const store = await loadStore(key);
           if (store) {
             store.mr = Object.assign({}, store.mr, mr, { instanceId: instance.id });
-            const entry = archive.archive(store, { key, appTitle, createdBy: 'gitlab-webhook', archivedBy: 'merge' });
-            await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), key, archivedReport: entry.id, state: 'done' });
+            const options = { key, appTitle, createdBy: 'gitlab-webhook', archivedBy: 'merge' };
+            const entry = activeActive ? await pgClaims.archive(deps.meta, claim.ticket, () => archive.prepareEntry(store, options))
+              : archive.archive(store, options);
+            if (!activeActive) await finishEvent({ id: idem, at: new Date().toISOString(), key, archivedReport: entry.id, state: 'done' });
             return json(res, 200, { ok: true, merged: true, archivedReport: entry.id, verdict: entry.verdict });
           }
-          await metaRepoPut('webhookSeen', { id: idem, at: new Date().toISOString(), state: 'done' });
+          await finishEvent({ id: idem, at: new Date().toISOString(), state: 'done' });
           return json(res, 200, { ok: true, merged: true, archived: false, note: '无评审产物，跳过归档' });
         } catch (e) {
-          await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试
+          await clearEvent(false);   // 失败清占位：同一事件重发时可重试
           return json(res, 502, { error: e.message });
         } finally {
           webhookRelease(idem);
         }
       }
-      if (!['open', 'update', 'reopen'].includes(ev.action)) return json(res, 200, { ok: true, ignored: true });
-      // v2.20（回链）：onActions 决定「哪些事件**允许**触发」，不等于「一定触发」。
-      // v2.20.3（增量）：update 太吵（改描述、加标签都发），但推代码也发 update ——
-      //   只按 action 滤会把「真增量」一起挡掉（用户实测：推了新文件，平台完全不动）。
-      //   所以 update 放行，真正的门槛交给下面的「头提交指纹有没有变」。
-      if (!backlink.shouldTrigger(ev.action, ar.onActions)) {
-        return json(res, 200, { ok: true, ignored: true, reason: `action=${ev.action} 不在 autoReview.onActions 内` });
-      }
-      const idem = idemOf(ev);
-      // v2.22.2：带参数（且有实际内容）的事件算「更完整」，遇到同一事件已被一条**无参**的
-      // webhook 占掉时可以接管 —— 否则项目上同时挂着两条时，用户配的参数永远不生效。
-      // ⚠ 这里绝不能把 gl 算进 hasAny（否则每条事件都「更完整」→ 已完成的记录被接管 → 同一事件重跑）。
-      const rich = !!wp.hasAny;
-      const claim = await webhookClaim(idem, {
-        rich,
-        summary: require('../gitlab/webhookParams').summaryOf(wp)
-      });
-      // 事件已经受理。发布失败由回写入口按 digest 补发。
-      if (claim.dup) return json(res, 200, { ok: true, deduplicated: true });
       try {
         const { mr, diffText } = await client.getMRDiff(ev.projectId, ev.iid);
         // 实例身份由解析结果注入：产物落盘后，「回写评论用哪套令牌」只认 store.mr.instanceId
@@ -2824,9 +2847,9 @@ function createApi(deps) {
           let published = { publication: 'pending' };
           try {
             const emptyBody = backlink.noteBody({ state: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl, base, key, mr });
-            published = await publication.publish(instance.id, mr, key, emptyBody);
-          } catch (e) { /* silent-ok: 评论写不进去不影响「没有改动」这个事实 */ }
-          await metaRepoPut('webhookSeen', {
+            published = await publishEvent(mr, key, emptyBody);
+          } catch (e) { if (activeActive) throw e; /* silent-ok: 评论写不进去不影响「没有改动」这个事实 */ }
+          await finishEvent({
             ...publicationView(published), id: idem, rich, at: new Date().toISOString(), state: 'done', key,
             taskState: ts.STATE.COMPLETED_NO_CHANGES, conclusion: concl
           });
@@ -2861,9 +2884,9 @@ function createApi(deps) {
               state: scopeV.state, conclusion: scopeV.conclusion, base, key, mr,
               detail: scopeV.configSuspicion ? '如确认这些改动应当评审，请在 webhook URL 上调整 skipDirs / skipNonCode 参数' : ''
             });
-            published = await publication.publish(instance.id, mr, key, noteB);
-          } catch (e) { /* silent-ok: 评论写不进去不影响「没有需要评审的改动」这个事实 */ }
-          await metaRepoPut('webhookSeen', {
+            published = await publishEvent(mr, key, noteB);
+          } catch (e) { if (activeActive) throw e; /* silent-ok: 评论写不进去不影响「没有需要评审的改动」这个事实 */ }
+          await finishEvent({
             ...publicationView(published), id: idem, rich, at: new Date().toISOString(), state: 'done', key,
             taskState: scopeV.state, conclusion: scopeV.conclusion,
             skipped: fr.skipped.map(s => s.path).slice(0, 200)
@@ -3012,9 +3035,9 @@ function createApi(deps) {
               findings: fs4 && fs4.total ? fs4 : null, progress: prog4,
               detail: [fr.skipped.length ? ts.skippedNote(fr.skipped, skip) : '', '本次提交未改动代码内容（diff 指纹未变），未重跑评审'].filter(Boolean).join('；')
             });
-            published = await publication.publish(instance.id, mr, key, body4);
-          } catch (e) { /* silent-ok: 评论/描述刷新失败不影响「没变化」的结论 */ }
-          await metaRepoPut('webhookSeen', {
+            published = await publishEvent(mr, key, body4);
+          } catch (e) { if (activeActive) throw e; /* silent-ok: 评论/描述刷新失败不影响「没变化」的结论 */ }
+          await finishEvent({
             ...publicationView(published), id: idem, rich, at: new Date().toISOString(), key, state: 'done',
             taskState: stateUnchanged,
             note: 'diff 指纹未变（仅描述/标签变化），不重跑'
@@ -3127,7 +3150,7 @@ function createApi(deps) {
         const notes = [];
         // trigger 若回报「过滤后为空」（noTask），把它的范围结论存这里，收尾时按它写评论
         let scopeNoTask = null;
-        const webhookCtx = { user: null, webhookEvent: idem, historyRound: ts.makeRunId('review'), via: 'webhook', allowRepo: () => true };
+        const webhookCtx = { user: null, webhookEvent: idem, webhookClaim: claim.ticket, historyRound: ts.makeRunId('review'), via: 'webhook', allowRepo: () => true };
         // mr 必须带实例标识（trigger 侧也断言一次；漏了就会算到旧 key 上串台）
         const mrRef = { projectId: mr.projectId, iid: mr.iid, instanceId: instance.id };
         // 稳定的 MR 身份（key 会因分支名/检出路径漂移，去重与抢占都靠它）
@@ -3190,7 +3213,7 @@ function createApi(deps) {
             diffText, mr, autoVerify, remaining: null, via: 'webhook',
             historyRound: webhookCtx.historyRound, webhookEvent: idem, jobOwner: 'gitlab-webhook',
             runId, headSha, inputHunkIds: keptIds.slice(), triggerSource: 'webhook'
-          }, `webhook 自动评审：MR !${mr.iid}`);
+          }, `webhook 自动评审：MR !${mr.iid}`, claim.ticket);
           try {
             store.historyStartedAt = job.createdAt;
             store.meta = Object.assign({}, store.meta || {}, {
@@ -3337,8 +3360,8 @@ function createApi(deps) {
         // 说明被复用、检查已在跑都会得到 0 个新任务，但那是正常结果，不该报错、更不该改评论。
         if (failures.length && !jobs.length) {
           const why = failures.map(f => f.error).join('；').slice(0, 300) || '评审任务没能入队';
-          const published = await publication.publish(instance.id, mr, key, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why }));
-          await deps.meta.delete('webhookSeen', idem);
+          const published = await publishEvent(mr, key, backlink.noteBody({ kind: 'failed', base, key, mr, reason: why }));
+          await clearEvent(true, published);
           return json(res, 409, { ...publicationView(published), ok: false, error: why, failures });
         }
         // 有「已在跑/已复用」但没有任何新任务：稍等那一轮跑完会回调收尾，
@@ -3393,9 +3416,10 @@ function createApi(deps) {
               findings: fs2 && fs2.total ? fs2 : null, progress: prog,
               detail: detailBits.filter(Boolean).join('；')
             });
-            published = await publication.publish(instance.id, mr, key, body2);
+            published = await publishEvent(mr, key, body2);
             noteId = published.noteId || noteId;
           } catch (e) {
+            if (activeActive) throw e;
             // 规范 5.3：执行完成但评论没发出去 → publication=pending（重试发布，不重跑 agent）
             try {
               if (runlog && typeof runlog.write === 'function') {
@@ -3403,7 +3427,7 @@ function createApi(deps) {
               }
             } catch (e2) { /* silent-ok: 日志失败不影响评审 */ }
           }
-          await metaRepoPut('webhookSeen', {
+          await finishEvent({
             id: idem, rich, at: new Date().toISOString(), key, noteId, base,
             projectId: mr.projectId, iid: mr.iid, state: 'done', notes,
             taskState: scopeNoTask ? scopeNoTask.state : v.state,
@@ -3449,9 +3473,10 @@ function createApi(deps) {
             state: startState, conclusion: ts.conclusionText(startState),
             base, key, mr, jobId: primary.id, progress, detail: startDetail
           });
-          startedPublication = await publication.publish(instance.id, mr, key, startBody);
+          startedPublication = await publishEvent(mr, key, startBody);
           noteId = startedPublication.noteId || null;
         } catch (e) {
+          if (activeActive) throw e;
           // 评论写不进去不影响评审（平台上照常能看结果）
           try {
             if (runlog && typeof runlog.write === 'function') {
@@ -3465,7 +3490,7 @@ function createApi(deps) {
             await instances.setStatus(instance.id, 'ok', '');
           }
         } catch (e) { /* silent-ok: 状态点写不进去不影响本次评审 */ }
-        await metaRepoPut('webhookSeen', {
+        await finishEvent({
           id: idem, rich, at: new Date().toISOString(), key: primary.key, jobId: primary.id,
           jobs, noteId, base, projectId: mr.projectId, iid: mr.iid, state: 'done',
           instanceId: instance.id, round: webhookCtx.historyRound, failures, ...publicationView(startedPublication),
@@ -3494,7 +3519,7 @@ function createApi(deps) {
           ...(wpNotes.length ? { notes: wpNotes } : (notes.length ? { notes } : {}))
         });
       } catch (e) {
-        await metaRepoDelete('webhookSeen', idem);   // 失败清占位：同一事件重发时可重试
+        await clearEvent(false);   // 失败清占位：同一事件重发时可重试
         // 令牌失效（401/403 或「令牌无效」类文案）→ 状态点变红 + 502 专用机器码（F5）
         const msg = String((e && e.message) || '');
         if (e.upstreamStatus === 401 || /HTTP 401|Unauthorized/i.test(msg)) {
@@ -3571,7 +3596,7 @@ function createApi(deps) {
       if (isLogicalRepoId(body.repo)) return json(res, 400, { error: MR_NO_LOCAL_REPO_MSG });
       const repo = path.resolve(body.repo || '');
       if (!validateRepo(repo)) return json(res, 400, { error: '不是有效的 git 仓库：' + repo });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       const { current, branches, detail } = listBranches(repo);
       // v2.15.53：一并给出「这个仓库的主分支」，前端 base 默认用它（原来写死 main，
       // 仓库主分支是 master/develop 时会退化成最近活跃分支 —— 而那往往就是要评的 feature）。
@@ -3600,7 +3625,7 @@ function createApi(deps) {
         return json(res, 200, { dirs: dirs.slice(0, MAX_DIRS), total: dirs.length, truncated: dirs.length > MAX_DIRS, mr: true });
       }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：白名单之外一律拒绝
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：白名单之外一律拒绝
       if (!isSafeRef(repo, ref)) return json(res, 400, { error: '分支不存在或 ref 不合法：' + ref });
       try {
         const all = runGit(repo, ['ls-tree', '-r', '-d', '--name-only', ref]).split('\n').filter(Boolean);
@@ -3613,7 +3638,7 @@ function createApi(deps) {
       const { repo, base, target } = body;
       if (isLogicalRepoId(repo)) return json(res, 400, { error: MR_OPEN_HINT_MSG });
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // 安全：isSafeRef 额外拒绝以 - 开头的 ref（防 git 选项注入，如 --output=/tmp/x）
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
@@ -3767,7 +3792,7 @@ function createApi(deps) {
         return json(res, 200, { files: out });
       }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
       }
@@ -3811,7 +3836,7 @@ function createApi(deps) {
           mr.instanceHost ||= labels.get(mr.instanceId)?.instanceHost || '';
         }
       }
-      return json(res, 200, { ...view, gate: gateStats(), queue: {
+      return json(res, 200, { ...view, gate: await gateStats(), queue: {
         concurrency: Number(snap.concurrency) || 0,
         active: allJobsVisible ? Number(snap.active) || 0 : jobs.filter(j => visibleJob(j) && j.status === 'running' && (!activeActive || !j.leaseExpired)).length,
         waiting: allJobsVisible ? snap.waiting.length : jobs.filter(j => visibleJob(j) && j.status === 'pending').length
@@ -3854,7 +3879,7 @@ function createApi(deps) {
         // 逻辑标识却没带 mr：说明调用方漏了参数，直接给可操作提示（不去跑 git）
         if (isLogicalRepoId(repo)) return json(res, 400, { error: MR_ESTIMATE_HINT_MSG });
         if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-        if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
+        if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res); // 团队模式：codeDir 之外一律拒绝
         // 安全：估算也会跑 git diff，ref 必须先过校验（防选项注入；estimateCached 内同样有）
         for (const ref of [base, target]) {
           if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在：${ref}` });
@@ -3963,7 +3988,7 @@ function createApi(deps) {
     // v2.16.0：退化为薄壳 —— 校验/估算/幂等/快照/入队全部收敛到触发服务层（trigger.triggerExplain）。
     // 关键口径修正：响应与入队 payload 的 key 一律用服务端重算的 expectKey（不再用用户未传时的 body.key）。
     if (req.method === 'POST' && pathname === '/api/generate') {
-      const r = await trigger.triggerExplain(body, { user: me, allowRepo: repo => repoWhitelisted(repo, req), via: 'api' });
+      const r = await trigger.triggerExplain(body, { user: me, allowRepo: repo => repoWhitelisted(repo, me), via: 'api' });
       if (!r?.deduplicated) stampOwner(r?.jobId);                 // v2.20（T06）：任务记录显示「谁触发的」
       return respondTrigger(res, r);
     }
@@ -4015,7 +4040,7 @@ function createApi(deps) {
         return json(res, 400, { error: MR_JOURNEY_HINT_MSG });
       }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       for (const ref of [base, target]) {
         if (!isSafeRef(repo, ref)) return json(res, 400, { error: `分支不存在或 ref 不合法：${ref}` });
       }
@@ -4335,7 +4360,7 @@ function createApi(deps) {
     // ================= v2：AI 评审发现（Findings）生成（+ 多模型并行 + MR 模式） =================
     // v2.16.0：退化为薄壳 —— 校验/评审器选择/估算/幂等/快照/入队收敛到触发服务层（trigger.triggerFindings）。
     if (req.method === 'POST' && pathname === '/api/findings/generate') {
-      const r = await trigger.triggerFindings(body, { user: me, allowRepo: repo => repoWhitelisted(repo, req), via: 'api' });
+      const r = await trigger.triggerFindings(body, { user: me, allowRepo: repo => repoWhitelisted(repo, me), via: 'api' });
       if (!r?.deduplicated) stampOwner(r?.jobId);                 // v2.20（T06）
       return respondTrigger(res, r);
     }
@@ -4664,7 +4689,7 @@ function createApi(deps) {
         return json(res, 400, { error: 'MR 评审只保存了差异片段，无法展开全文（需要完整上下文请到 GitLab 查看）' });
       }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       // v2.6.30：{fresh:true} 跳过 blob 缓存 —— 分支名指向的提交会前进，缓存会把「旧代码」当当前内容返回
       return json(res, 200, {
         baseLines: fileLines(repo, base, p, { fresh: true }),
@@ -4753,7 +4778,7 @@ function createApi(deps) {
             : '仓库不可用（可能已被移动或删除）'
         });
       }
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
       const ref = String(store.target || 'HEAD');
       // 先按原样判危险形态（绝对路径 / 盘符 / .. 段 / NUL），再归一化：否则 "/etc/x" 会被
       // 前缀清洗成 "etc/x"，看起来像仓库内相对路径，安全性就靠运气了
@@ -4863,7 +4888,7 @@ function createApi(deps) {
         return json(res, 403, { error: '没有该评级操作的权限' });
       }
       try { return await action(); }
-      catch (e) { return json(res, [400,403,404,409].includes(e.status) ? e.status : 500, { error: e.message }); }
+      catch (e) { return json(res, [400,403,404,409,503].includes(e.status) ? e.status : 500, { error: e.message }); }
     }
 
     function withRatingKey(action) {
@@ -5119,7 +5144,7 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/kb/source/add') {
       const { repo, url, subdir } = body;
       if (!repo || !validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);
       try {
         const r = await kbsource.addSource({ repo, url, subdir });
         return json(res, 200, { ok: true, source: r.source, stats: r.stats });
@@ -5128,7 +5153,7 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/kb/source/sync') {
       const { repo, id, branch } = body;
       if (!repo || !validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);
       try {
         const r = await kbsource.syncSource({ repo, id, branch });
         return json(res, 200, { ok: true, source: r.source, stats: r.stats });
@@ -5137,7 +5162,7 @@ function createApi(deps) {
     if (req.method === 'POST' && pathname === '/api/kb/source/delete') {
       const { repo, id } = body;
       if (!repo || !validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-      if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+      if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);
       try {
         await kbsource.deleteSource({ repo, id });
         return json(res, 200, { ok: true });
@@ -5386,7 +5411,7 @@ function createApi(deps) {
         // 此前这里直接 validateRepo('gitlab-mr:…') → 400，MR 态的「项目默认工具」永远加载不到。
         if (!isLogicalRepoId(repo)) {
           if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-          if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+          if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);
         }
         const hash = artifacts.repoHash(repo);
         const obj = readOne(hash);
@@ -5408,7 +5433,7 @@ function createApi(deps) {
         const repo = String((body && body.repo) || '').trim();
         if (!isLogicalRepoId(repo)) {   // MR 逻辑标识：同 GET，无本地仓库可校验
           if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
-          if (!repoWhitelisted(repo, req)) return rejectOutsideRepo(res);
+          if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);
         }
         // repoHash 一律服务端重算（不信客户端传的）—— 否则可以拿着 A 仓库的 hash 覆盖 B 的默认值
         const hash = artifacts.repoHash(repo);
@@ -5511,6 +5536,7 @@ function createApi(deps) {
   // 同步实现（json/sqlite）await 同步值同样成立，异步实现（postgres）真正串行化。
   function metaRepoGet(col, id) { return deps.meta && deps.meta.get(col, id); }
   async function metaRepoPut(col, obj) {
+    if (activeActive) return deps.meta.put(col, obj);
     try { if (deps.meta) await deps.meta.put(col, obj); }
     catch (e) { /* 落盘失败不阻断主流程（webhookClaim 内的占位写除外，那里直接调用并让错误冒泡） */ }
   }
@@ -5524,7 +5550,9 @@ function createApi(deps) {
   // =========================================================================
 
   const settling = new Map();
+  const registrationTimers = new Map();
   async function withReviewLock(key, action) {
+    if (activeActive) return deps.meta.locks.run('review', key, action);
     const prior = settling.get(key) || Promise.resolve();
     const next = prior.then(action, action);
     settling.set(key, next);
@@ -5554,7 +5582,22 @@ function createApi(deps) {
       const root = members.find(j => j.payload?.mr && ['generate', 'findings'].includes(j.type));
       if (!root) return;
       const eventId = p.webhookEvent || members.find(j => j.payload?.webhookEvent)?.payload.webhookEvent;
-      const event = eventId ? await metaRepoGet('webhookSeen', eventId) : null;
+      let event = eventId ? await metaRepoGet('webhookSeen', eventId) : null;
+      if (activeActive && event?.state === 'running' && event.jobId && event.round === round) {
+        const registration = await pgClaims.recoverRegistration(deps.meta, eventId);
+        if (registration.wait) {
+          if (!registrationTimers.has(eventId)) registrationTimers.set(eventId, setTimeout(() => {
+            registrationTimers.delete(eventId);
+            settleReviewRound(job).catch(e => console.error('[gitlab] 恢复未封定的评审轮次失败：' + e.message));
+          }, registration.wait).unref());
+          return;
+        }
+        event = registration.event;
+      }
+      if (registrationTimers.has(eventId)) {
+        clearTimeout(registrationTimers.get(eventId));
+        registrationTimers.delete(eventId);
+      }
       if (eventId && (!event?.jobId || event.finishedRound || event.round !== round)) return;
       if (event?.jobs?.some(j => !members.some(m => m.id === j.id))) return;
       if (!members.every(j => queue.terminalIsPersisted(j))) return;
@@ -5573,7 +5616,7 @@ function createApi(deps) {
         : abandoned ? ts.STATE.ABANDONED : canceled ? ts.STATE.CANCELED : ts.STATE.COMPLETED;
       const reason = [ts.conclusionText(taskState, { failedCount: failureCount, reason: failed[0]?.error || event?.failures?.[0]?.error }),
         taskState === ts.STATE.PARTIALLY_FAILED && (failed[0]?.error || event?.failures?.[0]?.error)].filter(Boolean).join(' · ');
-      const result = await webhookReviewDone({ key, round, jobId: event?.jobId || job.id, taskState,
+      const result = await publishReviewConclusion({ key, round, jobId: event?.jobId || job.id, taskState,
         ok, reason, originBase: event?.base, headSha: event?.headSha || root.payload.headSha, owner: event?.instanceId || root.payload.mr.instanceId });
       if (result.skipped) return;
       if (!event) await metaRepoPut('mrSettledRounds', { id: key, membership });
@@ -5587,6 +5630,11 @@ function createApi(deps) {
   // 由 server.js 的任务收尾钩子调用（api 不订阅队列完成事件 —— 那是装配层的事）。
   // 开始消息发布失败时，终态仍独立发布，并记录需要补发的部分。
   async function webhookReviewDone(info) {
+    if (activeActive && info?.key) return withReviewLock(info.key, () => publishReviewConclusion(info));
+    return publishReviewConclusion(info);
+  }
+
+  async function publishReviewConclusion(info) {
     const x = info || {};
     const key = String(x.key || '');
     if (!/^[0-9a-f]{16}$/.test(key)) return { ok: false, error: 'key 不合法' };

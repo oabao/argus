@@ -291,7 +291,23 @@ function createTriggerService(deps) {
   const saveStore = (key, store) => artifacts.saveReview(key, store);
   // MR 产物定位器（与 http/api.js 同一实现：按 repo 反查、正反方向都比）
   const mrStoreLocator = createMrStoreLocator({ artifacts, gitlab });
-  const idem = createIdempotency(meta);
+  const activeActive = config.deployment?.mode === 'active-active';
+  const idem = activeActive ? null : createIdempotency(meta);
+  const claims = activeActive && require('../storage/pgClaims');
+  const duplicate = (seen, key) => ({ ok: true, deduplicated: true, jobId: seen.jobId || '', key: seen.key || key });
+  async function submit(key, body, ctx, expectKey, action) {
+    if (!activeActive) return withKeyLock(submissionLocks, key, () => action());
+    return meta.locks.run('submission', key, async () => {
+      if (body.idem == null || body.idem === '') return action(ctx?.webhookClaim);
+      const claim = await claims.claim(meta, 'externalSeen', body.idem);
+      if (claim.dup) return duplicate(claim.seen, expectKey);
+      try { return await action(claim.ticket); }
+      finally {
+        // 建任务的事务已将占位提交为 done；确认/校验短路或异常时只撤销未建任务的占位。
+        await claims.release(meta, claim.ticket);
+      }
+    });
+  }
 
   const getDataDir = () =>
     (site && typeof site.getDataDir === 'function' ? site.getDataDir() : os.tmpdir());
@@ -386,7 +402,10 @@ function createTriggerService(deps) {
         let j = null;
         // 单条任务读不到（已被清理/存储抖动）不该让「有没有在跑」整个判断失败，
         // 这一条当作不存在即可；真正读不到全部任务时下面的 rows 为空 → 返回 null（放行新任务）。
-        try { j = await queue.get(id); } catch (e) { /* silent-ok: 单条任务读不到按「不存在」处理，不阻断去重判断 */ j = null; }
+        try { j = await queue.get(id); } catch (e) {
+          if (activeActive) throw e;
+          j = null; /* silent-ok: 单机沿用跳过已清理记录的行为。 */
+        }
         if (!j || j.done || !['pending', 'running'].includes(j.status)) continue;
         if (j.canceled) continue;              // 已点停止的不再算「在跑」
         rows.push(j);
@@ -397,7 +416,7 @@ function createTriggerService(deps) {
         id: j.id, type: j.type, label: j.label || '', key: (j.payload && j.payload.key) || key,
         progress: (j.progress || []).slice(-3).map(x => String(x))
       };
-    } catch (e) { return null; }
+    } catch (e) { if (activeActive) throw e; return null; }
   }
   async function cancelAndWait(id, ms) {
     try { await queue.cancel(id); } catch (e) { return false; }
@@ -904,6 +923,11 @@ function createTriggerService(deps) {
       return bad(400, mr ? 'key 与本次比对的 MR 不匹配' : 'key 与本次比对的仓库/分支不匹配');
     }
     if (body.idem != null && String(body.idem).length > 128) return bad(400, '幂等键过长（≤128 字符）');
+    if (activeActive && body.idem != null && body.idem !== '') {
+      // 已完成的请求在产物复用/估算的短路之前返回原 jobId，新请求仍须在提交时原子占位。
+      const prior = await claims.previousExternal(meta, body.idem);
+      if (prior) return duplicate(prior, expectKey);
+    }
 
     // 背景说明：文本或文件（文件优先）
     const intentInput = resolveIntentInput(body);
@@ -1003,7 +1027,7 @@ function createTriggerService(deps) {
     }
     const expectsAgent = pickedExplain ? pickedExplain.some(e => e.kind === 'agent') : !!viaAgentEff;
     const mrIdentity = mr ? identity.mrIdentityOf(mr) : '';
-    return withKeyLock(submissionLocks, 'generate:' + (mrIdentity || expectKey), async () => {
+    return submit('generate:' + (mrIdentity || expectKey), body, ctx, expectKey, async claimTicket => {
       const busyG = await activeJobOf(expectKey, 'generate', mrIdentity);
       const run = await prepareReviewRun(body, busyG, mr, expectKey, files, est, 'explain', expectsAgent);
       if (run.response) return run.response;
@@ -1011,7 +1035,7 @@ function createTriggerService(deps) {
       hunkIds = run.hunkIds;
 
       // 幂等键
-      const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
+      const idemKey = !activeActive && body.idem != null && body.idem !== '' ? String(body.idem) : '';
       if (idemKey) {
         const claim = await idem.claim('externalSeen', idemKey);
         if (claim.dup) {
@@ -1120,7 +1144,7 @@ function createTriggerService(deps) {
       const label = `AI 说明：${files.length} 个文件${fr.skipped.length ? `（已跳过 ${fr.skipped.length}）` : ''}` +
         `${explainIds && explainIds.length >= 2 ? `（${explainIds.length} 个生成器择优）` : ''}` +
         `${wantFlowchart ? '（含流程图）' : ''}${journey ? '（含走读旅程）' : ''}${autoCritic ? '（含审稿+改写）' : ''}`;
-      const job = await queue.enqueue('generate', payload, label);
+      const job = await queue.enqueue('generate', payload, label, claimTicket);
 
       const runConfig = buildRunConfigSnapshot(payload, {
         kind: 'explain', by: actorOf(user), via, pickedExplain, intentInput, kbBranchMap,
@@ -1205,6 +1229,11 @@ function createTriggerService(deps) {
       return bad(400, mr ? 'key 与本次比对的 MR 不匹配' : 'key 与本次比对的仓库/分支不匹配');
     }
     if (body.idem != null && String(body.idem).length > 128) return bad(400, '幂等键过长（≤128 字符）');
+    if (activeActive && body.idem != null && body.idem !== '') {
+      // 已完成的请求在产物复用/估算的短路之前返回原 jobId，新请求仍须在提交时原子占位。
+      const prior = await claims.previousExternal(meta, body.idem);
+      if (prior) return duplicate(prior, expectKey);
+    }
 
     const intentInput = resolveIntentInput(body);
     if (intentInput.error) return bad(400, intentInput.error);
@@ -1309,14 +1338,14 @@ function createTriggerService(deps) {
       est.priceNote += `；按勾选的 ${checkIds.length} 个工具计价（模型 ×${models.length}${agentRunners.length ? '、本地 agent ×' + agentRunners.length : ''}）`;
     }
     const mrIdentityF = mr ? identity.mrIdentityOf(mr) : '';
-    return withKeyLock(submissionLocks, 'findings:' + (mrIdentityF || expectKey), async () => {
+    return submit('findings:' + (mrIdentityF || expectKey), body, ctx, expectKey, async claimTicket => {
       const busyF = await activeJobOf(expectKey, 'findings', mrIdentityF);
       const run = await prepareReviewRun(body, busyF, mr, expectKey, files, est, 'findings');
       if (run.response) return run.response;
       files = run.files;
       hunkIds = run.hunkIds;
 
-      const idemKey = body.idem != null && body.idem !== '' ? String(body.idem) : '';
+      const idemKey = !activeActive && body.idem != null && body.idem !== '' ? String(body.idem) : '';
       if (idemKey) {
         const claim = await idem.claim('externalSeen', idemKey);
         if (claim.dup) {
@@ -1412,7 +1441,7 @@ function createTriggerService(deps) {
         (checkIds
           ? ` · 勾选 ${checkIds.length} 个工具（模型 ×${models.length}${agentRunners.length ? '、agent ×' + agentRunners.length : ''}）`
           : (agentOnly ? ` · 本地 agent ×${agentRunners.length}` : (parallel ? ` · ${models.length + agentRunners.length} 个评审器并行` : '')));
-      const job = await queue.enqueue('findings', payload, label);
+      const job = await queue.enqueue('findings', payload, label, claimTicket);
 
       const runConfig = buildRunConfigSnapshot(payload, {
         kind: 'findings', by: actorOf(user), via,

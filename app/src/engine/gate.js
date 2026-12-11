@@ -14,6 +14,20 @@
 //   · peak 是最有价值的一列数据：它是回答「max 该设多大」的唯一依据。
 'use strict';
 
+function gateBusy(max, wait) {
+  return Object.assign(new Error(`系统正忙：全局并发上限 ${max}，排队已等 ${Math.round(wait / 1000)}s。请稍后重试`), { code: 'GATE_BUSY' });
+}
+
+// 一个信号只属于一次 gate.run。把租约丢失传到实际 fetch，包括响应头返回后的 SSE 读流。
+function requestController(signal) {
+  const ctrl = new AbortController();
+  if (signal) {
+    signal.throwIfAborted();
+    signal.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
+  }
+  return ctrl;
+}
+
 function createGate(limit, waitMs) {
   const max = Math.max(1, Number(limit) || 8);
   const wait = Math.max(0, Number(waitMs) || 0);
@@ -48,10 +62,7 @@ function createGate(limit, waitMs) {
           const i = queue.indexOf(slot);
           if (i >= 0) queue.splice(i, 1);
           // 只在「等太久」时拒绝：用户能据此决定是重试还是去看别的
-          reject(Object.assign(
-            new Error(`系统正忙：全局并发上限 ${max}，排队已等 ${Math.round(wait / 1000)}s。请稍后重试`),
-            { code: 'GATE_BUSY' }
-          ));
+          reject(gateBusy(max, wait));
         }, wait);
       }
       queue.push(slot);
@@ -67,4 +78,4 @@ function createGate(limit, waitMs) {
   return { acquire, release, run, stats };
 }
 
-module.exports = { createGate };
+module.exports = { createGate, gateBusy, requestController };

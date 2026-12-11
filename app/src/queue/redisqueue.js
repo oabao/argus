@@ -13,45 +13,57 @@ const { InProcessQueue, JOB_TTL_MS, TERMINAL_STATUSES } = require('./inqueue');
 
 // ---- 最小 RESP 客户端 ----
 class RedisClient {
-  constructor({ url = 'redis://127.0.0.1:6379' } = {}) {
+  constructor({ url = 'redis://127.0.0.1:6379', timeoutMs = 0, legacyQueueUrl = false } = {}) {
     const u = new URL(url);
-    this.host = u.hostname || '127.0.0.1';
+    this.host = u.hostname.replace(/^\[|\]$/g, '') || '127.0.0.1';
     this.port = Number(u.port) || 6379;
-    this.password = u.searchParams.get('password') || '';
+    this.password = u.searchParams.get('password') || (legacyQueueUrl ? '' : decodeURIComponent(u.password));
+    this.username = legacyQueueUrl ? '' : decodeURIComponent(u.username);
+    this.db = legacyQueueUrl ? '' : u.pathname.slice(1);
+    this.timeoutMs = timeoutMs;
     this.sock = null;
-    this.queue = [];        // 待发命令
-    this.pending = [];      // {resolve, reject}
+    this.pending = [];
     this.buf = Buffer.alloc(0);
     this.connecting = null;
   }
   _connect() {
-    if (this.sock && !this.sock.destroyed) return Promise.resolve();
     if (this.connecting) return this.connecting;
+    if (this.sock) return this.sock.destroyed ? Promise.reject(new Error('Redis 连接正在关闭')) : Promise.resolve();
+    const sock = net.createConnection({ host: this.host, port: this.port });
+    this.sock = sock;
+    sock.setNoDelay(true);
+    this.buf = Buffer.alloc(0);
     this.connecting = new Promise((resolve, reject) => {
-      const sock = net.createConnection({ host: this.host, port: this.port });
-      sock.setNoDelay(true);
-      let failed = false;
-      const onErr = e => {
-        failed = true;
-        this.sock = null; this.connecting = null;
-        for (const p of this.pending) p.reject(new Error('Redis 连接失败：' + e.message));
-        this.pending = [];
-        sock.destroy();
-        reject(new Error('Redis 连接失败：' + e.message));
-      };
-      sock.once('error', onErr);
-      sock.once('connect', () => {
-        this.sock = sock;
-        this.buf = Buffer.alloc(0);
-        sock.on('data', d => { this.buf = Buffer.concat([this.buf, d]); this._parse(); });
-        sock.once('close', () => { this.sock = null; this.connecting = null; });
+      const timer = this.timeoutMs && setTimeout(() => sock.destroy(new Error('连接 Redis 超时')), this.timeoutMs);
+      const fail = e => {
+        clearTimeout(timer);
+        if (this.sock !== sock) return;
+        this.sock = null;
         this.connecting = null;
-        resolve();
+        const error = new Error('Redis 连接失败：' + e.message);
+        for (const entry of this.pending.splice(0)) entry.reject(error);
+        reject(error);
+      };
+      sock.once('error', fail);
+      sock.once('close', () => fail(new Error('连接已关闭')));
+      sock.on('data', d => {
+        if (this.sock !== sock) return;
+        this.buf = Buffer.concat([this.buf, d]);
+        this._parse();
       });
-      sock.on('error', () => { /* 后续错误：下次调用重连 */ });
+      sock.once('connect', async () => {
+        try {
+          if (this.password) await this._raw(this.username ? ['AUTH', this.username, this.password] : ['AUTH', this.password]);
+          if (this.db) await this._raw(['SELECT', this.db]);
+          clearTimeout(timer);
+          this.connecting = null;
+          resolve();
+        } catch (e) { sock.destroy(); return fail(e); }
+      });
     });
     return this.connecting;
   }
+  close() { this.sock?.destroy(); }
   // RESP 数组命令编码（每项 bulk string）
   static encode(args) {
     let out = '*' + args.length + '\r\n';
@@ -98,18 +110,19 @@ class RedisClient {
   }
   async cmd(...args) {
     await this._connect();
-    if (this.password && !this._authed) {
-      await this._raw(['AUTH', this.password]);
-      this._authed = true;
-    }
     return this._raw(args);
   }
   _raw(args) {
+    const sock = this.sock;
+    if (!sock || sock.destroyed) return Promise.reject(new Error('Redis 连接已关闭'));
     return new Promise((resolve, reject) => {
-      try {
-        this.pending.push({ resolve, reject });
-        this.sock.write(RedisClient.encode(args));
-      } catch (e) { this.pending.pop(); reject(e); }
+      // 超时后整个 socket 作废，迟到的 RESP 回复绝不能被交给下一条命令。
+      const timer = this.timeoutMs && setTimeout(() => sock.destroy(new Error('Redis 命令超时')), this.timeoutMs);
+      this.pending.push({
+        resolve: value => { clearTimeout(timer); resolve(value); },
+        reject: e => { clearTimeout(timer); reject(e); }
+      });
+      sock.write(RedisClient.encode(args));
     });
   }
 }
@@ -118,7 +131,8 @@ class RedisQueue extends InProcessQueue {
   constructor(redisCfg, metaRepo, { concurrency } = {}) {
     super(metaRepo, { concurrency });
     const c = redisCfg || {};
-    this.redis = new RedisClient({ url: c.url || 'redis://127.0.0.1:6379' });
+    // 单机队列沿用原 URL 解释（DB 0、password 查询参数），升级后读回原来的任务。
+    this.redis = new RedisClient({ url: c.url || 'redis://127.0.0.1:6379', legacyQueueUrl: true });
     this.rprefix = (c.prefix || 'crv') + ':';
     // 启动握手：失败即抛明确错误（不静默降级，契约铁律）
     this.ready = this.redis.cmd('PING').then(r => {

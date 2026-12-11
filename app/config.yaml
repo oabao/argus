@@ -7,7 +7,7 @@ title: 智鉴 Argus
 deployment:
   mode: standalone         # standalone（默认）| active-active
   siteId: ""               # AA 必填：同站点各副本取同值，每个 PG 数据库/schema 绑定一个站点
-  # AA 需要 postgres + pg 队列 + s3，并由部署方为所有副本注入同一 ARGUS_SECRET_KEY
+  # AA 需要 postgres、pg 队列、s3、queue.redis.url，并为所有副本注入相同的 32 字节 ARGUS_SECRET_KEY（可用 64 位 hex）
 
 storage:
   # 产物存储：local（默认：本地 JSON，格式兼容 v1）| s3 / minio（M6：S3 兼容对象存储，零 npm 依赖 SigV4）
@@ -45,11 +45,10 @@ queue:
   #   pollMs: 500
   #   progressFlushMs: 1000
   #   cancelGraceMs: 10000
-  # ---- Redis（仅 driver: redis 时需要；连不上会明确报错退出，不会静默降级） ----
+  # ---- Redis（单机 Redis 队列或 AA 全局闸门；AA 启动时校验连接） ----
   # redis:
-  #   AA-1b 的共享协调地址也预留在本段。AA-1a 不连接 Redis。
-  #   url: redis://127.0.0.1:6379          # 带密码：redis://:password@127.0.0.1:6379
-  #   prefix: crv                          # 键前缀（多实例共用 Redis 时隔离）
+  #   url: redis://127.0.0.1:6379          # 可用 ?password=...；AA 也支持 redis://user:password@host:6379/0
+  #   prefix: crv                          # 同一 AA 站点保持一致，闸门键会再带上 siteId
 
 # 全局并发闸门（v2.20，第 3 层并发控制 —— 唯一硬边界）
 # 为什么需要：queue.concurrency（任务级）× settings.concurrency（任务内，model 3 / agent 2 / score 4）
@@ -66,6 +65,8 @@ gate:
   agent: 4
   # 排队等待上限（毫秒）。超过即返回「系统正忙」（GATE_BUSY），不让用户干等到请求超时。
   waitMs: 60000
+  # leaseMs: 30000          # AA 令牌租期，持有者持续续租，进程退出后自动到期
+  # AA 各副本的 llm / agent 上限和 Redis 地址、前缀须一致
 
 # 登录与权限（M1）：v2.3 起「默认开启」——本地/个人模式也要登录，这样评论才有作者、才能 @ 到具体成员。
 # 首次打开页面时会引导「创建所有者账号」：第一个注册的账号即为 owner（可管理成员与权限）。
@@ -78,6 +79,7 @@ gate:
 #     username: admin
 #     password: change-me-now
 #   cookieName: crv_token_8799   # v2.15.6：会话 cookie 的名字。不写时自动带上端口（crv_token_<端口>）——
+#                           # 同站点 AA 副本若监听端口不同，显式配成同一个 cookieName
 #                           # 浏览器 cookie 不区分端口，同一台机器跑两个实例（8799 / 8899）会共用一个 cookie，
 #                           # 谁后登录就把对方顶下线。带端口即可天然隔离；多实例部署也可以各自显式配一个名字。
 

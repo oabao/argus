@@ -18,7 +18,7 @@ function createArchive(dataDir, metaRepo, buildReportHtml) {
   }
 
   // 归档一份报告；返回索引条目
-  function archive(store, opts = {}) {
+  function prepareEntry(store, opts = {}) {
     const sum = require('../core/contract').findingsSummary(store);
     const id = crypto.randomBytes(6).toString('hex');
     const html = buildReportHtml(store, opts);
@@ -44,6 +44,11 @@ function createArchive(dataDir, metaRepo, buildReportHtml) {
       archivedBy: opts.archivedBy || 'manual',
       size: Buffer.byteLength(html)
     };
+    return entry;
+  }
+
+  function archive(store, opts) {
+    const entry = prepareEntry(store, opts);
     try {
       const r = metaRepo.put('reports', entry);
       if (r && typeof r.then === 'function') r.catch(() => { /* 归档索引写失败不阻断返回 */ });
@@ -75,7 +80,7 @@ function createArchive(dataDir, metaRepo, buildReportHtml) {
     return true;
   }
 
-  return { archive, list, readHtml, remove, setRoot };
+  return { archive, prepareEntry, list, readHtml, remove, setRoot };
 }
 
 module.exports = { createArchive };

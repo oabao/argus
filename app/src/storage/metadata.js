@@ -184,14 +184,18 @@ class PostgresRepo {
       throw new Error('metadata: postgres 需要可选依赖 pg —— 请先 `npm install pg`（仅企业模式需要；个人模式用默认 json/sqlite 即可）');
     }
     const c = cfg || {};
-    this.pool = new PG.Pool(c.connectionString ? { connectionString: c.connectionString, max: 4 } : {
+    const poolOptions = c.connectionString ? { connectionString: c.connectionString, max: 4 } : {
       host: c.host || '127.0.0.1', port: Number(c.port) || 5432,
       database: c.database || 'argus', user: c.user || 'argus', password: c.password || '',
       max: 4
-    });
+    };
+    this.pool = new PG.Pool(poolOptions);
     const ddl = 'CREATE TABLE IF NOT EXISTS crv_meta (collection TEXT NOT NULL, id TEXT NOT NULL, data JSONB NOT NULL, PRIMARY KEY (collection, id))';
     this.siteId = deployment?.mode === 'active-active' ? deployment.siteId : null;
-    if (this.siteId) this.pool.on('error', e => console.error('[pg] 空闲连接断开：' + e.message));
+    if (this.siteId) {
+      this.pool.on('error', e => console.error('[pg] 空闲连接断开：' + e.message));
+      this.locks = new (require('./pgLocks').PgLocks)(PG.Pool, poolOptions);
+    }
     const init = this.siteId ? require('./pgschema').initActiveActiveSchema(this.pool, this.siteId, ddl) : this.pool.query(ddl);
     this.ready = init.catch(e => { throw new Error('Postgres 连接失败：' + e.message); });
   }

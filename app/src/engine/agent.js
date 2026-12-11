@@ -2,6 +2,7 @@
 // 桥接脚本路径的解析顺序（v2.15.27）：设置界面 agentScript → 环境变量 GDE_BRIDGE_SCRIPT →
 // config.agent.bridgeScript → 常见相对位置自动探测；全都没有则明确报错（并列出试过哪些路径）。
 'use strict';
+const { requestController } = require('./gate');
 const { checkJobLease } = require('../queue/execution');
 const fs = require('fs');
 const path = require('path');
@@ -210,9 +211,9 @@ function createAgent(deps) {
     return Number.isFinite(n) && n > 0 ? n : AGENT_TIMEOUT_DEFAULT;
   }
 
-  async function bridgeFetch(cfg, pathname, payload, timeoutMs) {
+  async function bridgeFetch(cfg, pathname, payload, timeoutMs, gateSignal) {
     checkJobLease(true);
-    const ctrl = new AbortController();
+    const ctrl = requestController(gateSignal);
     const timer = setTimeout(() => ctrl.abort(), Math.max(15000, timeoutMs || 30000));
     try {
       const res = await fetch(cfg.bridgeUrl + pathname, {
@@ -306,7 +307,7 @@ function createAgent(deps) {
   async function agentExplainWith(cfg, payload) {
     checkJobLease(true);
     if (!cfg || cfg.enabled === false) throw new Error('本地 Agent 已停用');
-    const run = () => agentExplainRun(cfg, payload);
+    const run = signal => agentExplainRun(cfg, payload, signal);
     return agentGate ? agentGate.run(run) : run();
   }
 
@@ -327,7 +328,7 @@ function createAgent(deps) {
   // 现在 agentExplainRun 只做两件事：给 agentExplainRunCore 提供「失败现场」容器，
   // 并在它抛异常时统一落一条 ok:false。stage 是最关键的定位信息：同样是「agent 返回错误」，
   // 来自桥接 HTTP、SSE failure 事件、超时、空正文、未登录提示，处置方式完全不同。
-  async function agentExplainRun(cfg, payload) {
+  async function agentExplainRun(cfg, payload, signal) {
     const started = Date.now();
     const callKind = (payload && payload.kind) || 'explain';
     // 成功路径也从 st 取值（含成功日志），避免「成功一套口径、失败另一套」两处漂移。
@@ -339,7 +340,7 @@ function createAgent(deps) {
       promptChars: String((payload && (payload.diffText || payload.question)) || '').length
     };
     try {
-      return await agentExplainRunCore(cfg, payload, started, st);
+      return await agentExplainRunCore(cfg, payload, started, st, signal);
     } catch (e) {
       // fetch / 读流被 AbortController 打断 = 超时（这是唯一能可靠识别超时的地方：
       // 桥接侧的超时会以 SSE error 落地，平台侧的超时只会表现为 AbortError）。
@@ -359,8 +360,9 @@ function createAgent(deps) {
   }
 
   // 真正的调用实现（从原来的 agentExplainRun 平移，行为逐字未变；只多了 st.* 的现场同步）
-  async function agentExplainRunCore(cfg, payload, started, st) {
+  async function agentExplainRunCore(cfg, payload, started, st, signal) {
     const boot = await ensureBridge(cfg);
+    signal?.throwIfAborted();
     if (!boot.ok) throw new Error(boot.error);   // stage 仍是 bridge-boot：桥接不可达/起不来
     // v2.12.0：会话复用（默认关；payload.sessionKey 由引擎给：repo|base...target）
     // v2.19（T02）：复用开关由 payload 决定（组合级），见 sessionReuseOf
@@ -386,7 +388,7 @@ function createAgent(deps) {
         // 跑起来报「Not logged in」，表现为「所有 agent 输出都是 Not logged in」。
         projectPath: payload.repoPath || payload.repo || payload.repoAbs || '',
         agentOptions: opts
-      }), resolveAgentTimeoutMs(cfg));
+      }), resolveAgentTimeoutMs(cfg), signal);
     } catch (e) {
       if (skey) sessionLocks.delete(skey);
       throw e;

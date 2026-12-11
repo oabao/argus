@@ -76,7 +76,7 @@ class PgQueue {
 
   on(type, handler) { this.handlers.set(type, handler); }
 
-  async enqueue(type, payload = {}, label) {
+  async enqueue(type, payload = {}, label, claim) {
     await this.ready;
     payload ||= {};
     const mr = identity.historyIdentity(payload.mr, payload.storeRepo);
@@ -93,7 +93,11 @@ class PgQueue {
       payload.historyRound = sibling?.round || makeRunId('review');
       if (sibling?.started) payload.historyStartedAt = sibling.started;
     }
-    const job = await this._command(db => this._insert(db, type, payload, label));
+    const job = await this._command(async db => {
+      const inserted = await this._insert(db, type, payload, label);
+      if (claim) await require('../storage/pgClaims').registerJob(db, claim, inserted);
+      return inserted;
+    }, !!claim);
     // trigger 会用入队时的同一 payload 记录轮次快照。
     if (job.payload.historyStartedAt) payload.historyStartedAt = job.payload.historyStartedAt;
     return job;
@@ -148,10 +152,10 @@ class PgQueue {
   }
 
   // HTTP 管理操作可在任意副本执行。handler 内发出的同名操作仍须持有原任务的有效世代。
-  async _command(action) {
+  async _command(action, atomic = false) {
     await this.ready;
     const origin = currentJobLease();
-    if (!origin) return action(this.pool);
+    if (!origin) return atomic ? transaction(this.pool, action) : action(this.pool);
     origin.check(true);
     return transaction(this.pool, async db => {
       const owned = await db.query(`SELECT id FROM crv_jobs WHERE ${OWNED} AND NOT canceled FOR UPDATE`, origin.token);

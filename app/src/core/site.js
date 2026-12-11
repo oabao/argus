@@ -80,15 +80,15 @@ function copyTree(src, dest) {
 const MIGRATE_ENTRIES = ['reviews', 'kb', 'meta', 'reports', 'settings.json', 'rules.json', 'users.json'];
 
 // 旧 data 目录里是否有可迁移的内容
-function hasMigratable(dataDir) {
-  return MIGRATE_ENTRIES.some(n => {
+function hasMigratable(dataDir, entries = MIGRATE_ENTRIES) {
+  return entries.some(n => {
     try { return fs.existsSync(path.join(dataDir, n)); } catch (e) { return false; }
   });
 }
 
 // 把旧 data 目录里的站点内容拷贝到新目录（不删除旧目录里的任何东西）
-function migrateData(oldDataDir, newDataDir) {
-  for (const name of MIGRATE_ENTRIES) {
+function migrateData(oldDataDir, newDataDir, entries = MIGRATE_ENTRIES) {
+  for (const name of entries) {
     const src = path.join(oldDataDir, name);
     if (fs.existsSync(src)) copyTree(src, path.join(newDataDir, name));
   }

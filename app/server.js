@@ -106,8 +106,16 @@ require('./src/engine/llm').setRunLog(runlog);   // 模型调用也进运行日�
 // waitMs：排队超过它就回「系统正忙」（GATE_BUSY），不让用户干等到 HTTP 超时。
 const { createGate } = require('./src/engine/gate');
 const gateCfg = (config && config.gate) || {};
-const llmGate = createGate(gateCfg.llm, gateCfg.waitMs);
-const agentGate = createGate(gateCfg.agent, gateCfg.waitMs);
+const gateRedis = activeActive && new (require('./src/queue/redisqueue').RedisClient)({
+  url: config.queue.redis.url, timeoutMs: Math.min(5000, Number(gateCfg.leaseMs || 30000) / 4)
+});
+function configuredGate(name) {
+  if (!activeActive) return createGate(gateCfg[name], gateCfg.waitMs);
+  return require('./src/engine/redisGate').createRedisGate({ redis: gateRedis, prefix: config.queue.redis.prefix,
+    siteId: deployment.siteId, name, limit: gateCfg[name], waitMs: gateCfg.waitMs, leaseMs: gateCfg.leaseMs });
+}
+const llmGate = configuredGate('llm');
+const agentGate = configuredGate('agent');
 require('./src/engine/llm').setLlmGate(llmGate);
 require('./src/engine/agent').setAgentGate(agentGate);
 const agent = createAgent({ llm, dataDir: DATA_DIR, config, runlog });
@@ -298,8 +306,13 @@ function authGate(req, pathname) {
   if ((PUBLIC_APIS.has(pathname) && (pathname !== '/api/site/init' || siteInitOpen)) || !pathname.startsWith('/api/')) {
     return { ok: true, user: null };
   }
-  const user = auth.userOf(req, { readOnly: req.method === 'GET' || pathname === '/api/gitlab/open' ||
+  const resolved = auth.resolveUser(req, { readOnly: req.method === 'GET' || pathname === '/api/gitlab/open' ||
     pathname === '/api/files' || pathname === '/api/gitlab/instances/adopt' });
+  if (resolved?.then) return resolved.then(user => authorizeApiUser(req, pathname, user));
+  return authorizeApiUser(req, pathname, resolved);
+}
+
+function authorizeApiUser(req, pathname, user) {
   // v2.20.4：未登录 + 只读白名单 → 放行，但**明确标成访客**（下游据此只给 MR 产物、不给写）。
   // 不标成 viewer：viewer 在权限矩阵里是能读全站仓库的，访客只能读他手上那一条深链。
   if (!user && isGuestReadAllowed(req.method, pathname)) {
@@ -316,11 +329,11 @@ function authGate(req, pathname) {
   return { ok: true, user };
 }
 
-// v2.16.0：MCP over HTTP 的鉴权入口 —— 复用 auth.userOf（认 Bearer 与 cookie）。
+// v2.16.0：MCP over HTTP 的鉴权入口 —— 复用 auth.resolveUser（认 Bearer 与 cookie）。
 // 工具级角色门禁（generate=developer / check=reviewer / 查询=viewer）在 mcp/server.js 里做。
-function mcpGate(req) {
+async function mcpGate(req) {
   if (!auth.enabled) return { ok: true, user: { id: 'local', username: 'local', displayName: '本地模式', role: 'owner' } };
-  const user = auth.userOf(req);
+  const user = await auth.resolveUser(req);
   if (!user) return { ok: false, code: 401, error: '未登录', needLogin: true };
   return { ok: true, user };
 }
@@ -348,7 +361,8 @@ async function handle(req, res) {
   }
   try {
     if (u.pathname.startsWith('/api/')) {
-      const gate = authGate(req, u.pathname);
+      let gate = authGate(req, u.pathname);
+      if (gate?.then) gate = await gate;
       if (gate.ok && gate.user) req._runlogUser = gate.user.username || '';
       const reading = req.method === 'GET' || u.pathname === '/api/gitlab/open' || u.pathname === '/api/files';
       req._readOnlyRequest = !!gate.guest || ((!gate.user || gate.user.role === 'viewer') && reading)
@@ -361,7 +375,7 @@ async function handle(req, res) {
     }
     // v2.16.0：MCP over HTTP/SSE（复用 authGate 鉴权，工具级角色门禁在 mcp/server.js）
     if (u.pathname === '/mcp') {
-      const gate = mcpGate(req);
+      const gate = await mcpGate(req);
       if (!gate.ok) return api.json(res, gate.code, { error: gate.error, needLogin: !!gate.needLogin });
       if (req.method !== 'POST') return api.json(res, 405, { error: 'MCP 仅支持 POST' });
       const body = await api.readBody(req);
@@ -440,7 +454,7 @@ function startWorkers() {
   }).then(() => queue.resume());
 }
 
-function announce(resumed) {
+async function announce(resumed) {
   console.log(`${appTitle} v2 已启动：http://${HOST === '0.0.0.0' ? '127.0.0.1' : HOST}:${PORT}` +
     (HOST === '0.0.0.0' ? '（已监听 0.0.0.0，局域网可访问）' : ''));
   if (activeActive) console.log('active-active · 站点 ' + deployment.siteId + ' · PG Worker ' + queue.workerId + ' · 产物存储 S3');
@@ -449,16 +463,16 @@ function announce(resumed) {
   api.recoverReviewRounds().catch(e => console.error('[gitlab] 恢复评审收尾失败：' + e.message));
   if (resumed) console.log(`已恢复 ${resumed} 个未完成任务（断点续跑）`);
   if (auth.enabled) {
-    if (auth.needsSetup()) console.log('登录已开启（默认）：首次打开页面请「创建所有者账号」，第一个注册的账号即为所有者');
+    if (await auth.needsSetup()) console.log('登录已开启（默认）：首次打开页面请「创建所有者账号」，第一个注册的账号即为所有者');
     else {
       // 明确列出已有账号（尤其 owner）：换目录/复用旧数据时，一眼看出「为什么提示账号已存在」
-      const list = auth.listUsers();
+      const list = await auth.listUsers();
       const owner = list.find(u => u.role === 'owner');
       const names = list.slice(0, 3).map(u => u.username).join('、') + (list.length > 3 ? ' 等' : '');
       console.log(`登录已开启：共 ${list.length} 个账号（${names}）${owner ? '，owner：' + owner.username : ''}` +
         ' —— 打开页面用已有账号登录，不需要再注册');
     }
-    if (!auth.allowSignup) console.log('自助注册已关闭（默认：站点已有账号即关闭；开放请写 auth.allowSignup: true）：新账号需管理员在「用户管理」里创建');
+    if (!(await auth.allowSignup)) console.log('自助注册已关闭（默认：站点已有账号即关闭；开放请写 auth.allowSignup: true）：新账号需管理员在「用户管理」里创建');
   } else {
     console.log('免登录个人模式（auth.enabled: false）：评论作者记为 local；需要署名与 @成员请开启登录');
   }
@@ -476,7 +490,8 @@ function startupFailed(e) {
 
 if (process.env.CRV_NO_LISTEN !== '1') {
   if (activeActive) {
-    queue.ready.then(startWorkers).then(resumed => server.listen(PORT, HOST, () => announce(resumed))).catch(startupFailed);
+    Promise.all([queue.ready, auth.ready, llmGate.stats(), agentGate.stats()]).then(startWorkers)
+      .then(resumed => server.listen(PORT, HOST, () => announce(resumed).catch(startupFailed))).catch(startupFailed);
   } else server.listen(PORT, HOST, () => startWorkers().then(announce).catch(startupFailed));
 }
 

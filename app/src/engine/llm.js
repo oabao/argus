@@ -4,6 +4,7 @@
 //   - reviewModels 里启用的模型在「并行评审」模式下与主模型一起跑 Detector，Findings 标注 detectedBy；
 //   - llmChatWith(cfg, messages) 支持按指定模型配置调用（多模型并行用）。
 'use strict';
+const { requestController } = require('./gate');
 const { checkJobLease } = require('../queue/execution');
 const fs = require('fs');
 const path = require('path');
@@ -548,7 +549,7 @@ function createLlm(dataDir) {
     try { host = new URL(endpoint).host; } catch (e) { /* silent-ok: endpoint 不是合法 URL 时原样记录，日志不需要更精确 */ }
     const promptChars = (messages || []).reduce((n, m) => n + String((m && m.content) || '').length, 0);
     let tReq = t0;      // 真正开始请求的时刻（= 拿到闸门槽位之后）
-    const call = () => { tReq = Date.now(); return llmChatInner(endpoint, model, apiKey, messages, timeoutMs, opts); };
+    const call = signal => { tReq = Date.now(); return llmChatInner(endpoint, model, apiKey, messages, timeoutMs, opts, signal); };
     try {
       // 没注入闸门（单测 / 直调 createLlm）时保持原样，行为与装之前逐字一致
       const out = gate ? await gate.run(call) : await call();
@@ -573,7 +574,7 @@ function createLlm(dataDir) {
     }
   }
 
-  async function llmChatInner(endpoint, model, apiKey, messages, timeoutMs, opts) {
+  async function llmChatInner(endpoint, model, apiKey, messages, timeoutMs, opts, gateSignal) {
     const tm = Number(timeoutMs) > 0 ? Number(timeoutMs) : llmTimeoutMs;
     // 温度默认 0.3（旧行为）；显式传 0 也生效 —— 所以判断用 Number.isFinite，不能用 || 兜底
     const t = Number(opts && opts.temperature);
@@ -582,7 +583,7 @@ function createLlm(dataDir) {
     // 网络层错误（ECONNRESET/ETIMEDOUT/AbortError 等）重试 1 次；其余错误立即抛出
     for (let attempt = 0; attempt <= 1; attempt++) {
       checkJobLease(true); // 拿到模型槽（包括网络重试）时原世代仍须有效
-      const ac = new AbortController();
+      const ac = requestController(gateSignal);
       const timer = setTimeout(() => ac.abort(), tm);
       try {
         const res = await fetch(endpoint, {
@@ -592,6 +593,7 @@ function createLlm(dataDir) {
           signal: ac.signal
         });
         const text = await res.text().catch(() => '');
+        gateSignal?.throwIfAborted();
         if (!res.ok) throw new Error('LLM HTTP ' + res.status + '：' + text.slice(0, 300));
         // 端点返回 HTML（典型：Base URL 指向了网页/被网关或代理拦成错误页）时，
         // 直接 JSON.parse 只会抛 "Unexpected token '<'"，看不出原因——先识别再报可诊断的错误
