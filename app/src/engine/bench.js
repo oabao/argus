@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { extractJson } = require('./detector');
+const { effectiveSeverity } = require('../core/contract');
 
 const DIMS = ['factual', 'insight', 'completeness', 'actionable', 'clarity', 'grounding'];
 const DIM_LABEL = { factual: '事实准确', insight: '业务洞察', completeness: '完整性', actionable: '可操作性', clarity: '表达质量', grounding: '锚定质量' };
@@ -175,7 +176,11 @@ function createBench(deps) {
       const sev = { blocker: 0, major: 0, minor: 0, info: 0 };
       let fTotal = 0;
       for (const list of Object.values(store.findings || {})) {
-        for (const f of list || []) { if (sev[f.severity] !== undefined) sev[f.severity]++; fTotal++; }
+        for (const f of list || []) {
+          const s = effectiveSeverity(f);
+          if (sev[s] !== undefined) sev[s]++;
+          fTotal++;
+        }
       }
       const meta = store.meta;
       const same = !!(curRepo && curBase && curTarget &&
@@ -272,7 +277,11 @@ function createBench(deps) {
       const sev = { blocker: 0, major: 0, minor: 0, info: 0 };
       let fTotal = 0;
       for (const list of Object.values(snap.findings)) {
-        for (const f of list || []) { if (sev[f.severity] !== undefined) sev[f.severity]++; fTotal++; }
+        for (const f of list || []) {
+          const s = effectiveSeverity(f);
+          if (sev[s] !== undefined) sev[s]++;
+          fTotal++;
+        }
       }
       const explained = Object.keys(snap.hunks).length;
       const totalHunks = meta.totalHunks || Object.keys(snap.contexts).length || explained;

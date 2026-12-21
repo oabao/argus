@@ -32,7 +32,7 @@ const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
 const { createMrBackgroundPreparer, assembleBackground, stripLeadingBackground } = require('../engine/mrbackground');
 const { createKbSource, humanizeGitError } = require('../engine/kbsource');
-const { ensureStoreShape, findingsSummary, SEVERITIES, severityRank } = require('../core/contract');
+const { ensureStoreShape, findingsSummary, SEVERITIES, severityRank, effectiveSeverity } = require('../core/contract');
 const { asBool, rank } = require('../core/auth');
 const { defaultDataDir } = require('../core/site');
 const { dirState } = require('../core/fs');
@@ -1706,12 +1706,12 @@ function createTriggerService(deps) {
     let all = sum.all.slice();
     if (severity && SEVERITIES.includes(severity)) {
       const minRank = severityRank(severity);
-      all = all.filter(f => severityRank(f.severity) <= minRank);
+      all = all.filter(f => severityRank(effectiveSeverity(f)) <= minRank);
     }
     if (status) all = all.filter(f => f.status === status);
     const findings = all.slice(0, limit).map(f => {
       const ctx = store.contexts && store.contexts[f.hunkId];
-      return Object.assign({}, f, { file: (ctx && ctx.file) || f.file || '' });
+      return Object.assign({}, f, { severity: effectiveSeverity(f), file: (ctx && ctx.file) || f.file || '' });
     });
     const blockers = findings.filter(f => f.severity === 'blocker');
     return {

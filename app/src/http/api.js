@@ -17,7 +17,7 @@ const { normalizeHeader } = require('../core/anchor');
 const { asBool, rank, atLeast, routePerm } = require('../core/auth');
 const {
   ensureStoreShape, reviewForRatingAccess, findingsSummary, commentsSummary, threadComments,
-  validateComment, validateFindings, validateFinding
+  validateComment, validateFindings, validateFinding, effectiveSeverity
 } = require('../core/contract');
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 // v2.14.0：走读旅程 —— 路由层只用到「顺序排列校验」与估算口径常量（纯函数，无副作用）
@@ -2277,7 +2277,8 @@ function createApi(deps) {
         const parts = [];
         for (const f of list) {
           const ctx = store.contexts && store.contexts[f.hunkId];
-          parts.push(`- **[${SEV_CN[f.severity] || f.severity}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${f.detectedBy}）` +
+          const sev = effectiveSeverity(f);
+          parts.push(`- **[${SEV_CN[sev] || sev}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${f.detectedBy}）` +
             `${f.description ? '\n  ' + String(f.description).replace(/\n/g, '\n  ') : ''}` +
             `${f.suggestion ? '\n  建议：' + f.suggestion : ''}` +
             `\n  位置：${ctx ? ctx.file : ''} ${ctx ? ctx.header : ''}`);
@@ -4392,10 +4393,10 @@ function createApi(deps) {
         const c = validateComment({
           id: crypto.randomBytes(5).toString('hex'),
           hunkId, file: f.file || (store.contexts[hunkId] && store.contexts[hunkId].file) || '',
-          type: (f.severity === 'blocker' || f.severity === 'major') ? 'blocking' : 'suggestion',
+          type: (effectiveSeverity(f) === 'blocker' || effectiveSeverity(f) === 'major') ? 'blocking' : 'suggestion',
           author: 'ai:' + (f.detectedBy || 'model'),
           via: 'ai',
-          body: `【${f.severity}】${f.title}\n${f.description || ''}${f.suggestion ? '\n建议：' + f.suggestion : ''}`
+          body: `【${effectiveSeverity(f)}】${f.title}\n${f.description || ''}${f.suggestion ? '\n建议：' + f.suggestion : ''}`
         });
         if (c) {
           store.comments[hunkId] = [...(store.comments[hunkId] || []), c];
@@ -4478,7 +4479,7 @@ function createApi(deps) {
           const tag = hid + '#' + i;
           if (ids) { if (ids.has(tag) || ids.has(String(i)) && ids.size === 1) picked.push({ hid, i, f }); return; }
           const sevOk = wantScope === 'all' ||
-            (wantScope === 'blocker' ? f.severity === 'blocker' : ['blocker', 'major'].includes(f.severity));
+            (wantScope === 'blocker' ? effectiveSeverity(f) === 'blocker' : ['blocker', 'major'].includes(effectiveSeverity(f)));
           if (sevOk && f.status === 'draft' && !(f.verification && f.verification.status && f.verification.status !== 'unverified')) {
             picked.push({ hid, i, f });
           }
@@ -4735,11 +4736,22 @@ function createApi(deps) {
       const store = await loadStore(key);
       const pre = store && store.hunks && store.hunks[id];
       if (!pre) return json(res, 404, { error: '这一处还没有说明' });
+      const context = (store.contexts && store.contexts[id]) || null;
+      const flowchart = (store.flowcharts && store.flowcharts[id]) || null;
+      // 没有流程图时把原因一并给出（测试/规格文件按规则不生成、未勾选流程图等），
+      // 走读旅程弹窗据此显示准确提示，而不是让 iframe 去撞 /api/flowchart 的 404。
+      let flowchartSkip = null;
+      if (!flowchart) {
+        const rc = sourceRunConfig(store, 'explain');
+        const requested = rc && typeof rc.flowchart === 'boolean' ? rc.flowchart : undefined;
+        flowchartSkip = require('../engine/flowchart').flowchartSkipInfo((context && context.file) || pre.file || '', { requested });
+      }
       return json(res, 200, {
         id,
         hunk: pre,
-        context: (store.contexts && store.contexts[id]) || null,
-        flowchart: (store.flowcharts && store.flowcharts[id]) || null
+        context,
+        flowchart,
+        flowchartSkip
       });
     }
     if (req.method === 'POST' && pathname === '/api/store/clear') {

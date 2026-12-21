@@ -24,7 +24,8 @@ function createArchive(dataDir, metaRepo, buildReportHtml, htmlStore) {
 
   // 归档一份报告；返回索引条目
   function prepareEntry(store, opts = {}) {
-    const sum = require('../core/contract').findingsSummary(store);
+    const contract = require('../core/contract');
+    const sum = contract.findingsSummary(store);
     const id = crypto.randomBytes(6).toString('hex');
     const html = buildReportHtml(store, opts);
     const entry = {
@@ -37,7 +38,7 @@ function createArchive(dataDir, metaRepo, buildReportHtml, htmlStore) {
       mr: store.mr ? { iid: store.mr.iid, title: store.mr.title, webUrl: store.mr.webUrl } : null,
       ...(store.rating ? { ratingId: store.rating.ratingId } : {}),
       verdict: store.rating ? store.rating.mergeDisposition : !sum.total ? '无发现'
-        : sum.all.some(f => f.status !== 'dismissed' && (f.severity === 'blocker' || f.severity === 'major'))
+        : sum.all.some(f => f.status !== 'dismissed' && (contract.effectiveSeverity(f) === 'blocker' || contract.effectiveSeverity(f) === 'major'))
           ? '建议修复后合并' : '可视情况合并',
       findings: { total: sum.total, bySeverity: sum.bySeverity, open: sum.open, adopted: sum.adopted, dismissed: sum.dismissed },
       findingsModel: (store.meta && store.meta.findingsModel) || '',

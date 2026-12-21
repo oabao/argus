@@ -4,7 +4,7 @@
 //   buildReportMd   = v2 评审报告 Markdown（执行摘要/风险清单/逐文件说明/度量）
 //   buildReportHtml = v2 评审报告 HTML（自包含、零依赖、可浏览器打印成 PDF —— 个人模式的 PDF 路径）
 'use strict';
-const { findingsSummary, commentsSummary, threadComments } = require('../core/contract');
+const { findingsSummary, commentsSummary, threadComments, effectiveSeverity } = require('../core/contract');
 const path = require('path');
 const { ratingMarkdown, ratingHtml } = require('./ratingReport');
 
@@ -107,7 +107,7 @@ function buildReportMd(store) {
       L.push('未生成评审发现（或未发现问题）。');
     } else {
       L.push(`共 ${sum.total} 条 AI 评审发现：**阻塞 ${sum.bySeverity.blocker} · 严重 ${sum.bySeverity.major} · 一般 ${sum.bySeverity.minor} · 提示 ${sum.bySeverity.info}**；待处理 ${sum.open}、已采纳 ${sum.adopted}、已驳回 ${sum.dismissed}。`);
-      const openBlocking = sum.all.filter(f => f.status !== 'dismissed' && (f.severity === 'blocker' || f.severity === 'major'));
+      const openBlocking = sum.all.filter(f => f.status !== 'dismissed' && (effectiveSeverity(f) === 'blocker' || effectiveSeverity(f) === 'major'));
       L.push('');
       L.push(openBlocking.length
         ? `**结论建议**：存在 ${openBlocking.length} 条未处理的阻塞/严重问题，建议修复后再合并。`
@@ -122,7 +122,8 @@ function buildReportMd(store) {
       L.push('|---|---|---|---|---|');
       for (const f of sum.all) {
         const file = (store.contexts && store.contexts[f.hunkId] && store.contexts[f.hunkId].file) || '';
-        L.push(`| ${SEV_LABEL[f.severity] || f.severity} | ${CAT_LABEL[f.category] || f.category} | ${file} | ${f.title} | ${STATUS_LABEL[f.status] || f.status} |`);
+        const sev = effectiveSeverity(f);
+        L.push(`| ${SEV_LABEL[sev] || sev} | ${CAT_LABEL[f.category] || f.category} | ${file} | ${f.title} | ${STATUS_LABEL[f.status] || f.status} |`);
       }
     } else {
       L.push('（无）');
@@ -138,7 +139,8 @@ function buildReportMd(store) {
     if (!store.rating && fs && fs.length) {
       L.push('');
       for (const f of fs) {
-        L.push(`> **[${SEV_LABEL[f.severity]}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${STATUS_LABEL[f.status] || f.status}）`);
+        const sev = effectiveSeverity(f);
+        L.push(`> **[${SEV_LABEL[sev] || sev}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${STATUS_LABEL[f.status] || f.status}）`);
         if (f.description) L.push('> ' + f.description.split('\n').join('\n> '));
         if (f.suggestion) L.push('> 建议：' + f.suggestion.split('\n').join('\n> '));
         L.push('');
@@ -177,7 +179,7 @@ function buildReportHtml(store, opts) {
   const repoName = meta.repo ? path.basename(meta.repo) : (store.repo ? path.basename(store.repo) : '未知仓库');
   const covered = Object.keys(store.hunks || {}).length;
   const coverPct = meta.totalHunks ? Math.min(100, Math.round(covered / meta.totalHunks * 100)) : null;
-  const openBlocking = sum.all.filter(f => f.status !== 'dismissed' && (f.severity === 'blocker' || f.severity === 'major'));
+  const openBlocking = sum.all.filter(f => f.status !== 'dismissed' && (effectiveSeverity(f) === 'blocker' || effectiveSeverity(f) === 'major'));
   const verdict = !sum.total
     ? ['无发现', '未生成评审发现，或未检查出问题']
     : openBlocking.length
@@ -190,9 +192,10 @@ function buildReportHtml(store, opts) {
   const findingRow = (f) => {
     const ctx = (store.contexts || {})[f.hunkId];
     const file = ctx ? ctx.file : '';
-    return `<div class="finding ${SEV_CLASS[f.severity]} ${f.status !== 'draft' ? 'st-' + f.status : ''}">
+    const sev = effectiveSeverity(f);
+    return `<div class="finding ${SEV_CLASS[sev]} ${f.status !== 'draft' ? 'st-' + f.status : ''}">
   <div class="f-head">
-    <span class="sev">${SEV_LABEL[f.severity]}</span><span class="cat">${esc(CAT_LABEL[f.category] || f.category)}</span>
+    <span class="sev">${SEV_LABEL[sev] || sev}</span><span class="cat">${esc(CAT_LABEL[f.category] || f.category)}</span>
     <span class="conf">置信度 ${esc(f.confidence)}</span><span class="st">${esc(STATUS_LABEL[f.status] || f.status)}</span>
   </div>
   <div class="f-title">${esc(f.title)}</div>

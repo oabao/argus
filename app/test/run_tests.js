@@ -111,7 +111,7 @@ async function okAsync(name, fn) {
   });
 
   // ---------- 3. Findings / Comment 契约 ----------
-  const { validateFinding, validateFindings, validateComment, ensureStoreShape, findingsSummary } = require(path.join(APP, 'src/core/contract'));
+  const { validateFinding, validateFindings, validateComment, ensureStoreShape, findingsSummary, effectiveSeverity } = require(path.join(APP, 'src/core/contract'));
   const goodId = files.find(f => f.path === 'a.js').hunks[0].id;
   ok('契约：合法 Finding 通过并规范化', () => {
     const f = validateFinding({
@@ -144,6 +144,27 @@ async function okAsync(name, fn) {
     assert.strictEqual(s.bySeverity.blocker, 1);
     assert.strictEqual(s.open, 1);
     assert.strictEqual(s.all[0].severity, 'blocker'); // 按严重度排序
+  });
+  ok('契约：复核降级后按有效严重度计数与排序（原 severity 保留可追溯）', () => {
+    const base = { hunkId: goodId, category: 'bug', confidence: 'high', description: '', suggestion: '', detectedBy: 'm', status: 'draft', foundAt: '' };
+    const store = ensureStoreShape({});
+    store.findings[goodId] = [
+      Object.assign({}, base, {
+        severity: 'major', title: '复核降级',
+        verification: { status: 'refuted', originalSeverity: 'major', finalSeverity: 'minor' }
+      }),
+      Object.assign({}, base, { severity: 'minor', title: '普通一般' }),
+      Object.assign({}, base, { severity: 'minor', title: '原判已是一般，复核不变', verification: { status: 'confirmed', originalSeverity: 'minor', finalSeverity: 'minor' } })
+    ];
+    assert.strictEqual(effectiveSeverity(store.findings[goodId][0]), 'minor');
+    assert.strictEqual(store.findings[goodId][0].severity, 'major', '落盘的原始等级必须保留，便于追溯');
+    const s = findingsSummary(store);
+    assert.strictEqual(s.bySeverity.major, 0, '已降级的发现不能再计入「严重」');
+    assert.strictEqual(s.bySeverity.minor, 3, '三条都应按「一般」计');
+    assert.strictEqual(s.all[0].title, '复核降级', '排序按有效严重度（同级保持稳定输入顺序）');
+    // 异常数据不许借复核升级严重度
+    assert.strictEqual(effectiveSeverity({ severity: 'minor', verification: { finalSeverity: 'blocker' } }), 'minor');
+    assert.strictEqual(effectiveSeverity({ severity: 'major', verification: { finalSeverity: 'nope' } }), 'major');
   });
 
   // ---------- 4. 产物存储：v1 兼容（真实 v1 产物直接可读 + findings 扩展不破坏） ----------
