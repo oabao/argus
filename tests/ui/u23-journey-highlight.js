@@ -117,7 +117,17 @@ function buildStore(repoDir) {
       if (!box) return { mode: document.querySelector('#hdDiff') ? document.querySelector('#hdDiff').innerHTML.slice(0, 120) : 'no-box' };
       const rows = [...box.querySelectorAll('.cl')];
       const hits = rows.filter(el => el.classList.contains('hit')).map(el => Number((el.querySelector('.ln') || {}).textContent));
-      return { mode: 'code', total: rows.length, hitCount: hits.length, hits };
+      const firstRow = rows[0];
+      const firstLn = firstRow && firstRow.querySelector('.ln');
+      const cs = firstRow ? getComputedStyle(firstRow) : null;
+      const lineH = cs ? (parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 12) * 1.7) : 0;
+      const heights = rows.map(el => el.getBoundingClientRect().height);
+      const maxHeight = heights.length ? Math.max(...heights) : 0;
+      return {
+        mode: 'code', total: rows.length, hitCount: hits.length, hits,
+        lnDisplay: firstLn ? getComputedStyle(firstLn).display : '',
+        maxRowHeight: +maxHeight.toFixed(2), lineHeight: +lineH.toFixed(2)
+      };
     });
     await R.checkAsync('u23-1 完整旅程改动弹窗能加载源文件代码块', state.mode === 'code' && state.total >= 10,
       JSON.stringify(state) + ' errs=' + JSON.stringify(errs));
@@ -125,7 +135,11 @@ function buildStore(repoDir) {
       state.mode === 'code' && state.total >= 10 && state.hitCount === state.total &&
       state.hits.includes(state.hits[0]) && state.hits[state.hits.length - 1] > state.hits[0],
       JSON.stringify(state));
-    await R.checkAsync('u23-3 页面无 JS 异常', errs.length === 0, JSON.stringify(errs));
+    await R.checkAsync('u23-3 行号与代码同一行，每个代码行不再多出一个空行',
+      state.mode === 'code' && state.lnDisplay === 'inline' &&
+      state.lineHeight > 0 && state.maxRowHeight <= state.lineHeight * 1.5,
+      JSON.stringify({ lnDisplay: state.lnDisplay, maxRowHeight: state.maxRowHeight, lineHeight: state.lineHeight }));
+    await R.checkAsync('u23-4 页面无 JS 异常', errs.length === 0, JSON.stringify(errs));
   } catch (e) {
     await R.checkAsync('u23 用例执行未抛异常', false, (e && e.stack || String(e)).slice(0, 600));
   } finally {

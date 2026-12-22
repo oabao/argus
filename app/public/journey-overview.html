@@ -416,7 +416,9 @@
        不能被裁掉（截图里 `const char* fn_na…` 就被切了）。 */
     overflow:auto;max-height:340px;margin-top:10px}
   .hd-code .cl{display:block;padding:0 12px;white-space:pre;color:var(--code-text)}
-  .hd-code .cl .ln{color:#5f7085;user-select:none}
+  /* 全局 .ln 是 diff 用的块级行（display:block + 左右 padding）；代码上下文里的 .ln 是行号，
+     必须保持内联，否则行号会单独占一行、每个代码行看起来多出一个空行。 */
+  .hd-code .cl .ln{display:inline;padding:0;white-space:pre;color:#5f7085;user-select:none}
   .hd-code .cl.hit{background:rgba(232,145,45,.32);color:#ffd8a8;
     box-shadow:inset 3px 0 0 #e8912d;font-weight:600}
   /* 空行压到半行高，避免上下文里大片空白把改动行挤出视野 */
