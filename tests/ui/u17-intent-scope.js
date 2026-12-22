@@ -23,12 +23,12 @@ R.begin();
   let browser = null;
   const errs = [];
   try {
-    // 同一个文件，两个目标分支各有不同改动（都非空，避免「没有差异」被拦）
+    // 同一个文件，两个待评审分支各有不同改动（都非空，避免「没有差异」被拦）
     const lines = Array.from({ length: 30 }, (_, i) => `const v${i} = ${i};`);
     const feat = lines.slice(); feat[9] = 'const v9 = 111;';
     const hot = lines.slice(); hot[19] = 'const v19 = 222;';
     const repo = makeRepo({ 'src/a.js': lines.join('\n') + '\n' }, { change: { files: { 'src/a.js': feat.join('\n') + '\n' } } });
-    // makeRepo 只造 main→feature；再造一个 hotfix 目标分支（改动位置不同，diff 非空且明显不同）
+    // makeRepo 只造 main→feature；再造一个 hotfix 待评审分支（改动位置不同，diff 非空且明显不同）
     repo.git('checkout', '-q', '-b', 'hotfix', 'main');
     require('fs').writeFileSync(require('path').join(repo.dir, 'src/a.js'), hot.join('\n') + '\n');
     repo.git('add', '-A'); repo.git('commit', '-q', '-m', 'hotfix');

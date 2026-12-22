@@ -31,7 +31,7 @@
   </g>
 
   <g font-size="15" fill="#000" text-anchor="middle">
-    <text x="450" y="50">获取基准分支与目标分支之间的差异文本</text>
+    <text x="450" y="50">获取对比基线与待评审分支之间的差异文本</text>
     <text x="450" y="70" font-size="12.5" fill="#333">S0　git diff base...target</text>
 
     <text x="450" y="140">解析差异文本，切分为文件集合与改动块集合</text>

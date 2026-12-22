@@ -92,16 +92,16 @@
       <button id="btnFetch" class="mini hidden" title="拉取远端最新并刷新分支列表（只更新 git 元数据，不改动你的工作区文件）">拉取更新</button>
     </div>
     <div class="row">
-      <label>基准分支（base）</label>
+      <label>对比基线（base）</label>
       <!-- v2.9.5：可输入筛选（datalist 原生过滤），列表按最近提交时间排序 -->
       <input id="baseBranch" list="baseBranchOpts" type="text" placeholder="输入或选择分支" autocomplete="off" disabled>
       <datalist id="baseBranchOpts"></datalist>
-      <label>目标分支（target）</label>
+      <label>待评审分支（target）</label>
       <input id="targetBranch" list="targetBranchOpts" type="text" placeholder="输入或选择分支" autocomplete="off" disabled>
       <datalist id="targetBranchOpts"></datalist>
       <button id="btnDiff" disabled>查看差异</button>
     </div>
-    <p id="branchHint" class="hint" style="margin:2px 0 0">分支按最近提交时间排序，可直接输入关键字筛选；也可手动填任意 ref（如 tag / 提交 sha）。</p>
+    <p id="branchHint" class="hint" style="margin:2px 0 0">对比基线：用于比较的旧版本；待评审分支：包含本次改动的新版本。分支按最近提交时间排序，可直接输入关键字筛选；也可手动填任意 ref（如 tag / 提交 sha）。</p>
     <div id="cfgMsg" class="msg"></div>
   </div>
 </section>
@@ -727,10 +727,10 @@
         <button id="btnKbClose" class="ghost">关闭</button>
       </div>
     </div>
-    <!-- v2.15.0：Git 来源 —— 只取仓库里某个目录下的文档；每次生成前先同步到「本次评审的目标分支」 -->
+    <!-- v2.15.0：Git 来源 —— 只取仓库里某个目录下的文档；每次生成前先同步到「本次评审的待评审分支」 -->
     <div id="kbGitSec" class="kb-git-sec">
       <h4 class="kb-git-title">Git 来源</h4>
-      <p class="hint">填仓库地址 + 仓库里的目录（如 docs）。添加时浅克隆一次（可能需要几秒）；之后每次生成前会先把该来源同步到<b>本次评审的目标分支</b>，如果知识库仓库里没有这个分支，会让你选一个或本次不用它。私有仓库需要运行服务的机器已配好 SSH key / deploy key。</p>
+      <p class="hint">填仓库地址 + 仓库里的目录（如 docs）。添加时浅克隆一次（可能需要几秒）；之后每次生成前会先把该来源同步到<b>待评审分支</b>，如果知识库仓库里没有这个分支，会让你选一个或本次不用它。私有仓库需要运行服务的机器已配好 SSH key / deploy key。</p>
       <div class="row">
         <input id="kbGitUrl" type="text" placeholder="git@host:org/kb.git 或 https://…" autocomplete="off">
         <input id="kbGitSubdir" type="text" placeholder="docs" autocomplete="off">
@@ -885,7 +885,7 @@
     <div id="fcNote" class="hint"></div>
     <div id="scopeNote" class="hint"></div>
     <div id="costNote" class="hint"></div>
-    <!-- v2.15.0：当前仓库有 git 知识库来源时才显示（同步到目标分支，缺分支会让你选） -->
+    <!-- v2.15.0：当前仓库有 git 知识库来源时才显示（同步到待评审分支，缺分支会让你选） -->
     <div id="kbGitHint" class="hint hidden"></div>
     <!-- v2.18：记住这次选的组合（说明侧与检查侧各自记忆，允许「说明用轻组合、检查用严组合」） -->
     <div class="scope-row tool-remember">
@@ -901,7 +901,7 @@
   </div>
 </div>
 
-<!-- v2.15.0：git 知识库缺本次目标分支 —— 由用户选分支或本次不用（契约 §6.2） -->
+<!-- v2.15.0：git 知识库缺本次待评审分支 —— 由用户选分支或本次不用（契约 §6.2） -->
 <div id="kbBrMask" class="mask hidden">
   <div class="modal">
     <h3>知识库仓库里没有当前分支</h3>

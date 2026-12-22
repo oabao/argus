@@ -51,7 +51,7 @@ function createMrStoreLocator(deps) {
 
   /**
    * 从候选产物里挑「当前这一份」。
-   * 同一 MR 可能留下多份产物（重新导入、换了源/目标分支 → key 变），盲取第一个会把别的分支对的
+   * 同一 MR 可能留下多份产物（重新导入、换了 MR 源/目标分支 → key 变），盲取第一个会把别的分支对的
    * 正文返回给前端（hunk id 也会与 state.store.hunks 锚点错位）。消歧顺序：
    *  · 有 base/target 提示 → 用产物自带的 mr.targetBranch/sourceBranch（权威）正/反向精确匹配；
    *  · 没有提示（前端 MR 态的真实请求：/api/gitlab/open 不返回 base/target）→ 拿 GitLab 上 MR 的
@@ -95,8 +95,8 @@ function createMrStoreLocator(deps) {
   /**
    * 按 repo（gitlab-mr:<projectId>!<iid>）定位产物，返回 `{ key, store }`（含 key，便于写回同一份）。
    * @param {string} repo MR 逻辑标识
-   * @param {string} [base] 期望的基准分支（可空；空则退化为「MR 当前分支 / 最新」）
-   * @param {string} [target] 期望的目标分支
+   * @param {string} [base] 期望的对比基线（可空；空则退化为「MR 当前分支 / 最新」）
+   * @param {string} [target] 期望的待评审分支
    * @returns {Promise<{key: string, store: object}|null>} null = 该 MR 产物不存在
    */
   async function findMrEntry(repo, base, target) {

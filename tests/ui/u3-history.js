@@ -578,7 +578,7 @@ const covOf = (meta) => {
       const hit = (((h.json || {}).items) || []).find(x => x.key === B.key);
       gitSourceOk = !!(hit && hit.source && hit.source.src === 'git');
     }
-    await R.checkAsync('准备：这条历史确实已被改成 git 来源（否则下一节的断言测的不是目标分支）',
+    await R.checkAsync('准备：这条历史确实已被改成 git 来源（否则下一节的断言测的不是待评审分支）',
       gitSourceOk === true, String(gitSourceOk));
     repoB.rm();          // 目录没了
     await openHistory(page);

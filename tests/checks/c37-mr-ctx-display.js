@@ -85,7 +85,7 @@ function build(mrDiff = DIFF) {
     await env.api.handleApi({ url: '/api/gitlab/open', method: 'POST', headers: {} }, res, '/api/gitlab/open', { key: env.key }, null);
     const j = res.json() || {};
 
-    await R.checkAsync('D1 打开 MR 评审会返回基准/目标分支（否则工具条只能显示 ? → ?）',
+    await R.checkAsync('D1 打开 MR 评审会返回对比基线/待评审分支（否则工具条只能显示 ? → ?）',
       j.base === 'main' && j.target === 'feature/drop-logger',
       'base=' + JSON.stringify(j.base) + ' target=' + JSON.stringify(j.target));
 

@@ -87,7 +87,7 @@ function preflight(repo, ref) {
 
 // 说人话的差异描述：给用户看的，不是给日志看的
 function driftText(p, ref) {
-  if (!p || !p.ok) return '无法确认本地代码与目标分支是否一致：' + ((p && p.error) || '未知原因');
+  if (!p || !p.ok) return '无法确认本地代码与待评审分支是否一致：' + ((p && p.error) || '未知原因');
   if (p.exact) return '';
   const bits = [];
   if (!p.same) {

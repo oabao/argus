@@ -2700,8 +2700,8 @@ function createApi(deps) {
         const y = String(bb == null ? '' : bb);
         if (x && y && x !== y) warnings.push(`${label}不一致：产物里是「${x}」，该实例上是「${y}」`);
       };
-      cmp('源分支', adStore.mr.sourceBranch, remote.source_branch);
-      cmp('目标分支', adStore.mr.targetBranch, remote.target_branch);
+      cmp('MR 源分支', adStore.mr.sourceBranch, remote.source_branch);
+      cmp('MR 目标分支', adStore.mr.targetBranch, remote.target_branch);
       cmp('标题', adStore.mr.title, remote.title);
 
       const candidates = await instances.list();

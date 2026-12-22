@@ -9,7 +9,7 @@
 //
 // 本文件把「修复后用户应得的结果」钉成可执行断言：
 //   A  MR 里点「只生成旅程」真的能入队（200 + 任务），且任务指向该 MR 的真实源码
-//   B  任务用的是该 MR 的 base/target 方向（base=目标分支、target=源分支）
+//   B  任务用的是该 MR 的 base/target 方向（base=MR 目标分支、target=MR 源分支）
 //   C  结果写回**用户眼前这份** MR 产物（key 不跑到本地检出路径的命名空间去）
 //   D  历史 MR 产物仍能写回（正/反方向都认；MR 的 key 口径没有变，老记录不丢）
 //   E  人工顺序在 MR 下同样受保护（重新生成前必须先确认）
@@ -166,7 +166,7 @@ function mrStore(extra) {
       !!repoA && gitOut(String(repoA), 'show', 'feature:drop.go').includes('func Drop'),
       'repo=' + String(repoA) + ' show feature:drop.go=' + gitOut(String(repoA), 'show', 'feature:drop.go').slice(0, 60));
 
-    await R.checkAsync('B1 任务用 MR 的方向：基准=目标分支(main)、目标=源分支(feature)',
+    await R.checkAsync('B1 任务用 MR 的方向：对比基线=MR 目标分支(main)、待评审分支=MR 源分支(feature)',
       !!jobA && jobA.payload.base === 'main' && jobA.payload.target === 'feature',
       'base=' + JSON.stringify(jobA && jobA.payload.base) + ' target=' + JSON.stringify(jobA && jobA.payload.target));
 
@@ -257,7 +257,7 @@ function mrStore(extra) {
         'status=' + r.status + ' body=' + String(r.body || '').slice(0, 160) + ' 入队=' + !!jj);
     }
     {
-      // 空态：源分支与目标分支相同（没有可走读的差异）
+      // 空态：MR 源分支与目标分支相同（没有可走读的差异）
       const same = buildApi({
         gitlab: Object.assign({}, gitlabOk, {
           getMRDiff: async () => ({

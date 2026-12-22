@@ -316,7 +316,7 @@ async function apiCases() {
       assert.equal((await call('POST','/api/rating/generate', { key })).status, 409);
       assert.equal(artifacts.loadReview(key).ratingHistory.length, 3);
     });
-    await scenario('本地 git 重新解析 ref，在目标分支前进后拒绝使用旧指纹生成', async () => {
+    await scenario('本地 git 重新解析 ref，在待评审分支前进后拒绝使用旧指纹生成', async () => {
       const local = makeRepo({ 'a.js': 'a\n' }, { change: { files: { 'a.js': 'b\n' } } });
       try {
         const target = local.git('rev-parse','feature').trim();

@@ -256,7 +256,7 @@ function badgeTemplate(base) {
 
 /**
  * webhook 事件是否该触发评审。
- * 默认只认 open / reopen —— update 太吵：改描述、加标签、改目标分支都会发 update，
+ * 默认只认 open / reopen —— update 太吵：改描述、加标签、改 MR 目标分支都会发 update，
  * 每次都跑一遍评审既费钱又没新增信息（真正改了代码会有新的 lastCommit，幂等键也随之变化）。
  */
 // v2.20.3：默认把 update 也放进来 —— 「推代码」发的正是 update。

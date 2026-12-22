@@ -39,7 +39,7 @@
 
   <g font-size="15" fill="#000" text-anchor="middle">
     <text x="270" y="54">代码仓库差异源</text>
-    <text x="270" y="74" font-size="12.5" fill="#333">100　基准分支与目标分支的差异文本</text>
+    <text x="270" y="74" font-size="12.5" fill="#333">100　对比基线与待评审分支的差异文本</text>
 
     <text x="270" y="144">差异解析模块</text>
     <text x="270" y="164" font-size="12.5" fill="#333">101　切分文件集合与改动块集合</text>

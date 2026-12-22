@@ -3231,7 +3231,7 @@
     {
       "id": "INTENT-SCOPE",
       "area": "AI 说明",
-      "title": "「本次改动背景」草稿按 (仓库+基准分支+目标分支) 隔离：切分支不串、切回来还在",
+      "title": "「本次改动背景」草稿按 (仓库+对比基线+待评审分支) 隔离：切分支不串、切回来还在",
       "type": "修复",
       "priority": "P0",
       "status": "covered",
@@ -4287,7 +4287,7 @@
       "type": "功能",
       "priority": "P0",
       "status": "covered",
-      "note": "v2.25 用户报障：MR 里「只生成旅程」按钮是灰的。根因＝/api/journey/generate 没有 mr 分支，拿 gitlab-mr:<pid>!<iid> 当仓库路径校验必 400「仓库无效」，前端只好禁用三个入口。修法：带 mr 时先把该 MR 源码拉到本地检出（clone/fetch/补分支，不动用户工作区），再用检出当 repo、以 base=目标分支/target=源分支走原流程；key 仍用 MR 产物 key（不落到本地检出路径的命名空间）。另修：MR 任务的 agent 必须读源分支提交的临时检出（此前读检出目录的默认分支）。验收点见 tests/acceptance/journey-mr.md",
+      "note": "v2.25 用户报障：MR 里「只生成旅程」按钮是灰的。根因＝/api/journey/generate 没有 mr 分支，拿 gitlab-mr:<pid>!<iid> 当仓库路径校验必 400「仓库无效」，前端只好禁用三个入口。修法：带 mr 时先把该 MR 源码拉到本地检出（clone/fetch/补分支，不动用户工作区），再用检出当 repo、以 base=MR 目标分支/target=MR 源分支走原流程；key 仍用 MR 产物 key（不落到本地检出路径的命名空间）。另修：MR 任务的 agent 必须读源分支提交的临时检出（此前读检出目录的默认分支）。验收点见 tests/acceptance/journey-mr.md",
       "cases": [
         "tests/checks/c52-journey-mr.js",
         "app/test/journey_mr_test.js"

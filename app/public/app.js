@@ -72,7 +72,7 @@
     wsState: null,          // v2.4：工作目录探针结果 missing|file|empty|nonempty|repo（null = 未探测）
     useKb: localStorage.getItem('dw_usekb') === '1',
     kbDocs: 0,
-    // v2.15.0：git 知识库来源缓存（确认窗提示「会先同步到目标分支」用，避免每次开窗都请求）
+    // v2.15.0：git 知识库来源缓存（确认窗提示「会先同步到待评审分支」用，避免每次开窗都请求）
     kbSources: null,           // null = 还没拉过；[] = 拉过且确实没有来源
     kbSourcesRepo: null,       // 缓存对应的仓库（换仓库即视为失效）
     blobs: {},                 // path -> {baseLines, targetLines}
@@ -815,7 +815,7 @@
   async function loadDiff({ resume = true, valid = () => true } = {}) {
     const base = $('baseBranch').value, target = $('targetBranch').value;
     if (!base || !target) return;
-    if (base === target) { cfgError('基准分支与目标分支不能相同'); return; }
+    if (base === target) { cfgError('对比基线与待评审分支不能相同'); return; }
     $('cfgMsg').textContent = '';
     // v2.5：把来源信息一起交给后端持久化，历史记录据此展示来源并在恢复时先更新代码
     const request = ++navigationRequest;
@@ -1590,7 +1590,7 @@
       return;
     }
     if (baseEl.value === targetEl.value) {
-      cfgError('这条历史记录的基准分支与目标分支相同，没有可恢复的差异');
+      cfgError('这条历史记录的对比基线与待评审分支相同，没有可恢复的差异');
       return;
     }
     if (!await loadDiff(options)) return false;
@@ -4404,7 +4404,7 @@
     const base = state.base || $('baseBranch').value || '?';
     const target = state.target || $('targetBranch').value || '?';
     el.textContent = `${repoShortName()} · ${base} → ${target}`;
-    el.title = `当前评审对象：${state.repo || '（未加载仓库）'}\n${base} → ${target}\n点击展开配置区，换仓库 / 换分支`;
+    el.title = `当前评审对象：${state.repo || '（未加载仓库）'}\n对比基线 ${base} → 待评审分支 ${target}\n点击展开配置区，换仓库 / 换分支`;
   }
 
   // v2.7.0：导航「发现清单」上的待处置徽章（0 条时不显示）
@@ -4749,7 +4749,7 @@
     if (hasAgentPick()) { $('chkFlowchart').checked = fcDefaultOn(); updateFcNote(); }
     syncFcDocsRow();
     syncScopeNote();
-    // v2.15.0：有 git 知识库来源时提示「会先同步到目标分支」（异步补上，不阻塞确认窗打开）
+    // v2.15.0：有 git 知识库来源时提示「会先同步到待评审分支」（异步补上，不阻塞确认窗打开）
     syncKbGitHint();
     if (fixedEst) paintCost(fixedEst);
   }
@@ -5811,9 +5811,9 @@
 
   async function kbGitSync(id, btn) {
     const src = (state.kbSources || []).find(s => s && s.id === id) || null;
-    // 同步必须指定分支：优先沿用「上次成功同步的分支」，没有就跟随本次评审的目标分支
+    // 同步必须指定分支：优先沿用「上次成功同步的分支」，没有就跟随本次评审的待评审分支
     const branch = (src && src.activeBranch) || state.target || '';
-    if (!branch) { $('kbMsg').textContent = '请先选择目标分支，再同步该来源'; return; }
+    if (!branch) { $('kbMsg').textContent = '请先选择待评审分支，再同步该来源'; return; }
     const old = btn.textContent;
     btn.disabled = true; btn.textContent = '同步中…';
     $('kbMsg').textContent = '';
@@ -5922,7 +5922,7 @@
   });
 
   // ---------- v2.15.0：生成前的分支缺失握手（契约 §5.1 / §6.2） ----------
-  // 目标分支在知识库仓库里不存在时，服务端返回的是 200 + needKbBranch（不是错误，别走 catch）。
+  // 待评审分支在知识库仓库里不存在时，服务端返回的是 200 + needKbBranch（不是错误，别走 catch）。
   // 用户在这里决定「换哪个分支」或「本次不用 git 知识库」，然后带着 kbBranchPlan 重发同一次生成。
   let kbBrPending = null;   // { need: [{id,url,subdir,wanted,branches}], resend(plan), sent }
 
@@ -5934,7 +5934,7 @@
       return;
     }
     kbBrPending = { need: items, resend, sent: false };
-    $('kbBrTarget').textContent = items[0].wanted || state.target || '目标分支';
+    $('kbBrTarget').textContent = items[0].wanted || state.target || '待评审分支';
     $('kbBrList').innerHTML = items.map(it => {
       const branches = it.branches || [];
       // 每条来源一组：没有分支可选的只说明情况，不给下拉（点了也没有意义）
@@ -13491,7 +13491,7 @@
       $('glMrsTitle').textContent = gitlabRowLabel(instId) + ` · 打开的 Merge Request（${(r.mrs || []).length}）`;
       el.innerHTML = (r.mrs || []).map(m =>
         `<div class="gl-item" data-instance-id="${esc(instId)}"><div><b>!${m.iid} ${esc(m.title)}</b>` +
-        `<span class="hint">${esc(gitlabRowLabel(instId))} · ${esc(m.source_branch)} → ${esc(m.target_branch)}</span></div>` +
+        `<span class="hint" title="对比基线 → 待评审分支">${esc(gitlabRowLabel(instId))} · ${esc(m.target_branch)} → ${esc(m.source_branch)}</span></div>` +
         `<button class="mini primary" data-gl-import="${projectId}" data-iid="${m.iid}" data-instance-id="${esc(instId)}">导入评审</button></div>`).join('') || '<div class="empty">该分支没有打开的 MR</div>';
       el.querySelectorAll('button[data-gl-import]').forEach(btn => {
         btn.addEventListener('click', async () => {
@@ -15098,7 +15098,7 @@
         });
         return;
       }
-      // v2.15.0：知识库缺本次目标分支 → 让用户选，选完带着 kbBranchPlan 重走一遍本函数
+      // v2.15.0：知识库缺本次待评审分支 → 让用户选，选完带着 kbBranchPlan 重走一遍本函数
       if (r && r.needKbBranch) {
         jrKbPlan = null;                      // 旧方案作废，交给用户重选
         openKbBranchModal(r.needKbBranch, plan => { jrKbPlan = plan; jrGenerate(opts); });
