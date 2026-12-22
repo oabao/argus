@@ -223,5 +223,40 @@ ok('R16 ⑤ 前提清单区分「已复核但没有前提」与「未复核」',
   assert.ok(/还没有经过复核/.test(SRC), '缺少「未复核」的说法');
 });
 
+ok('R17 复核降级后，徽章/清单/筛选按有效严重度算（原判等级仍可追溯）', () => {
+  const grabFn = (name) => {
+    const i = SRC.indexOf('function ' + name);
+    assert.ok(i > 0, '找不到函数 ' + name);
+    let depth = 0, j = SRC.indexOf('{', i);
+    for (; j < SRC.length; j++) {
+      if (SRC[j] === '{') depth++;
+      else if (SRC[j] === '}') { depth--; if (depth === 0) break; }
+    }
+    return SRC.slice(i, j + 1);
+  };
+  const H = new Function(`
+    const esc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const SEV_RANK = { blocker: 0, major: 1, minor: 2, info: 3 };
+    const SEV_LABEL = { blocker: '阻塞', major: '严重', minor: '一般', info: '提示' };
+    ${grabFn('effectiveSev')}
+    ${grabFn('sevOrigTip')}
+    return { effectiveSev, sevOrigTip };
+  `)();
+  assert.strictEqual(H.effectiveSev({ severity: 'major', verification: { finalSeverity: 'minor' } }), 'minor',
+    '复核命中反例降一档后，有效严重度应为降级后的等级');
+  assert.strictEqual(H.effectiveSev({ severity: 'blocker', verification: { finalSeverity: 'major' } }), 'major');
+  assert.strictEqual(H.effectiveSev({ severity: 'minor', verification: { finalSeverity: 'blocker' } }), 'minor',
+    '异常数据也不许借复核升级');
+  assert.strictEqual(H.effectiveSev({ severity: 'major' }), 'major', '没有复核结果时按原等级');
+  assert.ok(/原判：严重/.test(H.sevOrigTip({ severity: 'major', verification: { finalSeverity: 'minor' } })),
+    '降级后的标签要能悬停看到原判等级');
+  assert.strictEqual((SRC.match(/for \(const f of open\) \{ const s = effectiveSev\(f\); if \(counts\[s\] !== undefined\) counts\[s\]\+\+; \}/g) || []).length, 2,
+    'diff 风险徽章与发现清单两处计数都必须按有效严重度');
+  assert.ok(/SEV_ORDER\.find\(s => fs\.some\(x => effectiveSev\(x\) === s\)\)/.test(SRC),
+    'diff 行右缘着色必须按有效严重度');
+  assert.ok(/!state\.sevFilter \|\| effectiveSev\(x\.f\) === state\.sevFilter/.test(SRC),
+    '发现清单筛选必须按有效严重度');
+});
+
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
 process.exit(fail ? 1 : 0);

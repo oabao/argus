@@ -224,6 +224,19 @@ function reviewForRatingAccess(store, allowed) {
   return { ...view, comments, rating: null, ratingHistory: [] };
 }
 
+// 复核后的「有效严重度」。复核命中反例 / 前提未验证时，verify.js 只把 finalSeverity
+// 写进 verification（finding.severity 刻意保留原值用于追溯）；界面展示、排序、严重度计数、
+// 报告/GitLab 回写必须以有效严重度为准，否则详情显示「严重 → 一般」，diff 徽章与报告仍按
+// 「严重」计数（用户报障：复核降级后严重问题数量不变）。
+function effectiveSeverity(f) {
+  const orig = String((f && f.severity) || '').toLowerCase();
+  if (!SEVERITIES.includes(orig)) return orig;
+  const fin = String((f && f.verification && f.verification.finalSeverity) || '').toLowerCase();
+  if (!SEVERITIES.includes(fin)) return orig;
+  // 规则只允许维持或下调；数据异常时也不凭空升级（取更不严重的那个）。
+  return severityRank(fin) >= severityRank(orig) ? fin : orig;
+}
+
 function findingsSummary(store) {
   const every = [];
   for (const list of Object.values((store && store.findings) || {})) {
@@ -234,11 +247,14 @@ function findingsSummary(store) {
   const suppressedAll = every.filter(f => f && f.suppressed);
   const all = every.filter(f => f && !f.suppressed);
   const bySeverity = { blocker: 0, major: 0, minor: 0, info: 0 };
-  for (const f of all) if (bySeverity[f.severity] !== undefined) bySeverity[f.severity]++;
+  for (const f of all) {
+    const s = effectiveSeverity(f);
+    if (bySeverity[s] !== undefined) bySeverity[s]++;
+  }
   const open = all.filter(f => f.status === 'draft');
   const adopted = all.filter(f => f.status === 'adopted');
   const dismissed = all.filter(f => f.status === 'dismissed');
-  all.sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+  all.sort((a, b) => severityRank(effectiveSeverity(a)) - severityRank(effectiveSeverity(b)));
   return {
     total: all.length, bySeverity, open: open.length, adopted: adopted.length, dismissed: dismissed.length,
     all,
@@ -252,6 +268,6 @@ function findingsSummary(store) {
 module.exports = {
   cleanText,
   SEVERITIES, CATEGORIES, CONFIDENCES, FINDING_STATUS, COMMENT_TYPES, COMMENT_STATUS,
-  validateFinding, validateFindings, validateComment, severityRank,
+  validateFinding, validateFindings, validateComment, severityRank, effectiveSeverity,
   ensureStoreShape, preserveCommentConfirmations, reviewForRatingAccess, findingsSummary, threadComments, commentsSummary
 };

@@ -106,7 +106,25 @@
   };
 
   const SEV_ORDER = ['blocker', 'major', 'minor', 'info'];
+  const SEV_RANK = { blocker: 0, major: 1, minor: 2, info: 3 };
   const SEV_LABEL = { blocker: '阻塞', major: '严重', minor: '一般', info: '提示' };
+  // 复核后的「有效严重度」：详情顶部的「严重 → 一般」来自 verification.finalSeverity，
+  // 但 finding.severity 刻意保留原值用于追溯。diff 徽章/清单筛选/行着色/统计必须用有效严重度，
+  // 否则复核已降级的发现仍按原等级计数（用户报障：降级后严重问题数量不变）。
+  // 口径与 src/core/contract.js 的 effectiveSeverity 一致：规则只降不升。
+  function effectiveSev(f) {
+    const orig = f && f.severity;
+    const fin = f && f.verification && f.verification.finalSeverity;
+    if (SEV_RANK[orig] === undefined || SEV_RANK[fin] === undefined) return orig;
+    return SEV_RANK[fin] >= SEV_RANK[orig] ? fin : orig;
+  }
+  // 用于严重度标签的悬停说明：被复核降级时仍能看到原判等级（可追溯）。
+  function sevOrigTip(f) {
+    const eff = effectiveSev(f);
+    return eff !== f.severity
+      ? ' title="复核后等级（原判：' + esc(SEV_LABEL[f.severity] || f.severity) + '）"'
+      : '';
+  }
   const CAT_LABEL = { bug: '缺陷', security: '安全', performance: '性能', concurrency: '并发', style: '风格', design: '设计', 'test-missing': '缺测试' };
   // v2.7.0：状态词统一 —— 原来的「待处理」「草稿」「AI 草稿」是同一件事的三种叫法，统一成「待处置（草稿）」
   const ST_LABEL = { draft: '待处置（草稿）', adopted: '已采纳', dismissed: '已驳回' };
@@ -141,8 +159,7 @@
         if (withSup || !f.suppressed) out.push(f);
       });
     }
-    const rank = { blocker: 0, major: 1, minor: 2, info: 3 };
-    out.sort((a, b) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9));
+    out.sort((a, b) => (SEV_RANK[effectiveSev(a)] ?? 9) - (SEV_RANK[effectiveSev(b)] ?? 9));
     return out;
   }
   function findingsOf(hunkId) {
@@ -2478,14 +2495,17 @@
     if (state.blobLoading.has(f.path)) return cached || null;   // 正在读：别重复请求
     state.blobLoading.add(f.path);
     try {
+      // MR 评审的 repo 是 gitlab-mr:<instance>:<pid>!<iid> 逻辑标识，需要带产物 key 才能定位
+      // 当前评审对应的本地缓存 clone（后端按评审时的提交读取，不会串到 amend 后的新内容）。
       state.blobs[f.path] = await api('/api/blob?repo=' + encodeURIComponent(state.repo) +
         '&base=' + encodeURIComponent(state.base) +
         '&target=' + encodeURIComponent(state.target) +
-        '&path=' + encodeURIComponent(f.path));
+        '&path=' + encodeURIComponent(f.path) +
+        (state.key ? '&key=' + encodeURIComponent(state.key) : ''));
     } catch (e) {
       // v2.7.0：失败留痕（error:true），不再把 null 行当成「空代码」插进 diff；
-      // drawGap 会据此渲染一行「读取文件内容失败，点击重试」
-      state.blobs[f.path] = { baseLines: null, targetLines: null, error: true };
+      // 保留后端真实原因给 errorRow 展示，避免所有失败都被吞成同一句通用重试文案。
+      state.blobs[f.path] = { baseLines: null, targetLines: null, error: true, errorMessage: String((e && e.message) || '').trim() };
     }
     state.blobLoading.delete(f.path);
     return state.blobs[f.path];
@@ -2527,9 +2547,11 @@
     const colspan = state.viewMode === 'split' ? 4 : 2;
     const tr = document.createElement('tr');
     tr.className = 'expand-row err-row';
-    tr.innerHTML = `<td colspan="${colspan}"><button class="expander" title="重新读取该文件内容">读取文件内容失败，点击重试</button></td>`;
+    const f = state.files[fi];
+    const why = String((f && state.blobs[f.path] && state.blobs[f.path].errorMessage) || '').trim();
+    const text = why ? '读取文件内容失败：' + why + '（点击重试）' : '读取文件内容失败，点击重试';
+    tr.innerHTML = `<td colspan="${colspan}"><button class="expander" title="${esc(why || '重新读取该文件内容')}">${esc(text)}</button></td>`;
     tr.querySelector('.expander').addEventListener('click', async () => {
-      const f = state.files[fi];
       if (!f) return;
       delete state.blobs[f.path];       // 清掉失败缓存 → ensureBlob 会重新请求
       state.blobLoading.delete(f.path);
@@ -2599,7 +2621,7 @@
         const fs = findingsOf(tr.dataset.hunkId).filter(x => x.status !== 'dismissed');
         if (fs.length) {
           tr.classList.add('has-findings');
-          const top = SEV_ORDER.find(s => fs.some(x => x.severity === s)) || 'info';
+          const top = SEV_ORDER.find(s => fs.some(x => effectiveSev(x) === s)) || 'info';
           if (top !== 'blocker') tr.classList.add('sev-' + top); // blocker 用默认右缘色
         }
       });
@@ -3056,7 +3078,7 @@
       return;
     }
     box.innerHTML = all.map(({ f, li }) => {
-      const sev = f.severity || 'info';
+      const sev = effectiveSev(f) || 'info';
       const label = SEV_LABEL[sev] || sev;
       const st = f.status && f.status !== 'draft' ? '<span class="exp-find-st">' + esc(ST_LABEL[f.status] || f.status) + '</span>' : '';
       const cat = f.category ? esc(CAT_LABEL[f.category] || f.category) + ' · ' : '';
@@ -3508,15 +3530,16 @@
       .filter(x => x.f && x.f.status !== 'dismissed' && !x.f.suppressed);
     if (fs.length) {
       html += '<div class="card-findings"><div class="cf-title">本处 AI 发现（' + fs.length + ' 条 · 点条目看详情）</div>' +
-        fs.map(({ f, li }) =>
-          `<div class="card-finding" data-find-hid="${esc(id)}" data-find-li="${li}" role="button" tabindex="0" title="打开详情：完整描述、依据、复核记录，可直接采纳/驳回">` +
-          `<div class="card-sec"><span class="t" style="background:var(--sev-${f.severity}-soft);color:var(--sev-${f.severity})">${esc(SEV_LABEL[f.severity] || f.severity)} · ${esc(CAT_LABEL[f.category] || f.category)}</span>` +
+        fs.map(({ f, li }) => {
+          const es = effectiveSev(f);
+          return `<div class="card-finding" data-find-hid="${esc(id)}" data-find-li="${li}" role="button" tabindex="0" title="打开详情：完整描述、依据、复核记录，可直接采纳/驳回">` +
+          `<div class="card-sec"><span class="t"${sevOrigTip(f)} style="background:var(--sev-${es}-soft);color:var(--sev-${es})">${esc(SEV_LABEL[es] || es)} · ${esc(CAT_LABEL[f.category] || f.category)}</span>` +
           `${esc(f.title)}${f.status !== 'draft' ? '（' + esc(ST_LABEL[f.status] || f.status) + '）' : ''}</div>` +
           (f.description ? `<div class="card-sec" style="color:var(--muted)">${esc(f.description)}</div>` : '') +
           `<div class="cf-acts"><button type="button" class="mini cf-quote" data-quote-li="${li}" title="把这条问题的完整内容（含依据与建议）带进追问框">引用到追问</button>` +
           `<span class="cf-more">详情 ›</span></div>` +
-          `</div>`
-        ).join('') + '</div>';
+          `</div>`;
+        }).join('') + '</div>';
     }
     body.innerHTML = html;
     wireCardFindingDelegation();   // v2.15.49：委托绑定（幂等）
@@ -4404,7 +4427,7 @@
     if (!all.length) { el.innerHTML = ''; return; }
     const open = all.filter(f => f.status === 'draft');
     const counts = { blocker: 0, major: 0, minor: 0, info: 0 };
-    for (const f of open) if (counts[f.severity] !== undefined) counts[f.severity]++;
+    for (const f of open) { const s = effectiveSev(f); if (counts[s] !== undefined) counts[s]++; }
     el.innerHTML = SEV_ORDER.map(s => {
       const on = counts[s] > 0;
       const active = state.sevFilter === s;
@@ -9704,8 +9727,10 @@
     if (!f) { toast('这条发现已不存在，请刷新'); return; }
     const ctx = (state.store && state.store.contexts) || {};
     const file = (ctx[hid] && ctx[hid].file) || f.file || '';
+    const eff = effectiveSev(f);
     const lines = [];
-    lines.push('【' + (SEV_LABEL[f.severity] || f.severity) + ' · ' + (CAT_LABEL[f.category] || f.category) + '】' + (f.title || ''));
+    lines.push('【' + (SEV_LABEL[eff] || eff) + ' · ' + (CAT_LABEL[f.category] || f.category) + '】' + (f.title || '') +
+      (eff !== f.severity ? '（复核降级，原判 ' + (SEV_LABEL[f.severity] || f.severity) + '）' : ''));
     if (file) lines.push('位置：' + file + (findingPosText(hid) ? ' · ' + findingPosText(hid) : ''));
     if (f.description) lines.push('问题：' + f.description);
     if (f.evidence) lines.push('依据：' + f.evidence);
@@ -9716,7 +9741,7 @@
     // 用户还要自己补问题，前面先有一大坨，写着难受；而且会冲掉他已经打的字。
     // 改成挂到引用条上（只显示「【严重度·类别】标题 · 文件」一行），输入框留给用户自己写，
     // 发送时由 buildAskQuestion 把完整内容带给模型 —— 模型看到的一样全，人看到的却干净。
-    const sevTxt = (SEV_LABEL[f.severity] || f.severity);
+    const sevTxt = (SEV_LABEL[eff] || eff);
     const catTxt = (CAT_LABEL[f.category] || f.category);
     setCardRef({
       kind: 'finding', lines: '', findingIndex: Number(li),
@@ -9945,6 +9970,10 @@
       if (state.key !== key) return;
       await refreshStore();
       if (state.key !== key) return;
+      // 复核可能降级有效严重度：徽章、发现清单、diff 行着色、说明卡里的发现标签都要立刻同步，
+      // 只刷面板和徽章会让行着色与说明卡仍显示原等级（看起来像没生效）。
+      updateCoverage();
+      if (state.currentHunkId && state.currentHunkId === f._hid) renderCardBody(f._hid);
       renderFindingsPanelIfOpen(); renderRiskBadges();
       if (viewingFinding()) await openFindingAt(f._hid, f._li, message);
     } catch (e) {
@@ -10043,7 +10072,7 @@
     }
     const open = all.filter(f => f.status === 'draft');
     const counts = { blocker: 0, major: 0, minor: 0, info: 0 };
-    for (const f of open) if (counts[f.severity] !== undefined) counts[f.severity]++;
+    for (const f of open) { const s = effectiveSev(f); if (counts[s] !== undefined) counts[s]++; }
     // 头部徽章与评审栏风险徽章同义：点击即筛选，当前筛选中的等级高亮
     head.innerHTML = SEV_ORDER.map(s => {
       const on = counts[s] > 0;
@@ -10065,15 +10094,16 @@
     if (clr) clr.addEventListener('click', () => { state.sevFilter = null; renderFindingsPanel(); renderRiskBadges(); });
 
     // 按当前严重度筛选列表（data-fi 仍指向 all 的下标，保证采纳/驳回/跳转不受影响）
-    const shown = all.map((f, i) => ({ f, i })).filter(x => !state.sevFilter || x.f.severity === state.sevFilter);
+    const shown = all.map((f, i) => ({ f, i })).filter(x => !state.sevFilter || effectiveSev(x.f) === state.sevFilter);
     // 注意：shown 的元素是 {f, i}（i 才是 all 的下标）。v2.15.22 之前这里解构的是 idx，
     // 结果 data-fi / 现在的 data-detail 全是 "undefined" —— 点标题跳转和详情都拿不到下标。
     list.innerHTML = shown.length ? shown.map(({ f, i: idx }) => {
       const ctx = (state.store && state.store.contexts) || {};
       const file = (ctx[f._hid] && ctx[f._hid].file) || '';
-      return `<div class="fitem ${f.severity} ${f.status === 'dismissed' ? 'dismissed' : ''}" data-fi="${idx}">` +
+      const es = effectiveSev(f);
+      return `<div class="fitem ${es} ${f.status === 'dismissed' ? 'dismissed' : ''}" data-fi="${idx}">` +
         '<div class="fi-head">' +
-          `<span class="sev-tag">${esc(SEV_LABEL[f.severity] || f.severity)}</span>` +
+          `<span class="sev-tag"${sevOrigTip(f)}>${esc(SEV_LABEL[es] || es)}</span>` +
           `<span class="cat-tag">${esc(CAT_LABEL[f.category] || f.category)}</span>` +
           `<span class="conf-tag">置信 ${esc(f.confidence)}</span>` +
           // v2.26（§1.4）：结论来源（本次重新检查 / 内容未变复用 / 尚未重新验证）
@@ -10112,7 +10142,7 @@
           const file = (c[f._hid] && c[f._hid].file) || f.file || '';
           return `<div class="fitem suppressed">
             <div class="fi-head">
-              <span class="sev-tag">${esc(SEV_LABEL[f.severity] || f.severity)}</span>
+              <span class="sev-tag"${sevOrigTip(f)}>${esc(SEV_LABEL[effectiveSev(f)] || effectiveSev(f))}</span>
               <span class="cat-tag">${esc(CAT_LABEL[f.category] || f.category)}</span>
               <span class="st-tag">已过滤 · ${esc(why(f))}${f.suppressed && f.suppressed.rule ? ' · ' + esc(f.suppressed.rule) : ''}</span>
             </div>
@@ -11065,7 +11095,7 @@
     jumpToHunk(next);
   }
   function gotoAdjacentFinding(delta) {
-    const list = allFindings().filter(f => !state.sevFilter || f.severity === state.sevFilter);
+    const list = allFindings().filter(f => !state.sevFilter || effectiveSev(f) === state.sevFilter);
     const ids = [...new Set(list.map(f => f._hid).filter(Boolean))];
     if (!ids.length) { toast('还没有可跳转的发现'); return; }
     let i = ids.indexOf(state.currentHunkId);

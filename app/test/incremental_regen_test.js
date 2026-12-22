@@ -24,7 +24,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { parseUnifiedDiff, decorateHunks, relocateOrphans, hunkContentId } = require('../src/core/diffparse');
+const { parseUnifiedDiff, decorateHunks, relocateOrphans, hunkContentId, staleInfo } = require('../src/core/diffparse');
 const { contentFingerprint } = require('../src/core/anchor');
 const impact = require('../src/engine/impact');
 const { ensureFinding } = require('../src/core/versions');
@@ -187,23 +187,34 @@ function mkDetector(opts) {
     }
   });
 
-  // 合并：两个旧 hunk 合成一个新 hunk（新内容包含两段老内容）
-  await ok('B2 hunk 合并（两旧 → 一新）：数据迁到新锚点（不判成「全部消失」）', () => {
+  // 扩展：新 hunk 包含旧 hunk 的全部变更行，但多出了旧数据里没有的新增行（如 amend 往新文件追加函数）
+  // 这不是「合并搬家」：新增代码没有被评审过，必须保持 missing 让增量任务重跑。
+  await ok('B2 hunk 扩展（旧行仍在新 hunk 内 + 多出新增行）：不判合并迁移，说明仍需重跑，用户数据对齐新锚点', () => {
     const store = seedStore([]);
     store.hunks.old00001 = { file: 'src/m.js', body: '老说明 A' };
     store.contexts.old00001 = { file: 'src/m.js', header: '@@ -1,2 +1,2 @@', diffText: '-a1();\n+a2();' };
     store.threads.old00001 = [{ user: 'a', text: '追问 A' }];
     store.findings.old00001 = [{ hunkId: 'old00001', title: '老发现 A', status: 'adopted' }];
+    store.comments.old00001 = [{ user: 'b', text: '行级评论 A' }];
     const merged = decorateHunks(parseUnifiedDiff([
       'diff --git a/src/m.js b/src/m.js', '--- a/src/m.js', '+++ b/src/m.js',
       '@@ -1,6 +1,6 @@', '-a1();', '+a2();', '-b1();', '+b2();', ' tail();', ''
     ].join('\n')));
     const r = relocateOrphans(store, merged);
     const newId = merged[0].hunks[0].id;
-    assert.strictEqual(r.moved.length, 1, '应识别为合并并迁移，实际 ' + JSON.stringify(r));
-    assert.strictEqual(r.moved[0].kind, 'merged');
-    assert.ok(store.hunks[newId] && store.hunks[newId].body === '老说明 A', '说明要迁到新锚点');
-    assert.ok(store.findings[newId] && store.findings[newId].length === 1, '发现要迁到新锚点');
+    assert.strictEqual(r.moved.length, 0, '夹带新增行不能判成搬家/合并，实际 ' + JSON.stringify(r));
+    assert.strictEqual(r.kept.length, 1, '有重叠但内容已扩展，应保守保留旧数据');
+    assert.strictEqual(r.expanded.length, 1, '应记录扩展 hunk（用户数据迁到新锚点，说明不迁移）');
+    assert.strictEqual(r.expanded[0].to, newId);
+    assert.ok(store.hunks.old00001 && store.hunks.old00001.body === '老说明 A', '旧说明保留为过时，不冒充新内容');
+    assert.strictEqual(store.hunks[newId], undefined, '新 hunk 不能继承旧说明');
+    assert.ok(store.findings[newId] && store.findings[newId].length === 1 && store.findings[newId][0].hunkId === newId,
+      '旧发现要迁到新锚点并更新 hunkId，避免复核缺上下文');
+    assert.ok(store.threads[newId] && store.threads[newId].length === 1, '追问要迁到新锚点');
+    assert.ok(store.comments[newId] && store.comments[newId].length === 1, '行级评论要迁到新锚点');
+    assert.strictEqual(store.findings.old00001, undefined, '老锚点不要留重复发现');
+    const st = staleInfo(store, merged);
+    assert.ok(st.missing.includes(newId), '新 hunk 必须保持 missing 以便重跑，实际 ' + JSON.stringify(st.missing));
   });
 
   // 拆分：一个旧 hunk 拆成两个新 hunk（新内容各是老内容的子集）

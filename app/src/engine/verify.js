@@ -324,7 +324,7 @@ async function verifyOne(deps, finding, ctx, opts) {
     base.degraded = degraded;
     say({
       phase: 'fallback', actor: 'platform', ok: true,
-      action: '复核方降级：' + String(degraded.from || 'agent') + ' 不可用 → 改用' + String(degraded.to || 'model') + '直连',
+      action: degraded.action || ('复核方降级：' + String(degraded.from || 'agent') + ' 不可用 → 改用' + String(degraded.to || 'model') + '直连'),
       output: '本次未做仓库取证，只能给逻辑审阅意见',
       error: String(degraded.why || '')
     });

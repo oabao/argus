@@ -98,7 +98,10 @@ function buildStore() {
       truncated: false,
       lines: 5
     };
-    flowcharts[id] = { file: f, at: new Date().toISOString(), agent: 'stub', structure: { summary: '入口透传参数', callers: [] } };
+    // 测试/规格文件按规则不生成流程图（真实产物如此；走读旅程点流程图页签时要说清原因）
+    if (!/^test\//.test(f)) {
+      flowcharts[id] = { file: f, at: new Date().toISOString(), agent: 'stub', structure: { summary: '入口透传参数', callers: [] } };
+    }
   });
   // v2.31：弹窗右侧的评论区要读产物里的 store.comments[hunkId]（与主界面同一份）。
   // **每个节点都给一条**：页面上第一个 .step 不一定是 order[0]（模块按阅读顺序重排过），
@@ -123,7 +126,7 @@ function buildStore() {
   return {
     repo: '/tmp/argus-demo-repo', base: 'main', target: 'feature/col-reader',
     hunks, contexts, flowcharts, threads: {}, comments, findings: [],
-    meta: { generatedAt: new Date().toISOString() },
+    meta: { generatedAt: new Date().toISOString(), runConfig: { kind: 'explain', flowchart: true } },
     journey, journeyProgress: progress
   };
 }
@@ -627,6 +630,23 @@ function buildStore() {
       }));
       R.checkAsync('OV-JUMPg Esc 关闭弹窗，仍留在总览页（可以接着看下一步）',
         after.closed && /journey-overview\.html/.test(after.url), JSON.stringify(after));
+
+      // 测试/规格文件按规则不生成流程图：点流程图页签不能挂 iframe 去撞 404（旧文案
+      // 「可能尚未生成或已被清理」会让用户误以为生成失败），要明确说明是设计跳过。
+      await page.evaluate(() => openHunkModal('71000001', ''));
+      await sleep(1200);
+      await page.click('.hd-tab[data-hdt="flow"]');
+      await sleep(400);
+      const testFlow = await page.evaluate(() => ({
+        hasIframe: !!document.querySelector('#hdFlow iframe'),
+        text: ((document.getElementById('hdFlow') || {}).innerText || '').trim()
+      }));
+      R.checkAsync('OV-JUMPf2 测试/规格文件流程图页签说明「按规则不生成、不是生成失败」（不挂 404 iframe）',
+        !testFlow.hasIframe && /测试\/规格文件按规则不生成流程图/.test(testFlow.text) &&
+        /不是生成失败/.test(testFlow.text) && !/可能尚未生成或已被清理/.test(testFlow.text),
+        JSON.stringify(testFlow));
+      await page.keyboard.press('Escape');
+      await sleep(250);
     }
 
       // ===== v2.31：走读进度三态必须与抽屉一致 =====

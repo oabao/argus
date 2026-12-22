@@ -76,6 +76,24 @@ ok('D3 本地分支有独占提交（分叉）时不强推远端覆盖，返回 
   assert.strictEqual(still, mine, '本地独占提交被覆盖了（用户的工作不该被抹掉）');
 });
 
+await okAsync('D4 force：amend/force push 后 MR 缓存分支对齐远端（不再停在分叉的旧提交）', async () => {
+  // 模拟 amend + force push：改写 feature 最新提交（与旧提交分叉）
+  git(upstream, 'checkout', '-q', 'feature');
+  fs.writeFileSync(path.join(upstream, 'f2.go'), 'package x\n\nfunc F2Amended() {}\n');
+  git(upstream, 'add', '-A'); git(upstream, 'commit', '-q', '--amend', '-m', 'f2 amended');
+  git(upstream, 'checkout', '-q', 'main');
+  const remoteSha = git(upstream, 'rev-parse', 'feature').trim();
+  await fetchRepo(local, () => {});
+  ensureLocalBranch(local, 'feature');
+  const before = git(local, 'rev-parse', 'feature').trim();
+  assert.notStrictEqual(before, remoteSha, '普通模式应保留本地分叉提交（D3 口径）');
+  ensureLocalBranch(local, 'feature', { force: true });
+  const after = git(local, 'rev-parse', 'feature').trim();
+  assert.strictEqual(after, remoteSha, 'force 后本地分支必须对齐 origin/feature');
+  const d = git(local, 'diff', 'main...feature');
+  assert.ok(/F2Amended/.test(d), 'diff 必须反映 amend 后的新提交：\n' + d.slice(0, 200));
+});
+
 console.log('\n结果：' + pass + ' 通过，' + fail + ' 失败');
 process.exit(fail ? 1 : 0);
 })();

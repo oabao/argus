@@ -5,7 +5,7 @@ const assert = require('assert');
 const path = require('path');
 
 const APP = path.join(__dirname, '..');
-const { isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml, parseLoc, parseHeaderRange } = require(path.join(APP, 'src/engine/flowchart'));
+const { isTestPath, isDocPath, flowchartSkipInfo, validateFlowcharts, renderFlowchartHtml, parseLoc, parseHeaderRange } = require(path.join(APP, 'src/engine/flowchart'));
 
 let passed = 0, failed = 0;
 function ok(name, fn) {
@@ -43,6 +43,33 @@ ok('文档文件识别：代码/配置不误伤', () => {
     'src/main.js', 'src/md.js', 'src/format/mdx.ts', 'docs/config.json',
     'app/modk.go', 'lib/rest.go'
   ]) assert.strictEqual(isDocPath(p), false, p + ' 不应判为文档文件');
+});
+
+// ---------- 1c. 没有流程图时的原因说明（走读旅程弹窗不许把「按规则跳过」说成失败） ----------
+ok('无流程图说明：测试/规格文件明确写「按规则不生成、不是生成失败」', () => {
+  for (const p of ['test/reader_test.js', 'src/__tests__/a.test.ts', 'tests/helper.py']) {
+    for (const requested of [true, false, undefined]) {
+      const r = flowchartSkipInfo(p, { requested });
+      assert.strictEqual(r.reason, 'test', p + ' 应说明是测试/规格文件');
+      assert.ok(/不生成流程图/.test(r.message), '要说清按规则不生成：' + r.message);
+      assert.ok(/不是生成失败/.test(r.message), '要明确排除生成失败：' + r.message);
+      assert.ok(!/可能尚未生成|已被清理/.test(r.message), '不许用像故障的旧文案：' + r.message);
+    }
+  }
+});
+ok('无流程图说明：未勾选流程图 / 勾了但未产出 / 旧产物各有准确原因', () => {
+  const dis = flowchartSkipInfo('src/main.js', { requested: false });
+  assert.strictEqual(dis.reason, 'disabled');
+  assert.ok(/没有勾选/.test(dis.message));
+  const missing = flowchartSkipInfo('src/main.js', { requested: true });
+  assert.strictEqual(missing.reason, 'missing');
+  assert.ok(/未产出/.test(missing.message) && /不影响 AI 说明/.test(missing.message));
+  const unknown = flowchartSkipInfo('src/main.js', {});
+  assert.strictEqual(unknown.reason, 'unknown');
+  assert.ok(/不是加载失败/.test(unknown.message));
+  const doc = flowchartSkipInfo('README.md', { requested: true });
+  assert.strictEqual(doc.reason, 'doc');
+  assert.ok(/文档文件/.test(doc.message));
 });
 
 // ---------- 2. 契约校验 ----------

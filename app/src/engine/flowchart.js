@@ -42,6 +42,28 @@ function isTestPath(p) { return TEST_RE.test(String(p || '')); }
 const DOC_RE = /\.(md|mdx|markdown|mkd|rst|adoc|asciidoc|txt)$/i;
 function isDocPath(p) { return DOC_RE.test(String(p || '')); }
 
+// 走读旅程 / 审核视图点开「流程图」页签但这一处没有流程图时，要说清原因。
+// 尤其是测试/规格文件：按规则本就不生成，绝不能用「可能尚未生成或已被清理」这种
+// 看起来像生成失败的提示（用户会以为功能坏了）。
+// opts.requested：本次生成是否勾选了流程图（true / false / 未知 undefined）。
+function flowchartSkipInfo(file, opts) {
+  const o = opts || {};
+  const p = String(file || '');
+  if (isTestPath(p)) {
+    return { reason: 'test', message: '测试/规格文件按规则不生成流程图（不是生成失败，AI 说明不受影响）。' };
+  }
+  if (o.requested === false) {
+    return { reason: 'disabled', message: '本次生成没有勾选「同时生成流程图」（需要本地 Agent 深读），所以这一处没有流程图。' };
+  }
+  if (o.requested === true) {
+    if (isDocPath(p)) {
+      return { reason: 'doc', message: '这一处没有流程图：文档文件可能按设置跳过（关闭了「文档改动也生成流程图」），或本次未产出。' };
+    }
+    return { reason: 'missing', message: '这一处没有流程图：本次勾选了流程图，但这一处未产出（可能被跳过或生成失败），不影响 AI 说明；可重新生成该文件说明。' };
+  }
+  return { reason: 'unknown', message: '这一处没有流程图（可能是生成时未勾选流程图、未使用本地 Agent 深读，或来自旧版本产物；不是加载失败）。' };
+}
+
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -1028,6 +1050,6 @@ ${FcDrawer.html(canOpen)}
 }
 
 module.exports = {
-  FLOWCHART_PROMPT, isTestPath, isDocPath, validateFlowcharts, renderFlowchartHtml,
+  FLOWCHART_PROMPT, isTestPath, isDocPath, flowchartSkipInfo, validateFlowcharts, renderFlowchartHtml,
   parseLoc, parseHeaderRange
 };

@@ -17,7 +17,7 @@ const { normalizeHeader } = require('../core/anchor');
 const { asBool, rank, atLeast, routePerm } = require('../core/auth');
 const {
   ensureStoreShape, reviewForRatingAccess, findingsSummary, commentsSummary, threadComments,
-  validateComment, validateFindings, validateFinding
+  validateComment, validateFindings, validateFinding, effectiveSeverity
 } = require('../core/contract');
 const { estimateFromFiles, PRICE } = require('../engine/cost');
 // v2.14.0：走读旅程 —— 路由层只用到「顺序排列校验」与估算口径常量（纯函数，无副作用）
@@ -400,6 +400,42 @@ function readSource(repo, ref, rawPath, hint) {
   return { path: resolved || '', lines: lines || [], ambiguous };
 }
 
+// MR 评审产物没有本地仓库路径（repo 是 gitlab-mr:<instance>:<pid>!<iid> 逻辑标识）。
+// 生成/检查时平台会把 MR 源码 clone 到缓存目录，并记在 meta.runConfig.repo；/api/code 与
+// /api/blob 共用这一份解析逻辑，避免两处漂移（/api/blob 展开上下文、/api/code 打开原文）。
+function resolveMrCloneRepo(store) {
+  const meta = (store && store.meta) || {};
+  const cands = [];
+  const push = (v) => {
+    const s = String(v || '').trim();
+    if (s && !cands.includes(s)) cands.push(s);
+  };
+  push(meta.runConfig && meta.runConfig.repo);
+  const runs = Array.isArray(meta.runs) ? meta.runs : [];
+  for (let i = runs.length - 1; i >= 0; i--) push(runs[i] && runs[i].runConfig && runs[i].runConfig.repo);
+  for (const c of cands) {
+    if (isLogicalRepoId(c)) continue;
+    if (validateRepo(c)) return c;
+  }
+  return '';
+}
+
+// MR 请求的 repo 必须与产物所属 MR 一致，防止拿 A 产物的 key 读 B 的 clone/文件。
+function mrStoreMatchesRepo(repo, store) {
+  if (!store || !store.mr) return false;
+  if (String(store.repo || '') === String(repo || '')) return true;
+  const parsed = identity.parseRepoId(repo);
+  return !!(parsed && identity.artifactMatches(parsed, store));
+}
+
+// 仓库内相对路径校验（/api/code 与 MR /api/blob 共用）：拒绝绝对路径、盘符、NUL、.. 逃逸。
+function repoRelPath(raw) {
+  const rawIn = String(raw || '').replace(/\\/g, '/').trim();
+  if (!rawIn || path.isAbsolute(rawIn) || /^[A-Za-z]:/.test(rawIn) ||
+    rawIn.includes('\0') || rawIn.split('/').includes('..')) return '';
+  return rawIn.replace(/^(\.\/)+/, '').replace(/^\/+/, '').trim();
+}
+
 // v2.6.29：追问 / 实时解读 / 划词解读，必须和「生成」读同一份代码。
 // 生成走队列（explainer / detector 内已对齐 target），这几条是同步接口，在这里对齐一次：
 // 本地已在该提交 → 直接读工作区；不一致 → 建临时检出，用完立刻删（不常驻磁盘）。
@@ -519,6 +555,34 @@ function createApi(deps) {
     const rp = await trigger.resolveMrRepo(store.mr);
     if (!rp.ok) throw new Error(rp.error || '无法准备 MR 检出目录');
     return withAgentRepo(rp.repo, ref || rp.target, fn, requireAligned);
+  }
+
+  // 复核发现缺少改动上下文（产物老旧 / 上下文丢失 / MR 更新后旧锚点残留）时，先尝试按锚点
+  // 从当前差异里把 hunk 正文找回来。恢复成功就不该降级，更不该说成「agent 不可用」。
+  // 本地仓库按 base...target 重算 diff；MR 按产物所属实例重新拉 MR diff。
+  async function recoverFindingContext(store, repo, hid) {
+    const pick = (files) => {
+      for (const f of files || []) {
+        for (const h of f.hunks || []) {
+          if (h.id === hid) return { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText || '' };
+        }
+      }
+      return null;
+    };
+    try {
+      if (/^gitlab-mr:/.test(String(repo || '')) && store && store.mr) {
+        const rt = await resolveGitlabFor(storedInstanceId(store));
+        if (!rt.ok || !rt.client || typeof rt.client.getMRDiff !== 'function') return null;
+        const { diffText } = await rt.client.getMRDiff(store.mr.projectId, store.mr.iid);
+        return pick(decorateHunks(parseUnifiedDiff(String(diffText || ''))));
+      }
+      if (!repo || !store) return null;
+      const diff = runGit(repo, ['diff', `${store.base}...${store.target}`]);
+      return pick(decorateHunks(parseUnifiedDiff(diff)));
+    } catch (e) {
+      /* silent-ok: 恢复失败按「缺少改动上下文」处理，不影响其它发现的复核 */
+      return null;
+    }
   }
 
   async function answerForReview(store, repo, ids, makeRequest) {
@@ -2170,10 +2234,30 @@ function createApi(deps) {
       } catch (e) { /* silent-ok: 取不到克隆地址不影响评审浏览，前端会退回显示项目路径 */ }
       const cachedPaths = cached ? Object.values(store.contexts || {}).map(c => c?.file) : [];
       const files = cached ? Object.values(mrHunksFromContexts(store, cachedPaths)) : decorateHunks(parseUnifiedDiff(diffText || ''));
+      const writable = !req._guest && !readOnlyOpen;
+      const oldFlowcharts = [];
       if (!cached && files.length) {
+        // 与 /api/diff 同口径：先按内容指纹认领搬家/合并/拆分的老锚点，再重建 contexts，
+        // 最后剪掉本轮不存在的幽灵条目。否则 MR 推送新提交后旧发现还挂在旧 hunkId 上，
+        // 没有对应 context，点「复核这条」会因缺少改动上下文而失败（还被误报成 agent 不可用）。
+        const existing = new Set(Object.keys(store.flowcharts || {}));
+        const reloc = relocateOrphans(store, files);
+        if (writable) oldFlowcharts.push(...await copyMovedFlowcharts(body.key, reloc.moved, existing));
         store.contexts = {};
         for (const f of files) {
           for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
+        }
+        const alive = new Set(Object.keys(store.contexts));
+        // 保守保留（kept/expanded）：旧数据不静默删，等下一次确认消失后再清理。
+        const keptOld = new Set((reloc.kept || []).map(k => k.from));
+        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.hunks[id];
+        for (const id of Object.keys(store.findings || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.findings[id];
+        for (const id of Object.keys(store.comments || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.comments[id];
+        for (const id of Object.keys(store.threads || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.threads[id];
+        for (const id of Object.keys(store.flowcharts || {})) {
+          if (alive.has(id) || keptOld.has(id)) continue;
+          delete store.flowcharts[id];
+          oldFlowcharts.push(id);
         }
       }
       store.mr = Object.assign({}, store.mr, mr);
@@ -2184,7 +2268,11 @@ function createApi(deps) {
       stale.running = !!runningMr;
       if (runningMr) stale.changed = false;
       // v2.20.4：访客是只读 —— 不写回产物（只读请求不该改磁盘）
-      else if (!req._guest && !readOnlyOpen && !cached) { store.stats = store.stats || {}; await saveStore(body.key, store); }
+      else if (writable && !cached) {
+        store.stats = store.stats || {};
+        await saveStore(body.key, store);
+        await deleteOldFlowcharts(body.key, oldFlowcharts);
+      }
       let lastPublication = null;
       if (openInstId) {
         try {
@@ -2277,7 +2365,8 @@ function createApi(deps) {
         const parts = [];
         for (const f of list) {
           const ctx = store.contexts && store.contexts[f.hunkId];
-          parts.push(`- **[${SEV_CN[f.severity] || f.severity}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${f.detectedBy}）` +
+          const sev = effectiveSeverity(f);
+          parts.push(`- **[${SEV_CN[sev] || sev}] ${f.title}**（${f.category} · 置信度 ${f.confidence} · ${f.detectedBy}）` +
             `${f.description ? '\n  ' + String(f.description).replace(/\n/g, '\n  ') : ''}` +
             `${f.suggestion ? '\n  建议：' + f.suggestion : ''}` +
             `\n  位置：${ctx ? ctx.file : ''} ${ctx ? ctx.header : ''}`);
@@ -3706,12 +3795,14 @@ function createApi(deps) {
       // 「在文件开头插 5 行」会让整份产物里的说明/评论/发现被这里一次性删光（用户数据）。
       {
         const alive = new Set(Object.keys(store.contexts));
-        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id)) delete store.hunks[id];
-        for (const id of Object.keys(store.findings || {})) if (!alive.has(id)) delete store.findings[id];
-        for (const id of Object.keys(store.comments || {})) if (!alive.has(id)) delete store.comments[id];
-        for (const id of Object.keys(store.threads || {})) if (!alive.has(id)) delete store.threads[id];
+        // 保守保留（kept/expanded）：旧数据不静默删，等下一次确认消失后再清理。
+        const keptOld = new Set((reloc.kept || []).map(k => k.from));
+        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.hunks[id];
+        for (const id of Object.keys(store.findings || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.findings[id];
+        for (const id of Object.keys(store.comments || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.comments[id];
+        for (const id of Object.keys(store.threads || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.threads[id];
         for (const id of Object.keys(store.flowcharts || {})) {
-          if (alive.has(id)) continue;
+          if (alive.has(id) || keptOld.has(id)) continue;
           delete store.flowcharts[id];
           oldFlowcharts.push(id);
         }
@@ -4392,10 +4483,10 @@ function createApi(deps) {
         const c = validateComment({
           id: crypto.randomBytes(5).toString('hex'),
           hunkId, file: f.file || (store.contexts[hunkId] && store.contexts[hunkId].file) || '',
-          type: (f.severity === 'blocker' || f.severity === 'major') ? 'blocking' : 'suggestion',
+          type: (effectiveSeverity(f) === 'blocker' || effectiveSeverity(f) === 'major') ? 'blocking' : 'suggestion',
           author: 'ai:' + (f.detectedBy || 'model'),
           via: 'ai',
-          body: `【${f.severity}】${f.title}\n${f.description || ''}${f.suggestion ? '\n建议：' + f.suggestion : ''}`
+          body: `【${effectiveSeverity(f)}】${f.title}\n${f.description || ''}${f.suggestion ? '\n建议：' + f.suggestion : ''}`
         });
         if (c) {
           store.comments[hunkId] = [...(store.comments[hunkId] || []), c];
@@ -4478,7 +4569,7 @@ function createApi(deps) {
           const tag = hid + '#' + i;
           if (ids) { if (ids.has(tag) || ids.has(String(i)) && ids.size === 1) picked.push({ hid, i, f }); return; }
           const sevOk = wantScope === 'all' ||
-            (wantScope === 'blocker' ? f.severity === 'blocker' : ['blocker', 'major'].includes(f.severity));
+            (wantScope === 'blocker' ? effectiveSeverity(f) === 'blocker' : ['blocker', 'major'].includes(effectiveSeverity(f)));
           if (sevOk && f.status === 'draft' && !(f.verification && f.verification.status && f.verification.status !== 'unverified')) {
             picked.push({ hid, i, f });
           }
@@ -4510,33 +4601,51 @@ function createApi(deps) {
           }
         : null;
       const changes = [];
+      const recoveredContexts = {};
       for (const t of targets) {
         const before = verificationSnapshot(t.f);
         const ctx = (store.contexts && store.contexts[t.hid]) || {};
-        const issueCtx = { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo };
+        const issueCtx = { file: ctx.file || t.f.file || '', header: ctx.header || '', diffText: ctx.diffText || '', repo };
         const finder = async (_prompt, { recordFallback }) => {
+          if (!String(issueCtx.diffText || '').trim()) {
+            const rec = await recoverFindingContext(store, repo, t.hid);
+            if (rec && String(rec.diffText || '').trim()) {
+              issueCtx.file = rec.file || issueCtx.file;
+              issueCtx.header = rec.header || issueCtx.header;
+              issueCtx.diffText = rec.diffText;
+              recoveredContexts[t.hid] = rec;
+            }
+          }
           if (vCfg.type === 'agent') {
-            try {
-              if (!vRunner) throw new Error(unavailable);
-              if (!issueCtx.diffText.trim()) throw new Error('缺少改动上下文');
-              const sourceSha = /^[a-f0-9]{7,64}$/i.test(t.f.sourceHeadSha || '') ? t.f.sourceHeadSha : '';
-              return await withReviewRepo(store, repo, async repoPath => {
-                const prompt = verifyMod.buildVerifySystem(true) + '\n\n' +
-                  verifyMod.buildChallengePrompt(t.f, { ...issueCtx, repo: repoPath });
-                const r = await agent.aiAnswer({
-                  agentPayload: { kind: 'verify', repoPath, filePath: issueCtx.file, header: ctx.header || '',
-                    diffText: issueCtx.diffText, question: prompt, sessionReuse: false },
-                  agentOnly: true
-                }, vRunner.cfg);
-                if (!r || r.via !== 'agent' || !String(r.answer || '').trim()) {
-                  throw new Error((r && r.warning) || '没有收到 Agent 取证结果');
-                }
-                return { ...r, prompt };
-              }, sourceSha, true);
-            } catch (e) {
-              const why = String(e.message || e).slice(0, 160);
-              recordFallback({ from: 'agent', to: 'model', why });
-              warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
+            if (!vRunner) {
+              recordFallback({ from: 'agent', to: 'model', why: unavailable });
+              warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + unavailable);
+            } else if (!String(issueCtx.diffText || '').trim()) {
+              // 平台前置条件缺失，不是 agent 的问题：文案不能说成「agent 不可用」。
+              const why = '缺少改动上下文（该处改动可能已变化，或产物缺少 diff 正文）';
+              recordFallback({ from: 'agent', to: 'model', why, action: '复核未执行仓库取证：缺少改动上下文，已改用模型直连' });
+              warnings.push('缺少改动上下文，无法让复核方（agent）到仓库取证，已按模型直连做逻辑审阅；请刷新差异并重新检查后再复核');
+            } else {
+              try {
+                const sourceSha = /^[a-f0-9]{7,64}$/i.test(t.f.sourceHeadSha || '') ? t.f.sourceHeadSha : '';
+                return await withReviewRepo(store, repo, async repoPath => {
+                  const prompt = verifyMod.buildVerifySystem(true) + '\n\n' +
+                    verifyMod.buildChallengePrompt(t.f, { ...issueCtx, repo: repoPath });
+                  const r = await agent.aiAnswer({
+                    agentPayload: { kind: 'verify', repoPath, filePath: issueCtx.file, header: issueCtx.header || '',
+                      diffText: issueCtx.diffText, question: prompt, sessionReuse: false },
+                    agentOnly: true
+                  }, vRunner.cfg);
+                  if (!r || r.via !== 'agent' || !String(r.answer || '').trim()) {
+                    throw new Error((r && r.warning) || '没有收到 Agent 取证结果');
+                  }
+                  return { ...r, prompt };
+                }, sourceSha, true);
+              } catch (e) {
+                const why = String(e.message || e).slice(0, 160);
+                recordFallback({ from: 'agent', to: 'model', why });
+                warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
+              }
             }
           }
           const messages = [
@@ -4561,7 +4670,10 @@ function createApi(deps) {
           warnings.push(t.hid + '#' + t.i + ' 的发现记录不完整，请重新运行检查后再复核' + (v.error ? '。' + v.error : ''));
         }
       }
-      const latest = await mergeSave(artifacts, key, { verifications: changes });
+      const latest = await mergeSave(artifacts, key, Object.assign(
+        { verifications: changes },
+        Object.keys(recoveredContexts).length ? { contexts: recoveredContexts } : {}
+      ));
       const out = [];
       for (const change of changes) {
         const id = change.hid + '#' + change.index;
@@ -4695,9 +4807,41 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/blob') {
       const repo = q.get('repo'), p = q.get('path');
       const base = q.get('base'), target = q.get('target');
-      // MR 评审没有本地仓库（产物只存 hunk 片段）—— 明确说清「展开不了全文」，别回一句「仓库无效」
       if (isLogicalRepoId(repo)) {
-        return json(res, 400, { error: 'MR 评审只保存了差异片段，无法展开全文（需要完整上下文请到 GitLab 查看）' });
+        // MR 评审的完整文件来自生成/检查时留下的本地缓存 clone（与 /api/code 同源）。
+        // 必须带产物 key：既用于定位正确的产物，也防止拿别的 MR 的 key 读当前项目的缓存。
+        const key = String(q.get('key') || '');
+        if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: '缺少或不合法的评审 key' });
+        const store = await loadStore(key);
+        if (!store || !store.mr) return json(res, 404, { error: 'MR 评审产物不存在' });
+        if (!mrStoreMatchesRepo(repo, store)) return json(res, 403, { error: '评审产物与 MR 不匹配' });
+        const clone = resolveMrCloneRepo(store);
+        if (!clone) {
+          return json(res, 404, { error: 'MR 评审的本地缓存仓库不可用，无法展开全文；请重新触发评审或到 GitLab 查看' });
+        }
+        if (!repoWhitelisted(clone, me)) return rejectOutsideRepo(res);
+        const rel = repoRelPath(p);
+        if (!rel) return json(res, 400, { error: '路径不合法' });
+        const snap = store.diffSnapshot || {};
+        const rc = (store.meta && store.meta.runConfig) || {};
+        const meta = store.meta || {};
+        // 优先按评审时锚定的提交读取：amend / force push 后分支前进，旧产物的上下文仍必须对应旧提交。
+        const firstRef = (...cands) => {
+          for (const c of cands) {
+            const s = String(c || '').trim();
+            if (s && isSafeRef(clone, s)) return s;
+          }
+          return '';
+        };
+        const baseRef = firstRef(snap.diffBaseSha, rc.baseSha, meta.baseSha, store.base, base);
+        const targetRef = firstRef(snap.headSha, rc.targetSha, meta.targetSha, store.mr && store.mr.lastCommit, store.target, target);
+        if (!targetRef) {
+          return json(res, 404, { error: 'MR 评审对应提交在本地缓存中不存在，无法展开全文' });
+        }
+        return json(res, 200, {
+          baseLines: baseRef ? fileLines(clone, baseRef, rel, { fresh: true }) : null,
+          targetLines: fileLines(clone, targetRef, rel, { fresh: true })
+        });
       }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
@@ -4735,11 +4879,22 @@ function createApi(deps) {
       const store = await loadStore(key);
       const pre = store && store.hunks && store.hunks[id];
       if (!pre) return json(res, 404, { error: '这一处还没有说明' });
+      const context = (store.contexts && store.contexts[id]) || null;
+      const flowchart = (store.flowcharts && store.flowcharts[id]) || null;
+      // 没有流程图时把原因一并给出（测试/规格文件按规则不生成、未勾选流程图等），
+      // 走读旅程弹窗据此显示准确提示，而不是让 iframe 去撞 /api/flowchart 的 404。
+      let flowchartSkip = null;
+      if (!flowchart) {
+        const rc = sourceRunConfig(store, 'explain');
+        const requested = rc && typeof rc.flowchart === 'boolean' ? rc.flowchart : undefined;
+        flowchartSkip = require('../engine/flowchart').flowchartSkipInfo((context && context.file) || pre.file || '', { requested });
+      }
       return json(res, 200, {
         id,
         hunk: pre,
-        context: (store.contexts && store.contexts[id]) || null,
-        flowchart: (store.flowcharts && store.flowcharts[id]) || null
+        context,
+        flowchart,
+        flowchartSkip
       });
     }
     if (req.method === 'POST' && pathname === '/api/store/clear') {
@@ -4782,9 +4937,7 @@ function createApi(deps) {
       // MR 评审：storeRepo 是逻辑标识（本机没有这个仓库）。生成时用过的本地 clone 路径记在
       // meta.runConfig.repo —— 它还在就从那里读（流程图「看代码」在 MR 态可用）；
       // 不在了就如实说明，别把逻辑标识交给 git（此前会 spawn 一次注定失败的 git 并吞掉异常）。
-      const mrClone = isLogicalRepoId(storeRepo)
-        ? String((store.meta && store.meta.runConfig && store.meta.runConfig.repo) || '').trim() : '';
-      const repo = isLogicalRepoId(storeRepo) ? (mrClone && validateRepo(mrClone) ? mrClone : '') : storeRepo;
+      const repo = isLogicalRepoId(storeRepo) ? resolveMrCloneRepo(store) : storeRepo;
       if (!repo || !validateRepo(repo)) {
         return json(res, 404, {
           error: isLogicalRepoId(storeRepo)
@@ -4796,12 +4949,7 @@ function createApi(deps) {
       const ref = String(store.target || 'HEAD');
       // 先按原样判危险形态（绝对路径 / 盘符 / .. 段 / NUL），再归一化：否则 "/etc/x" 会被
       // 前缀清洗成 "etc/x"，看起来像仓库内相对路径，安全性就靠运气了
-      const rawIn = String(q.get('path') || '').replace(/\\/g, '/').trim();
-      if (!rawIn || path.isAbsolute(rawIn) || /^[A-Za-z]:/.test(rawIn) ||
-        rawIn.includes('\0') || rawIn.split('/').includes('..')) {
-        return json(res, 400, { error: '路径不合法' });
-      }
-      const rawPath = rawIn.replace(/^(\.\/)+/, '').replace(/^\/+/, '').trim();
+      const rawPath = repoRelPath(q.get('path'));
       if (!rawPath) return json(res, 400, { error: '路径不合法' });
       const hint = String(q.get('hint') || '').replace(/\\/g, '/').trim();
       const mode = String(q.get('mode') || 'snippet');

@@ -1662,12 +1662,25 @@ function hdNoteHtml(hunk) {
   return '<div class="hd-note">' + out.join('') + '</div>';
 }
 
-// 流程图页签：懒加载 iframe
+// 流程图页签：懒加载 iframe。
+// 没有流程图时不能直接挂 /api/flowchart 的 iframe —— 404 JSON「可能尚未生成或已被清理」会显示在
+// 框里，测试/规格文件（按规则本来就不生成）会被用户误以为生成失败。按服务端给的 flowchartSkip 说明原因。
 function hdMountFlow() {
   const box = hdEl('hdFlow');
   if (!box || !hdState.id || !key) return;
+  if (!hdState.data) {
+    // 数据还没回来：先显示读取中，不写 mounted —— 等 hdRender 拿到数据后再挂载
+    box.innerHTML = '<div class="hd-empty">正在读取这一处的内容…</div>';
+    return;
+  }
   if (box.dataset.mounted === hdState.id) return;   // 已经挂过同一处
   box.dataset.mounted = hdState.id;
+  if (!hdState.data.flowchart) {
+    const skip = hdState.data.flowchartSkip;
+    const msg = (skip && skip.message) || '这一处没有流程图（不是加载失败）。';
+    box.innerHTML = '<div class="hd-empty hd-flow-empty">' + esc(msg) + '</div>';
+    return;
+  }
   box.innerHTML = '<iframe class="hd-flow-frame" title="改动流程图" src="/api/flowchart?key=' +
     encodeURIComponent(key) + '&hunkId=' + encodeURIComponent(hdState.id) + '"></iframe>';
 }

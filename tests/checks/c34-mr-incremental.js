@@ -100,14 +100,16 @@ function seedDone(artifacts, diffText, modelName) {
   const files = decorateHunks(parseUnifiedDiff(diffText));
   const ids = [];
   const hunks = {};
+  const contexts = {};
   for (const f of files) for (const h of f.hunks) {
     ids.push(h.id);
     hunks[h.id] = { file: f.path, body: `**改动逻辑**：${h.id} 的旧说明（不该被重跑）`, via: 'model', at: '2026-01-01T00:00:00Z' };
+    contexts[h.id] = { file: f.path, header: h.header, diffText: h.diffText, lines: (h.lines || []).length };
   }
   const store = {
     repo: 'gitlab-mr:7!3', base: 'main', target: 'feature',
     mr: { projectId: '7', iid: '3', title: 'Add drop' },
-    contexts: {}, hunks, threads: {}, findings: {}, md: '',
+    contexts, hunks, threads: {}, findings: {}, md: '',
     meta: { model: modelName || 'm', generatedAt: '2026-01-01T00:00:00Z', diffIds: ids, diffFingerprint: null }
   };
   // 用平台自己的指纹函数算，保证与生产同口径
@@ -371,6 +373,42 @@ function seedDone(artifacts, diffText, modelName) {
         'cur=' + JSON.stringify(curIds) + ' old=' + JSON.stringify(oldHunkIds) +
         ' 迁移后 hunks=' + JSON.stringify(Object.keys(after.hunks || {})) +
         ' findings=' + JSON.stringify(Object.keys(after.findings || {})));
+    }
+    // ===================================================================
+    // C12：同一文件追加新代码（旧 hunk 行完全包含于新 hunk，且带新增行）→ 必须重新评审
+    // 真实场景：MR 新增文件，amend 后往该文件里再追加一个函数；hunkId 变了但旧行仍在新 hunk 中，
+    // 不能当成「hunk 合并/搬家」直接覆盖；否则 webhook 会误判 diff 指纹未变、不建任务。
+    // ===================================================================
+    {
+      const DIFF_EXPANDED = 'diff --git a/drop.go b/drop.go\nnew file mode 100644\n--- /dev/null\n+++ b/drop.go\n@@ -0,0 +1,5 @@\n+package zap\n+\n+func Drop() {}\n+\n+func Extra() {}\n';
+      const repoExpand = makeRepo(
+        { 'main.go': 'package main\n' },
+        { change: { files: { 'drop.go': 'package zap\n\nfunc Drop() {}\n\nfunc Extra() {}\n' } } }
+      );
+      try {
+        const env = buildEnv(DIFF_EXPANDED, repoExpand.dir);
+        const seeded = seedDone(env.artifacts, DIFF_V1);
+        const oldId = seeded.ids[0];
+        const curId = decorateHunks(parseUnifiedDiff(DIFF_EXPANDED)).flatMap(f => f.hunks.map(h => h.id))[0];
+        env.gl._commit = 'shaExpand';
+        const r = await env.call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
+        const out = r.json() || {};
+        const genJob = env.jobs.find(j => j.type === 'generate');
+        const fndJob = env.jobs.find(j => j.type === 'findings');
+        const genIds = (genJob && genJob.payload && genJob.payload.hunkIds) || [];
+        const fndIds = (fndJob && fndJob.payload && fndJob.payload.hunkIds) || [];
+        const after = env.artifacts.loadReview(seeded.key);
+        await R.checkAsync('C12 同文件追加新行（旧 hunk 被新 hunk 包含）→ 不判指纹未变，新 hunk 重新生成说明与检查',
+          r.status === 200 && out.unchanged !== true &&
+          curId !== oldId && genIds.includes(curId) && fndIds.includes(curId) &&
+          after.hunks && after.hunks[oldId] && !after.hunks[curId] &&
+          !!(after.contexts && after.contexts[curId]),
+          'status=' + r.status + ' unchanged=' + out.unchanged + ' reason=' + out.reason +
+          ' old=' + oldId + ' cur=' + curId + ' gen=' + JSON.stringify(genIds) + ' fnd=' + JSON.stringify(fndIds) +
+          ' hunks=' + JSON.stringify(Object.keys((after && after.hunks) || {})));
+      } finally {
+        repoExpand.rm();
+      }
     }
   } finally {
     repo.rm();

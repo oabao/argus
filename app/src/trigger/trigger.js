@@ -32,7 +32,7 @@ const { parseSkipDirs, filterFiles, skipNote } = require('../core/pathfilter');
 const { createIntentPreparer } = require('../engine/intent');
 const { createMrBackgroundPreparer, assembleBackground, stripLeadingBackground } = require('../engine/mrbackground');
 const { createKbSource, humanizeGitError } = require('../engine/kbsource');
-const { ensureStoreShape, findingsSummary, SEVERITIES, severityRank } = require('../core/contract');
+const { ensureStoreShape, findingsSummary, SEVERITIES, severityRank, effectiveSeverity } = require('../core/contract');
 const { asBool, rank } = require('../core/auth');
 const { defaultDataDir } = require('../core/site');
 const { dirState } = require('../core/fs');
@@ -1639,8 +1639,10 @@ function createTriggerService(deps) {
         }
         // clone 只 checkout 默认分支，非默认分支仅留 refs/remotes/origin/*；而 `git diff base...target`
         // 需要两侧都能被本地解析 —— 这里补建本地跟踪分支，避免 isSafeRef / rev-parse 报 unknown revision。
+        // force：这是平台管理的 MR 缓存 clone，amend / force push 后本地分支与远端分叉时也要对齐到
+        // origin/*；否则 git diff 和后面的 agent 检出都停在旧提交，新 hunkId 会被判「已经不存在」。
         for (const b of [mr.sourceBranch, mr.targetBranch]) {
-          if (b && !ensureLocalBranch(targetDir, b)) {
+          if (b && !ensureLocalBranch(targetDir, b, { force: true })) {
             return bad(502, `拉取源码后找不到分支：${b}（本地与远端引用均缺失）`);
           }
         }
@@ -1706,12 +1708,12 @@ function createTriggerService(deps) {
     let all = sum.all.slice();
     if (severity && SEVERITIES.includes(severity)) {
       const minRank = severityRank(severity);
-      all = all.filter(f => severityRank(f.severity) <= minRank);
+      all = all.filter(f => severityRank(effectiveSeverity(f)) <= minRank);
     }
     if (status) all = all.filter(f => f.status === status);
     const findings = all.slice(0, limit).map(f => {
       const ctx = store.contexts && store.contexts[f.hunkId];
-      return Object.assign({}, f, { file: (ctx && ctx.file) || f.file || '' });
+      return Object.assign({}, f, { severity: effectiveSeverity(f), file: (ctx && ctx.file) || f.file || '' });
     });
     const blockers = findings.filter(f => f.severity === 'blocker');
     return {
