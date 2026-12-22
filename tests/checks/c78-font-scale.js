@@ -99,6 +99,15 @@ try {
   });
   R.check('总览页卡片/步骤/证据/弹窗小标题均不低于正文小号（13px）', badHeads.length === 0,
     JSON.stringify(badHeads.map(s => [s, fsToken(overview, s)])));
+
+  const gradCount = (styles.match(/--title-bg\s*:\s*linear-gradient/g) || []).length;
+  const ovGradCount = (overview.match(/--title-bg\s*:\s*linear-gradient/g) || []).length;
+  const usesGrad = (text, sel) => /background\s*:\s*var\(--title-bg\)/.test(ruleBlock(text, sel));
+  R.check('标题行使用轻渐变底色（亮/暗主题均有定义，不是生硬纯色块）',
+    gradCount >= 2 && ovGradCount >= 2 &&
+    usesGrad(styles, '.scope-row > label.hint') && usesGrad(styles, '.sec-title') && usesGrad(overview, '.sec h3'),
+    JSON.stringify({ gradCount, ovGradCount,
+      scope: usesGrad(styles, '.scope-row > label.hint'), sec: usesGrad(styles, '.sec-title'), ovSec: usesGrad(overview, '.sec h3') }));
 } catch (e) {
   R.check('守卫执行未抛异常', false, (e && e.stack || String(e)).slice(0, 500));
 }

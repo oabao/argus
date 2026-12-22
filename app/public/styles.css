@@ -31,6 +31,8 @@
   /* 字号标尺（全站统一 8 档，禁止再写 9/10.5/11.5/12.5/13.5 等零散字号） */
   --fs-2xs: 11px; --fs-xs: 12px; --fs-sm: 13px; --fs-md: 14px;
   --fs-lg: 16px; --fs-xl: 18px; --fs-2xl: 20px; --fs-3xl: 26px;
+  /* 标题行底色：左深右浅的轻渐变，避免整条色块突兀 */
+  --title-bg: linear-gradient(90deg, rgba(59, 91, 219, 0.10), rgba(59, 91, 219, 0.03) 55%, rgba(59, 91, 219, 0));
   /* 头部（两种主题下都用深色条，保证品牌稳定） */
   --header-bg: #1B1D22; --header-fg: #FFFFFF; --header-sub: #A8ABB0;
   --mask: rgba(0,0,0,0.38);
@@ -52,6 +54,7 @@
   --st-r-bg: rgba(247, 103, 7, 0.18); --st-r-fg: #F76707;
   --mask: rgba(0,0,0,0.55);
   --shadow: 0 8px 28px rgba(0,0,0,0.5);
+  --title-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.18), rgba(116, 143, 252, 0.06) 55%, rgba(116, 143, 252, 0));
 }
 
 body {
@@ -968,7 +971,8 @@ body.split-dragging * { cursor: col-resize !important; }
 .scope-row { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
 .scope-row + .scope-row { margin-top: 4px; padding-top: 8px; border-top: 1px dashed var(--border); }
 .scope-row label { display: flex; align-items: center; gap: 6px; font-weight: 400; }
-.scope-row > label.hint { font-size: var(--fs-md); font-weight: 600; color: var(--text); margin: 0; }
+.scope-row > label.hint { font-size: var(--fs-md); font-weight: 600; color: var(--text); margin: 0;
+  padding: 5px 10px; border-radius: 6px; background: var(--title-bg); }
 .scope-row label.disabled { color: var(--faint); cursor: not-allowed; }
 .scope-row input { width: auto; margin: 0; }
 
@@ -1630,7 +1634,7 @@ tr[data-hunk-id]:focus-visible { outline: 2px dashed var(--primary); outline-off
 .cfg-datadir { font-size: var(--fs-xs); color: var(--muted); padding: 4px 0 0; word-break: break-all; }
 .sec-title {
   font-size: var(--fs-lg); font-weight: 650; letter-spacing: 0; color: var(--text); margin: 16px 0 8px;
-  padding-top: 12px; border-top: 1px solid var(--border);
+  padding: 8px 12px; border-radius: 6px; background: var(--title-bg); border-top: 0;
 }
 .sec-title:first-of-type { margin-top: 6px; }
 .skipped-note {
