@@ -2495,14 +2495,17 @@
     if (state.blobLoading.has(f.path)) return cached || null;   // 正在读：别重复请求
     state.blobLoading.add(f.path);
     try {
+      // MR 评审的 repo 是 gitlab-mr:<instance>:<pid>!<iid> 逻辑标识，需要带产物 key 才能定位
+      // 当前评审对应的本地缓存 clone（后端按评审时的提交读取，不会串到 amend 后的新内容）。
       state.blobs[f.path] = await api('/api/blob?repo=' + encodeURIComponent(state.repo) +
         '&base=' + encodeURIComponent(state.base) +
         '&target=' + encodeURIComponent(state.target) +
-        '&path=' + encodeURIComponent(f.path));
+        '&path=' + encodeURIComponent(f.path) +
+        (state.key ? '&key=' + encodeURIComponent(state.key) : ''));
     } catch (e) {
       // v2.7.0：失败留痕（error:true），不再把 null 行当成「空代码」插进 diff；
-      // drawGap 会据此渲染一行「读取文件内容失败，点击重试」
-      state.blobs[f.path] = { baseLines: null, targetLines: null, error: true };
+      // 保留后端真实原因给 errorRow 展示，避免所有失败都被吞成同一句通用重试文案。
+      state.blobs[f.path] = { baseLines: null, targetLines: null, error: true, errorMessage: String((e && e.message) || '').trim() };
     }
     state.blobLoading.delete(f.path);
     return state.blobs[f.path];
@@ -2544,9 +2547,11 @@
     const colspan = state.viewMode === 'split' ? 4 : 2;
     const tr = document.createElement('tr');
     tr.className = 'expand-row err-row';
-    tr.innerHTML = `<td colspan="${colspan}"><button class="expander" title="重新读取该文件内容">读取文件内容失败，点击重试</button></td>`;
+    const f = state.files[fi];
+    const why = String((f && state.blobs[f.path] && state.blobs[f.path].errorMessage) || '').trim();
+    const text = why ? '读取文件内容失败：' + why + '（点击重试）' : '读取文件内容失败，点击重试';
+    tr.innerHTML = `<td colspan="${colspan}"><button class="expander" title="${esc(why || '重新读取该文件内容')}">${esc(text)}</button></td>`;
     tr.querySelector('.expander').addEventListener('click', async () => {
-      const f = state.files[fi];
       if (!f) return;
       delete state.blobs[f.path];       // 清掉失败缓存 → ensureBlob 会重新请求
       state.blobLoading.delete(f.path);

@@ -143,7 +143,10 @@ const LEGACY = [
   // v2.34.1（用户报障「设置里配了 3600 秒，复核仍 120 秒就断」）：前端 api() 的超时可覆盖 ——
   // 两参调用仍是 120s / 第三参生效 / 非法值回落 / 超时文案用实际上限 / 长任务上限按设置算；
   // 并锁住 6 个「同步等 agent」的调用点（复核 / 解读 / 追问 / 划词 / 重写），防止再写回裸调用。
-  'api_timeout_test.js'
+  'api_timeout_test.js',
+  // v2.37：MR 评审 diff 展开上下文（/api/blob）—— 逻辑 repo + key 按产物锚定提交读 MR 缓存 clone；
+  // 缺 key/串 MR/缓存不可用时明确拒绝，本地真实仓库原行为不变。
+  'mr_blob_test.js'
 ];
 // 需要「外部已在跑的实例」的用例，默认不跑（在覆盖清单里标 manual）
 const MANUAL = ['e2e_smoke.js', 'bridge_compat.js', 'ui_auth.js', 'ui_history.js', 'ui_tree_kbd.js', 'ui_intent_warn.js',

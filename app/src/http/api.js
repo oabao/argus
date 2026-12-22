@@ -400,6 +400,42 @@ function readSource(repo, ref, rawPath, hint) {
   return { path: resolved || '', lines: lines || [], ambiguous };
 }
 
+// MR 评审产物没有本地仓库路径（repo 是 gitlab-mr:<instance>:<pid>!<iid> 逻辑标识）。
+// 生成/检查时平台会把 MR 源码 clone 到缓存目录，并记在 meta.runConfig.repo；/api/code 与
+// /api/blob 共用这一份解析逻辑，避免两处漂移（/api/blob 展开上下文、/api/code 打开原文）。
+function resolveMrCloneRepo(store) {
+  const meta = (store && store.meta) || {};
+  const cands = [];
+  const push = (v) => {
+    const s = String(v || '').trim();
+    if (s && !cands.includes(s)) cands.push(s);
+  };
+  push(meta.runConfig && meta.runConfig.repo);
+  const runs = Array.isArray(meta.runs) ? meta.runs : [];
+  for (let i = runs.length - 1; i >= 0; i--) push(runs[i] && runs[i].runConfig && runs[i].runConfig.repo);
+  for (const c of cands) {
+    if (isLogicalRepoId(c)) continue;
+    if (validateRepo(c)) return c;
+  }
+  return '';
+}
+
+// MR 请求的 repo 必须与产物所属 MR 一致，防止拿 A 产物的 key 读 B 的 clone/文件。
+function mrStoreMatchesRepo(repo, store) {
+  if (!store || !store.mr) return false;
+  if (String(store.repo || '') === String(repo || '')) return true;
+  const parsed = identity.parseRepoId(repo);
+  return !!(parsed && identity.artifactMatches(parsed, store));
+}
+
+// 仓库内相对路径校验（/api/code 与 MR /api/blob 共用）：拒绝绝对路径、盘符、NUL、.. 逃逸。
+function repoRelPath(raw) {
+  const rawIn = String(raw || '').replace(/\\/g, '/').trim();
+  if (!rawIn || path.isAbsolute(rawIn) || /^[A-Za-z]:/.test(rawIn) ||
+    rawIn.includes('\0') || rawIn.split('/').includes('..')) return '';
+  return rawIn.replace(/^(\.\/)+/, '').replace(/^\/+/, '').trim();
+}
+
 // v2.6.29：追问 / 实时解读 / 划词解读，必须和「生成」读同一份代码。
 // 生成走队列（explainer / detector 内已对齐 target），这几条是同步接口，在这里对齐一次：
 // 本地已在该提交 → 直接读工作区；不一致 → 建临时检出，用完立刻删（不常驻磁盘）。
@@ -4771,9 +4807,41 @@ function createApi(deps) {
     if (req.method === 'GET' && pathname === '/api/blob') {
       const repo = q.get('repo'), p = q.get('path');
       const base = q.get('base'), target = q.get('target');
-      // MR 评审没有本地仓库（产物只存 hunk 片段）—— 明确说清「展开不了全文」，别回一句「仓库无效」
       if (isLogicalRepoId(repo)) {
-        return json(res, 400, { error: 'MR 评审只保存了差异片段，无法展开全文（需要完整上下文请到 GitLab 查看）' });
+        // MR 评审的完整文件来自生成/检查时留下的本地缓存 clone（与 /api/code 同源）。
+        // 必须带产物 key：既用于定位正确的产物，也防止拿别的 MR 的 key 读当前项目的缓存。
+        const key = String(q.get('key') || '');
+        if (!/^[0-9a-f]{16}$/.test(key)) return json(res, 400, { error: '缺少或不合法的评审 key' });
+        const store = await loadStore(key);
+        if (!store || !store.mr) return json(res, 404, { error: 'MR 评审产物不存在' });
+        if (!mrStoreMatchesRepo(repo, store)) return json(res, 403, { error: '评审产物与 MR 不匹配' });
+        const clone = resolveMrCloneRepo(store);
+        if (!clone) {
+          return json(res, 404, { error: 'MR 评审的本地缓存仓库不可用，无法展开全文；请重新触发评审或到 GitLab 查看' });
+        }
+        if (!repoWhitelisted(clone, me)) return rejectOutsideRepo(res);
+        const rel = repoRelPath(p);
+        if (!rel) return json(res, 400, { error: '路径不合法' });
+        const snap = store.diffSnapshot || {};
+        const rc = (store.meta && store.meta.runConfig) || {};
+        const meta = store.meta || {};
+        // 优先按评审时锚定的提交读取：amend / force push 后分支前进，旧产物的上下文仍必须对应旧提交。
+        const firstRef = (...cands) => {
+          for (const c of cands) {
+            const s = String(c || '').trim();
+            if (s && isSafeRef(clone, s)) return s;
+          }
+          return '';
+        };
+        const baseRef = firstRef(snap.diffBaseSha, rc.baseSha, meta.baseSha, store.base, base);
+        const targetRef = firstRef(snap.headSha, rc.targetSha, meta.targetSha, store.mr && store.mr.lastCommit, store.target, target);
+        if (!targetRef) {
+          return json(res, 404, { error: 'MR 评审对应提交在本地缓存中不存在，无法展开全文' });
+        }
+        return json(res, 200, {
+          baseLines: baseRef ? fileLines(clone, baseRef, rel, { fresh: true }) : null,
+          targetLines: fileLines(clone, targetRef, rel, { fresh: true })
+        });
       }
       if (!validateRepo(repo)) return json(res, 400, { error: '仓库无效' });
       if (!repoWhitelisted(repo, me)) return rejectOutsideRepo(res);   // 团队模式：codeDir 之外一律拒绝
@@ -4869,9 +4937,7 @@ function createApi(deps) {
       // MR 评审：storeRepo 是逻辑标识（本机没有这个仓库）。生成时用过的本地 clone 路径记在
       // meta.runConfig.repo —— 它还在就从那里读（流程图「看代码」在 MR 态可用）；
       // 不在了就如实说明，别把逻辑标识交给 git（此前会 spawn 一次注定失败的 git 并吞掉异常）。
-      const mrClone = isLogicalRepoId(storeRepo)
-        ? String((store.meta && store.meta.runConfig && store.meta.runConfig.repo) || '').trim() : '';
-      const repo = isLogicalRepoId(storeRepo) ? (mrClone && validateRepo(mrClone) ? mrClone : '') : storeRepo;
+      const repo = isLogicalRepoId(storeRepo) ? resolveMrCloneRepo(store) : storeRepo;
       if (!repo || !validateRepo(repo)) {
         return json(res, 404, {
           error: isLogicalRepoId(storeRepo)
@@ -4883,12 +4949,7 @@ function createApi(deps) {
       const ref = String(store.target || 'HEAD');
       // 先按原样判危险形态（绝对路径 / 盘符 / .. 段 / NUL），再归一化：否则 "/etc/x" 会被
       // 前缀清洗成 "etc/x"，看起来像仓库内相对路径，安全性就靠运气了
-      const rawIn = String(q.get('path') || '').replace(/\\/g, '/').trim();
-      if (!rawIn || path.isAbsolute(rawIn) || /^[A-Za-z]:/.test(rawIn) ||
-        rawIn.includes('\0') || rawIn.split('/').includes('..')) {
-        return json(res, 400, { error: '路径不合法' });
-      }
-      const rawPath = rawIn.replace(/^(\.\/)+/, '').replace(/^\/+/, '').trim();
+      const rawPath = repoRelPath(q.get('path'));
       if (!rawPath) return json(res, 400, { error: '路径不合法' });
       const hint = String(q.get('hint') || '').replace(/\\/g, '/').trim();
       const mode = String(q.get('mode') || 'snippet');
