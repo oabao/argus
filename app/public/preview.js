@@ -93,11 +93,11 @@
 
   const CSS = `
   :root{color-scheme:light}
-  body{margin:0;padding:24px 28px;color:#1a2332;background:#fff;font:15px/1.75 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+  body{margin:0;padding:24px 28px;color:#1a2332;background:#fff;font:14px/1.75 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
   h1,h2,h3,h4,h5,h6{line-height:1.35;margin:22px 0 10px}
   h1{font-size:26px;border-bottom:1px solid #e2e8f0;padding-bottom:10px}
   h2{font-size:20px;border-left:4px solid #3B5BDB;padding-left:10px}
-  h3{font-size:17px}
+  h3{font-size:16px}
   p{margin:10px 0}
   a{color:#3B5BDB}
   code{background:#f1f3f8;border-radius:4px;padding:1px 5px;font-family:Menlo,monospace;font-size:13px}
