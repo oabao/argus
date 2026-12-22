@@ -10,7 +10,7 @@
   视觉与交互完全对齐 docs/demo-large-diff-journey.html：
     · 顶部质量状态区（§7.5.5，每个数字带单位与上下文）
     · 四段叙事：问题 → 办法 → 牵连 → 结果 + 复述句（§3.1）
-    · 跨模块主链路：每个节点回答 做了什么 / 解决前一步 / 给出下一步（§7.5.2）
+    · 跨模块主链路：每个节点写明 改动内容 / 上游衔接 / 下游影响（§7.5.2）
     · 模块卡片主文案是「改了什么」，模块名只是定位
     · 角色分组 / 影响面 / 三种阅读模式 / 缩放式模块地图
     · 三栏：左目录（导航）/ 中内容 / 右证据；窄屏证据栏收起
@@ -753,7 +753,7 @@ function modCard(m) {
       <span class="cnt">${m.count} 处</span>
     </div>
     <div class="mc-sub">${esc(m.name)} · ${attWhyHtml(m)}</div>
-    <div class="mc-src">${m.source === 'rule' ? (m.auto ? '按目录聚合' : '规则兜底') : '模型划分'}${m.attention ? '' : ' · 未评估'}</div>
+    <div class="mc-src">${m.source === 'rule' ? (m.auto ? '按目录聚合' : '规则归类') : '模型划分'}${m.attention ? '' : ' · 未评估'}</div>
     ${hdModuleProg(m)}
     ${flags.length ? `<div class="mc-flags">${flags.join('')}</div>` : ''}
   </div>`;
@@ -770,7 +770,7 @@ function changeText(m) {
 function renderCenter() {
   const c = $id('center');
   // v2.28 **修复**：进模块详情时原来直接 return，**从不绑定事件** ——
-  // 于是「走读步骤（点击定位到 Diff）」点了没反应，「回到总览」也点不动
+  // 于是「走读步骤（点击查看对应改动）」点了没反应，「回到总览」也点不动
   // （用户实测：点了走读节点就回不去总览，只能关页面重进）。
   // 现在两个分支都走 bindCenter()，保证每次重渲染后交互都是活的。
   if (state.moduleSel) {
@@ -787,7 +787,7 @@ function renderCenter() {
 }
 
 // 「模块」页：聚焦模块清单本身（按角色分组、按依赖顺序）。
-// 与总览的区别：总览回答「这次改动解决什么问题、主链路怎么走、影响面在哪」，
+// 与总览的区别：总览回答「改动背景与目标、主链路怎么走、影响面在哪」，
 // 模块页只回答「有哪些模块、各改了什么、按什么顺序读」—— 不给重复的叙事。
 function modulesPageHtml() {
   const groups = V.roles.map(g => {
@@ -809,7 +809,7 @@ function modulesPageHtml() {
     <h2>模块清单</h2>
     <div class="sub">${V.modules.length} 个模块 · ${V.total} 处改动 · ${orderHint()}</div>
     <div class="sec">${groups}</div>
-    <div class="ballast">点任一模块可看它的走读步骤与关注依据；想看「这次改动解决什么问题、影响面在哪」请回「总览」。</div>
+    <div class="ballast">点击模块查看走读步骤与关注依据；全局概览请返回「总览」。</div>
   </div>`;
 }
 
@@ -841,7 +841,7 @@ function overviewHtml() {
 
     <!-- ===== 第一屏：四段叙事（§3.1 L0）===== -->
     <div class="sec narr" id="sec-problem">
-      <div class="narr-h"><span class="narr-n">1</span>这次改动解决什么问题</div>
+      <div class="narr-h"><span class="narr-n">1</span>改动背景与目标</div>
       <p class="lede">${esc(N.problem.head)}</p>
       <p class="narr-p">${esc(N.problem.body)}</p>
       <p class="narr-goal">${esc(N.problem.goal)}</p>
@@ -852,7 +852,7 @@ function overviewHtml() {
     </div>
 
     <div class="sec narr" id="sec-approach">
-      <div class="narr-h"><span class="narr-n">2</span>这次改动采用什么办法</div>
+      <div class="narr-h"><span class="narr-n">2</span>解决方案</div>
       ${N.approach.length ? `<div class="approach">
         ${N.approach.map(a => `<div class="ap">
           <div class="ap-n">${a.n}</div>
@@ -862,14 +862,14 @@ function overviewHtml() {
             <div class="ap-links">${a.links.map(id => {
               const m = V.modules.find(x => x.id === id);
               return m ? `<button class="chip" type="button" data-chain="${esc(id)}">${esc(m.name)}<span class="chip-c">${m.count} 处</span></button>` : '';
-            }).join('')}<span class="src-tag ${a.inferred ? 'model' : 'rule'}">按改动归属推导</span></div>
+            }).join('')}<span class="src-tag ${a.inferred ? 'model' : 'rule'}">基于改动归属推断</span></div>
           </div>
         </div>`).join('')}
-      </div>` : '<div class="ballast">本次没有识别出核心功能链路（模块划分可能只落在配套与验证类）。按下文的角色分组逐块确认即可。</div>'}
+      </div>` : '<div class="ballast">未识别到核心功能链路（模块可能仅涉及配套与验证类），请按下方分类逐项确认。</div>'}
     </div>
 
     <div class="sec narr" id="sec-spillover">
-      <div class="narr-h"><span class="narr-n">3</span>为什么还改了其他地方</div>
+      <div class="narr-h"><span class="narr-n">3</span>关联改动说明</div>
       ${N.spillover.length ? `<p class="narr-p">它们不是顺手改的，是被第 2 步牵连出来的：</p>
       <div class="spill">
         ${N.spillover.map(x => `<div class="sp">
@@ -884,7 +884,7 @@ function overviewHtml() {
     </div>
 
     <div class="sec narr" id="sec-behavior">
-      <div class="narr-h"><span class="narr-n">4</span>最终系统行为怎么变化</div>
+      <div class="narr-h"><span class="narr-n">4</span>行为变化对比</div>
       <div class="ba">
         <div class="ba-col">
           <div class="ba-h bad">改动前</div>
@@ -907,13 +907,13 @@ function overviewHtml() {
     </div>
 
     <div class="sec recap" id="sec-recap">
-      <div class="recap-h">读完这段，你应该能复述：</div>
+      <div class="recap-h">一句话回顾</div>
       <div class="recap-t">${esc(N.recap)}</div>
     </div>
 
     <!-- ===== 第二屏：跨模块主链路 ===== -->
     <div class="sec" id="sec-chain">
-      <h3>全局主链路 · 每个节点回答「做了什么 / 解决什么 / 给出什么」</h3>
+      <h3>全局主链路</h3>
       ${V.chain.core.length ? `<div class="chain">
         ${V.chain.core.map((n, i) => {
           const m = V.modules.find(x => x.id === n.id);
@@ -923,26 +923,26 @@ function overviewHtml() {
               <span class="chain-i">${i + 1}</span>
               <span class="chain-t">${esc(n.name)}</span>
               ${m ? `${attBadgeHtml(m)}<span class="cnt">${m.count} 处</span>` : ''}
-              <span class="src-tag ${n.whatSrc === 'model' ? 'model' : 'rule'}">${n.whatSrc === 'model' ? '模型说明' : '规则补齐'}</span>
+              <span class="src-tag ${n.whatSrc === 'model' ? 'model' : 'rule'}">${n.whatSrc === 'model' ? '模型生成' : '规则补全'}</span>
             </div>
-            <div class="chain-line"><span class="cl-k">做了什么</span>${esc(n.what)}</div>
-            <div class="chain-line"><span class="cl-k">解决前一步</span>${esc(n.solves)}</div>
-            <div class="chain-line"><span class="cl-k">给出下一步</span>${esc(n.gives)}</div>
+            <div class="chain-line"><span class="cl-k">改动内容</span>${esc(n.what)}</div>
+            <div class="chain-line"><span class="cl-k">上游衔接</span>${esc(n.solves)}</div>
+            <div class="chain-line"><span class="cl-k">下游影响</span>${esc(n.gives)}</div>
           </div>`;
         }).join('')}
-        ${V.chain.tail.length ? `<div class="chain-split">链路上的配套与验收（不参与主流程，但缺了会出问题）</div>
+        ${V.chain.tail.length ? `<div class="chain-split">配套与验证模块（不参与主流程，但影响完整性）</div>
         <div class="chain-tail">${V.chain.tail.map(n => `<div class="chain-node tail" data-chain="${esc(n.id)}">
           <div class="chain-t">${esc(n.name)}</div><div class="chain-s">${esc(n.sub)}</div>
           <div class="chain-m">${n.count} 处</div></div>`).join('')}</div>` : ''}
       </div>
-      <div class="legend"><span>核心 ${coreN} 个模块 · 按「谁是谁的输入」排序，不是按改动量</span>
-        <span>链路关系为按改动归属的推断，不等于编译器级调用图</span></div>`
-      : '<div class="ballast">本次没有核心功能链路模块，主链路为空 —— 请按角色分组逐块确认。</div>'}
+      <div class="legend"><span>核心 ${coreN} 个模块 · 按输入输出依赖排序</span>
+        <span>链路关系基于改动归属推断，不代表编译器级调用图</span></div>`
+      : '<div class="ballast">未识别到核心链路模块，请按下方分类逐项确认。</div>'}
     </div>
 
-    <!-- ===== 第三屏：按顺序读这些模块 ===== -->
+    <!-- ===== 第三屏：推荐阅读顺序 ===== -->
     <div class="sec" id="sec-modules">
-      <h3>按顺序读这些模块 · 卡片写的是「改了什么」，模块名只是定位</h3>
+      <h3>推荐阅读顺序</h3>
       <p class="sub2">${orderHint()}</p>
       ${V.roles.map(g => {
         const shown = state.mode === 'quick' && g.role === 'support' ? g.modules.slice(0, 3) : g.modules;
@@ -963,7 +963,7 @@ function overviewHtml() {
 
     <!-- ===== 第四屏：影响面 ===== -->
     <div class="sec" id="sec-impacts">
-      <h3>主要影响面（${V.impacts.length}）· 测试与评审重点在这里</h3>
+      <h3>影响面与评审重点（${V.impacts.length} 项）</h3>
       <div class="impacts">
         ${V.impacts.map(x => `<div class="rk ${x.lv}">
           <div class="rk-t"><span class="att-pill att-${x.lv}">${ATT_TEXT[x.lv] || x.lv}</span>${esc(x.t)}
@@ -2087,18 +2087,18 @@ function moduleHtml(m) {
     <div class="sub">
       ${esc(m.name)} · ${m.count} 处改动 · ${m.files.length} 个文件 ·
       ${attBadgeHtml(m)}
-      <span class="src-tag ${m.source === 'model' ? 'model' : 'rule'}">${m.source === 'model' ? '模型划分' : (m.auto ? '按目录聚合' : '规则兜底')}</span>
+      <span class="src-tag ${m.source === 'model' ? 'model' : 'rule'}">${m.source === 'model' ? '模型划分' : (m.auto ? '按目录聚合' : '规则归类')}</span>
     </div>
 
     <div class="sec">
-      <h3>这个模块在做什么</h3>
+      <h3>模块职责与改动</h3>
       ${m.summary ? `<p class="lede">${esc(m.summary)}</p>` : `<div class="ballast">该模块没有生成说明（模型未覆盖），只按文件位置列出改动。</div>`}
     </div>
 
     ${attentionHtml(m)}
 
     <div class="sec">
-      <h3>走读步骤（点击定位到 Diff）</h3>
+      <h3>走读步骤（点击查看对应改动）</h3>
       <!-- v2.24（设计 §6.1 / §6.3）：模块 → 逻辑步骤 → hunk 三级。
            设计要求「点击模块后展开 3~10 个逻辑步骤，每个步骤对应多个文件或 hunk，最后展开具体 Diff」。
            以前这里直接把全部 hunk 平铺（165 处 = 165 行），正是设计文档点名禁止的形态。 -->
@@ -2111,7 +2111,7 @@ function moduleHtml(m) {
                   <span class="ls-t">${esc(st.title)}</span>
                   <span class="ls-c">${st.hunks.length} 处 · ${st.files.length} 个文件</span>
                 </summary>
-                ${st.why ? `<div class="ls-why">为什么这一步：${esc(st.why)}</div>` : ''}
+                ${st.why ? `<div class="ls-why">本步目的：${esc(st.why)}</div>` : ''}
                 <div class="steps">
                   ${st.hunks.map((id, i) => {
                     const n = nodes[id] || {};
@@ -2119,7 +2119,7 @@ function moduleHtml(m) {
                       <div style="flex:1">
                         ${hdStepDot(id)}
                         <div class="step-t">${esc(n.t || '（无标题，按文件位置排列）')}</div>
-                        ${n.why ? `<div class="step-why">为什么现在看：${esc(n.why)}</div>` : ''}
+                        ${n.why ? `<div class="step-why">阅读提示：${esc(n.why)}</div>` : ''}
                         <div class="step-meta">${esc(n.f || '')}${n.at ? ':' + esc(n.at) : ''}</div>
                       </div></div>`;
                   }).join('')}
@@ -2133,7 +2133,7 @@ function moduleHtml(m) {
                 <div style="flex:1">
                   ${hdStepDot(id)}
                   <div class="step-t">${esc(n.t || '（无标题，按文件位置排列）')}</div>
-                  ${n.why ? `<div class="step-why">为什么现在看：${esc(n.why)}</div>` : ''}
+                  ${n.why ? `<div class="step-why">阅读提示：${esc(n.why)}</div>` : ''}
                   <div class="step-meta">${esc(n.f || '')}${n.at ? ':' + esc(n.at) : ''}</div>
                 </div></div>`;
             }).join('')}

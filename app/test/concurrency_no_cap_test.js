@@ -80,8 +80,8 @@ ok('C9 前端读写并行度时不再出现 Math.min(10 / Math.min(4 这类夹�
 
 ok('C10 页面说明不再声称「1~10 / 1~4」这类假上限', () => {
   const html = fs.readFileSync(path.join(APP, 'public/index.html'), 'utf8');
-  // 只检查并行度那一块（同时跑几个）
-  const i = html.indexOf('同时跑几个');
+  // 只检查并行度那一块（并发任务数）
+  const i = html.indexOf('并发任务数');
   assert.ok(i > 0, '找不到并行度设置区');
   const block = html.slice(i, i + 2600);
   assert.ok(!/1~10/.test(block), '仍写着「1~10」');

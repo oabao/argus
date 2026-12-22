@@ -140,7 +140,7 @@ const R = createRunner('独立总览页：接口与接线（O1~O15）');
       '章节顺序不对或缺少章节');
 
     await R.checkAsync('O5 页面有复述句区块',
-      /sec-recap/.test(page) && /你应该能复述/.test(page), '缺少复述句');
+      /sec-recap/.test(page) && /一句话回顾/.test(page), '缺少复述句');
 
     await R.checkAsync('O11 页面有快速/标准/穷尽三种阅读模式开关',
       /data-mode="quick"/.test(page) && /data-mode="standard"/.test(page) && /data-mode="exhaustive"/.test(page),
@@ -150,8 +150,8 @@ const R = createRunner('独立总览页：接口与接线（O1~O15）');
       /\[data-theme="dark"\]/.test(page) && /@media \(max-width:600px\)/.test(page) && /@media \(max-width:1100px\)/.test(page),
       '缺少深色或窄屏样式');
 
-    await R.checkAsync('O13 页面把「推断」如实标注（不等于编译器级调用图）',
-      /不等于编译器级调用图|按改动归属推导/.test(page), '页面没有标注推断边界');
+    await R.checkAsync('O13 页面把「推断」如实标注（不代表编译器级调用图）',
+      /不代表编译器级调用图|基于改动归属推断/.test(page), '页面没有标注推断边界');
 
     // 抽屉入口（§7.5.1：抽屉只做导航，完整说明进大画布）
     const idx = fs.readFileSync(path.join(APP, 'public/index.html'), 'utf8');

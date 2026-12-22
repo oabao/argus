@@ -484,7 +484,7 @@ const TERM_PAIRS = [
   { canon: '走读旅程', variants: ['代码旅程', '阅读旅程'], why: '旅程统一叫「走读旅程」，界面抽屉标题也是它' },
   { canon: '人工顺序', variants: ['手动顺序'], why: '旅程里人工拖拽过的顺序统一叫「人工顺序」（代码字段 journey.manual）' },
   { canon: '取消排队', variants: ['停止排队'], why: '排队态的撤销按钮只有「取消排队」一种叫法' },
-  { canon: 'AI 说明', variants: ['改动说明'], why: '逐处说明统一叫「AI 说明」，按钮文案也是它' },
+  { canon: 'AI 说明', variants: ['改动说明'], allow: /关联改动说明/g, why: '逐处说明统一叫「AI 说明」，按钮文案也是它；「关联改动说明」是总览章节标题，不是 AI 说明的别称' },
   { canon: '评审发现', variants: ['发现问题'], allow: /未发现问题/g, why: '产品概念叫「评审发现」；「未发现问题」是界面状态串原文，不算分歧' }
 ];
 for (const p of TERM_PAIRS) {

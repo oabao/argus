@@ -614,8 +614,8 @@
       <div id="ratingProfilesManager"></div>
     </details>
 
-    <!-- ============ ③ 高级（一般不用动） ============ -->
-    <h4 class="sec-title"><span class="no">③</span>高级 <span class="tag">一般不用动</span></h4>
+    <!-- ============ ③ 高级设置（一般无需修改） ============ -->
+    <h4 class="sec-title"><span class="no">③</span>高级设置 <span class="tag">一般无需修改</span></h4>
     <div class="agent-sec">
       <h5 class="adv-h">本地 Agent 桥接</h5>
       <p class="hint" style="margin-top:0">桥接由程序代你启动，通常不用管。桥接是「一个服务供多个 Agent 用」，所以放这里，不放进每个 Agent 的配置里。<br>
@@ -641,7 +641,7 @@
       <p class="hint">这两个是<b>新建工具时填进去的预填值</b>，也是该条没填超时时的回退值。每一项自己填了超时就用自己那个 —— 内网网关慢的时候不用把所有模型一起调慢。</p>
     </div>
     <div class="agent-sec">
-      <h5 class="adv-h">同时跑几个</h5>
+      <h5 class="adv-h">并发任务数</h5>
       <p class="hint" style="margin-top:0">一次评审里有很多互相独立的请求，同时发几个能明显缩短等待。调大了会更快，但更容易被模型网关限流、或让本机同时跑太多个 CLI 变卡。</p>
       <div class="conc-grid">
         <span class="cg-l">同时请求几个<b>模型</b></span>
@@ -655,7 +655,7 @@
         <span class="cg-h">默认 4。不设上限：择优时每份候选各打一次分，这里调大收益最明显</span>
       </div>
       <div style="margin-top:8px"><button id="btnConcReset" class="mini" type="button">恢复默认（3 / 2 / 4）</button></div>
-      <h5 class="adv-h" style="margin-top:16px">任务内并行度（一次评审同时处理几个文件）</h5>
+      <h5 class="adv-h" style="margin-top:16px">任务内并行度（单次评审并发文件数）</h5>
       <p class="hint" style="margin-top:0">上面那三个是<b>整个进程共享的上限</b>；这里是<b>单个评审任务内</b>最多同时处理几个文件。
         实际生效 = 两者取小（配得比上面大也不会突破上限）。设成 1 = 与以前一样逐文件串行。</p>
       <div class="conc-grid">
@@ -826,7 +826,7 @@
     <div id="costBody" class="cost-body"></div>
     <!-- v2.10.0：本次改动背景（作者填的意图）—— 解读会围绕它展开 -->
     <div class="scope-row" style="display:block">
-      <label class="hint" for="genIntent">本次改动背景（可选，填了更准）</label>
+      <label class="hint" for="genIntent">改动背景（可选，补充后评审更准确）</label>
       <textarea id="genIntent" rows="3" style="width:100%;margin-top:4px" placeholder="例：给订单表加「按租户 TTL 清理」能力；目标是……；期望行为是……；已知边界/注意事项……"></textarea>
       <div id="genIntentCount" class="hint intent-count"></div>
       <div class="hint" style="margin-top:3px">
@@ -835,9 +835,9 @@
       </div>
     </div>
     <div class="scope-row" id="scopeGroup">
-      <label class="hint">生成范围</label>
-      <label><input type="radio" name="genScope" value="missing" checked> 仅生成缺失部分</label>
-      <label><input type="radio" name="genScope" value="all"> 全部重新生成（现有说明也会被覆盖）</label>
+      <label class="hint">生成方式</label>
+      <label><input type="radio" name="genScope" value="missing" checked> 仅补全缺失说明</label>
+      <label><input type="radio" name="genScope" value="all"> 全部重新生成（覆盖现有说明）</label>
     </div>
     <!-- v2.18：评审组合（替代原「生成器」多选）。组合是唯一入口 —— 零散勾选移到「评审组合」管理页，
          这里只选组合 + 只读摘要（回答「这次到底谁在评审」）。 -->
@@ -855,13 +855,13 @@
     <!-- v2.19（T03b）：本次行为 —— 流程图 + 文件过滤。原来这些都挂在「设置」里当全局默认，
          但它们跟具体仓库 / 这一次比对挂钩，所以搬到使用现场，按仓库记在服务端。 -->
     <div class="scope-row" id="fcGroup">
-      <label class="hint">本次行为</label>
+      <label class="hint">生成选项</label>
       <label id="lblGenFc"><input type="checkbox" id="chkFlowchart"> 同时生成流程图（需要走 Agent 深读：代码调用链 + 业务链路，每处非测试改动一份 HTML）</label>
       <!-- 子选项：缩进挂在父勾选下面，父子关系一眼可见；父项关掉时整行置灰 -->
       <label class="kb-toggle sub" id="lblFcDocs"><input type="checkbox" id="chkFcDocs" checked><span><b>文档改动也生成流程图</b>（<code>.md</code> / <code>.mdx</code> 画的是「这份文档指向的代码链路」，可核对文档改了但代码没改的错位；关闭则跳过文档文件，节省 agent 调用）</span></label>
     </div>
     <div class="scope-row" id="skipGroup">
-      <label class="hint">本次文件过滤</label>
+      <label class="hint">文件过滤</label>
       <label class="kb-toggle"><input type="checkbox" id="chkSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
       <span class="hint" id="skipMemChip" style="margin:0">已记住本仓库上次的选择 · 存服务端</span>
       <label style="display:flex;align-items:center;gap:6px">跳过目录
@@ -871,7 +871,7 @@
     </div>
     <!-- v2.14.0：走读旅程 —— 勾上后说明任务完成会自动入队同 key 的 journey 任务（串行） -->
     <div class="scope-row" id="jrGenGroup">
-      <label class="hint">附加产物</label>
+      <label class="hint">附加输出</label>
       <label id="lblChkJourney"><input type="checkbox" id="chkJourney" checked> 同时生成代码走读旅程（知识点 + 改动简介 + 全量走读顺序，右侧抽屉里看）</label>
       <div class="hint" id="jrGenNote">只想要旅程、不想要逐处说明？关掉本窗后点评审栏的「只生成旅程」。被文件过滤跳过的文件不产生节点。</div>
     </div>
@@ -939,7 +939,7 @@
     <div id="fndGoBody" class="cost-body"></div>
     <!-- v2.10.0：本次改动背景 —— 检查会判断「是否达成目标 / 是否偏离需求」 -->
     <div class="scope-row" style="display:block">
-      <label class="hint" for="fndIntent">本次改动背景（可选，填了更准）</label>
+      <label class="hint" for="fndIntent">改动背景（可选，补充后评审更准确）</label>
       <textarea id="fndIntent" rows="3" style="width:100%;margin-top:4px" placeholder="例：给订单表加「按租户 TTL 清理」能力；目标是……；期望行为是……；已知边界/注意事项……"></textarea>
       <div id="fndIntentCount" class="hint intent-count"></div>
       <div class="hint" style="margin-top:3px">
@@ -960,7 +960,7 @@
     </div>
     <!-- v2.19（T03b）：本次文件过滤（按仓库记在服务端）。检查侧没有流程图产物，所以只有过滤半边。 -->
     <div class="scope-row" id="fndSkipGroup">
-      <label class="hint">本次文件过滤</label>
+      <label class="hint">文件过滤</label>
       <label class="kb-toggle"><input type="checkbox" id="chkFndSkipNonCode"> 跳过非代码文档（.md/.txt/图片等资源文件）</label>
       <span class="hint" id="fndSkipMemChip" style="margin:0">已记住本仓库上次的选择 · 存服务端</span>
       <label style="display:flex;align-items:center;gap:6px">跳过目录
@@ -1305,7 +1305,7 @@
 <!-- v2.8.1：评测台（owner 专属运营设施 · 比较器：不做生成，只比已有报告） -->
 <div id="benchMask" class="mask hidden">
   <div class="modal wide">
-    <h3>评测台 <span class="hint" style="font-weight:400">勾选已有报告 × AI 评委逐处打分</span></h3>
+    <h3>评测台 <span class="hint" style="font-weight:400">选择报告，由 AI 评委逐项评分</span></h3>
 
     <h4 class="sec-title">选择报告（2~4 份，须同一仓库同一比对）</h4>
     <p class="hint">同一比对的评审产物只有一份、重跑会互相覆盖：每用一种组合（单模型 / 多模型组合 / 本地 agent）跑完「生成 AI 说明」，先点下方「把当前评审存为副本」冻结一份，再切换组合重跑。点名称可改名。发起对比时对所选报告做快照，之后重新生成不影响本次对比。</p>

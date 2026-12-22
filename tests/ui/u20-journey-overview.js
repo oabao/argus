@@ -6,7 +6,7 @@
 // 静态审计（c40）只能证明「代码里写了」，这一层证明「用户真的看得到、点得动」。
 //
 // 断言的写法（TDD 纪律）：只写用户看得见的东西 ——
-//   标题文案、区块顺序、有没有「做了什么/解决前一步/给出下一步」、点模块后内容有没有换、
+//   标题文案、区块顺序、有没有「改动内容/上游衔接/下游影响」、点模块后内容有没有换、
 //   窄屏下证据栏有没有收起来、深色主题下背景色有没有真的变。
 'use strict';
 const fs = require('fs');
@@ -166,29 +166,29 @@ function buildStore() {
 
     // ---------- O1/O2/O3/O4/O5：四段叙事 + 复述 ----------
     const t0 = await text();
-    await R.checkAsync('O1 首屏第一段讲「这次改动解决什么问题」，并引用真实规模',
-      /这次改动解决什么问题/.test(t0) && /\d+\s*处/.test(t0), t0.slice(0, 120));
+    await R.checkAsync('O1 首屏第一段讲「改动背景与目标」，并引用真实规模',
+      /改动背景与目标/.test(t0) && /\d+\s*处/.test(t0), t0.slice(0, 120));
     await R.checkAsync('O2 第二段讲「采用什么办法」，且写明承接上一步',
-      /这次改动采用什么办法/.test(t0) && /承接/.test(t0), t0.slice(0, 200));
-    await R.checkAsync('O3 第三段讲「为什么还改了其他地方」',
-      /为什么还改了其他地方/.test(t0), t0.slice(0, 200));
+      /解决方案/.test(t0) && /承接/.test(t0), t0.slice(0, 200));
+    await R.checkAsync('O3 第三段讲「关联改动说明」',
+      /关联改动说明/.test(t0), t0.slice(0, 200));
     await R.checkAsync('O4 第四段有改前 / 改后两栏对照',
-      /最终系统行为怎么变化/.test(t0) && /改动前/.test(t0) && /改动后/.test(t0));
+      /行为变化对比/.test(t0) && /改动前/.test(t0) && /改动后/.test(t0));
     await R.checkAsync('O5 有复述句，且是完整句子',
-      /你应该能复述/.test(t0) && /链路/.test(t0));
+      /一句话回顾/.test(t0) && /链路/.test(t0));
     await R.checkAsync('O1b 四段顺序正确（问题 → 办法 → 牵连 → 结果）',
-      t0.indexOf('这次改动解决什么问题') < t0.indexOf('这次改动采用什么办法') &&
-      t0.indexOf('这次改动采用什么办法') < t0.indexOf('为什么还改了其他地方') &&
-      t0.indexOf('为什么还改了其他地方') < t0.indexOf('最终系统行为怎么变化'),
+      t0.indexOf('改动背景与目标') < t0.indexOf('解决方案') &&
+      t0.indexOf('解决方案') < t0.indexOf('关联改动说明') &&
+      t0.indexOf('关联改动说明') < t0.indexOf('行为变化对比'),
       '章节顺序不对');
 
     // ---------- O6：主链路三问 ----------
     const chainText = (await page.locator('#sec-chain').innerText()).replace(/\s+/g, ' ');
-    await R.checkAsync('O6 主链路每个节点都回答三问（做了什么 / 解决前一步 / 给出下一步）',
-      /做了什么/.test(chainText) && /解决前一步/.test(chainText) && /给出下一步/.test(chainText) &&
-      (chainText.match(/做了什么/g) || []).length >= 2, chainText.slice(0, 160));
-    await R.checkAsync('O13 主链路标注了推断边界（不等于编译器级调用图）',
-      /不等于编译器级调用图/.test(chainText), chainText.slice(0, 160));
+    await R.checkAsync('O6 主链路每个节点都写明（改动内容 / 上游衔接 / 下游影响）',
+      /改动内容/.test(chainText) && /上游衔接/.test(chainText) && /下游影响/.test(chainText) &&
+      (chainText.match(/改动内容/g) || []).length >= 2, chainText.slice(0, 160));
+    await R.checkAsync('O13 主链路标注了推断边界（不代表编译器级调用图）',
+      /不代表编译器级调用图/.test(chainText), chainText.slice(0, 160));
 
     // ---------- O9：质量状态区 ----------
     const q = (await page.locator('#quality').innerText()).replace(/\s+/g, ' ');
