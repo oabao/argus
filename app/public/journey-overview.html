@@ -1261,31 +1261,64 @@ function hdFetchCode(path, from, to) {
     .then(j => { hdCodeCache[ck] = j; return j; });
 }
 
-// 这一处「第一个真正改动的行」：优先按 diffText 从 header 起点推，
-// 推不出来才退回 node.at（老产物 / 没有 diffText 时）。
-function hdFirstChangeLine(ctx, node) {
+// 这一处「真正改动的目标行」：按 diffText 从 header 的 + 起点推 target 侧行号。
+// 返回 { first, lines }：lines 是所有新增行（统一显示 target 文件，删除行在 target 不存在），
+// first 是首个改动位置（给头部文件:行号与滚动定位用）。
+function hdChangedLines(ctx, node) {
   const at = parseInt((node && node.at) || 0, 10);
   const header = (ctx && ctx.header) || '';
   const body = String((ctx && ctx.diffText) || '');
   const m = /^\s*@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(header);
-  if (!m || !body) return at;
-  let lineNo = Number(m[3]) || at;
+  if (!m || !body) return { first: at, lines: at ? [at] : [] };
+  let lineNo = Number(m[3]) || at || 1;
+  const added = [];
   for (const raw of body.split('\n')) {
     const c = raw.charAt(0);
-    if (c === '+' || c === '-') return lineNo || at;
-    lineNo++;
+    if (c === '+') { added.push(lineNo); lineNo++; }
+    else if (c === '-') { /* 删除行只在 base 侧存在，不占 target 行号 */ }
+    else if (c === ' ') lineNo++;
+    // '\' 是 "\ No newline at end of file" 之类的元信息，不推进行号
   }
-  return at;
+  if (added.length) {
+    const lines = [...new Set(added)].sort((a, b) => a - b);
+    return { first: lines[0], lines };
+  }
+  // 纯删除 / 非标准 body：没有 target 新增行，退回原有「首个改动位置」单点定位。
+  let fallback = at;
+  let ln = Number(m[3]) || at;
+  for (const raw of body.split('\n')) {
+    const c = raw.charAt(0);
+    if (c === '+' || c === '-') { fallback = ln || at; break; }
+    ln++;
+  }
+  return { first: fallback, lines: fallback ? [fallback] : [] };
+}
+
+// 兼容旧头部：文件:行号显示用首个改动行。
+function hdFirstChangeLine(ctx, node) {
+  return hdChangedLines(ctx, node).first;
 }
 
 // 渲染「带上下文的代码」：只渲染 from..to 之间的行，改动行高亮。
+// hitLines 可以是行号数组 / Set（多个不连续改动行），也兼容旧的 {from,to} 区间。
 // 注意必须自己按区间过滤 —— 传进来的 lines 可能是为了识别函数边界而多取的一大段
 // （实测过：传全量 458 行进去，屏幕上就把整个文件铺出来了）。
-function hdCodeHtml(path, from, to, hitFrom, hitTo, lines) {
+function hdCodeHtml(path, from, to, hitLines, lines) {
+  let hitSet;
+  if (hitLines instanceof Set) hitSet = hitLines;
+  else if (Array.isArray(hitLines)) hitSet = new Set(hitLines.map(Number).filter(n => Number.isFinite(n)));
+  else if (hitLines && typeof hitLines === 'object' && hitLines.from != null) {
+    hitSet = new Set();
+    const a = Number(hitLines.from), b = Number(hitLines.to != null ? hitLines.to : hitLines.from);
+    for (let n = Math.min(a, b); n <= Math.max(a, b); n++) hitSet.add(n);
+  } else {
+    const n = Number(hitLines);
+    hitSet = new Set(Number.isFinite(n) ? [n] : []);
+  }
   const rows = lines
     .filter(l => l.n >= from && l.n <= to)
     .map(l => {
-      const hit = l.n >= hitFrom && l.n <= hitTo;
+      const hit = hitSet.has(l.n);
       const blank = !String(l.text == null ? '' : l.text).trim();
       return '<span class="cl' + (hit ? ' hit' : '') + (blank && !hit ? ' blank' : '') + '">' +
         '<span class="ln">' + String(l.n).padStart(5, ' ') + '</span> ' +
@@ -1324,7 +1357,8 @@ function hdRenderCodeContext(ctx, node) {
   // 原因：node.at 是生成时算的，存量产物存的是「hunk 起始行」（`@@ -172,6 +176,13 @@` 的 176），
   // 而真正新增从 179 才开始 —— 按 176 高亮会把光标打在**上一个函数**里（用户看到的不是改动）。
   // 生成侧已修（journey.js 的 hunkAt 带 diffText），但老产物不会自动升级，所以这里兜一道。
-  const line = hdFirstChangeLine(ctx, node);
+  const changed = hdChangedLines(ctx, node);
+  const line = changed.first;
   // v2.30.2：只有一块代码。读不到源码就直接给 diff 片段，不留空也不多铺一块。
   const fallback = () => {
     box.innerHTML = hdDiffHtml(ctx);
@@ -1340,7 +1374,7 @@ function hdRenderCodeContext(ctx, node) {
       // 记住已展示区间，供「展开更多」用
       hdState.codePath = path;
       hdState.codeRange = { from: r.from, to: r.to };
-      hdState.codeHit = { from: line, to: line };
+      hdState.codeHit = changed.lines && changed.lines.length ? changed.lines : [line];
       hdState.codeFound = r.found;
       hdState.codeLines = j.lines || [];
       hdState.renderMode = 'code';     // 有源文件 → 一块代码
@@ -1355,7 +1389,7 @@ function hdRenderCodeContext(ctx, node) {
           '</span>' +
         '</div>' +
         '<div class="hd-code" id="hdCodeBox" tabindex="0">' +
-          hdCodeHtml(path, r.from, r.to, line, line, j.lines || []) +
+          hdCodeHtml(path, r.from, r.to, hdState.codeHit, j.lines || []) +
         '</div>' +
         '<div class="hd-ctx-foot">改动行已高亮<span id="hdCtxInfo"></span></div>';
       box.querySelectorAll('.hd-more').forEach(b => {
@@ -1402,7 +1436,7 @@ function hdExpandCode(dir) {
     .then(j => {
       if (seq !== hdState.seq) return;
       hdState.codeRange = { from: j.from, to: j.to };
-      box.innerHTML = hdCodeHtml(path, j.from, j.to, hdState.codeHit.from, hdState.codeHit.to, j.lines || []);
+      box.innerHTML = hdCodeHtml(path, j.from, j.to, hdState.codeHit || [], j.lines || []);
       const info = $id('hdCtxInfo');
       if (info) info.textContent = '当前显示第 ' + j.from + '–' + j.to + ' 行' +
         (j.hasBefore ? '（上方还有）' : '') + (j.hasAfter ? '（下方还有）' : '');

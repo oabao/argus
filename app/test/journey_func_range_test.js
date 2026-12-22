@@ -49,8 +49,9 @@ function loadFns() {
     const end = next < 0 ? src.length : next;
     return src.slice(start, end);
   };
-  const code = pick('hdLooksLikeFuncHead') + '\n' + pick('hdFuncRange') +
-    '\n;globalThis.__exp = { hdLooksLikeFuncHead, hdFuncRange };';
+  const code = pick('hdLooksLikeFuncHead') + '\n' + pick('hdFuncRange') + '\n' +
+    pick('hdChangedLines') + '\n' + pick('hdFirstChangeLine') +
+    '\n;globalThis.__exp = { hdLooksLikeFuncHead, hdFuncRange, hdChangedLines, hdFirstChangeLine };';
   vm.runInContext(code, sandbox, { filename: 'journey-overview-inline.js' });
   return sandbox.__exp;
 }
@@ -67,7 +68,7 @@ try {
   console.log('\n结果：0 通过，1 失败');
   process.exit(1);
 }
-const { hdFuncRange, hdLooksLikeFuncHead } = fns;
+const { hdFuncRange, hdLooksLikeFuncHead, hdChangedLines, hdFirstChangeLine } = fns;
 
 // ① C++ 头文件里的模板声明：不能吞成大块，head 要落到真声明行
 {
@@ -126,6 +127,34 @@ const { hdFuncRange, hdLooksLikeFuncHead } = fns;
   // 50 行的文件里给出 33 行是合理的，重点是绝不能是整份 50 行。
   ok('认不出函数头时给出有限窗口（远小于整份文件），不铺整份文件',
     r.found === false && (r.to - r.from) < 40, r);
+}
+
+// ④b 改动行高亮：必须覆盖全部新增行，不能只高亮第一个改动行
+{
+  const newFile = {
+    header: '@@ -0,0 +1,25 @@',
+    diffText: Array.from({ length: 25 }, (_, i) => '+line ' + (i + 1)).join('\n')
+  };
+  const c = hdChangedLines(newFile, { at: '1' });
+  ok('新增文件：25 行新增全部进入高亮集合（不是只高亮第一行）',
+    c.first === 1 && c.lines.length === 25 && c.lines[0] === 1 && c.lines[24] === 25, c);
+  ok('hdFirstChangeLine 仍返回首个改动行（头部文件:行号口径不变）',
+    hdFirstChangeLine(newFile, { at: '1' }) === 1, hdFirstChangeLine(newFile, { at: '1' }));
+}
+{
+  const mixed = {
+    header: '@@ -10,4 +10,6 @@',
+    diffText: ' const a = 1;\n-const b = readAll(col);\n+const b = readSeg(col, segSize);\n+// 新增按段读取 0\n const c = 3;'
+  };
+  const c = hdChangedLines(mixed, { at: '10' });
+  ok('混合 hunk：高亮全部新增行（target 侧行号 11、12），不把上下文行算进去',
+    JSON.stringify(c.lines) === JSON.stringify([11, 12]) && c.first === 11, c);
+}
+{
+  const deletion = { header: '@@ -3,2 +2,0 @@', diffText: '-old1\n-old2' };
+  const c = hdChangedLines(deletion, { at: '2' });
+  ok('纯删除 hunk：没有新增行时退回首个改动位置（不产生空高亮集合）',
+    c.first === 2 && c.lines.length === 1 && c.lines[0] === 2, c);
 }
 
 // ⑤ 函数头判据：控制流 / 注释不算
