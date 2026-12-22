@@ -541,9 +541,13 @@ function isSafeRef(repo, ref) {
 // 其余分支只留下 refs/remotes/origin/*；而 `git diff base...target` / `rev-parse base^{commit}`
 // 需要两侧都能被本地解析。本地已有则不动；否则从 origin/<branch> 补建一个本地跟踪分支
 // （不切换工作区、不覆盖已有分支、不碰当前 HEAD）。
-function ensureLocalBranch(repo, branch) {
+//
+// opts.force=true：平台管理的 MR 缓存 clone 专用 —— 当本地分支与远端分叉（amend / force push
+// 改写历史）时也把本地分支指针对齐到 origin/<branch>。普通用户仓库不能传 force（会丢本地提交）。
+function ensureLocalBranch(repo, branch, opts) {
   const name = String(branch == null ? '' : branch).trim();
   if (!name || name.startsWith('-')) return false;
+  const force = !!(opts && opts.force);
   const refs = 'refs/heads/' + name;
   const remoteRef = 'refs/remotes/origin/' + name;
   let hasLocal = false;
@@ -560,7 +564,7 @@ function ensureLocalBranch(repo, branch) {
   // `git diff base...target` 算出来的是旧 diff —— 新 hunkId 在本地根本不存在，
   // 表现就是「这些改动已经不存在了，请刷新差异」，增量评审永远跑不起来。
   //
-  // 安全性：只用 --ff-only 快进，绝不强推/重置。
+  // 安全性：普通仓库只用 --ff-only 快进，绝不强推/重置。
   //   · 本地落后 → 快进（正是要的效果）
   //   · 已同步   → 空操作
   //   · 本地有独占提交（分叉）→ ff-only 失败，**保持本地不动**并返回 true（别抹掉本地提交，
@@ -571,20 +575,22 @@ function ensureLocalBranch(repo, branch) {
       return true;
     } catch (e) { return false; /* 建跟踪分支失败 = 分支不可用，如实返回 */ }
   }
-  // 只做「指针快进」，不用 checkout / merge：
+  // 只做「指针更新」，不用 checkout / merge：
   //   · 这里绝不能切换当前工作区分支（clone 下来默认停在 main，评审期间不该动它）
   //   · merge --ff-only 只作用于**当前分支**，对 feature 指针无效（踩过：命令成功但不生效）
-  // 判据：本地是远端的祖先 → 快进；已是同一个 → 空操作；分叉 → 不动。
+  // 判据：本地是远端的祖先 → 快进；已是同一个 → 空操作；分叉 → 默认不动，MR 缓存（force）对齐远端。
   // 上面两次 rev-parse 已确认两个引用都存在，这里直接取 sha（不会失败）
   const localSha = runGit(repo, ['rev-parse', '--verify', refs]).trim();
   const remoteSha = runGit(repo, ['rev-parse', '--verify', remoteRef]).trim();
   if (localSha && remoteSha && localSha !== remoteSha) {
-    let isAncestor = false;
-    try { runGit(repo, ['merge-base', '--is-ancestor', localSha, remoteSha]); isAncestor = true; }
-    catch (e) { /* silent-ok: 非零退出 = 不是祖先（本地有独占提交），按设计不动本地指针 */ }
-    if (isAncestor) {
+    let move = force;
+    if (!move) {
+      try { runGit(repo, ['merge-base', '--is-ancestor', localSha, remoteSha]); move = true; }
+      catch (e) { /* silent-ok: 非零退出 = 不是祖先（本地有独占提交），按设计不动本地指针 */ }
+    }
+    if (move) {
       try { runGit(repo, ['update-ref', refs, remoteSha, localSha]); }
-      catch (e) { /* silent-ok: 快进失败就保持旧指针，评审仍能跑（只是可能不是最新） */ }
+      catch (e) { /* silent-ok: 更新失败就保持旧指针，评审仍能跑（只是可能不是最新） */ }
     }
   }
   return true;

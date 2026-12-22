@@ -1639,8 +1639,10 @@ function createTriggerService(deps) {
         }
         // clone 只 checkout 默认分支，非默认分支仅留 refs/remotes/origin/*；而 `git diff base...target`
         // 需要两侧都能被本地解析 —— 这里补建本地跟踪分支，避免 isSafeRef / rev-parse 报 unknown revision。
+        // force：这是平台管理的 MR 缓存 clone，amend / force push 后本地分支与远端分叉时也要对齐到
+        // origin/*；否则 git diff 和后面的 agent 检出都停在旧提交，新 hunkId 会被判「已经不存在」。
         for (const b of [mr.sourceBranch, mr.targetBranch]) {
-          if (b && !ensureLocalBranch(targetDir, b)) {
+          if (b && !ensureLocalBranch(targetDir, b, { force: true })) {
             return bad(502, `拉取源码后找不到分支：${b}（本地与远端引用均缺失）`);
           }
         }
