@@ -32,11 +32,11 @@ const DIFF = 'diff --git a/drop.go b/drop.go\nnew file mode 100644\n--- /dev/nul
 const MR = {
   projectId: '1', iid: 1, title: 'add DropCore', author: 'root', state: 'opened',
   sourceBranch: 'feature/drop-logger', targetBranch: 'main',
-  sourceProjectId: '1', targetProjectId: '1',
+  sourceProjectId: '1', targetProjectId: '1', instanceId: 'gli_11112222',
   webUrl: 'http://127.0.0.1:8929/root/argusrepo/-/merge_requests/1', lastCommit: 'abc', description: ''
 };
 
-function build() {
+function build(mrDiff = DIFF) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'argus-c37-'));
   const artifacts = createArtifactStore(null, dataDir);
   const llm = createLlm(dataDir);
@@ -55,9 +55,14 @@ function build() {
   const api = createApi({
     artifacts, llm,
     meta: { _m: new Map(), async put() {}, async get() { return null; }, async delete() {}, async list() { return []; } },
+    instances: {
+      get: async (id) => ({ id, name: 'mock', baseUrl: 'http://127.0.0.1:8929', enabled: true }),
+      readIdentity: async (id) => ({ id, name: 'mock', baseUrl: 'http://127.0.0.1:8929', enabled: true })
+    },
     gitlab: {
       configured: () => true, baseUrl: 'http://127.0.0.1:8929',
-      getMRDiff: async () => ({ mr: MR, diffText: DIFF }),
+      getMRDiff: async () => ({ mr: MR, diffText: mrDiff }),
+      forInstance: () => ({ getMRDiff: async () => ({ mr: MR, diffText: mrDiff }) }),
       postMRNote: async () => ({ id: 1 }), editMRNote: async () => ({ id: 1 })
     },
     queue: { enqueue: () => ({ id: 'j' }), get: async () => null, cancel: () => false, setPayload: () => true, listByKey: async () => [] },
@@ -117,7 +122,30 @@ function build() {
         const at = String(full).lastIndexOf('!');
         return at > 0 ? String(full).slice(0, at) : '';
       };
-      await R.checkAsync('D6 项目路径从 references.full 取 `!` 之前那段（不能只剩 `1`）',
+      await R.checkAsync('D3b 打开 MR 且远端 diff 已更新：旧锚点按内容指纹迁到新 hunkId，contexts 按新 diff 重建',
+      await (async () => {
+        const NEW_DIFF = 'diff --git a/drop.go b/drop.go\nnew file mode 100644\n--- /dev/null\n+++ b/drop.go\n@@ -0,0 +1,4 @@\n+package zap\n+\n+func Drop() {}\n+func Drop2() {}\n';
+        const env3 = build(NEW_DIFF);
+        const st3 = env3.artifacts.loadReview(env3.key);
+        const oldHid = env3.hid;
+        const oldFiles = decorateHunks(parseUnifiedDiff(DIFF));
+        st3.contexts[oldHid].diffText = oldFiles[0].hunks[0].diffText;
+        st3.findings = { [oldHid]: [{ id: 'f-old', hunkId: oldHid, severity: 'major', category: 'bug', confidence: 'high', title: '旧发现', status: 'draft' }] };
+        env3.artifacts.saveReview(env3.key, st3);
+        const r3 = mockRes();
+        await env3.api.handleApi({ url: '/api/gitlab/open', method: 'POST', headers: {} }, r3, '/api/gitlab/open', { key: env3.key }, null);
+        const j3 = r3.json() || {};
+        const after = env3.artifacts.loadReview(env3.key);
+        const newFiles = decorateHunks(parseUnifiedDiff(NEW_DIFF));
+        const newHid = newFiles[0].hunks[0].id;
+        return oldHid !== newHid && !after.contexts[oldHid] && !!after.contexts[newHid] &&
+          String(after.contexts[newHid].diffText || '').includes('Drop2') &&
+          (after.findings[newHid] || []).length === 1 && !(after.findings[oldHid] || []).length &&
+          j3.findings && j3.findings.bySeverity && j3.findings.bySeverity.major === 1;
+      })(),
+      '旧发现与上下文在 MR 更新后必须重新对齐（否则旧锚点无 context，复核报缺少改动上下文）');
+
+    await R.checkAsync('D6 项目路径从 references.full 取 `!` 之前那段（不能只剩 `1`）',
         pick('root/argusrepo!1') === 'root/argusrepo' &&
         pick('group/sub/proj!42') === 'group/sub/proj' &&
         /lastIndexOf\('!'\)/.test(src),

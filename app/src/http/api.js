@@ -521,6 +521,34 @@ function createApi(deps) {
     return withAgentRepo(rp.repo, ref || rp.target, fn, requireAligned);
   }
 
+  // 复核发现缺少改动上下文（产物老旧 / 上下文丢失 / MR 更新后旧锚点残留）时，先尝试按锚点
+  // 从当前差异里把 hunk 正文找回来。恢复成功就不该降级，更不该说成「agent 不可用」。
+  // 本地仓库按 base...target 重算 diff；MR 按产物所属实例重新拉 MR diff。
+  async function recoverFindingContext(store, repo, hid) {
+    const pick = (files) => {
+      for (const f of files || []) {
+        for (const h of f.hunks || []) {
+          if (h.id === hid) return { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText || '' };
+        }
+      }
+      return null;
+    };
+    try {
+      if (/^gitlab-mr:/.test(String(repo || '')) && store && store.mr) {
+        const rt = await resolveGitlabFor(storedInstanceId(store));
+        if (!rt.ok || !rt.client || typeof rt.client.getMRDiff !== 'function') return null;
+        const { diffText } = await rt.client.getMRDiff(store.mr.projectId, store.mr.iid);
+        return pick(decorateHunks(parseUnifiedDiff(String(diffText || ''))));
+      }
+      if (!repo || !store) return null;
+      const diff = runGit(repo, ['diff', `${store.base}...${store.target}`]);
+      return pick(decorateHunks(parseUnifiedDiff(diff)));
+    } catch (e) {
+      /* silent-ok: 恢复失败按「缺少改动上下文」处理，不影响其它发现的复核 */
+      return null;
+    }
+  }
+
   async function answerForReview(store, repo, ids, makeRequest) {
     const tools = engineTools.selectedTools(ids, llm, agent);
     const runner = tools && (tools.find(t => t.kind === 'agent') || tools[0]);
@@ -2170,10 +2198,28 @@ function createApi(deps) {
       } catch (e) { /* silent-ok: 取不到克隆地址不影响评审浏览，前端会退回显示项目路径 */ }
       const cachedPaths = cached ? Object.values(store.contexts || {}).map(c => c?.file) : [];
       const files = cached ? Object.values(mrHunksFromContexts(store, cachedPaths)) : decorateHunks(parseUnifiedDiff(diffText || ''));
+      const writable = !req._guest && !readOnlyOpen;
+      const oldFlowcharts = [];
       if (!cached && files.length) {
+        // 与 /api/diff 同口径：先按内容指纹认领搬家/合并/拆分的老锚点，再重建 contexts，
+        // 最后剪掉本轮不存在的幽灵条目。否则 MR 推送新提交后旧发现还挂在旧 hunkId 上，
+        // 没有对应 context，点「复核这条」会因缺少改动上下文而失败（还被误报成 agent 不可用）。
+        const existing = new Set(Object.keys(store.flowcharts || {}));
+        const reloc = relocateOrphans(store, files);
+        if (writable) oldFlowcharts.push(...await copyMovedFlowcharts(body.key, reloc.moved, existing));
         store.contexts = {};
         for (const f of files) {
           for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
+        }
+        const alive = new Set(Object.keys(store.contexts));
+        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id)) delete store.hunks[id];
+        for (const id of Object.keys(store.findings || {})) if (!alive.has(id)) delete store.findings[id];
+        for (const id of Object.keys(store.comments || {})) if (!alive.has(id)) delete store.comments[id];
+        for (const id of Object.keys(store.threads || {})) if (!alive.has(id)) delete store.threads[id];
+        for (const id of Object.keys(store.flowcharts || {})) {
+          if (alive.has(id)) continue;
+          delete store.flowcharts[id];
+          oldFlowcharts.push(id);
         }
       }
       store.mr = Object.assign({}, store.mr, mr);
@@ -2184,7 +2230,11 @@ function createApi(deps) {
       stale.running = !!runningMr;
       if (runningMr) stale.changed = false;
       // v2.20.4：访客是只读 —— 不写回产物（只读请求不该改磁盘）
-      else if (!req._guest && !readOnlyOpen && !cached) { store.stats = store.stats || {}; await saveStore(body.key, store); }
+      else if (writable && !cached) {
+        store.stats = store.stats || {};
+        await saveStore(body.key, store);
+        await deleteOldFlowcharts(body.key, oldFlowcharts);
+      }
       let lastPublication = null;
       if (openInstId) {
         try {
@@ -4511,33 +4561,51 @@ function createApi(deps) {
           }
         : null;
       const changes = [];
+      const recoveredContexts = {};
       for (const t of targets) {
         const before = verificationSnapshot(t.f);
         const ctx = (store.contexts && store.contexts[t.hid]) || {};
-        const issueCtx = { file: ctx.file || t.f.file || '', diffText: ctx.diffText || '', repo };
+        const issueCtx = { file: ctx.file || t.f.file || '', header: ctx.header || '', diffText: ctx.diffText || '', repo };
         const finder = async (_prompt, { recordFallback }) => {
+          if (!String(issueCtx.diffText || '').trim()) {
+            const rec = await recoverFindingContext(store, repo, t.hid);
+            if (rec && String(rec.diffText || '').trim()) {
+              issueCtx.file = rec.file || issueCtx.file;
+              issueCtx.header = rec.header || issueCtx.header;
+              issueCtx.diffText = rec.diffText;
+              recoveredContexts[t.hid] = rec;
+            }
+          }
           if (vCfg.type === 'agent') {
-            try {
-              if (!vRunner) throw new Error(unavailable);
-              if (!issueCtx.diffText.trim()) throw new Error('缺少改动上下文');
-              const sourceSha = /^[a-f0-9]{7,64}$/i.test(t.f.sourceHeadSha || '') ? t.f.sourceHeadSha : '';
-              return await withReviewRepo(store, repo, async repoPath => {
-                const prompt = verifyMod.buildVerifySystem(true) + '\n\n' +
-                  verifyMod.buildChallengePrompt(t.f, { ...issueCtx, repo: repoPath });
-                const r = await agent.aiAnswer({
-                  agentPayload: { kind: 'verify', repoPath, filePath: issueCtx.file, header: ctx.header || '',
-                    diffText: issueCtx.diffText, question: prompt, sessionReuse: false },
-                  agentOnly: true
-                }, vRunner.cfg);
-                if (!r || r.via !== 'agent' || !String(r.answer || '').trim()) {
-                  throw new Error((r && r.warning) || '没有收到 Agent 取证结果');
-                }
-                return { ...r, prompt };
-              }, sourceSha, true);
-            } catch (e) {
-              const why = String(e.message || e).slice(0, 160);
-              recordFallback({ from: 'agent', to: 'model', why });
-              warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
+            if (!vRunner) {
+              recordFallback({ from: 'agent', to: 'model', why: unavailable });
+              warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + unavailable);
+            } else if (!String(issueCtx.diffText || '').trim()) {
+              // 平台前置条件缺失，不是 agent 的问题：文案不能说成「agent 不可用」。
+              const why = '缺少改动上下文（该处改动可能已变化，或产物缺少 diff 正文）';
+              recordFallback({ from: 'agent', to: 'model', why, action: '复核未执行仓库取证：缺少改动上下文，已改用模型直连' });
+              warnings.push('缺少改动上下文，无法让复核方（agent）到仓库取证，已按模型直连做逻辑审阅；请刷新差异并重新检查后再复核');
+            } else {
+              try {
+                const sourceSha = /^[a-f0-9]{7,64}$/i.test(t.f.sourceHeadSha || '') ? t.f.sourceHeadSha : '';
+                return await withReviewRepo(store, repo, async repoPath => {
+                  const prompt = verifyMod.buildVerifySystem(true) + '\n\n' +
+                    verifyMod.buildChallengePrompt(t.f, { ...issueCtx, repo: repoPath });
+                  const r = await agent.aiAnswer({
+                    agentPayload: { kind: 'verify', repoPath, filePath: issueCtx.file, header: issueCtx.header || '',
+                      diffText: issueCtx.diffText, question: prompt, sessionReuse: false },
+                    agentOnly: true
+                  }, vRunner.cfg);
+                  if (!r || r.via !== 'agent' || !String(r.answer || '').trim()) {
+                    throw new Error((r && r.warning) || '没有收到 Agent 取证结果');
+                  }
+                  return { ...r, prompt };
+                }, sourceSha, true);
+              } catch (e) {
+                const why = String(e.message || e).slice(0, 160);
+                recordFallback({ from: 'agent', to: 'model', why });
+                warnings.push('质疑方 agent 不可用，已降级为模型直连（本次仅逻辑审阅，未做仓库取证）：' + why);
+              }
             }
           }
           const messages = [
@@ -4562,7 +4630,10 @@ function createApi(deps) {
           warnings.push(t.hid + '#' + t.i + ' 的发现记录不完整，请重新运行检查后再复核' + (v.error ? '。' + v.error : ''));
         }
       }
-      const latest = await mergeSave(artifacts, key, { verifications: changes });
+      const latest = await mergeSave(artifacts, key, Object.assign(
+        { verifications: changes },
+        Object.keys(recoveredContexts).length ? { contexts: recoveredContexts } : {}
+      ));
       const out = [];
       for (const change of changes) {
         const id = change.hid + '#' + change.index;

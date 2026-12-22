@@ -165,6 +165,43 @@ const valid = id => ({ hunkId: id, title: '检查返回值', severity: 'major', 
       progress.some(l => l.includes('自动复核 1/1 条')) &&
       outsideFindings.length === 1 && isDeepStrictEqual(store.findings[ids[1]], outsideFindings));
     await save(verifier);
+    // 复核时产物缺少该处 diffText（旧产物 / 上下文丢失）：先从当前 diff 按 hunkId 恢复正文再走 agent；
+    // 确实恢复不了时明确说「缺少改动上下文」，绝不能报成「质疑方 agent 不可用」。
+    {
+      store = await run({ autoVerify: false });
+      const stRec = artifacts.loadReview(key);
+      const recId = Object.keys(stRec.findings).find(id => (stRec.findings[id] || []).length);
+      delete stRec.contexts[recId];
+      stRec.findings[recId][0].verification = undefined;
+      artifacts.saveReview(key, stRec);
+      posts.length = 0;
+      const recRes = await api('POST', '/api/findings/verify', { key, findingIds: [recId + '#0'] });
+      const afterRec = artifacts.loadReview(key);
+      const vfRec = afterRec.findings[recId] && afterRec.findings[recId][0] && afterRec.findings[recId][0].verification;
+      R.check('缺少改动上下文时先从当前 diff 恢复 diffText，再走 agent 复核',
+        recRes.status === 200 && posts.length === 1 && posts[0].p.kind === 'verify' &&
+        String(posts[0].p.diffText || '').trim().length > 0 &&
+        vfRec && vfRec.verifier.type === 'agent' && vfRec.verifier.id === 'a_second' && !vfRec.degraded &&
+        String((afterRec.contexts[recId] || {}).diffText || '').trim().length > 0,
+        JSON.stringify({ status: recRes.status, posts: posts.length, vf: vfRec && { t: vfRec.verifier, deg: vfRec.degraded } }).slice(0, 300));
+
+      const stBad = artifacts.loadReview(key);
+      const badId = Object.keys(stBad.findings).find(id => (stBad.findings[id] || []).length === 1);
+      delete stBad.contexts[badId];
+      stBad.base = 'no-such-base';
+      stBad.findings[badId][0].verification = undefined;
+      artifacts.saveReview(key, stBad);
+      posts.length = 0;
+      const badRes = await api('POST', '/api/findings/verify', { key, findingIds: [badId + '#0'] });
+      const badBody = JSON.stringify(badRes.body || {});
+      const vfBad = (artifacts.loadReview(key).findings[badId] || [])[0]?.verification;
+      R.check('上下文确实无法恢复时：明确提示缺少改动上下文，不再报成 agent 不可用',
+        badRes.status === 200 && posts.length === 0 &&
+        /缺少改动上下文/.test(badBody) && !/质疑方 agent 不可用/.test(badBody) &&
+        vfBad && vfBad.degraded && /缺少改动上下文/.test(String(vfBad.degraded.why || '')) &&
+        (vfBad.timeline || []).some(l => /缺少改动上下文/.test(String(l.action || ''))),
+        JSON.stringify({ status: badRes.status, posts: posts.length, body: badBody.slice(0, 240), deg: vfBad && vfBad.degraded }).slice(0, 320));
+    }
     const disabled = llm.loadSettings();
     disabled.reviewAgents[2].enabled = false;
     llm.saveSettings(disabled);
