@@ -2212,12 +2212,14 @@ function createApi(deps) {
           for (const h of f.hunks) store.contexts[h.id] = { file: f.path, header: normalizeHeader(h.header), diffText: h.diffText, truncated: h.truncated || 0, lines: (h.lines || []).length };
         }
         const alive = new Set(Object.keys(store.contexts));
-        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id)) delete store.hunks[id];
-        for (const id of Object.keys(store.findings || {})) if (!alive.has(id)) delete store.findings[id];
-        for (const id of Object.keys(store.comments || {})) if (!alive.has(id)) delete store.comments[id];
-        for (const id of Object.keys(store.threads || {})) if (!alive.has(id)) delete store.threads[id];
+        // 保守保留（kept/expanded）：旧数据不静默删，等下一次确认消失后再清理。
+        const keptOld = new Set((reloc.kept || []).map(k => k.from));
+        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.hunks[id];
+        for (const id of Object.keys(store.findings || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.findings[id];
+        for (const id of Object.keys(store.comments || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.comments[id];
+        for (const id of Object.keys(store.threads || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.threads[id];
         for (const id of Object.keys(store.flowcharts || {})) {
-          if (alive.has(id)) continue;
+          if (alive.has(id) || keptOld.has(id)) continue;
           delete store.flowcharts[id];
           oldFlowcharts.push(id);
         }
@@ -3757,12 +3759,14 @@ function createApi(deps) {
       // 「在文件开头插 5 行」会让整份产物里的说明/评论/发现被这里一次性删光（用户数据）。
       {
         const alive = new Set(Object.keys(store.contexts));
-        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id)) delete store.hunks[id];
-        for (const id of Object.keys(store.findings || {})) if (!alive.has(id)) delete store.findings[id];
-        for (const id of Object.keys(store.comments || {})) if (!alive.has(id)) delete store.comments[id];
-        for (const id of Object.keys(store.threads || {})) if (!alive.has(id)) delete store.threads[id];
+        // 保守保留（kept/expanded）：旧数据不静默删，等下一次确认消失后再清理。
+        const keptOld = new Set((reloc.kept || []).map(k => k.from));
+        for (const id of Object.keys(store.hunks || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.hunks[id];
+        for (const id of Object.keys(store.findings || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.findings[id];
+        for (const id of Object.keys(store.comments || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.comments[id];
+        for (const id of Object.keys(store.threads || {})) if (!alive.has(id) && !keptOld.has(id)) delete store.threads[id];
         for (const id of Object.keys(store.flowcharts || {})) {
-          if (alive.has(id)) continue;
+          if (alive.has(id) || keptOld.has(id)) continue;
           delete store.flowcharts[id];
           oldFlowcharts.push(id);
         }

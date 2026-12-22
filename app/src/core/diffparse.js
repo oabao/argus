@@ -274,12 +274,14 @@ function overlapRatio(a, b) {
  * @param {object} store 评审产物（hunks/contexts/threads/findings/comments/flowcharts 均按 hunkId 索引）
  * @param {Array} files 本轮解析出的文件（decorateHunks 之后；rename 认 status/oldPath）
  * @returns {{moved: Array<{from:string,to:string,file:string,kind:string}>, removed: string[],
- *            conflicts: string[], kept: Array<{from:string,file:string,ratio:number,why:string}>}}
+ *            conflicts: string[], kept: Array<{from:string,file:string,ratio:number,why:string}>,
+ *            expanded: Array<{from:string,to:string,file:string}>}}
  *   moved = 已迁移（kind = moved/merged/split）；removed = 确实消失（调用方清理）；
- *   conflicts = 新锚点已有数据、老数据被丢弃；kept = 有重叠但对不上，**保留数据不删**，按过时处理
+ *   conflicts = 新锚点已有数据、老数据被丢弃；kept = 有重叠但对不上，**保留数据不删**，按过时处理；
+ *   expanded = 新 hunk 夹带了旧数据未覆盖的变更行：说明仍须重跑，用户数据已迁到新锚点
  */
 function relocateOrphans(store, files) {
-  const out = { moved: [], removed: [], conflicts: [], kept: [] };
+  const out = { moved: [], removed: [], conflicts: [], kept: [], expanded: [] };
   if (!store || !Array.isArray(files)) return out;
   const currentIds = new Set(hunkIdsOf(files));
 
@@ -301,6 +303,20 @@ function relocateOrphans(store, files) {
     }
   }
 
+  // 旧产物按文件汇总的变更行池：判断新 hunk 是否夹带了旧数据里从未出现过的新行。
+  // 合并/拆分只能迁移「内容本来就有」的改动；新 hunk 比旧 hunk 多出新代码时必须重新评审，
+  // 不能把旧说明当成已覆盖（否则 webhook 会误判 diff 指纹未变、不建任务）。
+  const oldLinesByFile = new Map();
+  for (const ctx of Object.values((store && store.contexts) || {})) {
+    if (!ctx) continue;
+    const f = String(ctx.file || '');
+    if (!f) continue;
+    const lines = changedOnlyLines(ctx.diffText || '');
+    if (!lines.length) continue;
+    if (!oldLinesByFile.has(f)) oldLinesByFile.set(f, []);
+    oldLinesByFile.get(f).push(...lines);
+  }
+
   // 孤儿候选 = 任一数据段里出现、但当前 diff 已没有的 id（含只有评论/发现、没有说明的改动）
   const orphans = [];
   const seen = new Set();
@@ -314,17 +330,42 @@ function relocateOrphans(store, files) {
   if (!orphans.length) return out;
 
   const claimedNew = new Set();
+  const rebindHunkId = (arr, from, to) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) if (item && typeof item === 'object' && item.hunkId === from) item.hunkId = to;
+  };
   const migrate = (from, to) => {
     let conflicted = false;
     for (const section of HUNK_DATA_SECTIONS) {
       const bag = store[section];
       if (!bag || bag[from] === undefined) continue;
-      if (bag[to] === undefined) bag[to] = bag[from];
-      else conflicted = true;    // 新锚点已有数据：保留新的
+      if (bag[to] === undefined) {
+        bag[to] = bag[from];
+        if (section === 'findings' || section === 'comments' || section === 'threads') rebindHunkId(bag[to], from, to);
+      } else conflicted = true;    // 新锚点已有数据：保留新的
       delete bag[from];
     }
     if (conflicted) out.conflicts.push(from + '→' + to);
     return conflicted;
+  };
+  // 扩展 hunk：内容长出了新行，说明必须重跑，但用户的追问/评论/发现仍对齐到新锚点，避免“复核缺上下文”。
+  const migrateUserData = (from, to) => {
+    let conflicted = false;
+    for (const section of ['threads', 'findings', 'comments']) {
+      const bag = store[section];
+      if (!bag || bag[from] === undefined) continue;
+      if (bag[to] === undefined) {
+        bag[to] = bag[from];
+        rebindHunkId(bag[to], from, to);
+      } else if (Array.isArray(bag[to]) && Array.isArray(bag[from])) {
+        const moved = bag[from];
+        rebindHunkId(moved, from, to);
+        bag[to] = bag[to].concat(moved);
+        conflicted = true;
+      } else conflicted = true;
+      delete bag[from];
+    }
+    if (conflicted) out.conflicts.push(from + '→' + to);
   };
 
   for (const from of orphans) {
@@ -353,11 +394,26 @@ function relocateOrphans(store, files) {
     if (!sameFile.length) { out.removed.push(from); continue; }
 
     // ② 合并：老改动的变更行被某个新 hunk 完全包含（两旧 → 一新）
-    const mergedInto = sameFile.find(x => x.lines.length > oldLines.length && linesContained(oldLines, x.lines));
+    // 但仅当新 hunk 的所有变更行都能在旧产物里找到出处（没有新增代码行）才成立；
+    // 否则是「旧改动 + 新改动」长在同一个 hunk 里（如 amend 往新文件追加函数），必须重新评审。
+    const oldPool = oldLinesByFile.get(file) || [];
+    const supersetCandidates = sameFile.filter(x => x.lines.length > oldLines.length && linesContained(oldLines, x.lines));
+    const mergedInto = supersetCandidates.find(x => linesContained(x.lines, oldPool));
     if (mergedInto) {
       claimedNew.add(mergedInto.id);
       migrate(from, mergedInto.id);
       out.moved.push({ from, to: mergedInto.id, file, kind: 'merged' });
+      continue;
+    }
+    const expandedInto = supersetCandidates[0];
+    if (expandedInto) {
+      claimedNew.add(expandedInto.id);
+      migrateUserData(from, expandedInto.id);
+      out.kept.push({
+        from, file, ratio: +overlapRatio(oldLines, expandedInto.lines).toFixed(2),
+        why: '内容新增了旧数据未覆盖的变更行，用户数据已对齐新锚点，旧说明保留为过时'
+      });
+      out.expanded.push({ from, to: expandedInto.id, file });
       continue;
     }
     // ③ 拆分：某个新 hunk 的变更行被老改动完全包含（一旧 → 两新）

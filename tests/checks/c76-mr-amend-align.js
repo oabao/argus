@@ -152,12 +152,15 @@ function mockRes() {
 
     // 5) webhook 增量路径：产物还是旧 diff 的指纹，amend 后自动评审也要基于新提交建任务
     const key = artifacts.storeKey('gitlab-mr:7!3', 'main', 'feature');
-    const oldFiles = decorateHunks(parseUnifiedDiff(gl._diff)); // 这里的 key 只用于索引
-    void oldFiles;
+    // 真实产物一定带 contexts（旧 hunk 的 diffText 是 relocateOrphans 判断内容是否变化的关键依据，
+    // 之前这里只 seed 了 hunks 没 seed contexts，导致走了错误的 removed 分支，漏掉了合并误判）
+    const oldHunkFiles = decorateHunks(parseUnifiedDiff(gl._diff));
+    const oldHunk = oldHunkFiles[0].hunks[0];
     const seeded = {
       repo: 'gitlab-mr:7!3', base: 'main', target: 'feature',
       mr: { projectId: '7', iid: '3', title: 'Add drop' },
-      contexts: {}, hunks: { [newIds[0]]: { file: 'drop.go', body: '旧说明' } }, threads: {}, findings: {}, md: '',
+      contexts: { [oldHunk.id]: { file: 'drop.go', header: oldHunk.header, diffText: oldHunk.diffText, lines: oldHunk.lines.length } },
+      hunks: { [oldHunk.id]: { file: 'drop.go', body: '旧说明' } }, threads: {}, findings: {}, md: '',
       meta: { model: 'm', generatedAt: '2026-01-01T00:00:00Z', diffIds: newIds, diffFingerprint: fingerprintOf(newIds) }
     };
     artifacts.saveReview(key, seeded);
@@ -169,14 +172,28 @@ function mockRes() {
     git(upstream, 'checkout', '-q', 'main');
     gl._diff = diffOf();
     gl._commit = headSha();
+    const currentFiles = decorateHunks(parseUnifiedDiff(gl._diff));
+    const currentHunk = currentFiles[0].hunks[0];
     const beforeJobs = jobs.length;
     const wh = await call('POST', '/api/webhook/gitlab', { object_kind: 'merge_request' });
     const whJson = wh.json() || {};
     const whJobs = jobs.slice(beforeJobs);
+    const whJobHunkIds = whJobs.flatMap(j => (j.payload && j.payload.hunkIds) || []);
     R.check('amend 后 webhook 自动评审不报“已经不存在”，基于新提交建任务',
       wh.status === 200 && whJobs.length >= 1 && !(whJson.failures || []).some(f => /已经不存在|请刷新差异/.test(f.error || '')),
       'status=' + wh.status + ' jobs=' + JSON.stringify(whJobs.map(j => j.type)) +
       ' failures=' + JSON.stringify(whJson.failures || []).slice(0, 160));
+    R.check('amend 往同一文件追加新函数：不能判成“diff 指纹未变”，新 hunk 必须重新评审',
+      whJson.unchanged !== true && whJobHunkIds.includes(currentHunk.id) &&
+      currentHunk.id !== oldHunk.id,
+      'unchanged=' + whJson.unchanged + ' reason=' + whJson.reason + ' old=' + oldHunk.id + ' cur=' + currentHunk.id +
+      ' jobHunkIds=' + JSON.stringify(whJobHunkIds));
+    const after = artifacts.loadReview(key);
+    R.check('扩展 hunk 的旧数据不被静默删除，但旧说明不冒充新 hunk 已覆盖',
+      !!(after.hunks && after.hunks[oldHunk.id]) && !(after.hunks && after.hunks[currentHunk.id]) &&
+      !!(after.contexts && after.contexts[currentHunk.id]),
+      'hunks=' + JSON.stringify(Object.keys((after && after.hunks) || {})) +
+      ' contexts=' + JSON.stringify(Object.keys((after && after.contexts) || {})));
   } catch (e) {
     R.check('用例执行未抛异常', false, (e && e.stack || String(e)).slice(0, 600));
   } finally {

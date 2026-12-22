@@ -22,7 +22,7 @@
 
 | 步骤 | 做什么 | 成本 |
 |---|---|---|
-| ① 指纹迁移（`core/diffparse.relocateOrphans`） | 内容指纹一致 / 包含 / 被包含 → 搬家、合并、拆分；数据迁到新锚点 | 零成本、零 LLM |
+| ① 指纹迁移（`core/diffparse.relocateOrphans`） | 内容指纹一致 / 包含 / 被包含且无旧数据外新行 → 搬家、合并、拆分；数据迁到新锚点；夹带新行 → 说明重跑 | 零成本、零 LLM |
 | ② 静态分析（`engine/impact.analyzeImpact`） | 提取变化符号（函数/类/字段/配置键/环境变量/API 路径/表名/事件名/模块）→ 扫仓库找引用 | 零 LLM（纯 Node 读文件 + 正则） |
 | ③ 分集重跑 | 说明重跑集 = 真实变化；检查重跑集 = 真实变化 + 依赖受影响 + 同文件其他 hunk | 只跑该跑的 |
 
@@ -34,6 +34,7 @@
 | 真增量：推了新改动 + 老改动未变 | `trigger.planIncremental` | 是（只重跑影响集） |
 | 行号移动（内容没变） | `relocateOrphans` | 是（说明/追问/评论/发现全部迁移） |
 | hunk 合并（两旧 → 一新） | `relocateOrphans` | 是（迁到新锚点，不判成「全消失」） |
+| hunk 扩展（旧 hunk 行包含于新 hunk + 新增行） | `relocateOrphans.expanded` | 是（用户数据迁新锚点；旧说明不冒充覆盖，新 hunk 重新生成说明与检查） |
 | hunk 拆分（一旧 → 两新） | `relocateOrphans` | 是（迁到最贴近的新锚点） |
 | 文件重命名（`git diff -M`） | `relocateOrphans` 用 oldPath 再配一次 | 是（说明与评论跟着搬到新路径） |
 | 代码被改写（有重叠但对不上） | `relocateOrphans` 的 kept 分支 | 是（**保留**旧数据，不静默删） |
