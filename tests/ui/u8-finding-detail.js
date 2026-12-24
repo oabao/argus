@@ -122,7 +122,7 @@ const PWD = 'qa-pass-123456';
     R.checkAsync('u8 七个区块齐全（结论/依据/反例/复现/前提/判定/代码）', secs.every(Boolean), JSON.stringify(secs));
     const meta = await page.evaluate(() => (document.getElementById('fdMeta') || {}).textContent || '');
     R.checkAsync('u8 顶部显示降级（阻塞 → 严重，原本多严重一眼可见）', /阻塞/.test(meta) && /严重/.test(meta) && /→/.test(meta), meta.slice(0, 120));
-    R.checkAsync('u8 顶部标出复核状态（疑似误报）', /疑似误报/.test(meta), meta.slice(0, 120));
+    R.checkAsync('u8 顶部标出复核状态（非问题）', /非问题/.test(meta), meta.slice(0, 120));
     const premise = await page.evaluate(() => (document.getElementById('fd-premise') || {}).textContent || '');
     R.checkAsync('u8 前提清单里「未验证」被明确标出，并解释了为什么只给 major', /未验证/.test(premise) && /major/.test(premise), premise.slice(0, 160));
     const counter = await page.evaluate(() => (document.getElementById('fd-counter') || {}).textContent || '');

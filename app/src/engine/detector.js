@@ -1147,11 +1147,11 @@ function createDetector(deps) {
       job.partial = { failed: failCount, total: files.length };
     }
 
-    // v2.15.47：检查完自动复核「证据不足」的发现（只在勾了 autoVerify 且启用本地 agent 时生效）
+    // 检查完自动复核：模型发现的全部待复核条目（拿不到仓库上下文，证据再足也可能是猜的）+ 证据不足的条目；只在勾了 autoVerify 且配置了复核 Agent 时生效
     if (payload.autoVerify && !job.error && runIsCurrent(finalStore.meta, snapPatch.runId, 'findings')) {
       try {
         const ar = await autoVerifyFindings({ store: finalStore, key, agentRepo, ws: state.ws, verify, snapPatch, ctx,
-          hunkIds: Object.keys(newFindings) });
+          hunkIds: Object.keys(newFindings), agentLabels: agentRunners.map(r => String((r && r.label) || '')).filter(Boolean) });
         if (ar && ar.note) ctx.report(ar.note);
       } catch (e) {
         ctx.report('⚠ 自动复核中断（不影响本次检查结果）：' + String((e && e.message) || e).slice(0, 120));
@@ -1203,7 +1203,19 @@ function createDetector(deps) {
     return !CITE_RE.test(ev);
   }
 
-  async function autoVerifyFindings({ store, key, agentRepo, ws, verify, snapPatch, ctx, hunkIds }) {
+  // 哪条发现来自模型直连。模型只看得到 diff、拿不到仓库上下文：
+  // 即使它写出了看起来完整的「文件:行号」证据，也可能是猜的，所以只要配置了复核 Agent，
+  // 模型发现默认都交给 Agent 到仓库核实（不要求 confidence=high 或引用格式达标）。
+  // detectedBy 由 detector 写入：模型是 modelCfg.name / 'model'，Agent 是 runner.label；
+  // 多评审器合并时用 '+' 连接。只要有一个来源不是本次可用的 Agent 标签，就按模型发现处理。
+  function isModelFinding(f, agentLabels) {
+    const labels = String((f && f.detectedBy) || '').split('+').map(x => x.trim()).filter(Boolean);
+    if (!labels.length) return true;
+    const agents = agentLabels instanceof Set ? agentLabels : new Set(agentLabels || []);
+    return labels.some(x => !agents.has(x));
+  }
+
+  async function autoVerifyFindings({ store, key, agentRepo, ws, verify, snapPatch, ctx, hunkIds, agentLabels }) {
     const verifyMod = require('./verify');
     const vv = verify.verifier || {};
     // 自动过滤必须有独立 Agent 取证，模型直连留给手动逻辑审阅。
@@ -1213,21 +1225,26 @@ function createDetector(deps) {
     if (!ws || (ws.mode !== 'worktree' && ws.reason !== 'already-exact')) {
       return { note: '无法准备目标检出，已跳过自动补证，保留原发现', touched: 0 };
     }
-    // 候选：仍未处置、还没复核过、且证据不足
+    // 候选：仍未处置、还没复核过，且满足任一条件：
+    //   ① 模型发现（模型拿不到仓库上下文，证据写得再足也要让 Agent 核实）；
+    //   ② 证据不足（没写依据 / confidence 不是 high / 依据里没有可核对的位置）。
     const cands = [];
     for (const hid of hunkIds) {
       (store.findings?.[hid] || []).forEach((f, i) => {
         if (!f || f.status !== 'draft' || f.suppressed) return;
         if (f.verification && f.verification.status && f.verification.status !== 'unverified') return;
-        if (!lacksEvidence(f)) return;
-        cands.push({ hid, i, f, before: verificationSnapshot(f) });
+        const modelFinding = isModelFinding(f, agentLabels);
+        if (!modelFinding && !lacksEvidence(f)) return;
+        cands.push({ hid, i, f, before: verificationSnapshot(f), modelFinding });
       });
     }
-    if (!cands.length) return { note: '自动复核：没有「证据不足」的发现需要复核', touched: 0 };
+    // 模型发现优先复核（受 maxPerRun 限额时先保证模型发现）。
+    cands.sort((a, b) => Number(b.modelFinding) - Number(a.modelFinding));
+    if (!cands.length) return { note: '自动复核：没有需要 Agent 复核的发现（模型发现或证据不足）', touched: 0 };
     const targets = cands.slice(0, Math.max(1, Math.min(20, Number(verify.maxPerRun) || 10)));
     let confirmed = 0, refuted = 0, needConfirm = 0, failed = 0;
     const changes = [];
-    ctx.report(`自动复核 ${targets.length}/${cands.length} 条「证据不足」的发现（复核方：${vRunner.label || '本地 agent'}，会去仓库搜证据）`);
+    ctx.report(`自动复核 ${targets.length}/${cands.length} 条发现（模型发现默认复核、证据不足补证；复核方：${vRunner.label || '本地 agent'}，会去仓库搜证据）`);
     for (const t of targets) {
       if (ctx.isCanceled && ctx.isCanceled()) break;
       const c = (store.contexts || {})[t.hid] || {};
@@ -1297,7 +1314,7 @@ function createDetector(deps) {
 
   queue.on('findings', handler);
   return {
-    handler, detectFile, detectWithModel, detectWithAgent, deriveFiles, extractJson, mergeFindings, arbitrate, resolveArbiter, FINDINGS_SYSTEM, FINDINGS_SYSTEM_MODEL,
+    handler, detectFile, detectWithModel, detectWithAgent, deriveFiles, extractJson, mergeFindings, arbitrate, resolveArbiter, isModelFinding, FINDINGS_SYSTEM, FINDINGS_SYSTEM_MODEL,
     classifyError, redactErr, describeFailure
   };
 }

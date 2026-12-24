@@ -113,13 +113,14 @@ const fakeFinder = (obj) => async () => (typeof obj === 'string' ? obj : JSON.st
     assert.ok(/后续迁移不会补列/.test(v.severityDecision.reasons[0].detail), '要把是哪个前提导致的写清楚');
   });
 
-  await ok('V10 反例命中 → 降一档，并说明是反例导致的', async () => {
+  await ok('V10 反例命中且结论为 refuted → 判为非问题（同时记录降级档位）', async () => {
     const v = await V.verifyOne(
       { finder: fakeFinder({ status: 'refuted', counter: [{ text: '别处已补列', source: 'db/002.sql:8' }] }) },
       { severity: 'blocker', title: '缺列' }, {}, { realToolExecution: true });
     assert.strictEqual(v.finalSeverity, 'major');
-    assert.strictEqual(v.severityDecision.decision, 'downgraded');
+    assert.strictEqual(v.severityDecision.decision, 'non_issue');
     assert.ok(/反例/.test(v.severityDecision.reasons[0].detail));
+    assert.ok(/非问题/.test(v.severityDecision.reasons[0].detail));
   });
 
   console.log('\n== ⑧ 审查时间线：每一步都要能追溯 ==');

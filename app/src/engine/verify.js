@@ -15,6 +15,23 @@
 //   judge:  async (payload) => verdict            —— 可选；不给则纯规则判定
 'use strict';
 
+const SEV_ORDER = ['blocker', 'major', 'minor', 'info'];
+
+function validSeverity(v) {
+  const s = String(v == null ? '' : v).toLowerCase();
+  return SEV_ORDER.includes(s) ? s : '';
+}
+
+// 当前有效等级：保留原判用于追溯，复核降级后下一次复核从当前有效等级继续。
+function effectiveSeverityOf(finding) {
+  const f = finding || {};
+  const orig = validSeverity(f.severity);
+  if (!orig) return '';
+  const fin = validSeverity(f.verification && f.verification.finalSeverity);
+  if (!fin) return orig;
+  return SEV_ORDER.indexOf(fin) >= SEV_ORDER.indexOf(orig) ? fin : orig;
+}
+
 // v2.27：**能力边界必须按真实情况说**。
 // 此前这里无条件写「你可以读取仓库里的任意文件」—— 对**模型直连**（没有工具）来说这是假的，
 // 模型只能看到 prompt，却会照抄「我读了 X 文件」，产生伪证据。
@@ -33,10 +50,13 @@ function buildVerifySystem(hasTools) {
   return '你是一名**独立的复核者**，职责是判断别人报的代码问题是否成立。你没有见过原判断者的推理过程，' +
     '也不需要维护它的结论：你的唯一标准是证据。\n' + scope +
     '【双向举证，缺一不可】\n' +
-    'A. 反例（counter）：能推翻这条结论的证据。特别地，如果原结论是「缺失 / 没有 / 不一致 / 未注册 / 没被清理」，' +
+    'A. 反例（counter）：能推翻这条结论、或证明该问题不成立的证据。特别地，如果原结论是「缺失 / 没有 / 不一致 / 未注册 / 没被清理」，' +
     '你必须先搜索「别处是否已经做了这件事」（同目录同前缀的迁移、兄弟模块、配置默认值、路由权限表）；' +
-    '找到就写进 counter。\n' +
+    '找到就写进 counter。不要把「没找到支持证据」或与原结论无关的说明写进 counter，它会被当作反例处理。\n' +
     'B. 支持（support）：能证实这条结论的证据。\n' +
+    '【结论与定级】status 是复核结论：confirmed=问题仍成立；refuted=有明确反例证明这不是问题；need_confirm=证据不足待确认。' +
+    '有明确反例时按标准流程重新定级：如果 status=confirmed 但原等级偏高，请在 finalSeverity 给出复核后的等级——' +
+    '只能等于或低于当前有效等级，不得上调；若等级不变，finalSeverity 填当前等级。status=refuted 时直接判为非问题（驳回/过滤）。\n' +
     '【每一节都必须给出状态，不许只留空数组】\n' +
     'counterSearch / supportSearch 各给一个对象：\n' +
     '  state = "found"          找到了证据（counter/support 里要有条目）\n' +
@@ -54,8 +74,8 @@ function buildVerifySystem(hasTools) {
     // 模型直连看不到仓库，它说 refuted 只能是猜。所以这里把可选值收窄为两态。
     '【输出】严格 JSON，不要 markdown 围栏，不要多余文字：\n' +
     (hasTools
-      ? '{"status":"confirmed|refuted|need_confirm","note":"一句话结论（≤80字）",'
-      : '{"status":"confirmed|need_confirm","note":"一句话结论（≤80字）",') +
+      ? '{"status":"confirmed|refuted|need_confirm","finalSeverity":"blocker|major|minor|info","note":"一句话结论（≤80字）",'
+      : '{"status":"confirmed|need_confirm","finalSeverity":"blocker|major|minor|info","note":"一句话结论（≤80字）",') +
     '' +
     '"facts":[{"text":"...","source":"路径:行号"}],' +
     '"premises":[{"text":"...","verified":true,"how":"grep ..."}],' +
@@ -73,9 +93,12 @@ const VERIFY_SYSTEM = buildVerifySystem(false);
 function buildChallengePrompt(finding, ctx) {
   const c = ctx || {};
   const lines = [];
+  const curSev = effectiveSeverityOf(finding) || String(finding.severity || '');
+  const origSev = String(finding.severity || '');
   lines.push('【被质疑的问题】');
   lines.push('标题：' + String(finding.title || ''));
-  lines.push('严重度：' + String(finding.severity || '') + '　类别：' + String(finding.category || ''));
+  lines.push('严重度：' + curSev + (curSev && origSev && curSev !== origSev ? '（原判：' + origSev + '）' : '') +
+    '　类别：' + String(finding.category || ''));
   lines.push('说明：' + String(finding.description || '').slice(0, 1200));
   if (finding.evidence) lines.push('它给出的依据：' + String(finding.evidence).slice(0, 400));
   if (c.file) lines.push('\n【所在文件】' + c.file + (c.lines ? '（约第 ' + c.lines + ' 行）' : ''));
@@ -193,9 +216,11 @@ function normalizeVerdict(raw, opts) {
   const o = opts || {};
   const realTool = o.realToolExecution === true;
   let status = ['confirmed', 'refuted', 'need_confirm'].includes(String(raw.status)) ? String(raw.status) : 'need_confirm';
+  const modelClaimedRefuted = !realTool && status === 'refuted';
   // v2.28：**无工具时不许 refuted**（规范第五章明确：模型没有工具，「认定事实错误」必然是编造）。
   // 提示词已经收窄了可选值，但模型可能不听话 —— 平台层再兜一次，把它降为 need_confirm。
   // 这不是「削弱结论」，而是如实表达：模型没有能力证明「结论被推翻」，那它最多只能说「需要确认」。
+  // 保留 modelClaimedRefuted 供规则层判断「模型给了可定位反例且自己主张推翻」的情况。
   if (!realTool && status === 'refuted') {
     status = 'need_confirm';
   }
@@ -210,6 +235,8 @@ function normalizeVerdict(raw, opts) {
   const support = mapEv(raw.support);
   return {
     status,
+    modelClaimedRefuted,
+    finalSeverity: validSeverity(raw.finalSeverity),
     note: str(raw.note, 200),
     facts: arr(raw.facts, 10).map(x => ({ text: str(x.text, 300), source: str(x.source, 200) })).filter(x => x.text),
     premises: arr(raw.premises, 10).map(x => ({ text: str(x.text, 300), verified: !!x.verified, how: str(x.how, 200) })).filter(x => x.text),
@@ -224,18 +251,23 @@ function normalizeVerdict(raw, opts) {
   };
 }
 
-const SEV_ORDER = ['blocker', 'major', 'minor', 'info'];
-
 // 纯规则判定：确定性、可单测、不花钱。
 // 规则优先于模型——这保证「同一份证据两次判定结果一致」。
 //
-//   R1 反例命中（counter 里至少一条带 cmd 输出）         → refuted，降一档
+//   R1 反例命中（counter 里至少一条带命令输出/位置证据）：
+//      · 复核结论明确为 refuted（或无 status 的历史调用）→ refuted，判为非问题并降一档
+//      · 结论仍为 confirmed / need_confirm → 按复核结论重新定级（支持 finalSeverity 建议；
+//        没有建议时从当前有效等级降一档），允许继续复核继续降级
 //   R2 存在未验证前提                                    → need_confirm，上限 major
 //   R3 证据不足（双向都空）                              → unverified，不改级别
-//   R4 其它                                             → confirmed，保持原级别
+//   R4 其它                                             → confirmed，保持当前有效级别
 function judgeByRule(finding, verdict) {
-  const orig = SEV_ORDER.includes(String(finding.severity)) ? String(finding.severity) : 'minor';
+  const declared = validSeverity(finding && finding.severity) || 'minor';
+  const base = effectiveSeverityOf(finding) || declared;
   const v = verdict || {};
+  const declaredStatus = ['confirmed', 'refuted', 'need_confirm'].includes(String(v.status))
+    ? String(v.status) : '';
+  const suggested = validSeverity(v.finalSeverity);
   // v2.28：反例命中要有「实证」，但**实证不等于必须带命令**。
   // 两条互相拉扯的要求：
   //   ① 旧口径「没有 cmd/output 就不算命中」—— 防的是「我觉得可能误报」这种空口降级（c12 用例守着）；
@@ -246,34 +278,67 @@ function judgeByRule(finding, verdict) {
   // 而只有 text 的一句话是无法核对的断言，继续不认。
   const counterHit = (v.counter || []).some(x => x && ((x.cmd || x.output) || (x.source && /:\d+/.test(x.source))));
   const premiseOpen = (v.premises || []).some(p => p && p.verified === false);
-  const noEvidence = !(v.counter || []).length && !(v.support || []).length && !(v.facts || []).length;
+  const supportPresent = (v.support || []).length > 0;
+  const noEvidence = !(v.counter || []).length && !supportPresent && !(v.facts || []).length;
+  const nextLower = (sev) => SEV_ORDER[Math.min(SEV_ORDER.length - 1, SEV_ORDER.indexOf(sev) + 1)];
 
-  let status = 'confirmed', final = orig, rule = 'R4', effect = 'keep';
+  let status = 'confirmed', final = base, rule = 'R4', effect = 'keep', detail = '';
   if (counterHit) {
-    // 命中反例：降一档（blocker→major、major→minor、minor→info、info 保持）
-    const i = SEV_ORDER.indexOf(orig);
-    final = SEV_ORDER[Math.min(SEV_ORDER.length - 1, i + 1)];
-    status = 'refuted'; rule = 'R1-COUNTER-HIT'; effect = 'downgrade_one';
+    rule = 'R1-COUNTER-HIT';
+    // 标准复核结论为「非问题」：agent 明确 refuted，或历史/降级调用里没有明确反对且没有支持证据。
+    const nonIssue = declaredStatus === 'refuted' || !declaredStatus ||
+      (declaredStatus === 'need_confirm' && v.modelClaimedRefuted === true && !supportPresent);
+    if (nonIssue) {
+      status = 'refuted';
+      final = nextLower(base);
+      effect = 'non_issue';
+      detail = '明确反例证明原结论不成立：判为非问题（人工复核直接驳回，自动复核过滤）';
+    } else {
+      status = declaredStatus; // confirmed 或带支持证据的 need_confirm
+      if (suggested) {
+        // 只降不升：复核方建议比当前有效等级更严重时忽略，保持当前等级。
+        final = SEV_ORDER.indexOf(suggested) >= SEV_ORDER.indexOf(base) ? suggested : base;
+      } else {
+        final = nextLower(base);
+      }
+      if (final === base) {
+        effect = 'keep';
+        detail = '反例证据命中：按复核结论重新定级，维持当前有效等级 ' + base;
+      } else {
+        const step = SEV_ORDER.indexOf(final) - SEV_ORDER.indexOf(base);
+        effect = step === 1 ? 'downgrade_one' : 'downgraded';
+        detail = '反例证据命中：按复核结论从当前有效等级 ' + base + ' 重新定级为 ' + final;
+      }
+    }
+    if (premiseOpen && final === 'blocker') {
+      final = 'major';
+      effect = effect === 'non_issue' ? effect : 'cap_at_major';
+      detail += '；另有未验证前提，最高只给 major';
+    }
   } else if (premiseOpen) {
     // 前提没验证：不许给 blocker
-    final = orig === 'blocker' ? 'major' : orig;
+    final = base === 'blocker' ? 'major' : base;
     status = 'need_confirm'; rule = 'R2-PREMISE-UNVERIFIED';
-    effect = orig === 'blocker' ? 'cap_at_major' : 'keep';
+    effect = final === base ? 'keep' : 'cap_at_major';
   } else if (noEvidence) {
-    status = 'unverified'; final = orig; rule = 'R3-NO-EVIDENCE';
+    status = 'unverified'; final = base; rule = 'R3-NO-EVIDENCE';
   }
   // v2.27：定级**决策记录**（用户要「为啥当前这个等级、定级依据是啥」）。
   // 刻意不做「严重度 × 证据强度」评分矩阵 —— 证据条数不等于证据质量，
   // 一条关键反例比十条支持更重要，把它数值化只会产生伪精确。
-  // 这里只记录：原始等级 → 最终等级、命中哪条规则、规则效果、对应哪个缺口。
+  // 这里只记录：原判等级、本轮起始有效等级 → 最终等级、命中哪条规则、规则效果。
+  const decision = effect === 'non_issue'
+    ? 'non_issue'
+    : (final === base ? (effect === 'cap_at_major' ? 'capped' : 'keep') : 'downgraded');
   const severityDecision = {
-    original: orig,
+    original: declared,
+    base,
     final,
-    decision: final === orig ? 'keep' : (effect === 'cap_at_major' ? 'capped' : 'downgraded'),
+    decision,
     reasons: []
   };
   if (rule === 'R1-COUNTER-HIT') {
-    severityDecision.reasons.push({ rule, effect: 'downgrade_one', detail: '反例证据命中：这条结论被推翻，等级降一档' });
+    severityDecision.reasons.push({ rule, effect, detail });
   } else if (rule === 'R2-PREMISE-UNVERIFIED') {
     const open = (v.premises || []).filter(p => p && p.verified === false);
     severityDecision.reasons.push({
@@ -283,9 +348,9 @@ function judgeByRule(finding, verdict) {
   } else if (rule === 'R3-NO-EVIDENCE') {
     severityDecision.reasons.push({ rule, effect: 'keep', detail: '双向证据都为空，结论未经验证（等级未调整不等于已证实）' });
   } else {
-    severityDecision.reasons.push({ rule, effect: 'keep', detail: '有支持证据且无反例、无未验证前提，维持原等级' });
+    severityDecision.reasons.push({ rule, effect: 'keep', detail: '有支持证据且无反例、无未验证前提，维持当前有效等级' });
   }
-  return { status, originalSeverity: orig, finalSeverity: final, rule, severityDecision };
+  return { status, originalSeverity: declared, finalSeverity: final, rule, severityDecision };
 }
 
 // 单条验证：调 finder 取证 → 规范化 → 规则判定（可选再交给 judge 复核）
@@ -313,7 +378,8 @@ async function verifyOne(deps, finding, ctx, opts) {
   const base = {
     verifier: { type: 'model', name: '' },
     originalSeverity: String(finding.severity || ''),
-    finalSeverity: String(finding.severity || ''),
+    // 复核失败/解析失败时不能把之前已经降下来的有效等级“重置”回原判。
+    finalSeverity: effectiveSeverityOf(finding) || String(finding.severity || ''),
     status: 'unverified',
     verifiedAt: new Date().toISOString(),
     degraded: o.degraded || null,
@@ -416,13 +482,15 @@ async function verifyOne(deps, finding, ctx, opts) {
   }
 
   const judged = judgeByRule(finding, verdict);
+  const baseSev = (judged.severityDecision && judged.severityDecision.base) || judged.originalSeverity;
   say({
     phase: 'rule', actor: 'rule-engine', ok: true,
     action: '平台规则判定',
-    input: '原始等级 ' + judged.originalSeverity + '；反例 ' + (verdict.counter || []).length +
+    input: '当前有效等级 ' + baseSev + (baseSev !== judged.originalSeverity ? '（原判 ' + judged.originalSeverity + '）' : '') +
+      '；反例 ' + (verdict.counter || []).length +
       ' 条、支持 ' + (verdict.support || []).length + ' 条、未验证前提 ' +
       (verdict.premises || []).filter(p => p && p.verified === false).length + ' 条',
-    output: judged.originalSeverity + ' → ' + judged.finalSeverity + '（命中 ' + judged.rule + '）',
+    output: baseSev + ' → ' + judged.finalSeverity + '（命中 ' + judged.rule + '）',
     verdict: judged.rule
   });
   // 归一化结果如实记一笔：六态是这轮的关键产物，用户要能看到「为什么这里是(无)」
@@ -443,14 +511,25 @@ async function verifyOne(deps, finding, ctx, opts) {
     try {
       const j = await d.judge({ finding, verdict, judged });
       const msJ = Date.now() - t2;
-      if (j && j.finalSeverity && SEV_ORDER.indexOf(j.finalSeverity) >= SEV_ORDER.indexOf(judged.finalSeverity)) {
+      const jSev = validSeverity(j && j.finalSeverity);
+      if (j && jSev && SEV_ORDER.indexOf(jSev) >= SEV_ORDER.indexOf(judged.finalSeverity)) {
         const before = judged.finalSeverity;
-        judged.finalSeverity = j.finalSeverity;
+        judged.finalSeverity = jSev;
         if (j.status) judged.status = j.status;
         judged.rule = 'JUDGE-' + String(j.reason || 'model').slice(0, 40);
+        if (judged.severityDecision) {
+          judged.severityDecision.final = judged.finalSeverity;
+          if (judged.status === 'refuted') judged.severityDecision.decision = 'non_issue';
+          else if (judged.finalSeverity !== judged.severityDecision.base) judged.severityDecision.decision = 'downgraded';
+          judged.severityDecision.reasons = (judged.severityDecision.reasons || []).concat([{
+            rule: judged.rule,
+            effect: judged.status === 'refuted' ? 'non_issue' : (judged.finalSeverity === judged.severityDecision.base ? 'keep' : 'downgraded'),
+            detail: '仲裁者复核：' + before + ' → ' + judged.finalSeverity + '（' + String(j.reason || '模型判断').slice(0, 40) + '）'
+          }]);
+        }
         say({
           phase: 'arbitrate', actor: 'judge-model', ok: true, ms: msJ,
-          action: '仲裁者复核', output: before + ' → ' + j.finalSeverity + '（' + (j.reason || '模型判断') + '）',
+          action: '仲裁者复核', output: before + ' → ' + judged.finalSeverity + '（' + (j.reason || '模型判断') + '）',
           verdict: j.status || ''
         });
       } else {
@@ -479,5 +558,6 @@ async function verifyOne(deps, finding, ctx, opts) {
 module.exports = {
   VERIFY_SYSTEM, buildVerifySystem, buildChallengePrompt, normalizeVerdict,
   resolveSearchState, judgeByRule, verifyOne, extractJson, SEV_ORDER, SEARCH_STATES,
+  validSeverity, effectiveSeverityOf,
   trimTimeline, timelineBytes, TIMELINE_BUDGET_BYTES
 };

@@ -98,7 +98,8 @@ function startStub() {
     const items = (asDev.json || {}).items || [];
     R.checkAsync('VFY-01 复核了 2 条（不重复、不漏）', items.length === 2, items.length);
     R.checkAsync('VFY-01 命中反例 → 判定 refuted', items.every(x => x.status === 'refuted'), JSON.stringify(items.map(x => x.status)));
-    R.checkAsync('VFY-01 blocker 降一档 → major（不是直接删掉）', items.every(x => x.from === 'blocker' && x.to === 'major'), JSON.stringify(items.map(x => x.from + '>' + x.to)));
+    R.checkAsync('VFY-01 blocker 降一档 → major（保留原级别可追溯）', items.every(x => x.from === 'blocker' && x.to === 'major'), JSON.stringify(items.map(x => x.from + '>' + x.to)));
+    R.check('VFY-01 明确反例直接判非问题（手动复核驳回）', items.every(x => x.dismissed === true && x.findingStatus === 'dismissed'), JSON.stringify(items.map(x => ({ d: x.dismissed, s: x.findingStatus }))));
     const after = JSON.parse(fs.readFileSync(sp, 'utf8'));
     const stored = Object.values(after.findings).flat();
     R.checkAsync('VFY-01 verification 真的落盘了（刷新页面还能看到证据）',
@@ -121,6 +122,8 @@ function startStub() {
     R.checkAsync('VFY-01 记录判定规则名（可解释是哪条规则降的）', !!one.rule, one.rule);
     R.checkAsync('VFY-01 记录的严重度仍是原值（人守门仍按 blocker 显示原判，只是叠了 finalSeverity）',
       after.findings[hids[0]][0].severity === 'blocker', after.findings[hids[0]][0].severity);
+    R.check('VFY-01 明确反例落盘为已驳回，非问题不再留在待处置里',
+      stored.every(f => f.status === 'dismissed' && f.actedAt), JSON.stringify(stored.map(f => ({ s: f.status, a: f.actedAt }))));
 
     // ---------- VFY-04 只验指定的那一条 ----------
     // 先把两条都重置成未验证，再只验第一条
@@ -137,11 +140,11 @@ function startStub() {
     // ---------- VFY-03 模型不可用 → 降级不 500 ----------
     await httpJsonAs(inst.port, 'POST', '/api/settings', { baseUrl: 'http://127.0.0.1:1/v1', apiKey: '' }, ck);
     const bad = await httpJsonAs(inst.port, 'POST', '/api/findings/verify', { key, findingIds: [hids[1] + '#0'], scope: 'all' }, ckRev);
-    R.checkAsync('VFY-03 模型不可用时不 5xx（复核失败不该让整个接口崩）', bad.status === 200, String(bad.status));
+    await R.checkAsync('VFY-03 模型不可用时不 5xx（复核失败不该让整个接口崩）', bad.status === 200, String(bad.status));
     const b1 = ((bad.json || {}).items || [])[0] || {};
-    R.checkAsync('VFY-03 逐条降级为 unverified 且给出可读原因', b1.status === 'unverified' && /未配置|Key|超时|失败|ECONN/i.test(b1.error || ''), JSON.stringify(b1).slice(0, 200));
+    await R.checkAsync('VFY-03 逐条降级为 unverified 且给出可读原因', b1.status === 'unverified' && /未配置|Key|超时|失败|ECONN/i.test(b1.error || ''), JSON.stringify(b1).slice(0, 200));
     const after3 = JSON.parse(fs.readFileSync(sp, 'utf8'));
-    R.checkAsync('VFY-03 复核失败不改级别（宁可不判，也不乱降）',
+    await R.checkAsync('VFY-03 复核失败不改级别（宁可不判，也不乱降）',
       after3.findings[hids[1]][0].verification.finalSeverity === 'blocker', after3.findings[hids[1]][0].verification.finalSeverity);
   } finally {
     inst.stop();

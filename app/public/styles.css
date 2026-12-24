@@ -2186,6 +2186,7 @@ tr.err-row button.expander { color: var(--sev-major); }
 .tool-pick-sum { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tool-pick-sum > span { font-size: var(--fs-xs); color: var(--text); }
 .tool-remember { flex-direction: row; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tool-remember + .tool-remember { border-top: 0; padding-top: 0; margin-top: 6px; }
 .tool-remember .kb-toggle { font-size: var(--fs-xs); }
 /* 「已按本项目默认预填」：.chip 只在 .agent-status 下有定义，这里给独立的 .tool-chip */
 .tool-chip {

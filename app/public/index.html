@@ -140,7 +140,7 @@
     </label>
     <!-- v2.15.47：检查完自动让本地 agent 复核「证据不足」的发现。
          用户口径：上下文缺失的不作为问题呈现；但过滤必须可查（发现清单底部有「已过滤 N 条」）。 -->
-    <label class="kb-toggle" id="autoVerifyWrap" title="检查完自动让本地 agent 去仓库搜证据：搜不到证据、或搜到反证的，不作为问题呈现（需要启用本地 agent）。默认开">
+    <label class="kb-toggle" id="autoVerifyWrap" title="检查完自动让本地 agent 去仓库核实：模型直连发现的条目全部复核（模型看不到仓库上下文，证据再足也可能有误），以及证据不足的发现；搜不到证据或搜到反证的，不作为问题呈现（需要启用本地 agent）。默认开">
       <input type="checkbox" id="autoVerify" checked><span>复核证据不足</span>
     </label>
     <span class="spacer"></span>
@@ -935,7 +935,6 @@
 <div id="fndGoMask" class="mask hidden">
   <div class="modal">
     <h3>运行 AI 检查</h3>
-    <label class="scope-row"><input type="checkbox" id="fndMissing"> 仅检查缺失部分</label>
     <div id="fndGoBody" class="cost-body"></div>
     <!-- v2.10.0：本次改动背景 —— 检查会判断「是否达成目标 / 是否偏离需求」 -->
     <div class="scope-row" style="display:block">
@@ -969,6 +968,12 @@
       </label>
     </div>
     <div id="fndSkipNote" class="hint"></div>
+    <div class="scope-row tool-remember">
+      <label class="kb-toggle" title="只重新检查还没有检查结果或上次失败的改动；已检查过的改动保留原发现">
+        <input type="checkbox" id="fndMissing"><span>仅检查缺失部分</span>
+      </label>
+      <span id="fndMissingHint" class="hint" style="margin:0"></span>
+    </div>
     <div class="scope-row tool-remember">
       <label class="kb-toggle" title="记住后，下次打开本窗会用回这次选的组合">
         <input type="checkbox" id="chkFndRemember" checked><span>记住这次选的组合</span>

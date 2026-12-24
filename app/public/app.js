@@ -9032,6 +9032,10 @@
   async function refreshFndEstimate() {
     const seq = ++fndEstSeq;
     const skip = fndSkipParams();
+    const missingHint = $('fndMissingHint');
+    const bodyEl = $('fndGoBody');
+    if (missingHint) missingHint.textContent = '';
+    if (bodyEl) bodyEl.classList.remove('hidden');
     fndMissingIds = $('fndMissing').checked ? missingHunkIds('findings', skip) : null;
     const mode = currentFindingsMode();
     const mrParam = mrPayload();
@@ -9045,7 +9049,8 @@
       return;
     }
     if (fndMissingIds?.length === 0) {
-      $('fndGoBody').textContent = missingScopeMessage('当前范围有 0 处需要补检查。');
+      if (bodyEl) { bodyEl.textContent = ''; bodyEl.classList.add('hidden'); }
+      if (missingHint) missingHint.textContent = missingScopeMessage('当前范围有 0 处需要补检查。');
       $('fndSkipNote').textContent = '';
       state.fndHasFiles = false;
       syncFndGoEnabled();
@@ -9468,7 +9473,7 @@
   //          ② 所有 文件:行号 都可点，走 /api/code 取窗口（它自带同名兜底与 ambiguous 提示）；
   //          ③ 复核（对抗验证）在这里触发单条，慢也没关系，用户能看到结果。
   let fdCur = -1;
-  const FD_ST = { confirmed: '已核实', refuted: '疑似误报', need_confirm: '待确认', unverified: '证据不足' };
+  const FD_ST = { confirmed: '已核实', refuted: '非问题', need_confirm: '待确认', unverified: '证据不足' };
   function fdSevText(f) {
     const v = f.verification || {};
     const o = v.originalSeverity || f.severity, n = v.finalSeverity || f.severity;
@@ -9855,7 +9860,7 @@
           const sd = v && v.severityDecision;
           const ot = v ? esc(v.originalSeverity || '—') : '—';
           const ft = v ? esc(v.finalSeverity || '—') : '—';
-          const effectText = { keep: '维持原等级', cap_at_major: '最高封顶 major', downgrade_one: '降一档', downgraded: '已降级', capped: '已封顶' };
+          const effectText = { keep: '维持原等级', cap_at_major: '最高封顶 major', downgrade_one: '降一档', downgraded: '重新定级', non_issue: '判为非问题', capped: '已封顶' };
           let h = '';
           if (v) {
             h += `<div class="fd-ev"><div class="fd-ev-t"><b>${ot} → ${ft}</b>` +
@@ -9962,8 +9967,14 @@
       const warnings = (r.warnings || []).join('；');
       let summary = r.note || '';
       if (it) {
-        summary = it.error ? '未能完成复核：' + it.error : '复核完成：' + (FD_ST[it.status] || it.status) +
-          (it.from !== it.to ? '（' + it.from + ' → ' + it.to + '）' : '（维持原级别）') + (it.rule ? ' · ' + it.rule : '');
+        if (it.error) summary = '未能完成复核：' + it.error;
+        else if (it.status === 'refuted') {
+          summary = '复核完成：' + (it.dismissed ? '已判为非问题（已驳回）' : '已判为非问题') +
+            (it.from !== it.to ? '（' + it.from + ' → ' + it.to + '）' : '') + (it.rule ? ' · ' + it.rule : '');
+        } else {
+          summary = '复核完成：' + (FD_ST[it.status] || it.status) +
+            (it.from !== it.to ? '（' + it.from + ' → ' + it.to + '）' : '（维持原级别）') + (it.rule ? ' · ' + it.rule : '');
+        }
       }
       const message = [summary, warnings].filter(Boolean).join('；') || '未取得复核结果，请刷新发现清单后重试';
       if (viewingFinding()) msg.textContent = message;
@@ -12837,7 +12848,7 @@
   <div class="gl-inst-field"><span class="k">自动评审</span>
     <label class="gl-inst-switch"><input type="checkbox" data-gl-f="autoVerify" aria-describedby="gl-verify-hint-${idq}"${one.autoReview?.autoVerify !== false ? ' checked' : ''}${dis}${roTitle}> 复核证据不足（自动补证）</label>
   </div>
-  <div class="hint" id="gl-verify-hint-${idq}">开启后，Webhook 自动检查完成时，复核方会到仓库为证据不足的发现补证。没有可用复核方时会跳过补证，并在任务进度中写明原因。</div>
+  <div class="hint" id="gl-verify-hint-${idq}">开启后，Webhook 自动检查完成时，复核方会到仓库复核全部模型发现，以及证据不足的发现；Agent 自己发现且证据充分的不重复复核。没有可用复核方时会跳过补证，并在任务进度中写明原因。</div>
   <div class="hint">令牌只写不读：界面只显示掩码，留空保存不会改动已有令牌。</div>
   <div class="hint">拉代码凭据默认复用访问令牌。实例要求使用账号密码拉取仓库时，选择「账号密码」。
     密码只写不读（保存后只显示「已配置」），留空保存不会改动已有密码。</div>

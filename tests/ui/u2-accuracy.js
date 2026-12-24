@@ -757,7 +757,7 @@ function startFakeModel(delayMs) {
     await page.click('#btnFindings');
     await page.waitForSelector('#fndGoMask:not(.hidden)');
     await page.check('#fndMissing');
-    await page.waitForFunction(() => document.getElementById('fndGoBody').textContent.includes('0 处'));
+    await page.waitForFunction(() => (document.getElementById('fndMissingHint') || {}).textContent?.includes('0 处'));
     R.check('无缺失时清楚提示且没有第二次入队',
       await page.isDisabled('#btnFndGo') && findingsRequests.length === 1);
     await page.click('#btnFndCancel');

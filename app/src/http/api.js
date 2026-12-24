@@ -4594,7 +4594,7 @@ function createApi(deps) {
         ? async ({ finding, verdict, judged }) => {
             const txt = await llm.llmChat([
               { role: 'system', content: '你是资深评审仲裁者。你只做一件事：判断复核结论是否成立，且**只能维持或下调严重度**，不得上调。只输出 JSON：{"status":"confirmed|refuted|need_confirm","finalSeverity":"blocker|major|minor|info","reason":"≤40字"}' },
-              { role: 'user', content: JSON.stringify({ finding: { title: finding.title, severity: finding.severity, description: finding.description }, verdict, ruleJudged: judged }).slice(0, 8000) }
+              { role: 'user', content: JSON.stringify({ finding: { title: finding.title, severity: effectiveSeverity(finding) || finding.severity, originalSeverity: finding.severity, description: finding.description }, verdict, ruleJudged: judged }).slice(0, 8000) }
             ]);
             const j = verifyMod.extractJson(txt) || {};
             return j;
@@ -4662,10 +4662,18 @@ function createApi(deps) {
         v.verifier.name = usedAgent ? vRunner.label : (vCfg.model || '');
         v.verifier.id = usedAgent ? vRunner.id : '';
         v.verifier.matched = usedAgent ? vRunner.matched : '';
-        // 落盘：只改 verification，不动 status（人守门的采纳/驳回不受影响）
+        // 落盘：复核结果写 verification；明确判为非问题（refuted）时直接驳回，
+        // 自动复核路径则走 suppressed 过滤。其它结论（confirmed/need_confirm/unverified）
+        // 只改复核结果与有效严重度，不动人工处置状态。
         const nf = validateFinding(Object.assign({}, t.f, { verification: v }));
         if (nf) {
-          changes.push({ hid: t.hid, index: t.i, before, fields: { verification: nf.verification } });
+          const fields = { verification: nf.verification };
+          if (v.status === 'refuted' && !t.f.suppressed && t.f.status !== 'dismissed') {
+            fields.status = 'dismissed';
+            fields.actedAt = new Date().toISOString();
+            fields.actedBy = 'verify';
+          }
+          changes.push({ hid: t.hid, index: t.i, before, fields });
         } else {
           warnings.push(t.hid + '#' + t.i + ' 的发现记录不完整，请重新运行检查后再复核' + (v.error ? '。' + v.error : ''));
         }
@@ -4678,11 +4686,15 @@ function createApi(deps) {
       for (const change of changes) {
         const id = change.hid + '#' + change.index;
         const v = change.fields.verification;
-        if (latest.findings[change.hid]?.[change.index]?.verification !== v) {
+        const cur = latest.findings[change.hid]?.[change.index];
+        if (cur?.verification !== v) {
           warnings.push(id + ' 已被更新，保留当前发现，请重新复核');
           continue;
         }
-        out.push({ id, status: v.status, from: v.originalSeverity, to: v.finalSeverity, rule: v.rule, error: v.error || '' });
+        out.push({
+          id, status: v.status, from: v.originalSeverity, to: v.finalSeverity, rule: v.rule,
+          error: v.error || '', findingStatus: cur.status || '', dismissed: cur.status === 'dismissed'
+        });
       }
       const sum = findingsSummary(latest);
       return json(res, 200, {

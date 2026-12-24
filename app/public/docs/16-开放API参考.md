@@ -166,7 +166,7 @@ curl -s -X POST http://127.0.0.1:8799/api/generate \
 |---|---|---|
 | `mode` | `single`/`parallel`/`agent` | 评审模式：单模型 / 多评审器并行 / 仅本地 agent（默认 single） |
 | `tools.check` | string[] | 指定检查工具（模型/agent）id 清单，勾选就是勾选 |
-| `autoVerify` | boolean | 控制本次检查是否自动复核证据不足的发现。直接调用此接口时省略即关闭。GitLab Webhook 自动检查从所属实例的 `autoReview.autoVerify` 取值，默认开启。 |
+| `autoVerify` | boolean | 控制本次检查是否自动复核模型发现与证据不足的发现（模型直连发现的全部条目都会进入复核，Agent 发现且证据充分的不重复复核）。直接调用此接口时省略即关闭。GitLab Webhook 自动检查从所属实例的 `autoReview.autoVerify` 取值，默认开启。 |
 
 其余字段（`repo`/`base`/`target`/`useKb`/`intent`/`intentFile`/`skipDirs`/`skipNonCode`/`mr`/`idem`/`replaceActive`/`confirmCost`/`paths`）同 §3.1。
 

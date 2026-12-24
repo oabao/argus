@@ -4,7 +4,7 @@
 // 两次判定结果就一致，不会出现「问一遍说误报、再问一遍说属实」。模型/agent 只负责取证，
 // 定性由这里决定。
 //
-//   R1 命中反例（counter 带命令输出）        → refuted，降一档
+//   R1 命中反例（counter 带命令输出/位置证据）→ refuted 判非问题（接口层驳回/过滤），并保留降级档位
 //   R2 有未验证前提                          → need_confirm，上限 major
 //   R3 双向都空证据                          → unverified，不改级别
 //   R4 其它（有事实/支持证据）               → confirmed，保持原级别
@@ -24,12 +24,34 @@ const V = require(path.join(APP, 'src/engine/verify.js'));
   const f = { severity: 'blocker', title: '迁移缺列' };
   const out1 = V.judgeByRule(f, { counter: [{ text: '后续迁移已补列', cmd: 'grep -rln parse_settings alembic/versions/', output: 'og_dataset_config.py:12-13' }] });
   R.check('R1 反例带命令输出 → status=refuted', out1.status === 'refuted', out1.status);
-  R.check('R1 blocker 降一档 → major（不直接删掉，保留原级别）', out1.finalSeverity === 'major' && out1.originalSeverity === 'blocker', JSON.stringify(out1));
+  R.check('R1 blocker 降一档 → major（保留原级别可追溯；接口层据 refuted 直接驳回）', out1.finalSeverity === 'major' && out1.originalSeverity === 'blocker', JSON.stringify(out1));
   R.check('R1 判定记录规则名（可追溯是哪条规则降的）', out1.rule === 'R1-COUNTER-HIT', out1.rule);
   const out2 = V.judgeByRule({ severity: 'info' }, { counter: [{ text: 'x', cmd: 'grep', output: 'y' }] });
   R.check('R1 info 已是最后一档，不再降级', out2.finalSeverity === 'info', out2.finalSeverity);
   const out3 = V.judgeByRule({ severity: 'major' }, { counter: [{ text: '只有一句话，没有命令/输出' }] });
   R.check('R1 反例没有命令/输出时不算命中（避免"我觉得可能误报"就降级）', out3.status !== 'refuted', out3.status);
+})();
+
+// ---------- 1b. 标准复核重新定级：按当前有效等级累计，支持继续复核继续降级 ----------
+(function regrade() {
+  const f = { severity: 'blocker', title: '缺列' };
+  const confirmedCounter = { status: 'confirmed', support: [{ text: '确实缺列', source: 'a.js:2' }], counter: [{ text: '补充证据', source: 'a.js:1' }] };
+  const out1 = V.judgeByRule(f, confirmedCounter);
+  R.check('R1 复核结论仍为 confirmed → 重新定级（blocker→major），不误判非问题',
+    out1.status === 'confirmed' && out1.finalSeverity === 'major' && out1.severityDecision.decision === 'downgraded', JSON.stringify(out1));
+  const out2 = V.judgeByRule({ severity: 'blocker', verification: { finalSeverity: 'major' } }, confirmedCounter);
+  R.check('继续复核从当前有效等级继续降级（major→minor），不会重置回原判',
+    out2.originalSeverity === 'blocker' && out2.severityDecision.base === 'major' && out2.finalSeverity === 'minor',
+    JSON.stringify({ o: out2.originalSeverity, base: out2.severityDecision.base, f: out2.finalSeverity }));
+  const out3 = V.judgeByRule(f, Object.assign({}, confirmedCounter, { finalSeverity: 'info' }));
+  R.check('复核方给出 finalSeverity 时可一次重新定级到更低等级（blocker→info）',
+    out3.finalSeverity === 'info' && out3.severityDecision.decision === 'downgraded', JSON.stringify({ f: out3.finalSeverity, d: out3.severityDecision.decision }));
+  const out4 = V.judgeByRule({ severity: 'major' }, Object.assign({}, confirmedCounter, { finalSeverity: 'blocker' }));
+  R.check('finalSeverity 只能维持或下调，不能把等级抬高',
+    out4.finalSeverity === 'major', out4.finalSeverity);
+  const nonIssue = V.judgeByRule(f, { status: 'refuted', counter: [{ text: '明确反例', source: 'a.js:1' }] });
+  R.check('明确反例且复核结论 refuted → 直接判为非问题（decision=non_issue）',
+    nonIssue.status === 'refuted' && nonIssue.severityDecision.decision === 'non_issue', JSON.stringify(nonIssue));
 })();
 
 // ---------- 2. R2：前提未验证 → 上限 major ----------

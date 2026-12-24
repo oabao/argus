@@ -2780,14 +2780,14 @@
     {
       "id": "VFY-01",
       "area": "AI 评审发现",
-      "title": "复核一条发现：隔离上下文的质疑方去仓库取证，命中反例则降级并保留原级别",
+      "title": "复核一条发现：隔离上下文的质疑方去仓库取证；反例可判非问题或按复核结论重新定级，保留原级别可追溯",
       "type": "准确性",
       "priority": "P0",
       "status": "covered",
       "cases": [
         "tests/checks/c13-verify-api.js"
       ],
-      "note": "c13 端到端：verification 落盘（含 counter/commands/premises/rule），blocker→major，severity 仍保留原值可追溯"
+      "note": "c13 端到端：verification 落盘（含 counter/commands/premises/rule），refuted 直接驳回（dismissed），blocker→major，severity 仍保留原值可追溯"
     },
     {
       "id": "VFY-02",
@@ -2818,14 +2818,15 @@
     {
       "id": "VFY-04",
       "area": "AI 评审发现",
-      "title": "判定规则确定：R1 反例→降一档 / R2 前提未验证→上限 major / R3 无证据→不改级别 / R4 有据→维持",
+      "title": "判定规则确定：R1 反例→非问题/重新定级（可从当前有效等级继续降级） / R2 前提未验证→上限 major / R3 无证据→不改级别 / R4 有据→维持",
       "type": "准确性",
       "priority": "P0",
       "status": "covered",
       "cases": [
-        "tests/checks/c12-verify.js"
+        "tests/checks/c12-verify.js",
+        "tests/checks/c81-verify-regrade.js"
       ],
-      "note": "c12 31 条纯函数断言；同一输入两次判定完全一致（不依赖模型，可复现）"
+      "note": "c12 纯函数断言（含累计降级/建议等级只降不升）+ c81 端到端（blocker→major→minor→info、一次重定级、refuted 直接驳回）；同一输入两次判定完全一致（不依赖模型，可复现）"
     },
     {
       "id": "UI-16",
@@ -3157,14 +3158,15 @@
     {
       "id": "AQA-02",
       "area": "AI 评审发现",
-      "title": "检查完自动让 agent 复核「证据不足」的发现：无证据/有反证的不作为问题呈现，但过滤必须可查",
+      "title": "检查完自动让 Agent 复核模型发现与证据不足的发现：无证据/有反证的不作为问题呈现，但过滤必须可查",
       "type": "功能",
       "priority": "P0",
       "status": "covered",
       "cases": [
-        "tests/checks/c26-suppressed.js"
+        "tests/checks/c26-suppressed.js",
+        "tests/checks/c82-model-finding-agent-review.js"
       ],
-      "note": "用户口径：上下文缺失的不要作为问题呈现（不是降级、不是标待核对）。实现：检查收尾对 confidence<high 或 evidence 摘不出『文件:行号』的 draft 发现逐条 verifyOne（只用本地 agent，不用模型自证；agent 不可用整轮跳过并说明），R1 反证→refuted、R2 无证据→unverified，两者都打 suppressed 标记（不删数据）；解析失败（unverified 技术故障）不 suppress。契约层把 suppressed 加进 validateFinding 白名单，findingsSummary 的 total/bySeverity/open 排除它、单列 suppressed 与 suppressedAll，前端发现清单底部给『已自动复核过滤 N 条』折叠区并可点开看证据链。"
+      "note": "用户口径：上下文缺失的不要作为问题呈现（不是降级、不是标待核对）；模型拿不到仓库上下文，证据看起来再足也需要 Agent 核实。实现：检查收尾在配置复核 Agent 且开启 autoVerify 时，对所有模型发现（detectedBy 含非当前 Agent 来源）以及证据不足（confidence<high / evidence 摘不出文件:行号）的 draft 发现逐条 verifyOne（只用本地 Agent，不用模型自证；Agent 不可用整轮跳过并说明），R1 反证→refuted、R2 无证据→unverified，两者都打 suppressed 标记（不删数据）；解析失败（unverified 技术故障）不 suppress。契约层把 suppressed 加进 validateFinding 白名单，findingsSummary 的 total/bySeverity/open 排除它、单列 suppressed 与 suppressedAll，前端发现清单底部给「已自动复核过滤 N 条」折叠区并可点开看证据链。"
     },
     {
       "id": "AG-02",
