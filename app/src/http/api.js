@@ -1388,7 +1388,8 @@ function createApi(deps) {
       } catch (e) {
         return json(res, 400, { error: '目录创建失败：' + e.message });
       }
-      site.switchTo(newDataDir, newCodeDir);
+      const switched = site.switchTo(newDataDir, newCodeDir);
+      if (switched && typeof switched.then === 'function') await switched;
       return json(res, 200, { ok: true, dataDir: newDataDir, codeDir: newCodeDir });
     }
 

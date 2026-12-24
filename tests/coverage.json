@@ -979,8 +979,10 @@
       "priority": "P0",
       "status": "covered",
       "cases": [
-        "app/test/job_background_test.js"
-      ]
+        "app/test/job_background_test.js",
+        "tests/checks/c84-switch-resume-cancel.js"
+      ],
+      "note": "job_background_test：关浏览器任务继续、杀进程重启自动续跑且不重跑已完成文件。c84：新包先以空默认目录启动再 /api/site/init 指到旧目录时，旧目录 running/pending 任务会重新 resume（不再进度失联），停止受理；磁盘上当前进程内存队列不认识的孤儿任务也能停止并回收为 canceled"
     },
     {
       "id": "ROB-03",
@@ -3862,9 +3864,10 @@
       "priority": "P0",
       "status": "covered",
       "cases": [
-        "tests/checks/c45-cancel-watchdog.js"
+        "tests/checks/c45-cancel-watchdog.js",
+        "tests/checks/c84-switch-resume-cancel.js"
       ],
-      "note": "v2.22.6 用户报障：停止后仍显示运行中/并发槽占死；组合来源文案误导"
+      "note": "v2.22.6 用户报障：停止后仍显示运行中/并发槽占死；组合来源文案误导。c84：站点目录切换后旧任务续跑并及时受理停止，磁盘孤儿 running/pending 记录不再返回 404 未受理，而是直接回收为 canceled 终态"
     },
     {
       "id": "Q-04",

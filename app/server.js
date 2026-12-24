@@ -193,6 +193,18 @@ const site = {
     });
     site.configured = true;
     console.log(`[site] 站点工作目录已切换：${newDataDir}（代码目录：${codeDir || path.join(newDataDir, 'repos')}）`);
+    // 队列也在旧目录启动时预热过；切到旧数据目录后要重新装载该目录里的未完成任务，
+    // 否则记录停在 running（界面显示进度失联），但进程内没有执行器、停止也找不到它。
+    let queueReload = null;
+    if (queue && typeof queue.resetForRoot === 'function' && queue.resetForRoot()) {
+      queueReload = Promise.resolve(queue.resume()).then(n => {
+        if (n) console.log(`[queue] 站点目录切换后已恢复 ${n} 个未完成任务（断点续跑）`);
+        return n;
+      }).catch(e => {
+        console.error('[queue] 站点目录切换后恢复任务失败：' + ((e && e.message) || String(e)));
+      });
+    }
+    return queueReload;
   }
 };
 

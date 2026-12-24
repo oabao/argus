@@ -253,8 +253,10 @@ class InProcessQueue {
   }
 
   cancel(id) {
-    const job = this.known.get(id);
-    if (!job) return false;
+    const key = String(id || '');
+    if (!key) return false;
+    const job = this.known.get(key);
+    if (!job) return this._cancelOrphan(key);
     if (job.status === 'pending') {
       job.status = 'canceled';
       job.updatedAt = new Date().toISOString();
@@ -276,6 +278,30 @@ class InProcessQueue {
       return true;
     }
     return false;
+  }
+
+  /**
+   * 停止磁盘上存在、但当前进程内存队列不认识的 running/pending 任务。
+   * 典型场景：站点热切换数据目录/重启恢复窗口内，记录来自旧目录或尚未 resume；
+   * 它没有本进程执行器可等，不能 404「任务不存在」，直接回收为终态。
+   */
+  _cancelOrphan(id) {
+    let disk = null;
+    try {
+      disk = this.meta && typeof this.meta.get === 'function' ? this.meta.get('jobs', id) : null;
+    } catch (e) { return false; }
+    if (!disk || typeof disk.then === 'function') return false;
+    if (!['pending', 'running'].includes(disk.status)) return false;
+    const wasRunning = disk.status === 'running';
+    disk.status = 'canceled';
+    disk.done = true;
+    disk.canceled = true;
+    if (wasRunning) disk.forced = true;
+    disk.updatedAt = new Date().toISOString();
+    disk.finishedAt = disk.updatedAt;
+    if (wasRunning) appendProgress(disk, '已停止：原执行进程已不在，任务记录已回收（已生成的部分保留）');
+    this._persistTerminal(disk);
+    return true;
   }
 
   // v2.22.6：取消的兜底看门狗。宽限期给了 handler 自己体面退出的机会（能保住已写好的部分），
@@ -407,6 +433,25 @@ class InProcessQueue {
     job.done = true;
     this._clearCancelWatchdog(job.id);
     await this._persistTerminal(job);
+  }
+
+  /**
+   * 站点数据目录热切换：清空属于旧目录的内存队列状态，随后由调用方 resume() 从新目录重新装载。
+   * 只在队列空闲时允许（首次站点初始化切换目录发生在建任务之前）；仍有任务在跑时返回 false。
+   */
+  resetForRoot() {
+    if (this.active > 0 || this.waiting.length > 0) return false;
+    for (const j of this.known.values()) {
+      if (j && ['pending', 'running'].includes(j.status)) return false;
+    }
+    if (this._cancelTimers) {
+      for (const t of this._cancelTimers.values()) clearTimeout(t);
+      this._cancelTimers.clear();
+    }
+    this.known.clear();
+    this.pendingWrites.clear();
+    this._released = new Set();
+    return true;
   }
 
   // 重启恢复：把磁盘上未完成的任务重新入队（断点续跑）；
