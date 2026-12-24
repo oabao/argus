@@ -127,7 +127,7 @@ argus-v*-linux/
     server.js             本地 code agent 桥接（可选能力，平台会自动拉起）
 ```
 
-**备份 = 拷贝 `app/data/`**；迁移到新机器 = 拷整包 + `app/data/`。
+**备份 = 拷贝 `app/data/`**（含 `gitlab-secrets.key`，否则 GitLab 令牌/拉代码密码解不开）；迁移到新机器 = 拷整包 + `app/data/`。
 
 ## 三·五、平台管理服务（start-manager.sh）
 
@@ -214,7 +214,7 @@ queue:
 |---|---|
 | 查看日志 | 前台运行直接看；后台运行 `tail -f argus.log` |
 | 停止 | `Ctrl+C`；后台运行 `kill $(lsof -t -i:8799)` |
-| 升级 | 备份 `app/data/` → 解压新包 → 把旧 `app/data/` 覆盖回新包 → 重启 |
+| 升级 | 备份 `app/data/`（含 `gitlab-secrets.key`）→ 解压新包 → 把旧 `app/data/` 覆盖回新包 → 重启 |
 | 忘记管理员密码 | 管理员可在「用户管理」重置他人密码；owner 忘记密码时见下方"应急" |
 
 **owner 密码应急重置**（在包根目录执行，会重置为随机强密码并打印；散列参数与程序一致：scrypt / 32 字节）：

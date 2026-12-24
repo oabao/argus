@@ -1374,7 +1374,9 @@ function createApi(deps) {
       // 迁移：新目录为空、且旧 DATA_DIR 里已有内容 → 拷贝过去再切换（拷贝而非移动，绝不删旧目录）
       if (newDataDir !== curDataDir) {
         const st = dirState(newDataDir);
-        const entries = activeActive ? MIGRATE_ENTRIES.filter(name => name !== 'users.json' && name !== 'meta') : MIGRATE_ENTRIES;
+        const entries = activeActive
+          ? MIGRATE_ENTRIES.filter(name => name !== 'users.json' && name !== 'meta' && name !== 'gitlab-secrets.key')
+          : MIGRATE_ENTRIES;
         if ((st === 'missing' || st === 'empty') && hasMigratable(curDataDir, entries)) {
           ensureDir(newDataDir);
           migrateData(curDataDir, newDataDir, entries);
@@ -2464,6 +2466,11 @@ function createApi(deps) {
         const id = String((body && body.id) || '').trim();
         const rec = await instances.get(id);
         if (!rec) return json(res, 404, { ok: false, code: 'INSTANCE_NOT_FOUND', error: '找不到这个 GitLab 实例：它可能已被删除，请刷新面板。' });
+        if (rec.tokenUnreadable) {
+          const message = '访问令牌无法解密（主密钥不匹配或缺失）：请到「GitLab 集成」面板重新填写令牌后再测试。';
+          const dto = await instances.getDto(rec.id, await dtoCtxOf());
+          return json(res, 502, { ok: false, code: 'INSTANCE_TOKEN_UNREADABLE', state: 'token_invalid', message, error: message, instance: dto });
+        }
         const client = instanceClientOf(rec.id);
         const out = (client && typeof client.testConnection === 'function')
           ? await client.testConnection()

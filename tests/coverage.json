@@ -1881,9 +1881,10 @@
       "priority": "P2",
       "status": "covered",
       "cases": [
-        "tests/checks/c10-ops.js"
+        "tests/checks/c10-ops.js",
+        "tests/checks/c83-site-switch-crypto.js"
       ],
-      "note": "备份=整目录拷贝；新实例 site/init 指到拷贝目录后：needSetup=false、原账号可登录、旧评审 key 仍可读回"
+      "note": "备份=整目录拷贝；新实例 site/init 指到拷贝目录后：needSetup=false、原账号可登录、旧评审 key 仍可读回。c83：新包默认目录换了临时密钥后指到旧数据目录，GitLab 密文令牌仍能解密且测试连接成功；迁移到空目录会带上 gitlab-secrets.key；密文真解不开时 DTO 标 tokenUnreadable 且测试连接提示主密钥问题"
     },
     {
       "id": "DATA-07",

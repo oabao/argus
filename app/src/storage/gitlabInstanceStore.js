@@ -254,8 +254,15 @@ function createGitlabInstanceStore(deps) {
   const revealGuard = new Map();   // instanceId -> 上次 reveal 的时间戳
 
   // ---------- v2.34：凭据的落盘加密（信封加密，见 gitlab/secretCrypto.js） ----------
-  const cryptoBox = makeCryptoBox(d, log);
+  let cryptoBox = makeCryptoBox(d, log);
   const aadOf = (instanceId, field, baseUrl) => ({ instanceId: str(instanceId), field: str(field), baseUrl: str(baseUrl) });
+
+  /** 站点数据目录切换后换上重新加载的主密钥加密器（缓存由 setRoot 清理）。 */
+  function setCrypto(next) {
+    cryptoBox = next && typeof next.encrypt === 'function' && typeof next.decrypt === 'function'
+      ? next
+      : makeCryptoBox({}, log);
+  }
 
   /**
    * 解密一个字段。失败**只返回失败**，绝不返回可用值：
@@ -610,7 +617,12 @@ function createGitlabInstanceStore(deps) {
    * @param {object} ctx `{ origin, presetsById, cfgPublicBaseUrl }`（见 dtoCtx）
    */
   function toDto(record, ctx) {
-    const rec = shapeRecord(record);
+    // shapeRecord 只保留落盘字段，会丢掉 hydrate() 留下的瞬态 unreadable 标记；
+    // DTO 必须显式继承，否则「密文解不开」会被伪装成「未配置」。
+    const hydrated = (record && typeof record === 'object') ? record : {};
+    const tokenUnreadable = !!hydrated.tokenUnreadable;
+    const secretUnreadable = !!(hydrated.gitAuth && hydrated.gitAuth.secretUnreadable);
+    const rec = shapeRecord(hydrated);
     const c = ctx || {};
     const index = c.presetsById instanceof Map ? c.presetsById : new Map();
     const presetId = rec.autoReview.preset;
@@ -666,7 +678,7 @@ function createGitlabInstanceStore(deps) {
       tokenUpdatedAt: rec.tokenUpdatedAt || null,
       // v2.34：密文解不开（主密钥换了 / 库被拷到别的机器）时如实说，而不是显示「未配置」
       // 让用户以为「我没配过」。值本身依然不出现。
-      tokenUnreadable: !!rec.tokenUnreadable,
+      tokenUnreadable,
       // v2.34：拉代码凭据 —— 只给 mode / 账号 / 「已配置」+ 固定掩码。
       // **永不回显**密码：面板只显示「已配置」与更新时间（用户自己也不该能把它复制走）。
       gitAuth: {
@@ -675,7 +687,7 @@ function createGitlabInstanceStore(deps) {
         secretConfigured: !!rec.gitAuth.secret,
         secretMasked: rec.gitAuth.secret ? '******' : '',
         secretUpdatedAt: rec.gitAuth.secretUpdatedAt || null,
-        secretUnreadable: !!rec.gitAuth.secretUnreadable
+        secretUnreadable
       },
       secretMasked: secrets.mask(rec.webhookSecret),
       secretConfigured: !!rec.webhookSecret,
@@ -1125,7 +1137,7 @@ function createGitlabInstanceStore(deps) {
     warmup, list, listSync, get, getSync, readIdentity, idsSync, enabledIdsSync, legacyFallbackAllowed, counts,
     listDtos, getDto, toDto, dtoCtx,
     save, remove, regenerateSecret, revealSecret, audit, setStatus,
-    setRoot
+    setRoot, setCrypto
   };
 }
 

@@ -183,6 +183,9 @@ const site = {
       if (settingsDir && (m === llm || m === rules)) continue;
       if (m && typeof m.setRoot === 'function') m.setRoot(newDataDir);
     }
+    // 主密钥跟着站点数据目录走：未用环境变量时它就在 <dataDir>/gitlab-secrets.key。
+    // 启动时可能按空默认目录生成过临时钥匙；切到旧数据目录后必须重新加载，否则密文令牌全解不开。
+    if (!activeActive) reloadCryptoForDataDir(newDataDir);
     writeSite({
       dataDir: newDataDir,
       codeDir: codeDir || (siteInfo && siteInfo.codeDir) || null,
@@ -214,17 +217,36 @@ const presets = createPresetStore({
 // 否则用数据目录下独立生成的 gitlab-secrets.key（0600，与实例记录不同文件）——
 // 主密钥绝不写进实例 JSON，也绝不复用 webhookSecret（那个值会显示在面板上）。
 const { loadKeyMaterial, createSecretCrypto } = require('./src/gitlab/secretCrypto');
-const keyMaterial = loadKeyMaterial({
+const cryptoLog = (level, msg) => console.log('[crypto] ' + (level === 'warn' ? '警告：' : '') + msg);
+let keyMaterial = loadKeyMaterial({
   ...(activeActive ? { env: { ARGUS_SECRET_KEY: process.env.ARGUS_SECRET_KEY } } : { dataDir: DATA_DIR }),
-  log: (level, msg) => console.log('[crypto] ' + (level === 'warn' ? '警告：' : '') + msg)
+  log: cryptoLog
 });
-const cryptoBox = createSecretCrypto({ key: keyMaterial && keyMaterial.key });
+let cryptoBox = createSecretCrypto({ key: keyMaterial && keyMaterial.key });
 if (!cryptoBox.available) {
   if (activeActive) console.error('[crypto] 请检查 ARGUS_SECRET_KEY 的 32 字节密钥格式');
   console.log('[crypto] 警告：没有可用的主密钥 —— 拉代码密码无法保存（历史明文令牌仍可读）');
 }
 const instances = createGitlabInstanceStore({ meta, config, presets, crypto: cryptoBox });
 const gateway = createGateway({ config, instances });
+// 主密钥可能随站点目录切换而更新；adoptionPreview 走一层延迟引用，始终用当前钥匙派生签名。
+let adoptionPreviewImpl = createAdoptionPreview(keyMaterial?.key);
+const adoptionPreview = (...args) => adoptionPreviewImpl(...args);
+
+// 站点数据目录热切换时重新装主密钥（只影响引用同一 dataDir 的本地密文；环境变量模式保持原优先级）。
+function reloadCryptoForDataDir(dataDir) {
+  keyMaterial = loadKeyMaterial({
+    ...(activeActive ? { env: { ARGUS_SECRET_KEY: process.env.ARGUS_SECRET_KEY } } : { dataDir }),
+    log: cryptoLog
+  });
+  cryptoBox = createSecretCrypto({ key: keyMaterial && keyMaterial.key });
+  if (instances && typeof instances.setCrypto === 'function') instances.setCrypto(cryptoBox);
+  adoptionPreviewImpl = createAdoptionPreview(keyMaterial?.key);
+  if (!cryptoBox.available) {
+    if (activeActive) console.error('[crypto] 请检查 ARGUS_SECRET_KEY 的 32 字节密钥格式');
+    console.log('[crypto] 警告：没有可用的主密钥 —— 拉代码密码无法保存（历史明文令牌仍可读）');
+  }
+}
 
 const trigger = createTriggerService({ artifacts, queue, llm, kb, agent, config, auth, site, gitlab: gateway, instances, runlog, meta, presets });
 const mcp = createMcpServer({ trigger, appVersion: (() => {
@@ -232,7 +254,7 @@ const mcp = createMcpServer({ trigger, appVersion: (() => {
   catch (e) { return '2.15.53'; }
 })() });
 
-const api = createApi({ adoptionPreview: createAdoptionPreview(keyMaterial?.key),
+const api = createApi({ adoptionPreview,
   artifacts, queue, llm, kb, agent, config, appTitle, rules, gitlab: gateway, instances, archive, auth, meta, site, bench, critic, runlog, trigger, presets,
   // v2.20（T06）：闸门实例注入 —— /api/version 与 /api/history 只读它们的数字（不给 endpoint/key）
   gates: { llm: llmGate, agent: agentGate } });

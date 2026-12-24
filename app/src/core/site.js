@@ -83,8 +83,8 @@ function copyTree(src, dest) {
   }
 }
 
-// 迁移时需要带走的站点内容（reviews / kb / meta / reports / 三个根级配置文件）
-const MIGRATE_ENTRIES = ['reviews', 'kb', 'meta', 'reports', 'settings.json', 'rules.json', 'users.json'];
+// 迁移时需要带走的站点内容（reviews / kb / meta / reports / 根级配置文件 / GitLab 凭据主密钥）
+const MIGRATE_ENTRIES = ['reviews', 'kb', 'meta', 'reports', 'settings.json', 'rules.json', 'users.json', 'gitlab-secrets.key'];
 
 // 旧 data 目录里是否有可迁移的内容
 function hasMigratable(dataDir, entries = MIGRATE_ENTRIES) {

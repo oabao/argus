@@ -461,6 +461,24 @@ function startHangServer() {
     );
   });
 
+  await ok('C11 ★ DTO 必须保留 tokenUnreadable / secretUnreadable（不能被 shapeRecord 洗成「未配置」）', async () => {
+    const meta = memMeta();
+    const a = newStore(meta, 51).store;
+    const r = await a.save({
+      name: 'n', baseUrl: 'http://h:1', token: 'glpat-1',
+      gitAuth: { mode: 'password', username: 'root', secret: 'pw-1' }
+    }, OWNER);
+    const b = newStore(meta, 52).store;   // 换了一把主密钥
+    const dto = await b.getDto(r.instance.id, {});
+    assert.strictEqual(dto.tokenConfigured, false, '解不开时不能把密文当令牌');
+    assert.strictEqual(dto.tokenUnreadable, true, 'DTO 必须说明令牌无法解密');
+    assert.strictEqual(dto.gitAuth.secretConfigured, false);
+    assert.strictEqual(dto.gitAuth.secretUnreadable, true, 'DTO 必须说明密码无法解密');
+    const listed = (await b.listDtos(OWNER, {}))[0];
+    assert.strictEqual(listed.tokenUnreadable, true);
+    assert.strictEqual(listed.gitAuth.secretUnreadable, true);
+  });
+
   // ==========================================================================
   // D. 真的 git：dumb-HTTP + Basic 认证
   // ==========================================================================
