@@ -171,12 +171,17 @@ const critic = createCritic({ artifacts, llm, agent, queue });
 
 // ---------- 站点热切换（v2.5）：改完目录不用重启 ----------
 // 依次通知所有持有目录的对象重算内部路径；最后写 site.json（指针 + 新目录自标识两处）。
+function sameDataDir(a, b) {
+  try { return fs.realpathSync(String(a)) === fs.realpathSync(String(b)); }
+  catch (e) { return path.resolve(String(a)) === path.resolve(String(b)); }
+}
 const site = {
   get: readSite,
   set: writeSite,
   configured: !!(siteInfo && siteInfo.dataDir),
   getDataDir: () => currentDataDir,
   switchTo(newDataDir, codeDir) {
+    const dataDirChanged = !sameDataDir(currentDataDir, newDataDir);
     currentDataDir = newDataDir;
     // 各适配器带 setRoot 才切（如 S3/Sqlite/Postgres 等外部存储不适用本地目录切换）
     for (const m of [artifacts, meta, llm, rules, archive, auth, agent, runlog, instances, gateway]) {
@@ -196,7 +201,7 @@ const site = {
     // 队列也在旧目录启动时预热过；切到旧数据目录后要重新装载该目录里的未完成任务，
     // 否则记录停在 running（界面显示进度失联），但进程内没有执行器、停止也找不到它。
     let queueReload = null;
-    if (queue && typeof queue.resetForRoot === 'function' && queue.resetForRoot()) {
+    if (dataDirChanged && queue && typeof queue.resetForRoot === 'function' && queue.resetForRoot()) {
       queueReload = Promise.resolve(queue.resume()).then(n => {
         if (n) console.log(`[queue] 站点目录切换后已恢复 ${n} 个未完成任务（断点续跑）`);
         return n;
