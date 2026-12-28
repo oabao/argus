@@ -156,9 +156,28 @@ const R = createRunner('独立总览页：接口与接线（O1~O15）');
     // 抽屉入口（§7.5.1：抽屉只做导航，完整说明进大画布）
     const idx = fs.readFileSync(path.join(APP, 'public/index.html'), 'utf8');
     const appJs = fs.readFileSync(path.join(APP, 'public/app.js'), 'utf8');
+    const styles = fs.readFileSync(path.join(APP, 'public/styles.css'), 'utf8');
     await R.checkAsync('O15h 抽屉头部有「完整总览」入口，且点击会打开独立页面',
       /id="jrOpenFull"/.test(idx) && /journey-overview\.html\?key=/.test(appJs),
       '抽屉入口缺失或没接上');
+    const headRow = /<div class="jr-head-row">([\s\S]*?)<\/div>/.exec(idx);
+    const headHtml = headRow ? headRow[1] : '';
+    const titleAt = headHtml.indexOf('<h3>代码走读旅程</h3>');
+    const openAt = headHtml.indexOf('id="jrOpenFull"');
+    const coverAt = headHtml.indexOf('id="jrCoverChip"');
+    const actsHtml = (/<span class="jr-head-acts">([\s\S]*?)<\/span>/.exec(headHtml) || [])[1] || '';
+    await R.checkAsync('O15i 「完整总览」紧贴标题右侧，不再混在右侧操作按钮组里',
+      titleAt >= 0 && openAt > titleAt && coverAt > openAt && !/jrOpenFull/.test(actsHtml),
+      '入口没有紧跟标题，或仍留在 .jr-head-acts 中');
+    const openCss = (/\.jr-open-full\s*\{([\s\S]*?)\}/.exec(styles) || [])[1] || '';
+    await R.checkAsync('O15j 「完整总览」使用主色实心按钮突出显示（不是 .mini 弱样式）',
+      /<button id="jrOpenFull" class="jr-open-full"/.test(headHtml) &&
+      /background:\s*var\(--primary\)/.test(openCss) && /color:\s*var\(--on-primary\)/.test(openCss) &&
+      /\.jr-open-full::after\s*\{[^}]*content:\s*'↗'/.test(styles),
+      '入口样式不够醒目或缺少外链标记');
+    await R.checkAsync('O15k 标题右侧的「完整总览」按钮保留原生键盘回车激活（不被旅程快捷键劫持）',
+      /ae\.closest\('\.jr-head-row button'\)/.test(appJs),
+      'Enter 快捷键仍会拦截标题旁按钮的原生点击');
 
     // 访客白名单（server.js 的 GUEST_READ_APIS 是「访客能读什么」的唯一真源）
     const server = fs.readFileSync(path.join(APP, 'server.js'), 'utf8');

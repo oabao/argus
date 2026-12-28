@@ -200,18 +200,19 @@
       <div class="jr-head">
         <div class="jr-head-row">
           <h3>代码走读旅程</h3>
+          <!-- v2.21.2（旅程优化 §7.5.1）：总览/主链路/地图必须用独立大画布，抽屉只做导航。
+               入口紧贴标题右侧并用主色突出，不与右侧小操作按钮混在一组，避免用户看不到。 -->
+          <button id="jrOpenFull" class="jr-open-full" type="button" title="在独立页面查看完整总览：改动思路、主链路、模块地图（新标签打开）">完整总览</button>
           <span id="jrCoverChip" class="jr-chip ok">—</span>
           <!-- 服务端补齐的节点数（stats.patched > 0 才显示）：来源必须诚实，别让用户以为是模型给的 -->
           <span id="jrPatchChip" class="jr-chip warn hidden" title="模型输出漏了节点，服务端按文件与行号补齐并标为未归类">已补齐 0 处</span>
           <span id="jrManualChip" class="jr-chip warn hidden" title="你拖动过节点顺序，重新生成时会先问是否覆盖">顺序已手动调整</span>
           <span class="jr-head-acts">
             <!-- v2.24（设计 §8.4）：拖乱了要能退回去。原来只能重新生成整份（连文案一起重写）。
-                 必须放在 .jr-head-acts 里（与「完整总览 / 重新生成 / 收起」同一组）——
+                 必须放在 .jr-head-acts 里（与「重新生成 / 收起」同一组）——
                  放在外面会被头部 flex 布局压住，滚到可见也点不到（u5 的 H 断言实测抓到）。 -->
             <button id="jrRestoreAi" class="mini hidden" type="button" title="丢掉人工顺序，回到 AI 生成的顺序（不影响任何节点说明）">恢复 AI 顺序</button>
             <button id="jrRestorePrev" class="mini hidden" type="button" title="回到上一次手动调整前的顺序（可反复来回）">恢复上一次人工顺序</button>
-            <!-- v2.21.2（旅程优化 §7.5.1）：总览/主链路/地图必须用独立大画布，抽屉只做导航 -->
-            <button id="jrOpenFull" class="mini" type="button" title="在独立页面查看完整总览：改动思路、主链路、模块地图">完整总览</button>
             <button id="jrMissing" class="mini" type="button" title="补齐顺序、模块、知识点和节点导语，保留人工顺序">仅生成缺失部分</button>
             <button id="jrRegen" class="mini" type="button" title="重新生成走读旅程（已有人工顺序时会先问是否覆盖）">重新生成</button>
             <button id="btnRating" class="mini" type="button" title="请先加载比对" disabled>生成评级</button>
@@ -364,7 +365,7 @@
         <span class="spacer"></span>
         <button id="cardExpOpen" class="mini" title="从第 1 行起显示整个文件">打开原文</button>
       </div>
-      <div id="cardExpCode" class="card-exp-code" data-ref-kind="code"></div>
+      <div id="cardExpCode" class="card-exp-code code-view" data-ref-kind="code"></div>
       <!-- 放大态下「材料」都进左栏：说明与检查发现同样可能被选中追问 -->
       <div class="card-exp-sec" data-ref-kind="note">
         <div class="card-exp-sec-h">AI 说明</div>
@@ -457,7 +458,7 @@
 
 <!-- 历史记录弹窗 -->
 <div id="histMask" class="mask hidden">
-  <div class="modal wide">
+  <div class="modal wide hist-modal">
     <h3>任务记录</h3>
     <p class="hint">上半是<b>正在跑</b>与<b>排队中</b>的任务（含谁触发的、跑到第几步），下半是<b>已完成</b>的走读 —— 同一个仓库 + 同一对分支算一条，按最近打开时间排序。点一条已完成的即可恢复当时的仓库、分支与说明；如果代码在那之后有更新，会提示你只重建有差异的部分。</p>
     <!-- v2.20：网关繁忙度（只在真排队时才显示，平时不占地方） -->
@@ -467,6 +468,8 @@
     <div class="modal-actions">
       <button id="btnHistClose" class="ghost">关闭</button>
     </div>
+    <!-- 右下角缩放手柄：拖拽调整窗口大小（双击恢复默认；支持方向键） -->
+    <div id="histResize" class="hist-resize" role="separator" tabindex="0" aria-label="调整任务记录窗口大小" title="拖动调整大小，双击恢复默认（方向键也可调整）"></div>
   </div>
 </div>
 

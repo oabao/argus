@@ -385,15 +385,35 @@ const covOf = (meta) => {
     } else {
       await R.checkAsync('历史弹窗打开时，文件树行的位置命中的是遮罩 #histMask（不是树行）',
         rowBox.hitInMask === true && rowBox.hitInTree === false, JSON.stringify(rowBox));
-      const beforeClick = await readScene(page);
-      await page.mouse.click(rowBox.x, rowBox.y);     // 真的点一下「文件树」所在位置
-      await page.waitForTimeout(400);
-      const afterClick = await readScene(page);
-      await R.checkAsync('在文件树位置点一下，不会穿透去切文件（repo/分支/文件树都没变）',
-        afterClick.repo === beforeClick.repo && afterClick.base === beforeClick.base &&
-        JSON.stringify(afterClick.files) === JSON.stringify(beforeClick.files) &&
-        !afterClick.cardOpen,
-        JSON.stringify({ before: beforeClick.files, after: afterClick.files, card: afterClick.cardOpen }));
+      // 任务记录弹窗默认放大到接近视口后，文件树所在坐标可能正好落在弹窗内部（这是正常的）。
+      // 「背景不可点」应取遮罩上、弹窗矩形外的空白点来验；否则会在弹窗里点中一条历史，误判为穿透。
+      const maskPoint = await page.evaluate(() => {
+        const mask = document.getElementById('histMask');
+        const mr = mask.querySelector('.modal').getBoundingClientRect();
+        const pts = [
+          [Math.max(2, Math.floor(mr.left / 2)), Math.round(window.innerHeight / 2)],
+          [Math.min(window.innerWidth - 3, Math.ceil((mr.right + window.innerWidth) / 2)), Math.round(window.innerHeight / 2)],
+          [Math.round(window.innerWidth / 2), Math.max(2, Math.floor(mr.top / 2))],
+          [Math.round(window.innerWidth / 2), Math.min(window.innerHeight - 3, Math.ceil((mr.bottom + window.innerHeight) / 2))]
+        ];
+        for (const [x, y] of pts) {
+          if (document.elementFromPoint(x, y) === mask) return { x, y };
+        }
+        return null;
+      });
+      if (!maskPoint) {
+        R.skipCase('历史弹窗打开的遮罩空白点可点', '弹窗已覆盖整个视口，没有弹窗外的遮罩空白点');
+      } else {
+        const beforeClick = await readScene(page);
+        await page.mouse.click(maskPoint.x, maskPoint.y);     // 真的点一下遮罩空白处
+        await page.waitForTimeout(400);
+        const afterClick = await readScene(page);
+        await R.checkAsync('在遮罩空白处点一下，不会穿透去切文件（repo/分支/文件树都没变）',
+          afterClick.repo === beforeClick.repo && afterClick.base === beforeClick.base &&
+          JSON.stringify(afterClick.files) === JSON.stringify(beforeClick.files) &&
+          !afterClick.cardOpen,
+          JSON.stringify({ before: beforeClick.files, after: afterClick.files, card: afterClick.cardOpen }));
+      }
     }
     // 上面那一下若把遮罩点掉（遮罩空白处会关自己），先重新打开再验 Esc
     if (!(await page.evaluate(() => !document.getElementById('histMask').classList.contains('hidden')))) {

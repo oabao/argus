@@ -1080,6 +1080,143 @@
   });
   $('btnHistClose').addEventListener('click', () => { stopHistPoll(); closeModal($('histMask')); });
 
+  // ================= 任务记录弹窗尺寸：拖拽调整 + 记住上次尺寸 =================
+  // 默认尺寸由 CSS 给出（接近大屏）。用户拖右下角后把宽高记进 localStorage；
+  // 弹窗仍由 .mask flex 居中：拖动时按「中心不变」换算宽高（手柄位移 dx/dy 对应宽高各增减 2×），
+  // 这样手柄始终跟手、窗口不会因居中而跳动；最小 720×420，最大贴视口边留 8px（总减 16px）。
+  const HIST_SIZE_KEY = 'argus_hist_modal_size';
+  const HIST_MIN_W = 720, HIST_MIN_H = 420, HIST_MAX_MARGIN = 8;
+  function histModalEl() { return document.querySelector('#histMask .hist-modal'); }
+  function histSizeBounds() {
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const maxW = Math.max(360, vw - HIST_MAX_MARGIN * 2);
+    const maxH = Math.max(260, vh - HIST_MAX_MARGIN * 2);
+    return { minW: Math.min(HIST_MIN_W, maxW), minH: Math.min(HIST_MIN_H, maxH), maxW, maxH };
+  }
+  function clampHistSize(w, h) {
+    const b = histSizeBounds();
+    const nw = Number.isFinite(w) ? w : 0;
+    const nh = Number.isFinite(h) ? h : 0;
+    return {
+      w: Math.round(Math.min(Math.max(nw, b.minW), b.maxW)),
+      h: Math.round(Math.min(Math.max(nh, b.minH), b.maxH))
+    };
+  }
+  function histSizeRead() {
+    try {
+      const raw = localStorage.getItem(HIST_SIZE_KEY);
+      if (!raw) return null;
+      const v = JSON.parse(raw);
+      if (!v || !Number.isFinite(Number(v.w)) || !Number.isFinite(Number(v.h))) return null;
+      return { w: Number(v.w), h: Number(v.h) };
+    } catch (e) { /* silent-ok: 隐私模式或损坏的本地记录：忽略，回落到默认尺寸 */ return null; }
+  }
+  function histSizeSave(w, h) {
+    try { localStorage.setItem(HIST_SIZE_KEY, JSON.stringify({ w: Math.round(w), h: Math.round(h) })); }
+    catch (e) { /* silent-ok: 隐私模式写不进 localStorage：本次会话仍可用，只是下次不记住 */ }
+  }
+  function histSizeForget() {
+    try { localStorage.removeItem(HIST_SIZE_KEY); }
+    catch (e) { /* silent-ok: 隐私模式忽略 */ }
+  }
+  function setHistModalSize(w, h) {
+    const modal = histModalEl();
+    if (!modal || window.innerWidth <= 900) return;
+    const c = clampHistSize(w, h);
+    modal.style.width = c.w + 'px';
+    modal.style.height = c.h + 'px';
+  }
+  function resetHistModalSize(showToast) {
+    const modal = histModalEl();
+    if (modal) { modal.style.width = ''; modal.style.height = ''; }
+    histSizeForget();
+    if (showToast) toast('任务记录窗口大小已恢复默认');
+  }
+  function applySavedHistModalSize() {
+    const modal = histModalEl();
+    if (!modal) return;
+    if (window.innerWidth <= 900) { modal.style.width = ''; modal.style.height = ''; return; }
+    const saved = histSizeRead();
+    if (saved) setHistModalSize(saved.w, saved.h);
+    else { modal.style.width = ''; modal.style.height = ''; }
+  }
+  function wireHistModalResize() {
+    const modal = histModalEl();
+    const grip = $('histResize');
+    if (!modal || !grip || grip.dataset.wired) return;
+    grip.dataset.wired = '1';
+    let dragging = false, startX = 0, startY = 0, startW = 0, startH = 0, lastTapAt = 0;
+    const begin = e => {
+      if (window.innerWidth <= 900) return;
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      const r = modal.getBoundingClientRect();
+      startX = e.clientX; startY = e.clientY;
+      startW = r.width; startH = r.height;
+      dragging = true;
+      grip.classList.add('dragging');
+      document.body.classList.add('hist-resizing');
+      try { grip.setPointerCapture(e.pointerId); } catch (err) { /* silent-ok: 某些环境不支持 pointer capture，不影响普通拖拽 */ }
+    };
+    const move = e => {
+      if (!dragging) return;
+      const dx = e.clientX - startX, dy = e.clientY - startY;
+      // 居中弹窗：宽度变化 2×dx 时右边缘移动 dx、左边缘移动 -dx，中心不变，手柄始终贴着指针。
+      setHistModalSize(startW + dx * 2, startH + dy * 2);
+    };
+    const end = e => {
+      if (!dragging) return;
+      dragging = false;
+      grip.classList.remove('dragging');
+      document.body.classList.remove('hist-resizing');
+      const moved = e && typeof e.clientX === 'number' &&
+        (Math.abs(e.clientX - startX) >= 3 || Math.abs(e.clientY - startY) >= 3);
+      if (moved) {
+        const r = modal.getBoundingClientRect();
+        setHistModalSize(r.width, r.height);
+        histSizeSave(r.width, r.height);
+        return;
+      }
+      // 双击复位：不依赖 dblclick —— pointer capture 在部分浏览器会吞掉 dblclick（同分栏拖拽条）。
+      const now = Date.now();
+      if (now - lastTapAt < 350) {
+        lastTapAt = 0;
+        resetHistModalSize(true);
+      } else lastTapAt = now;
+    };
+    grip.addEventListener('pointerdown', begin);
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', end);
+    grip.addEventListener('pointercancel', end);
+    grip.addEventListener('lostpointercapture', end);
+    grip.addEventListener('keydown', e => {
+      if (window.innerWidth <= 900) return;
+      const step = e.shiftKey ? 96 : 24;
+      const r = modal.getBoundingClientRect();
+      let w = r.width, h = r.height;
+      if (e.key === 'ArrowLeft') w -= step;
+      else if (e.key === 'ArrowRight') w += step;
+      else if (e.key === 'ArrowUp') h -= step;
+      else if (e.key === 'ArrowDown') h += step;
+      else if (e.key === 'Home') { e.preventDefault(); resetHistModalSize(true); return; }
+      else return;
+      e.preventDefault();
+      const c = clampHistSize(w, h);
+      setHistModalSize(c.w, c.h);
+      histSizeSave(c.w, c.h);
+    });
+  }
+  window.addEventListener('resize', () => {
+    const modal = histModalEl();
+    if (!modal) return;
+    if (window.innerWidth <= 900) { modal.style.width = ''; modal.style.height = ''; return; }
+    if (!modal.style.width && !modal.style.height) return;
+    const r = modal.getBoundingClientRect();
+    const c = clampHistSize(r.width, r.height);
+    if (Math.abs(c.w - r.width) > 1 || Math.abs(c.h - r.height) > 1) setHistModalSize(c.w, c.h);
+  });
+  wireHistModalResize();
+
   // ================= v2.20（T06）：任务记录（进行中 + 已完成） =================
   // 为什么两段共用一张列表、不用 tab：tab 会把「有个任务卡着」藏起来 —— 用户点开「任务记录」
   // 时最想知道的就是「现在到底在跑什么、我的任务为什么还没开始」。分段标题 + 单列表，从上读到下。
@@ -1560,6 +1697,7 @@
     const list = $('histList');
     endHistoryView();
     list.innerHTML = '<div class="empty">读取中…</div>';
+    applySavedHistModalSize();
     if ($('histMask').classList.contains('hidden')) openModal($('histMask'));
     await refreshHistory();
   }
@@ -3005,6 +3143,55 @@
     const m = String(($('cardPos') && $('cardPos').textContent) || '').match(/(\d+)/);
     return m ? Number(m[1]) : 1;
   }
+  // v2.39：从 hunk 的 @@ 头与原始 diff 行计算目标文件（新版本）真正改动到的行号。
+  // 旧逻辑只把 hunk 起始行 newStart 当命中行：hunk 开头是上下文时会高亮错行，
+  // 多行改动也只高亮一行。删除行属于基线文件，不占目标行号，单独返回用于纯删除提示。
+  function hunkChangedLines(hunk) {
+    const header = parseHeader((hunk && hunk.header) || '');
+    const lines = (hunk && Array.isArray(hunk.lines)) ? hunk.lines : [];
+    let oldNo = header.os, newNo = header.ns;
+    const added = [], removed = [];
+    for (const raw of lines) {
+      const line = String(raw || '');
+      if (line.startsWith('+')) added.push(newNo++);
+      else if (line.startsWith('-')) removed.push(oldNo++);
+      else { oldNo++; newNo++; }
+    }
+    return { start: header.ns, added, removed };
+  }
+  function lineRangeText(nums) {
+    const arr = Array.isArray(nums) ? nums : [];
+    if (!arr.length) return '';
+    const spans = [];
+    for (let i = 0; i < arr.length; i++) {
+      let j = i;
+      while (j + 1 < arr.length && arr[j + 1] === arr[j] + 1) j++;
+      spans.push(arr[i] === arr[j] ? String(arr[i]) : arr[i] + '–' + arr[j]);
+      i = j;
+    }
+    return spans.length <= 3
+      ? '第 ' + spans.join('、') + ' 行'
+      : '第 ' + arr[0] + '–' + arr[arr.length - 1] + ' 行，共 ' + arr.length + ' 行改动';
+  }
+  // 当前卡片的完整 hunk（带 lines）：优先取已加载的文件缓存；未加载时回退产物 contexts 的 diffText。
+  function currentHunkData() {
+    const file = state.currentFile || '';
+    const loaded = state.fileCache.get(file);
+    if (Array.isArray(loaded)) {
+      const h = loaded.find(x => x && x.id === state.currentHunkId);
+      if (h && Array.isArray(h.lines)) return h;
+    }
+    const ctx = findHunk(state.currentHunkId);
+    if (ctx && ctx.hunk && Array.isArray(ctx.hunk.lines)) return ctx.hunk;
+    const sc = state.store && state.store.contexts && state.store.contexts[state.currentHunkId];
+    if (sc && sc.diffText) {
+      return {
+        header: sc.header || (ctx && ctx.hunk && ctx.hunk.header) || '',
+        lines: String(sc.diffText).split('\n')
+      };
+    }
+    return ctx ? ctx.hunk : null;
+  }
   async function renderExpCode(kind, whole) {
     if (kind === 'sel') {
       const box = $('selExpCode');
@@ -3018,7 +3205,24 @@
     const file = state.currentFile || '';
     if (!file) { box.innerHTML = '<div class="fd-empty">没有可显示的原文（当前没有打开的改动）</div>'; return; }
     box.innerHTML = '<div class="fd-empty">正在读取原文…</div>';
-    const line = whole ? 1 : hunkLineNumber();
+    const hunk = currentHunkData();
+    const changed = hunk ? hunkChangedLines(hunk) : { start: 1, added: [], removed: [] };
+    let line = whole ? 1 : hunkLineNumber();
+    let hitLines = [];
+    let rangeLabel = '';
+    if (!whole) {
+      if (changed.added.length) {
+        hitLines = changed.added.slice();
+        line = changed.added[0];
+        rangeLabel = lineRangeText(changed.added);
+      } else if (changed.removed.length) {
+        line = Math.max(1, changed.start || 1);
+        rangeLabel = '删除基线' + lineRangeText(changed.removed);
+      } else {
+        hitLines = [line];
+        rangeLabel = '第 ' + line + ' 行附近';
+      }
+    }
     const r = await fdCode(file, line, whole ? 400 : 80);
     if (!r || r.error) {
       box.innerHTML = '<div class="fd-empty">读不到原文：' + esc((r && r.error) || '文件不可读') + '</div>';
@@ -3026,15 +3230,28 @@
     }
     if ($('cardExpTitle')) {
       // 头部已经显示了文件名，这里不重复，只写「看的是哪一段」
-      $('cardExpTitle').textContent = whole ? '整文件（从第 1 行起）' : '本处改动（第 ' + line + ' 行附近）';
+      $('cardExpTitle').textContent = whole ? '整文件（从第 1 行起）' : '本处改动（' + rangeLabel + '）';
     }
     box.innerHTML = '<div class="card-exp-meta">' + esc(r.path || file) + ' · 第 ' + r.from + '–' + r.to +
-      ' 行 / 共 ' + r.total + ' 行</div>' + fdCodeHtml(r.lines, whole ? [] : [line]);
-    // 代码段只有 34vh 高，命中行不一定在首屏：把它滚到可视区中间，
-    // 否则用户打开放大态第一眼看到的是第 1 行，还得自己往下找「到底改了哪」。
+      ' 行 / 共 ' + r.total + ' 行</div>' + fdCodeHtml(r.lines, whole ? [] : hitLines);
+    // 代码段只有 34vh 高，改动块不一定在首屏：把它滚进可视区——整块放得下就居中，放不下就让首行靠上。
+    // 纯删除 hunk 在目标文件里没有可高亮的行，退而滚动到删除点所在行，至少让用户看到位置。
+    // 用 getBoundingClientRect 而不是 offsetTop，避免 offsetParent 不是滚动容器时算错位置。
     if (!whole) {
-      const hit = box.querySelector('.cd-row.cd-hit');
-      if (hit) box.scrollTop = Math.max(0, hit.offsetTop - Math.round(box.clientHeight / 2));
+      const hits = [...box.querySelectorAll('.cd-row.cd-hit')];
+      const targets = hits.length
+        ? hits
+        : [...box.querySelectorAll('.cd-row')].filter(r =>
+          Number((r.querySelector('.cd-n') || {}).textContent) === line);
+      if (targets.length) {
+        const br = box.getBoundingClientRect();
+        const first = targets[0].getBoundingClientRect();
+        const last = targets[targets.length - 1].getBoundingClientRect();
+        const blockH = last.bottom - first.top;
+        box.scrollTop += Math.round(blockH <= box.clientHeight - 16
+          ? (first.top - br.top) - (box.clientHeight - blockH) / 2
+          : (first.top - br.top) - 8);
+      }
     }
   }
   // v2.15.24：放大态把「材料」从右栏搬到左栏 —— 说明、审稿意见、检查发现都可能被选中追问，
@@ -9918,7 +10135,7 @@
       box.innerHTML = `<div class="fd-code-head">${esc(r.path || file)}（第 ${r.from}–${r.to} 行 / 共 ${r.total} 行）` +
         `<button class="mini" data-fd-open="${esc(JSON.stringify({ path: r.path || file, line: 1 }))}">打开原文</button>` +
         `<button class="mini" data-fd-copy="${esc(r.path || file)}">复制路径</button></div>` +
-        `<div class="fd-code">${fdCodeHtml(r.lines, [line])}</div>`;
+        `<div class="fd-code code-view">${fdCodeHtml(r.lines, [line])}</div>`;
     }
     // 代码块里的「打开原文 / 复制路径」
     main.querySelectorAll('[data-fd-open]').forEach(btn => {
@@ -9929,7 +10146,7 @@
         $('fdMain').querySelector('#fd-code-box').innerHTML =
           `<div class="fd-code-head">${esc(rr.path)}（第 ${rr.from}–${rr.to} 行 / 共 ${rr.total} 行，从第 1 行起）` +
           `<button class="mini" data-fd-copy="${esc(rr.path)}">复制路径</button></div>` +
-          `<div class="fd-code">${fdCodeHtml(rr.lines, [o.line || 1])}</div>`;
+          `<div class="fd-code code-view">${fdCodeHtml(rr.lines, [o.line || 1])}</div>`;
         $('fdMain').querySelector('#fd-code-box').scrollIntoView({ block: 'start' });
         $('fdMain').querySelectorAll('[data-fd-copy]').forEach(b2 => b2.addEventListener('click', () => fdCopy(b2.dataset.fdCopy)));
       });
@@ -15509,7 +15726,7 @@
       if (e.key === 'Enter') {
         const ae = document.activeElement;
         const inDrawer = !!(ae && ae.closest && ae.closest('#jrDrawer'));
-        if (!inDrawer || ae.closest('.jr-head-acts')) return; // 工具条按钮保留原生回车操作
+        if (!inDrawer || ae.closest('.jr-head-acts') || ae.closest('.jr-head-row button')) return; // 工具条与标题旁的按钮保留原生回车操作
         if (!jr.cur) return;
         e.preventDefault();
         jrGo(jr.cur);

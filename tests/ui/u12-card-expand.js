@@ -32,8 +32,11 @@ const EXE = process.env.CHROME_PATH
 const R = createRunner('u12 说明卡/划词卡放大');
 R.begin();
 
-const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
-  (i === hitLine ? 'const v' + i + ' = 999;   // 这行是本次改动' : 'const v' + i + ' = ' + i + ';')).join('\n') + '\n';
+const mkBody = (n, hitLines) => {
+  const hitSet = new Set(Array.isArray(hitLines) ? hitLines : [hitLines]);
+  return Array.from({ length: n }, (_, i) =>
+    (hitSet.has(i) ? 'const v' + i + ' = 999;   // 这行是本次改动' : 'const v' + i + ' = ' + i + ';')).join('\n') + '\n';
+};
 
 (async () => {
   const inst = await startInstance({ config: 'auth:\n  enabled: false' });
@@ -41,10 +44,10 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
   let browser = null;
   const errs = [];
   try {
-    // 80 行文件、改第 21 行：够验证「附近 80 行」与「从第 1 行起」两种取法
+    // 80 行文件、连续改第 21–23 行：验证多行改动全部高亮（旧实现只标 hunk 起始行）
     repo = makeRepo(
       { 'lib/x.js': mkBody(80, -1) },
-      { change: { files: { 'lib/x.js': mkBody(80, 20) } } }
+      { change: { files: { 'lib/x.js': mkBody(80, [20, 21, 22]) } } }
     );
     const d = await inst.api('POST', '/api/diff', { repo: repo.dir, base: 'main', target: 'feature', full: true });
     const key = (d.json || {}).key || '';
@@ -109,6 +112,14 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
       const th = document.getElementById('cardThread');
       const sp = c.querySelector('.card-split');
       const rows = [...code.querySelectorAll('.cd-row')];
+      const row0 = rows[0] || null;
+      const n0 = row0 ? row0.querySelector('.cd-n') : null;
+      const t0 = row0 ? row0.querySelector('.cd-t') : null;
+      const csRow = row0 ? getComputedStyle(row0) : null;
+      const csN = n0 ? getComputedStyle(n0) : null;
+      const csT = t0 ? getComputedStyle(t0) : null;
+      const rn = n0 ? n0.getBoundingClientRect() : null;
+      const rt = t0 ? t0.getBoundingClientRect() : null;
       return {
         expanded: c.classList.contains('expanded'),
         rect: { l: Math.round(r.left), t: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
@@ -118,6 +129,15 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
         codeRows: rows.length,
         codeNums: rows.slice(0, 3).map(x => Number((x.querySelector('.cd-n') || {}).textContent)),
         hitRows: code.querySelectorAll('.cd-row.cd-hit').length,
+        hitLines: [...code.querySelectorAll('.cd-row.cd-hit .cd-n')].map(x => Number(x.textContent)),
+        codeView: code.classList.contains('code-view'),
+        codeRow: row0 ? {
+          display: csRow.display, fontFamily: csRow.fontFamily, lineHeight: parseFloat(csRow.lineHeight) || 0,
+          nW: rn ? Math.round(rn.width) : 0, nRight: rn ? Math.round(rn.right) : 0, tLeft: rt ? Math.round(rt.left) : 0,
+          nText: n0 ? (n0.textContent || '').trim() : '', tText: t0 ? (t0.textContent || '') : '',
+          nColor: csN ? csN.color : '', nUserSelect: csN ? csN.userSelect : '',
+          tWhite: csT ? csT.whiteSpace : '', rowColor: csRow ? csRow.color : ''
+        } : null,
         threadH: Math.round(th.getBoundingClientRect().height),
         // v2.28：追问区自己是否还带滚动（应交给外层 .card-scroll）
         threadNoScroll: !th || !/auto|scroll/.test(getComputedStyle(th).overflowY),
@@ -150,10 +170,21 @@ const mkBody = (n, hitLine) => Array.from({ length: n }, (_, i) =>
       big.expShown && big.splitDir === 'row' && big.mainRightOfExp, JSON.stringify(big));
     await R.checkAsync('EXP-07 左栏真的读到本处原文（' + big.codeRows + ' 行，前 3 行号 ' + JSON.stringify(big.codeNums) + '）',
       big.codeRows >= 20 && big.codeNums.every(n => Number.isFinite(n) && n > 0), JSON.stringify({ rows: big.codeRows, nums: big.codeNums }));
-    await R.checkAsync('EXP-08 左栏命中行有高亮（cd-hit 行数 = ' + big.hitRows + '）', big.hitRows >= 1);
+    await R.checkAsync('EXP-08 左栏全部 3 个改动行都高亮（不是只标 hunk 起始行；命中行 ' + JSON.stringify(big.hitLines) + '）',
+      big.hitRows === 3 && JSON.stringify(big.hitLines) === JSON.stringify([21, 22, 23]),
+      JSON.stringify({ hitRows: big.hitRows, hitLines: big.hitLines }));
     await R.checkAsync('EXP-09 左栏标题写明「看的是哪一段」，元信息行写明文件与行段（' + big.title + ' / ' + big.meta + '）',
-      /本处改动（第 \d+ 行附近）/.test(big.title) && /lib\/x\.js/.test(big.meta) &&
+      /本处改动（第 21–23 行）/.test(big.title) && /lib\/x\.js/.test(big.meta) &&
       /第 \d+[–-]\d+ 行 \/ 共 80 行/.test(big.meta), JSON.stringify({ title: big.title, meta: big.meta }));
+    const crow = big.codeRow || {};
+    await R.checkAsync('EXP-50 放大态源码恢复代码格式：行号独立列 + 等宽字体 + 保留缩进空白（行号 ' +
+      crow.nW + 'px，行号右边 ' + crow.nRight + ' ≤ 代码左边 ' + crow.tLeft + '）',
+      !!big.codeView && crow.display === 'flex' &&
+      /mono|Menlo|Consolas|SFMono/i.test(crow.fontFamily || '') &&
+      crow.tWhite === 'pre' && crow.lineHeight >= 18 &&
+      crow.nW >= 50 && crow.nW <= 70 && crow.nRight <= crow.tLeft + 1 &&
+      crow.nUserSelect === 'none' && crow.nText === '1' && /^const v0 = 0;/.test(crow.tText),
+      JSON.stringify(crow));
 
     // ---------- 3. 追问区不再被 200px 截断 ----------
     // v2.28：常态的 200px 上限已经取消（说明与追问合并成一个滚动区，见 card_scroll_test）。

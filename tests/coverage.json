@@ -2893,6 +2893,19 @@
       "note": "线上事故：v2.15.24 为放大态加了 .card-split 骨架，但常态把它写成 display:block —— .card-main 高度变成内容高度，.card-body 的 flex:1 1 auto + overflow:auto 全部失效，且 #card 是 overflow:hidden：长说明既没有滚动条又被一裁到底，用户看到「无法滚动」。修法：常态 .card-split 保持 flex column（min-height:0/min-width:0），放大态显式 flex-direction:row，保证 card→split→main→body 的 flex 高度链完整。u12 EXP-49：塞 30 段正文后 scrollHeight>clientHeight 且滚轮能改 scrollTop，卡片自身溢出为 0。"
     },
     {
+      "id": "UI-20",
+      "area": "UI 布局",
+      "title": "任务记录弹窗默认接近大屏，支持拖拽右下角缩放、记住尺寸、双击/键盘复位与窄屏适配",
+      "type": "UI布局",
+      "priority": "P1",
+      "status": "covered",
+      "cases": [
+        "tests/ui/u24-hist-resize.js",
+        "tests/acceptance/task-history-resize.md"
+      ],
+      "note": "用户反馈任务记录弹窗 560px 太挤。改法：仅对 #histMask 的 .hist-modal 生效 —— 默认宽度 min(1440px, 100vw-96px)、高度 min(900px, 100vh-96px)，上限贴视口 8px；弹窗改纵向 flex，列表 flex:1/min-height:0 独立滚动，标题与底部按钮固定；增加右下角 #histResize 手柄（pointer 拖拽，居中弹窗按 2×位移换算宽高保证跟手；限制最小 720×420、最大视口内；localStorage 记忆；双击或 Home 复位；方向键 ±24、Shift ±96）；≤900px 时贴视口 16px、隐藏手柄。行高与内边距加宽，主行字号提一档。u24 按 acceptance 写 13 条：默认 1344×804、列表 622px 可滚、拖拽放大/上限/居中、重开保留、双击复位、键盘调整、768×900 贴视口。"
+    },
+    {
       "id": "AG-01",
       "area": "本地 agent 桥接",
       "title": "桥接脚本路径解析顺序（设置 > 环境变量 > config.yaml > 自动探测），找不到时报错可自解释并自动拉起成功",
