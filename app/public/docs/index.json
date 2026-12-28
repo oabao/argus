@@ -77,6 +77,26 @@
       ]
     },
     {
+      "name": "API 说明",
+      "docs": [
+        {
+          "file": "15-API说明-总览与鉴权.md",
+          "title": "API 说明：总览、鉴权与接入约定",
+          "desc": "REST 与 MCP 怎么选、Base URL、登录拿 Token、角色权限、异步任务模型、key/幂等/成本确认/MR/评审组合/产物多版本与统一错误格式"
+        },
+        {
+          "file": "16-开放API参考.md",
+          "title": "开放 API 参考（REST：curl / Go / Python 完整示例）",
+          "desc": "全部开放 REST 接口的字段表、成功与分支响应、每个接口的完整 curl/Go/Python 示例、错误码总表"
+        },
+        {
+          "file": "21-MCP服务与客户端配置.md",
+          "title": "MCP 服务与客户端配置",
+          "desc": "POST /mcp 协议行为、initialize/tools/list/tools/call、8 个工具的参数与示例、Claude Code/Codex/Cursor/VS Code 客户端配置与排查"
+        }
+      ]
+    },
+    {
       "name": "管理与运维",
       "docs": [
         {
@@ -98,16 +118,6 @@
           "file": "14-运行日志.md",
           "title": "后台运行日志（仅所有者）",
           "desc": "开关与保留天数、实时日志页、记录范围、打码与截断、文件与清理策略"
-        },
-        {
-          "file": "15-API与MCP外部触发.md",
-          "title": "API 与 MCP 外部触发",
-          "desc": "CI/脚本/Agent/IDE 经 REST 或 MCP 复用评审引擎：登录 token、触发与查询接口、MCP 工具清单、幂等与产物多版本"
-        },
-        {
-          "file": "16-开放API参考.md",
-          "title": "开放 API 参考（完整字段与示例）",
-          "desc": "字段级参数表、全部 curl 示例与响应 JSON、端到端脚本、MCP 完整示例、错误码总表"
         },
         {
           "file": "17-评审组合.md",
